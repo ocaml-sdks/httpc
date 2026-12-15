@@ -29,10 +29,7 @@ not worth it.
 
 - **Session resumption with OpenSSL, upstream.** The drivers resume
   sessions with functions from a branch of ocaml-ssl (see the README),
-  to be proposed upstream. A connection keeps one session, the last
-  ticket it read: OpenSSL's callback for new sessions
-  (`SSL_CTX_sess_set_new_cb`) would keep each ticket, such as the two
-  that lighttpd and OpenSSL give after a full handshake.
+  to be proposed upstream.
 - **Fewer copies when reading.** Each chunk goes from a bigstring to a
   string. Counting allocations in the download benchmark would say
   whether reusing buffers is worth it.

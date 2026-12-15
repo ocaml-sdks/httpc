@@ -34,13 +34,11 @@ module type TLS = sig
     port:int ->
     alpn:string list ->
     tag Eio.Net.stream_socket_ty Eio.Resource.t ->
-    Eio.Flow.two_way_ty Eio.Resource.t * string option * (unit -> unit)
+    Eio.Flow.two_way_ty Eio.Resource.t * string option
   (** [connect config ~host ~port ~alpn socket] secures a socket connected
       to [host] and [port], checking the server's certificate against
-      [host], and offering [alpn]. It returns the secured flow, the protocol
-      ALPN chose, and a function that the runner calls after each read that
-      returned bytes (a TLS may keep the session then, to resume it in a
-      later connection). It raises on failure: [Failure] with a message,
+      [host], and offering [alpn]. It returns the secured flow, and the
+      protocol ALPN chose. It raises on failure: [Failure] with a message,
       or the TLS library's exception. *)
 end
 

@@ -23,9 +23,7 @@ let message = function
   | e -> Printexc.to_string e
 
 (* Sessions to resume, by host and port, the newest last: each is offered
-   to one connection only, as a TLS 1.3 ticket should be. A connection keeps
-   its session once it can be resumed: with TLS 1.3, once the server's
-   ticket has arrived, which is after the handshake. *)
+   to one connection only, as a TLS 1.3 ticket should be. *)
 module Sessions = struct
   type t = (string, Ssl.session list) Hashtbl.t
 
@@ -44,32 +42,32 @@ module Sessions = struct
     let l = Option.value (Hashtbl.find_opt t k) ~default:[] @ [ s ] in
     Hashtbl.replace t k (if List.length l > most then List.tl l else l)
 
-  (* Before the handshake: an earlier session, if any. OpenSSL refuses one
-     made with another protocol version, for instance. *)
-  let offer t k ssl =
-    match take t k with
-    | Some s -> ( try Ssl.set_session ssl s with Invalid_argument _ -> ())
-    | None -> ()
-
-  (* After the handshake, then after reads: the connection's session, once
-     it can be resumed. With TLS 1.3, a connection that resumed a session
-     and got no new ticket gives that session back: it was used, and is not
-     kept again. A TLS 1.2 session may be resumed again. *)
-  let keeper t k ssl =
-    let used =
-      if Ssl.session_reused ssl && Ssl.version ssl = Ssl.TLSv1_3 then
-        Option.map Ssl.session_id (Ssl.get_session ssl)
-      else None
+  (* Before the handshake: the socket gives its new sessions as they come,
+     each ticket of a TLS 1.3 server included, and offers the newest session
+     still resumable, if any. OpenSSL marks a session as no longer resumable
+     when its connection ends badly, and refuses one made with another
+     protocol version. The function does not hold the socket, which would
+     then never be freed. *)
+  let prepare t k ssl =
+    Ssl.set_session_callback ssl (fun s -> add t k s);
+    let rec offer () =
+      match take t k with
+      | Some s when Ssl.session_is_resumable s -> (
+          try
+            Ssl.set_session ssl s;
+            Some s
+          with Invalid_argument _ -> offer ())
+      | Some _ -> offer ()
+      | None -> None
     in
-    let kept = ref false in
-    fun () ->
-      if not !kept then
-        match Ssl.get_session ssl with
-        | Some s
-          when Ssl.session_is_resumable s && Some (Ssl.session_id s) <> used ->
-            kept := true;
-            add t k s
-        | _ -> ()
+    offer ()
+
+  (* After the handshake: a TLS 1.2 session that was resumed may be resumed
+     again, and no new session comes then. A TLS 1.3 session is offered
+     once: the server's new tickets, if any, take its place. *)
+  let resumed t k ssl offered =
+    if Ssl.session_reused ssl && Ssl.version ssl <> Ssl.TLSv1_3 then
+      Option.iter (add t k) offered
 end
 
 module Openssl = struct
@@ -80,7 +78,7 @@ module Openssl = struct
     let c = Eio_ssl.Context.create ~ctx:(Lazy.force ctx) socket in
     let ssl = Eio_ssl.Context.ssl_socket c in
     let k = Sessions.key ~host ~port in
-    Sessions.offer sessions k ssl;
+    let offered = Sessions.prepare sessions k ssl in
     (match Unix.inet_addr_of_string host with
     | _ -> Ssl.set_ip ssl host
     | exception Failure _ ->
@@ -89,9 +87,9 @@ module Openssl = struct
     if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
     match Eio_ssl.connect c with
     | flow ->
+        Sessions.resumed sessions k ssl offered;
         ( (flow :> Eio.Flow.two_way_ty Eio.Resource.t),
-          Ssl.get_negotiated_alpn_protocol ssl,
-          Sessions.keeper sessions k ssl )
+          Ssl.get_negotiated_alpn_protocol ssl )
     | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> failwith ("TLS: " ^ message e)
 end

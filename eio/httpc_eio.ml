@@ -8,7 +8,7 @@ module type TLS = sig
     port:int ->
     alpn:string list ->
     tag Eio.Net.stream_socket_ty Eio.Resource.t ->
-    Eio.Flow.two_way_ty Eio.Resource.t * string option * (unit -> unit)
+    Eio.Flow.two_way_ty Eio.Resource.t * string option
 end
 
 module No_tls = struct
@@ -79,7 +79,6 @@ module Make_runner (T : TLS) = struct
     tcp : Eio.Flow.two_way_ty Eio.Resource.t;
         (* The TCP socket, under the TLS that [flow] may add. *)
     release : unit Eio.Promise.u;
-    after_read : unit -> unit;
     mutable closed : bool;
   }
 
@@ -182,18 +181,17 @@ module Make_runner (T : TLS) = struct
   let connect scope ~host ~port =
     let flow, release = connect_raw scope ~host ~port in
     let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
-    { flow; tcp = flow; release; after_read = ignore; closed = false }
+    { flow; tcp = flow; release; closed = false }
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let connect_tls scope ~host ~port ~alpn =
     let flow, release = connect_raw scope ~host ~port in
     match T.connect scope.tls ~host ~port ~alpn flow with
-    | tls, chosen, after_read ->
+    | tls, chosen ->
         ( {
             flow = tls;
             tcp = (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
             release;
-            after_read;
             closed = false;
           },
           chosen )
@@ -205,9 +203,7 @@ module Make_runner (T : TLS) = struct
     if s.closed then 0
     else
       match Eio.Flow.single_read s.flow (Cstruct.of_bigarray buf ~off ~len) with
-      | n ->
-          s.after_read ();
-          n
+      | n -> n
       | exception End_of_file -> 0
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception _ when s.closed -> 0

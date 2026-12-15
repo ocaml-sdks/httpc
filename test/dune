@@ -1,0 +1,21 @@
+(executable
+ (name test_connection)
+ (modules server test_connection)
+ (libraries
+  httpc
+  httpun
+  tls
+  x509
+  domain-name
+  ptime
+  ptime.clock.os
+  mirage-crypto-rng.unix))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_connection.output
+    (run %{exe:test_connection.exe}))
+   (diff test_connection.expected test_connection.output))))

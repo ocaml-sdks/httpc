@@ -1,0 +1,4 @@
+(library
+ (name httpc)
+ (public_name httpc)
+ (libraries httpun tls bigstringaf))

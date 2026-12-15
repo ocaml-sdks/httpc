@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # httpun, at the commit that development builds (vendor/dune).
+      - run: |
+          git init -q vendor/httpun
+          git -C vendor/httpun fetch -q --depth 1 https://github.com/anmonteiro/httpun.git "$(cat vendor/HTTPUN_VERSION)"
+          git -C vendor/httpun checkout -q FETCH_HEAD
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.4"
+      - run: opam install --deps-only --with-test ./httpc.opam
+      - run: opam exec -- dune build @install
+      - run: opam exec -- dune runtest

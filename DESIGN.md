@@ -1,0 +1,164 @@
+# The design of httpc
+
+httpc is an HTTP client for OCaml, with HTTP/1.1 and HTTP/2, a pool of
+connections, and drivers for Eio, Lwt and Async. Its first users are the
+runners of [openapi-gen](https://github.com/ocaml-sdks/openapi-gen),
+which send the requests of the ocaml-sdks SDKs. Today they send them
+through libcurl, or through cohttp, which opens a connection for each
+request. This document says what those runners need from a client, and
+how httpc is built to give it.
+
+## What the runners need
+
+The Lwt runner's backend signature, `Openapi_http` in openapi-gen, says
+most of it. The libcurl worker shared by the Lwt and Async runners, and
+the TODO's section "Connections that each host gets right", add the
+rest.
+
+- **Two ways to send.** A request whose response comes back whole, and a
+  request whose response body comes back as a stream, as soon as the
+  status and headers are known. A streamed response can be aborted, which
+  frees its connection, or its HTTP/2 stream, at once.
+- **Streamed request bodies**, with their length when it is known, sent
+  chunked otherwise.
+- **Back-pressure both ways.** A reader that does not take the response
+  body stops the transfer once a window is full; a request body is pulled
+  one chunk at a time.
+- **Errors that say whether the request left.** libcurl sends a request
+  again, on a new connection, when a reused one turns out to be closed,
+  so the runners send a request that must not be sent twice on a new
+  connection. httpc instead says, with each error, whether any byte of
+  the request was written. A runner can then retry a request that never
+  left, whatever its method, and reuse connections for all requests.
+- **A pool**, shared by the clients of a program, with a cap on the
+  connections to each host, where:
+  - the wait for a place does not count in an attempt's timeout;
+  - a cancelled request gives its place back;
+  - a streamed response keeps its place until its end.
+- **Decompression**, when asked: the runners ask for gzip on JSON
+  responses.
+- **What libcurl does without being asked**: the system's CA
+  certificates, SNI and ALPN, happy eyeballs, proxies from `HTTPS_PROXY`
+  and `NO_PROXY`, and a timeout for each phase.
+
+What stays in the runners: redirects, retries, rate limits and pacing.
+httpc follows no redirect, so it never sends a request's credentials to
+another host on its own.
+
+Two other users come later:
+
+- gcloud's gRPC client needs long-lived HTTP/2 streams with trailers,
+  and keepalive PINGs;
+- the WebSocket transports of the OpenAI SDK need a connection handed
+  over after `101 Switching Protocols`.
+
+## Layers
+
+### Connections, without I/O
+
+A connection is a state machine that does no I/O. A driver moves bytes
+between a socket and it, in two loops: one reads (`next_read`,
+`read_done`), the other writes (`next_write`, `write_done`, waiting with
+`on_writable` when there is nothing to write). This is the shape of
+gcloud's HTTP/2 connection, and of httpun's and h2's own connections.
+
+A connection has two parts:
+
+- **TLS**, through `Tls.Engine` from ocaml-tls, which also has no I/O.
+  The handshake offers ALPN `h2` and `http/1.1`.
+- **The protocol**, chosen by ALPN once the handshake is done: HTTP/1.1
+  over httpun, or HTTP/2 over h2. A connection in clear speaks
+  HTTP/1.1, or HTTP/2 with prior knowledge (h2c), for tests.
+
+httpun's and h2's client connections take care of the wire format. The
+connection adds what the pool needs to know: whether it can take one
+more request, whether a request's bytes were written, and whether the
+server has closed it.
+
+h2 is used from the fork [ocaml-sdks/ocaml-h2](https://github.com/ocaml-sdks/ocaml-h2),
+whose fixes are on their way upstream, at the commit in
+`vendor/OCAML_H2_VERSION`.
+
+### The pool and the client, over a runner
+
+The pool and the client are written once, in a functor over a small
+`RUNNER` signature: a monad, a way to wait for a callback, a clock,
+timers, background tasks, and TCP sockets. gcloud's gRPC client has the
+same signature. Each driver gives its runner: Eio, Lwt or Async. Tests
+give a runner with a virtual clock, whose sockets are connected in
+memory to servers that are also state machines (httpun's and h2's
+server connections). Every test is then deterministic, including those
+about timeouts.
+
+**The pool** keys connections by scheme, host and port. Each connection
+has a capacity: one request at a time for HTTP/1.1, and the server's
+`SETTINGS_MAX_CONCURRENT_STREAMS` for HTTP/2. A request takes a place on
+a connection that has one, or waits in the host's queue, first come
+first served. A new connection opens while the host is under its cap.
+
+The protocol of a host is only known once its first connection has
+finished its TLS handshake. Until then, the requests for that host wait
+for it, instead of opening a connection each: if the server chooses
+HTTP/2, they all go on that one connection.
+
+The pool reads from idle connections too, so it sees at once a
+connection that the server closes. Idle connections close after a
+while, before a load balancer drops them.
+
+**The client** sends a request on a place from the pool. Its timeout
+starts once the request has a place. An error says what happened, and
+whether the request left:
+
+- nothing was written: the connection or TLS failed, or HTTP/2 refused
+  the stream (`REFUSED_STREAM`, or a `GOAWAY` whose last stream is below
+  it). The request can be sent again whatever its method;
+- some was written: the connection closed, timed out, or broke the
+  protocol. A reused HTTP/1.1 connection that closes before any byte of
+  the response is reported as such, so that a runner can retry an
+  idempotent request at once.
+
+### Drivers
+
+`httpc-eio`, `httpc-lwt` and `httpc-async` each give a runner: sockets,
+timers, DNS. JavaScript keeps `fetch`, which openapi-gen's JS backend
+already uses.
+
+### openapi-gen's backends
+
+openapi-gen gets one more backend per runner, next to libcurl and
+cohttp, which an SDK opts into. The glue lives in openapi-gen: httpc does
+not depend on it.
+
+## Milestones
+
+1. **HTTP/1.1 and the pool, with Eio.** The connection with TLS and
+   httpun; the pool; the client; the Eio driver; tests on the virtual
+   runner. Done when openapi-gen's Eio runner, on httpc, gives the same
+   outcomes as on libcurl in its fault-injection checks, and keeps its
+   connections.
+2. **HTTP/2**, from the fork of h2, and ALPN's choice between the two
+   protocols. gcloud's HTTP/2 connection is the model, without gRPC's
+   framing.
+3. **Lwt and Async drivers**, and their backends in openapi-gen.
+4. **What libcurl gives**: proxies, happy eyeballs, a timeout for each
+   phase, client certificates, decompression with `decompress`.
+5. **Hand-overs**: a connection given to a WebSocket after `101`, and
+   what gcloud's gRPC client needs to move onto httpc.
+
+httpc becomes a default only once it has earned it: h2spec, an
+HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the SDKs'
+checks next to libcurl.
+
+## Prior art
+
+- **libcurl**, which the runners use today, sets the bar: its pool,
+  its reuse of connections and its HTTP/2 multiplexing.
+- **Piaf**, by the author of httpun and h2, is a client for Eio over
+  the same two libraries, with TLS through OpenSSL. httpc also runs on
+  Lwt and Async, uses ocaml-tls, and keeps its connections free of I/O,
+  so that its tests run on a virtual clock.
+- **gcloud's gRPC client** gives the shape of the connection without
+  I/O, of the runner, and of the virtual runner.
+- **dev/notes/http-transport.md** in openapi-gen, a survey written
+  before the libcurl worker was built. httpc departs from it where the
+  runners already decide: redirects, and the policy of each cloud.

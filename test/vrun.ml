@@ -1,0 +1,221 @@
+(* A deterministic runner for Httpc.Client.Make: promises run by a loop, a
+   virtual clock that moves only when nothing else can run, and sockets
+   connected in memory to servers without I/O (Server). Promises can be
+   cancelled, as Lwt's can. *)
+
+exception Cancelled
+
+type 'a state =
+  | Pending of (('a, exn) result -> unit) list
+  | Done of ('a, exn) result
+
+type 'a io = { mutable st : 'a state; mutable cancel : unit -> unit }
+
+let ready : (unit -> unit) Queue.t = Queue.create ()
+let clock = ref 0.
+let timers : (float * int * (unit -> unit)) list ref = ref []
+let seq = ref 0
+
+let resolve p r =
+  match p.st with
+  | Done _ -> ()
+  | Pending ks ->
+      p.st <- Done r;
+      p.cancel <- ignore;
+      List.iter (fun k -> Queue.push (fun () -> k r) ready) (List.rev ks)
+
+let on_done p k =
+  match p.st with
+  | Done r -> Queue.push (fun () -> k r) ready
+  | Pending ks -> p.st <- Pending (k :: ks)
+
+let return x = { st = Done (Ok x); cancel = ignore }
+let fail e = { st = Done (Error e); cancel = ignore }
+
+let bind p f =
+  let q = { st = Pending []; cancel = ignore } in
+  q.cancel <- (fun () -> p.cancel ());
+  on_done p (function
+    | Error e -> resolve q (Error e)
+    | Ok x -> (
+        match f x with
+        | r ->
+            q.cancel <- (fun () -> r.cancel ());
+            on_done r (resolve q)
+        | exception e -> resolve q (Error e)));
+  q
+
+let catch f h =
+  let q = { st = Pending []; cancel = ignore } in
+  let handle e =
+    match h e with
+    | r ->
+        q.cancel <- (fun () -> r.cancel ());
+        on_done r (resolve q)
+    | exception e -> resolve q (Error e)
+  in
+  (match f () with
+  | p ->
+      q.cancel <- (fun () -> p.cancel ());
+      on_done p (function Ok x -> resolve q (Ok x) | Error e -> handle e)
+  | exception e -> handle e);
+  q
+
+let wait register =
+  let p = { st = Pending []; cancel = ignore } in
+  let undo = register (fun v -> resolve p (Ok v)) in
+  (match p.st with
+  | Pending _ ->
+      p.cancel <-
+        (fun () ->
+          resolve p (Error Cancelled);
+          undo ())
+  | Done _ -> ());
+  p
+
+(* Cancels what [p] waits for, as [Lwt.cancel] does. *)
+let cancel p = p.cancel ()
+let now () = !clock
+
+type scope = unit
+
+let spawn () f =
+  Queue.push
+    (fun () ->
+      match f () with
+      | p -> on_done p (function Ok () -> () | Error e -> raise e)
+      | exception e -> raise e)
+    ready
+
+let timer () d f =
+  incr seq;
+  let id = !seq in
+  timers := (!clock +. Float.max 0. d, id, f) :: !timers;
+  fun () -> timers := List.filter (fun (_, i, _) -> i <> id) !timers
+
+(* Calls [f] in [d] seconds of virtual time. *)
+let after d f = ignore (timer () d f : unit -> unit)
+
+(* Sockets *)
+
+type socket = {
+  server : Server.t;
+  mutable closed : bool; (* closed by the client *)
+}
+
+(* Reads waiting for the server's bytes: checked after each step. *)
+let blocked : (socket * (unit -> bool)) list ref = ref []
+
+(* What a host does when the client connects. *)
+type behaviour = Serve of (unit -> Server.t) | Refuse | Hang
+
+let hosts : (string * int -> behaviour) ref = ref (fun _ -> Refuse)
+let connects = ref 0
+
+let connect () ~host ~port =
+  incr connects;
+  match !hosts (host, port) with
+  | Serve make -> return { server = make (); closed = false }
+  | Refuse -> fail (Failure "connection refused")
+  | Hang -> wait (fun _ -> ignore)
+
+(* The runner's own TLS, for [Runner_tls]: here, the bytes go in clear. *)
+let connect_tls () ~host ~port ~alpn:_ =
+  bind (connect () ~host ~port) (fun s -> return (s, Some "http/1.1"))
+
+let read s buf ~off ~len =
+  let attempt k =
+    if s.closed then (
+      k (Error (Failure "read on a closed socket"));
+      true)
+    else if Server.has_output s.server then (
+      let data = Server.take s.server len in
+      Bigstringaf.blit_from_string data ~src_off:0 buf ~dst_off:off
+        ~len:(String.length data);
+      k (Ok (String.length data));
+      true)
+    else if s.server.out_closed then (
+      k (Ok 0);
+      true)
+    else false
+  in
+  let p = { st = Pending []; cancel = ignore } in
+  if not (attempt (resolve p)) then
+    blocked := (s, fun () -> attempt (resolve p)) :: !blocked;
+  p
+
+let write s strings =
+  if s.closed then fail (Failure "write on a closed socket")
+  else (
+    List.iter (Server.input s.server) strings;
+    return ())
+
+let close s =
+  if not s.closed then (
+    s.closed <- true;
+    Server.input_eof s.server)
+
+let check_blocked () =
+  let still = List.filter (fun (_, attempt) -> not (attempt ())) !blocked in
+  blocked := still
+
+(* Runs [main] to its end: ready tasks first, then the earliest timer.
+   Fails after too many steps or too much virtual time. *)
+let run ?(max_time = 3600.) main =
+  let result = ref None in
+  spawn () (fun () ->
+      bind (main ()) (fun v ->
+          result := Some v;
+          return ()));
+  let steps = ref 0 in
+  let rec loop () =
+    incr steps;
+    if !steps > 1_000_000 then failwith "Vrun.run: too many steps";
+    match !result with
+    | Some v -> v
+    | None -> (
+        if not (Queue.is_empty ready) then (
+          (Queue.pop ready) ();
+          check_blocked ();
+          loop ())
+        else
+          match List.sort compare !timers with
+          | [] -> failwith "Vrun.run: blocked, no timer"
+          | (time, id, f) :: _ ->
+              if time > max_time then failwith "Vrun.run: too much time";
+              timers := List.filter (fun (_, i, _) -> i <> id) !timers;
+              clock := Float.max !clock time;
+              f ();
+              check_blocked ();
+              loop ())
+  in
+  loop ()
+
+(* Lets everything settle: runs tasks, and timers up to [d] seconds from
+   now. *)
+let settle ?(d = 0.) () =
+  let until = !clock +. d in
+  let rec loop () =
+    if not (Queue.is_empty ready) then (
+      (Queue.pop ready) ();
+      check_blocked ();
+      loop ())
+    else
+      match List.sort compare !timers with
+      | (time, id, f) :: _ when time <= until ->
+          timers := List.filter (fun (_, i, _) -> i <> id) !timers;
+          clock := Float.max !clock time;
+          f ();
+          check_blocked ();
+          loop ()
+      | _ -> clock := Float.max !clock until
+  in
+  loop ()
+
+(* Forgets the tasks, timers and reads of the tests before. *)
+let reset () =
+  Queue.clear ready;
+  timers := [];
+  blocked := [];
+  connects := 0;
+  clock := 0.

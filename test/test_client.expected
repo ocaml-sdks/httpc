@@ -1,0 +1,69 @@
+== two requests, one after the other, reuse one connection
+200 conn 1 (at 0s)
+200 conn 1 (at 0s)
+connections opened: 1, open: 1
+== three at once, at most two connections
+first: 200 conn 1 (at 1s)
+second: 200 conn 2 (at 1s)
+third: 200 conn 1 (at 2s)
+connections opened: 2, open: 2
+== an idle connection closes after idle_timeout
+200 ok (at 0s)
+open after the request: 1
+connections opened: 1, open: 0
+== the server closes an idle connection: the next request opens another
+200 ok (at 0s)
+open after the server's close: 0
+200 ok (at 1s)
+connections opened: 2, open: 1
+== connection refused
+cannot connect: connection refused (the request was not sent)
+connections opened: 1, open: 0
+== a host that does not answer: connect timeout
+cannot connect: timeout (the request was not sent)
+connections opened: 1, open: 0
+== a slow response: timeout
+timeout
+connections opened: 1, open: 0
+== the wait for a connection is not in the timeout
+slow: 200 slow (at 8s)
+queued, 5 s timeout: 200 fast (at 8s)
+connections opened: 1, open: 1
+== a request cancelled in the queue gives its place back
+cancelling the second, queued
+second: cancelled
+first: 200 ok (at 2s)
+third: 200 ok (at 4s)
+connections opened: 1, open: 1
+== a body cancelled while it arrives closes the connection
+first chunk: hello
+next: cancelled
+connections opened: 1, open: 0
+== a streamed request body, chunked
+200 got "one, two, three", chunked
+connections opened: 1, open: 1
+== a reused connection closed before the response
+200 first (at 0s)
+the connection closed before the response (on a reused connection)
+connections opened: 1, open: 0
+== a request body that fails
+the request's body failed: the file went away
+connections opened: 1, open: 0
+== https without TLS configured
+https needs TLS in the configuration (the request was not sent)
+connections opened: 0, open: 0
+== https with the runner's TLS
+200 over the runner's TLS (at 0s)
+connections opened: 1, open: 1
+== https with ocaml-tls, twice on one connection
+200 over ocaml-tls (at 0s)
+200 over ocaml-tls (at 0s)
+connections opened: 1, open: 1
+== https with ocaml-tls, a certificate for another name
+cannot connect: TLS: authentication failure: leaf certificate X.509 certificate ...
+connections opened: 1, open: 0
+== bad URLs
+not an http or https URL: ftp://example.test/ (the request was not sent)
+bad port in the URL (the request was not sent)
+credentials in the URL are not supported (the request was not sent)
+connections opened: 0, open: 0

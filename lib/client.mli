@@ -1,0 +1,183 @@
+(** The pool and the client, written once over a {!RUNNER}.
+
+    {b The pool.} Connections are kept by scheme, host and port. A request
+    takes a connection that is free, or waits for one in its host's queue,
+    first come first served. A new connection opens while the host has
+    fewer than [max_connections] (open or opening): it serves the first
+    request in the queue, which may not be the one that asked for it. A
+    connection closes once idle for [idle_timeout], and leaves the pool
+    as soon as the server closes it.
+
+    {b Requests.} {!S.send} returns once the response's status and
+    headers are known; its body is then read with {!S.Body.next}, which
+    keeps the connection until the body's end. The wait for a connection
+    is not counted in the request's timeout. A request that is cancelled
+    (Lwt's [Lwt.cancel], Eio's cancellation of its fiber) gives back its
+    place in the queue, or closes its connection if it was in progress.
+
+    {b Errors.} An error says whether a byte of the request was written
+    ([sent]), and whether the connection had carried a request before
+    ([reused]). A request that was not sent can be sent again whatever its
+    method. httpc follows no redirect and retries nothing. *)
+
+(** {1 Runners} *)
+
+module type RUNNER = sig
+  type 'a io
+
+  val return : 'a -> 'a io
+  val bind : 'a io -> ('a -> 'b io) -> 'b io
+  val fail : exn -> 'a io
+  val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+
+  val wait : (('a -> unit) -> unit -> unit) -> 'a io
+  (** [wait register]: [register k] arranges for [k v] to be called once,
+      from the runner's own thread of control, and returns a function that
+      undoes that; [v] is the result. If the waiting is cancelled, the
+      function returned is called. *)
+
+  val now : unit -> float
+  (** Seconds, for timeouts. *)
+
+  type scope
+  (** What owns the background tasks and the sockets: an Eio switch; nothing
+      for Lwt and Async. *)
+
+  val spawn : scope -> (unit -> unit io) -> unit
+  (** Runs in the background. It must not fail. *)
+
+  val timer : scope -> float -> (unit -> unit) -> unit -> unit
+  (** [timer s d f] calls [f] in [d] seconds; the result cancels it. *)
+
+  type socket
+
+  val connect : scope -> host:string -> port:int -> socket io
+  (** A TCP connection; fails with [Failure] and a message. *)
+
+  val connect_tls :
+    scope ->
+    host:string ->
+    port:int ->
+    alpn:string list ->
+    (socket * string option) io
+  (** A TLS connection made by the runner itself, such as OpenSSL's, for
+      [Runner_tls]: its socket reads and writes plain bytes. The result
+      also gives the protocol that ALPN chose, if any. The server's
+      certificate is checked against [host]. A runner without its own TLS
+      fails with [Failure]. *)
+
+  val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
+  (** At most [len] bytes; [0] at the end of the input. *)
+
+  val write : socket -> string list -> unit io
+  val close : socket -> unit
+end
+
+(** {1 Configuration} *)
+
+(** How https connections are secured. *)
+type tls =
+  | Ocaml_tls of X509.Authenticator.t
+      (** ocaml-tls, inside the connection: the runner moves encrypted
+          bytes. The authenticator checks server certificates. *)
+  | Runner_tls
+      (** The runner's own TLS ({!RUNNER.connect_tls}), such as OpenSSL. *)
+  | No_tls  (** https URLs fail. *)
+
+type config = {
+  max_connections : int;  (** Per host: open, or opening. *)
+  idle_timeout : float;
+      (** Seconds an idle connection stays open: less than a load
+          balancer's, which may drop it without a word. *)
+  connect_timeout : float;  (** Seconds for TCP and TLS. *)
+  tls : tls;
+}
+
+val default_config : config
+(** 8 connections per host, idle for at most 30 seconds, 20 seconds to
+    connect, [No_tls]: the drivers give their TLS. *)
+
+(** {1 Errors} *)
+
+type error = {
+  sent : bool;
+      (** Whether a byte of the request was written: when [false], the
+          server cannot have seen it. *)
+  reused : bool;  (** The connection had carried a request before. *)
+  reason :
+    [ `Url of string  (** The URL cannot be used. *)
+    | `Connect of string  (** TCP or TLS failed. *)
+    | `Timeout
+    | `Closed_before_response
+      (** The connection closed before any byte of the response. *)
+    | `Malformed_response of string
+    | `Failed of string  (** The connection failed after it was opened. *)
+    | `Body of string  (** The request's body failed. *) ];
+}
+
+val error_to_string : error -> string
+
+(** {1 The client} *)
+
+module type S = sig
+  type 'a io
+  type scope
+
+  type t
+  (** A pool and its configuration, shared by any number of requests. *)
+
+  val create : ?config:config -> scope -> t
+
+  (** A request's body. *)
+  type body =
+    | Empty
+    | String of string
+    | Stream of { length : int64 option; next : unit -> string option io }
+        (** [next] gives the chunks, then [None]. Without [length], the body
+            is sent chunked. *)
+
+  type request = {
+    meth : string;  (** In uppercase. *)
+    url : string;  (** Absolute: http or https. *)
+    headers : (string * string) list;
+        (** [Host], [Content-Length] and [Transfer-Encoding] are added. *)
+    body : body;
+  }
+
+  module Body : sig
+    type t
+    (** A response's body, as it arrives. *)
+
+    val next : t -> (string option, error) result io
+    (** The next chunk, or [None] at its end. The connection waits while
+        no chunk is asked for. *)
+
+    val abort : t -> unit
+    (** Stops at once, and closes the connection. *)
+
+    val to_string : t -> (string, error) result io
+  end
+
+  type response = {
+    status : int;
+    headers : (string * string) list;
+    body : Body.t;
+  }
+
+  val send : t -> ?timeout:float -> request -> (response, error) result io
+  (** [send t r] sends [r], and returns once the status and the headers of
+      its response are known. [timeout], in seconds, counts from the moment
+      [r] has a connection to the end of its response's headers. The body
+      must be read to its end, or aborted, to free the connection. *)
+
+  val connections : t -> int
+  (** Connections open or opening, all hosts together. *)
+
+  val opened : t -> int
+  (** Connections opened so far. *)
+
+  val close : t -> unit
+  (** Closes the idle connections, and those that become idle. *)
+end
+
+module Make (R : RUNNER) : S with type 'a io = 'a R.io and type scope = R.scope

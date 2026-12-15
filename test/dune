@@ -1,6 +1,6 @@
-(executable
- (name test_connection)
- (modules server test_connection)
+(executables
+ (names test_connection test_client)
+ (modules server certs vrun test_connection test_client)
  (libraries
   httpc
   httpun
@@ -19,3 +19,12 @@
     test_connection.output
     (run %{exe:test_connection.exe}))
    (diff test_connection.expected test_connection.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_client.output
+    (run %{exe:test_client.exe}))
+   (diff test_client.expected test_client.output))))

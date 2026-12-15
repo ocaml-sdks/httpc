@@ -65,7 +65,8 @@ gcloud's HTTP/2 connection, and of httpun's and h2's own connections.
 A connection has two parts:
 
 - **TLS**, through `Tls.Engine` from ocaml-tls, which also has no I/O.
-  The handshake offers ALPN `h2` and `http/1.1`.
+  The handshake offers ALPN `h2` and `http/1.1`. TLS can also be left to
+  the runner (below).
 - **The protocol**, chosen by ALPN once the handshake is done: HTTP/1.1
   over httpun, or HTTP/2 over h2. A connection in clear speaks
   HTTP/1.1, or HTTP/2 with prior knowledge (h2c), for tests.
@@ -117,10 +118,27 @@ whether the request left:
   the response is reported as such, so that a runner can retry an
   idempotent request at once.
 
+### Two kinds of TLS
+
+TLS is either ocaml-tls, inside the connection, or the runner's own,
+such as OpenSSL. ocaml-ssl, the binding to OpenSSL, reads and writes a
+file descriptor itself: it has no memory buffers that a connection
+without I/O could feed. So with OpenSSL, the runner opens a secured
+socket (`connect_tls`), tells which protocol ALPN chose, and the
+connection sees plain HTTP. The configuration chooses: `Ocaml_tls` with
+an authenticator, or `Runner_tls`.
+
+ocaml-tls keeps TLS inside the tests on a virtual clock. OpenSSL is
+there for its speed and its maturity; which is faster, for handshakes
+and for transfers, is to be measured once both run under Eio. A driver's
+OpenSSL support is a package of its own, so that a program that does not
+want OpenSSL does not depend on it.
+
 ### Drivers
 
 `httpc-eio`, `httpc-lwt` and `httpc-async` each give a runner: sockets,
-timers, DNS. JavaScript keeps `fetch`, which openapi-gen's JS backend
+timers, DNS. `httpc-eio-ssl` and its siblings add OpenSSL, through
+eio-ssl, lwt_ssl and async_ssl. JavaScript keeps `fetch`, which openapi-gen's JS backend
 already uses.
 
 ### openapi-gen's backends

@@ -1,0 +1,654 @@
+module type RUNNER = sig
+  type 'a io
+
+  val return : 'a -> 'a io
+  val bind : 'a io -> ('a -> 'b io) -> 'b io
+  val fail : exn -> 'a io
+  val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+  val wait : (('a -> unit) -> unit -> unit) -> 'a io
+  val now : unit -> float
+
+  type scope
+
+  val spawn : scope -> (unit -> unit io) -> unit
+  val timer : scope -> float -> (unit -> unit) -> unit -> unit
+
+  type socket
+
+  val connect : scope -> host:string -> port:int -> socket io
+
+  val connect_tls :
+    scope ->
+    host:string ->
+    port:int ->
+    alpn:string list ->
+    (socket * string option) io
+
+  val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
+  val write : socket -> string list -> unit io
+  val close : socket -> unit
+end
+
+type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
+
+type config = {
+  max_connections : int;
+  idle_timeout : float;
+  connect_timeout : float;
+  tls : tls;
+}
+
+let default_config =
+  {
+    max_connections = 8;
+    idle_timeout = 30.;
+    connect_timeout = 20.;
+    tls = No_tls;
+  }
+
+type error = {
+  sent : bool;
+  reused : bool;
+  reason :
+    [ `Url of string
+    | `Connect of string
+    | `Timeout
+    | `Closed_before_response
+    | `Malformed_response of string
+    | `Failed of string
+    | `Body of string ];
+}
+
+let error_to_string e =
+  let reason =
+    match e.reason with
+    | `Url m -> m
+    | `Connect m -> "cannot connect: " ^ m
+    | `Timeout -> "timeout"
+    | `Closed_before_response -> "the connection closed before the response"
+    | `Malformed_response m -> "malformed response: " ^ m
+    | `Failed m -> m
+    | `Body m -> "the request's body failed: " ^ m
+  in
+  reason
+  ^ (if e.sent then "" else " (the request was not sent)")
+  ^ if e.reused then " (on a reused connection)" else ""
+
+module type S = sig
+  type 'a io
+  type scope
+  type t
+
+  val create : ?config:config -> scope -> t
+
+  type body =
+    | Empty
+    | String of string
+    | Stream of { length : int64 option; next : unit -> string option io }
+
+  type request = {
+    meth : string;
+    url : string;
+    headers : (string * string) list;
+    body : body;
+  }
+
+  module Body : sig
+    type t
+
+    val next : t -> (string option, error) result io
+    val abort : t -> unit
+    val to_string : t -> (string, error) result io
+  end
+
+  type response = {
+    status : int;
+    headers : (string * string) list;
+    body : Body.t;
+  }
+
+  val send : t -> ?timeout:float -> request -> (response, error) result io
+  val connections : t -> int
+  val opened : t -> int
+  val close : t -> unit
+end
+
+module Make (R : RUNNER) = struct
+  type 'a io = 'a R.io
+  type scope = R.scope
+
+  let ( let* ) = R.bind
+  let return = R.return
+
+  type conn = {
+    c : Connection.t;
+    mutable socket : R.socket option;
+    mutable socket_closed : bool;
+    mutable writing : bool; (* the writing loop runs *)
+    mutable connected : bool; (* the socket is connected *)
+    mutable ready_once : bool;
+    mutable busy : bool; (* given to a request, until it is done *)
+    mutable requested : bool; (* its request was started *)
+    mutable served : int;
+    mutable idle_timer : unit -> unit;
+    mutable shut : bool; (* closed by us *)
+    mutable gone : bool; (* out of the pool *)
+  }
+
+  type waiter = { mutable done_ : bool; give : (conn, error) result -> unit }
+
+  type host = {
+    https : bool;
+    name : string;
+    port : int;
+    mutable conns : conn list;
+    waiters : waiter Queue.t;
+  }
+
+  type t = {
+    config : config;
+    scope : R.scope;
+    hosts : (string, host) Hashtbl.t;
+    mutable opened : int;
+    mutable closing : bool;
+  }
+
+  let create ?(config = default_config) scope =
+    { config; scope; hosts = Hashtbl.create 8; opened = 0; closing = false }
+
+  let connections t =
+    Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
+
+  let opened t = t.opened
+
+  (* Connections *)
+
+  let close_socket conn =
+    match conn.socket with
+    | Some s when not conn.socket_closed ->
+        conn.socket_closed <- true;
+        R.close s
+    | _ -> ()
+
+  (* The socket closes once the writing is over and the connection is
+     done: a reading loop waiting for bytes then ends. *)
+  let maybe_close_socket conn =
+    if
+      (not conn.writing)
+      && (conn.shut
+         || Connection.failure conn.c <> None
+         || Connection.is_closed conn.c)
+    then close_socket conn
+
+  let shutdown conn =
+    if not conn.shut then (
+      conn.shut <- true;
+      conn.idle_timer ();
+      Connection.shutdown conn.c;
+      maybe_close_socket conn)
+
+  let rec first_waiter h =
+    match Queue.peek_opt h.waiters with
+    | Some w when w.done_ ->
+        ignore (Queue.pop h.waiters);
+        first_waiter h
+    | w -> w
+
+  let live_waiters h =
+    Queue.fold (fun n w -> if w.done_ then n else n + 1) 0 h.waiters
+
+  let rec dispatch t h =
+    match first_waiter h with
+    | None -> ()
+    | Some w -> (
+        match
+          List.find_opt
+            (fun conn ->
+              conn.connected && (not conn.busy) && Connection.can_take conn.c)
+            h.conns
+        with
+        | Some conn ->
+            ignore (Queue.pop h.waiters);
+            w.done_ <- true;
+            conn.busy <- true;
+            conn.idle_timer ();
+            w.give (Ok conn);
+            dispatch t h
+        | None ->
+            let opening =
+              List.length
+                (List.filter (fun conn -> not conn.ready_once) h.conns)
+            in
+            if
+              opening < live_waiters h
+              && List.length h.conns < t.config.max_connections
+            then (
+              open_connection t h;
+              dispatch t h))
+
+  and leave t h conn =
+    if not conn.gone then (
+      conn.gone <- true;
+      conn.idle_timer ();
+      h.conns <- List.filter (fun c -> c != conn) h.conns;
+      dispatch t h)
+
+  (* A connection that failed before it was ready fails the first request
+     waiting. *)
+  and connect_failed t h conn msg =
+    if not conn.ready_once then (
+      conn.ready_once <- true;
+      match first_waiter h with
+      | Some w ->
+          ignore (Queue.pop h.waiters);
+          w.done_ <- true;
+          w.give (Error { sent = false; reused = false; reason = `Connect msg })
+      | None -> ());
+    leave t h conn
+
+  and idle t h conn =
+    conn.busy <- false;
+    conn.requested <- false;
+    if t.closing then shutdown conn
+    else (
+      conn.idle_timer <-
+        R.timer t.scope t.config.idle_timeout (fun () ->
+            if not conn.busy then shutdown conn);
+      dispatch t h)
+
+  and changed t h conn =
+    if not conn.gone then
+      let c = conn.c in
+      match Connection.failure c with
+      | Some msg when not conn.ready_once -> connect_failed t h conn msg
+      | _ ->
+          if conn.shut || Connection.failure c <> None || Connection.is_closed c
+          then leave t h conn
+          else if conn.connected && Connection.is_ready c then (
+            conn.ready_once <- true;
+            if conn.busy && conn.requested && Connection.can_take c then
+              idle t h conn
+            else dispatch t h);
+          maybe_close_socket conn
+
+  and open_connection t h =
+    let tls =
+      if not h.https then None
+      else
+        match t.config.tls with
+        | No_tls | Runner_tls -> None
+        | Ocaml_tls authenticator -> (
+            let peer_name, ip =
+              match Ipaddr.of_string h.name with
+              | Ok ip -> (None, Some ip)
+              | Error _ -> (
+                  match Domain_name.of_string h.name with
+                  | Ok d -> (
+                      match Domain_name.host d with
+                      | Ok d -> (Some d, None)
+                      | Error _ -> (None, None))
+                  | Error _ -> (None, None))
+            in
+            match
+              Tls.Config.client ~authenticator ?peer_name ?ip
+                ~alpn_protocols:[ "http/1.1" ] ()
+            with
+            | Ok c -> Some c
+            | Error _ -> None)
+    in
+    let c = Connection.create ?tls () in
+    let conn =
+      {
+        c;
+        socket = None;
+        socket_closed = false;
+        writing = false;
+        connected = false;
+        ready_once = false;
+        busy = false;
+        requested = false;
+        served = 0;
+        idle_timer = ignore;
+        shut = false;
+        gone = false;
+      }
+    in
+    h.conns <- conn :: h.conns;
+    t.opened <- t.opened + 1;
+    Connection.set_on_change c (fun () -> changed t h conn);
+    let cancel_connect_timer =
+      R.timer t.scope t.config.connect_timeout (fun () ->
+          if not conn.ready_once then (
+            connect_failed t h conn "timeout";
+            shutdown conn))
+    in
+    R.spawn t.scope (fun () ->
+        R.catch
+          (fun () ->
+            let* socket =
+              if
+                h.https
+                && match t.config.tls with Runner_tls -> true | _ -> false
+              then
+                let* socket, _alpn =
+                  R.connect_tls t.scope ~host:h.name ~port:h.port
+                    ~alpn:[ "http/1.1" ]
+                in
+                return socket
+              else R.connect t.scope ~host:h.name ~port:h.port
+            in
+            conn.socket <- Some socket;
+            if conn.shut || conn.gone then (
+              close_socket conn;
+              return ())
+            else (
+              conn.writing <- true;
+              conn.connected <- true;
+              R.spawn t.scope (fun () -> write_loop conn);
+              changed t h conn;
+              let* () = read_loop conn in
+              cancel_connect_timer ();
+              return ()))
+          (fun e ->
+            cancel_connect_timer ();
+            let msg =
+              match e with Failure m -> m | e -> Printexc.to_string e
+            in
+            connect_failed t h conn msg;
+            return ()))
+
+  and read_loop conn =
+    match Connection.next_read conn.c with
+    | `Close ->
+        maybe_close_socket conn;
+        return ()
+    | `Yield ->
+        let* () =
+          R.wait (fun k ->
+              Connection.on_readable conn.c k;
+              ignore)
+        in
+        read_loop conn
+    | `Read (buf, off, len) ->
+        let socket = Option.get conn.socket in
+        let* n =
+          R.catch
+            (fun () -> R.read socket buf ~off ~len)
+            (fun e ->
+              Connection.read_failed conn.c
+                (match e with Failure m -> m | e -> Printexc.to_string e);
+              return (-1))
+        in
+        if n >= 0 then Connection.read_done conn.c n;
+        read_loop conn
+
+  and write_loop conn =
+    match Connection.next_write conn.c with
+    | `Close ->
+        conn.writing <- false;
+        maybe_close_socket conn;
+        return ()
+    | `Yield ->
+        let* () =
+          R.wait (fun k ->
+              Connection.on_writable conn.c k;
+              ignore)
+        in
+        write_loop conn
+    | `Write strings ->
+        let socket = Option.get conn.socket in
+        let* () =
+          R.catch
+            (fun () ->
+              let* () = R.write socket strings in
+              Connection.write_done conn.c;
+              return ())
+            (fun e ->
+              Connection.write_failed conn.c
+                (match e with Failure m -> m | e -> Printexc.to_string e);
+              return ())
+        in
+        write_loop conn
+
+  let host t (u : Url.t) =
+    let key = Printf.sprintf "%b/%s/%d" u.https u.host u.port in
+    match Hashtbl.find_opt t.hosts key with
+    | Some h -> h
+    | None ->
+        let h =
+          {
+            https = u.https;
+            name = u.host;
+            port = u.port;
+            conns = [];
+            waiters = Queue.create ();
+          }
+        in
+        Hashtbl.add t.hosts key h;
+        h
+
+  let close t =
+    t.closing <- true;
+    Hashtbl.iter
+      (fun _ h ->
+        List.iter (fun conn -> if not conn.busy then shutdown conn) h.conns)
+      t.hosts
+
+  (* Requests *)
+
+  type body =
+    | Empty
+    | String of string
+    | Stream of { length : int64 option; next : unit -> string option io }
+
+  type request = {
+    meth : string;
+    url : string;
+    headers : (string * string) list;
+    body : body;
+  }
+
+  let of_connection_error ~reused (e : Connection.error) =
+    {
+      sent = e.sent;
+      reused;
+      reason =
+        (match e.reason with
+        | `Closed_before_response -> `Closed_before_response
+        | `Malformed_response m -> `Malformed_response m
+        | `Failed m -> `Failed m
+        | `Aborted -> `Failed "aborted");
+    }
+
+  module Body = struct
+    type t = {
+      conn : conn;
+      r : Connection.request;
+      mutable error : error option; (* the response failed *)
+      mutable ended : bool;
+    }
+
+    let abort b =
+      if not b.ended then (
+        b.ended <- true;
+        b.conn.shut <- true;
+        Connection.abort b.r;
+        maybe_close_socket b.conn)
+
+    let next b =
+      match b.error with
+      | Some e -> return (Error e)
+      | None ->
+          if b.ended then return (Ok None)
+          else
+            R.wait (fun k ->
+                Connection.read_body b.r
+                  ~on_chunk:(fun s -> k (Ok (Some s)))
+                  ~on_eof:(fun () ->
+                    match b.error with
+                    | Some e -> k (Error e)
+                    | None ->
+                        b.ended <- true;
+                        k (Ok None));
+                fun () -> abort b)
+
+    let to_string b =
+      let buf = Buffer.create 1024 in
+      let rec go () =
+        let* chunk = next b in
+        match chunk with
+        | Ok (Some s) ->
+            Buffer.add_string buf s;
+            go ()
+        | Ok None -> return (Ok (Buffer.contents buf))
+        | Error e -> return (Error e)
+      in
+      go ()
+  end
+
+  type response = {
+    status : int;
+    headers : (string * string) list;
+    body : Body.t;
+  }
+
+  let strip names headers =
+    List.filter
+      (fun (n, _) -> not (List.mem (String.lowercase_ascii n) names))
+      headers
+
+  let perform t h conn ?timeout (u : Url.t) (req : request) =
+    let reused = conn.served > 0 in
+    conn.served <- conn.served + 1;
+    conn.requested <- true;
+    let headers = strip [ "content-length"; "transfer-encoding" ] req.headers in
+    let headers =
+      if List.exists (fun (n, _) -> String.lowercase_ascii n = "host") headers
+      then headers
+      else ("Host", u.authority) :: headers
+    in
+    let length =
+      match req.body with
+      | Empty -> `Fixed 0L
+      | String s -> `Fixed (Int64.of_int (String.length s))
+      | Stream { length = Some n; _ } -> `Fixed n
+      | Stream { length = None; _ } -> `Chunked
+    in
+    let body_ref = ref None in
+    let settled = ref false in
+    let* result =
+      R.wait (fun k ->
+          let cancel_timer = ref ignore in
+          let settle v =
+            if not !settled then (
+              settled := true;
+              !cancel_timer ();
+              k v)
+          in
+          let r =
+            lazy
+              (Connection.request conn.c ~meth:req.meth ~target:u.target
+                 ~headers ~length
+                 ~on_response:(fun (resp : Connection.response) ->
+                   settle (Ok resp))
+                 ~on_error:(fun e ->
+                   let e = of_connection_error ~reused e in
+                   (match !body_ref with
+                   | Some (b : Body.t) -> b.error <- Some e
+                   | None -> ());
+                   settle (Error e)))
+          in
+          let r = Lazy.force r in
+          let b = { Body.conn; r; error = None; ended = false } in
+          body_ref := Some b;
+          let fail_with e =
+            if not !settled then (
+              settle (Error e);
+              Body.abort b)
+          in
+          (match timeout with
+          | Some d ->
+              cancel_timer :=
+                R.timer t.scope d (fun () ->
+                    fail_with
+                      { sent = Connection.sent r; reused; reason = `Timeout })
+          | None -> ());
+          (match req.body with
+          | Empty -> Connection.close_body r
+          | String s ->
+              Connection.write r s;
+              Connection.close_body r
+          | Stream { next; _ } ->
+              let rec pump () =
+                let* chunk =
+                  R.catch
+                    (fun () ->
+                      let* c = next () in
+                      return (Ok c))
+                    (fun e -> return (Error e))
+                in
+                match chunk with
+                | Error e ->
+                    fail_with
+                      {
+                        sent = Connection.sent r;
+                        reused;
+                        reason =
+                          `Body
+                            (match e with
+                            | Failure m -> m
+                            | e -> Printexc.to_string e);
+                      };
+                    return ()
+                | Ok None ->
+                    Connection.close_body r;
+                    return ()
+                | Ok (Some s) ->
+                    Connection.write r s;
+                    let* () =
+                      R.wait (fun k ->
+                          Connection.flush r k;
+                          ignore)
+                    in
+                    if b.ended || (!settled && b.error <> None) then return ()
+                    else pump ()
+              in
+              R.spawn t.scope pump);
+          fun () ->
+            settled := true;
+            !cancel_timer ();
+            Body.abort b)
+    in
+    ignore h;
+    match (result, !body_ref) with
+    | Ok (resp : Connection.response), Some body ->
+        return (Ok { status = resp.status; headers = resp.headers; body })
+    | Error e, _ -> return (Error e)
+    | Ok _, None -> assert false
+
+  let send t ?timeout (req : request) =
+    match Url.parse req.url with
+    | Error m ->
+        return (Error { sent = false; reused = false; reason = `Url m })
+    | Ok u when u.https && match t.config.tls with No_tls -> true | _ -> false
+      ->
+        return
+          (Error
+             {
+               sent = false;
+               reused = false;
+               reason = `Url "https needs TLS in the configuration";
+             })
+    | Ok u -> (
+        let h = host t u in
+        let* acquired =
+          R.wait (fun k ->
+              let w = { done_ = false; give = k } in
+              Queue.push w h.waiters;
+              dispatch t h;
+              fun () -> w.done_ <- true)
+        in
+        match acquired with
+        | Error e -> return (Error e)
+        | Ok conn -> perform t h conn ?timeout u req)
+end

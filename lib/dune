@@ -1,4 +1,4 @@
 (library
  (name httpc)
  (public_name httpc)
- (libraries httpun tls bigstringaf))
+ (libraries httpun tls x509 domain-name ipaddr bigstringaf))

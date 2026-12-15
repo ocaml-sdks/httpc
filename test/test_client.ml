@@ -148,6 +148,46 @@ let () =
       (* conn 1 was freed last, at 10 s. *)
       fetch ~label:"next: " client "http://example.test/c")
 
+(* A POST, whose body is the label. *)
+let post ?idempotent ~label client url =
+  let* r =
+    Client.send client ?idempotent
+      { meth = "POST"; url; headers = []; body = Client.String label }
+  in
+  match r with
+  | Error e ->
+      print "%s: %s" label (C.error_to_string e);
+      Vrun.return ()
+  | Ok resp ->
+      let* body = Client.Body.to_string resp.body in
+      print "%s: %s (at %gs)" label
+        (match body with Ok b -> b | Error e -> C.error_to_string e)
+        (Vrun.now ());
+      Vrun.return ()
+
+let () =
+  test "a POST reuses a connection used a moment ago, not an older one"
+    (fun client ->
+      serve (fun _ conn reqd ->
+          respond reqd `OK (Printf.sprintf "conn %d" conn));
+      let* () = fetch client "http://example.test/" in
+      let* () = sleep 2. in
+      let* () = post ~label:"POST 2 s later" client "http://example.test/" in
+      let* () = sleep 10. in
+      let* () = post ~label:"POST 10 s later" client "http://example.test/" in
+      let* () = sleep 10. in
+      post ~idempotent:true ~label:"POST said idempotent, 10 s later" client
+        "http://example.test/")
+
+let () =
+  test "at the cap, an idle connection too old for a POST makes room"
+    ~config:{ C.default_config with max_connections = 1 } (fun client ->
+      serve (fun _ conn reqd ->
+          respond reqd `OK (Printf.sprintf "conn %d" conn));
+      let* () = fetch client "http://example.test/" in
+      let* () = sleep 10. in
+      post ~label:"POST" client "http://example.test/")
+
 let () =
   test "past its lifetime, a connection finishes its request, then closes"
     ~config:{ C.default_config with idle_timeout = 1000.; max_lifetime = 100. }
@@ -272,7 +312,7 @@ let () =
               Vrun.return ()))
 
 let () =
-  test "a streamed request body, chunked" (fun client ->
+  test "a streamed request body, chunked, with an empty chunk" (fun client ->
       serve (fun _ _ reqd ->
           let body = H.Reqd.request_body reqd in
           let b = Buffer.create 10 in
@@ -289,7 +329,7 @@ let () =
                 go ())
           in
           go ());
-      let chunks = ref [ "one, "; "two, "; "three" ] in
+      let chunks = ref [ "one, "; ""; "two, "; "three" ] in
       let next () =
         match !chunks with
         | [] -> Vrun.return None

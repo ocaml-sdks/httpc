@@ -1,0 +1,141 @@
+(* httpc-lwt-ssl: OpenSSL as the client's TLS, against the test server
+   behind ocaml-tls. HTTP/1.1 and HTTP/2, chosen by ALPN; the server's
+   certificate checked: an unknown CA, and a name that the certificate
+   does not give; and what closes a connection: a cancelled request, a
+   timeout, the server in the middle of a response, an idle connection,
+   a PING without an answer. *)
+
+open Httpc_test_support
+open Lwt_listener
+module C = Httpc.Client
+module H = Httpun
+
+let fetch ?timeout client url =
+  let* r =
+    Httpc_lwt_ssl.send client ?timeout
+      { meth = "GET"; url; headers = []; body = Empty }
+  in
+  match r with
+  | Error { reason = `Connect m; _ } ->
+      (* OpenSSL's messages change between versions: the start only. *)
+      let m = String.sub m 0 (min 4 (String.length m)) in
+      Lwt.return (Printf.sprintf "connect failed: %s..." m)
+  | Error e -> Lwt.return (C.error_to_string e)
+  | Ok resp -> (
+      let* b = Httpc_lwt_ssl.Body.to_string resp.body in
+      match b with
+      | Ok body -> Lwt.return (Printf.sprintf "%d %s" resp.status body)
+      | Error e -> Lwt.return ("body: " ^ C.error_to_string e))
+
+let show ?timeout client url =
+  let* line = fetch ?timeout client url in
+  print "%s" line;
+  Lwt.return ()
+
+let main ca_file =
+  let handler ~wake ~close reqd =
+    match (H.Reqd.request reqd).target with
+    | "/slow" ->
+        Lwt.async (fun () ->
+            let* () = Lwt_unix.sleep 1. in
+            respond reqd `OK "slow";
+            wake ();
+            Lwt.return ())
+    | "/cut" ->
+        (* 7 bytes of 100, then the server closes. *)
+        let body =
+          H.Reqd.respond_with_streaming reqd
+            (H.Response.create
+               ~headers:(H.Headers.of_list [ ("Content-Length", "100") ])
+               `OK)
+        in
+        H.Body.Writer.write_string body "partial";
+        H.Body.Writer.flush body ignore;
+        wake ();
+        Lwt.async (fun () ->
+            let* () = Lwt_unix.sleep 0.1 in
+            close ();
+            Lwt.return ())
+    | target -> respond reqd `OK ("HTTP/1.1, you asked for " ^ target)
+  in
+  let h2 ~wake ~silence reqd =
+    if (H2.Reqd.request reqd).target = "/silent" then silence ()
+    else
+      Lwt.async (fun () ->
+          let* () = Lwt_unix.sleep 0.2 in
+          respond2 reqd `OK
+            ("HTTP/2, you asked for " ^ (H2.Reqd.request reqd).target);
+          wake ();
+          Lwt.return ())
+  in
+  let server_tls alpn =
+    Result.get_ok
+      (Tls.Config.server
+         ~certificates:(`Single ([ Certs.cert ], Certs.key))
+         ~alpn_protocols:alpn ())
+  in
+  let* l1 = listen ~tls:(server_tls [ "http/1.1" ]) handler in
+  let* l2 = listen ~tls:(server_tls [ "h2"; "http/1.1" ]) ~h2 handler in
+  let context = Httpc_lwt_ssl.context ~ca_file () in
+  let config = { Httpc_lwt_ssl.default_config with idle_timeout = 2. } in
+  let client = Httpc_lwt_ssl.create ~config ~context () in
+  let url (l : listener) host p =
+    Printf.sprintf "https://%s:%d%s" host l.port p
+  in
+  print "== HTTP/1.1, one after the other";
+  let* () = show client (url l1 "127.0.0.1" "/a") in
+  let* () = show client (url l1 "127.0.0.1" "/b") in
+  print "connections opened: %d" (Httpc_lwt_ssl.opened client);
+  print "== HTTP/2, four at once";
+  let* lines =
+    Lwt_list.map_p
+      (fun p -> fetch client (url l2 "127.0.0.1" p))
+      [ "/1"; "/2"; "/3"; "/4" ]
+  in
+  List.iter (print "%s") (List.sort compare lines);
+  print "connections opened: %d" (Httpc_lwt_ssl.opened client);
+  print "== HTTP/2: a timeout, then no answer to the PING";
+  let pinging =
+    Httpc_lwt_ssl.create ~config:{ config with ping_timeout = 0.5 } ~context ()
+  in
+  let* () = show pinging (url l2 "127.0.0.1" "/before") in
+  let* () = show ~timeout:0.3 pinging (url l2 "127.0.0.1" "/silent") in
+  let* () = show pinging (url l2 "127.0.0.1" "/after") in
+  print "connections opened: %d, open: %d"
+    (Httpc_lwt_ssl.opened pinging)
+    (Httpc_lwt_ssl.connections pinging);
+  print "== a CA that the client does not know";
+  let stranger = Httpc_lwt_ssl.create () in
+  let* () = show stranger (url l1 "127.0.0.1" "/a") in
+  print "== a name that the certificate does not give";
+  let* () = show client (url l1 "localhost" "/a") in
+  print "== a request cancelled with its promise";
+  let* () =
+    Lwt.pick
+      [
+        show client (url l1 "127.0.0.1" "/slow");
+        (let* () = Lwt_unix.sleep 0.1 in
+         print "cancelled";
+         Lwt.return ());
+      ]
+  in
+  let* () = show client (url l1 "127.0.0.1" "/after") in
+  print "== a timeout";
+  let* () = show ~timeout:0.1 client (url l1 "127.0.0.1" "/slow") in
+  print "== the server closes in the middle of a response";
+  let* () = show client (url l1 "127.0.0.1" "/cut") in
+  let* () = show client (url l1 "127.0.0.1" "/after") in
+  print "== idle connections close";
+  print "open: %d" (Httpc_lwt_ssl.connections client);
+  let* () = Lwt_unix.sleep 2.5 in
+  print "open after 2.5 s: %d" (Httpc_lwt_ssl.connections client);
+  List.iter Httpc_lwt_ssl.close [ client; pinging; stranger ];
+  Lwt.return ()
+
+let () =
+  let ca_file = Filename.temp_file "httpc" ".pem" in
+  at_exit (fun () -> Sys.remove ca_file);
+  Out_channel.with_open_bin ca_file (fun oc ->
+      output_string oc (X509.Certificate.encode_pem Certs.ca));
+  Lwt_main.run (main ca_file);
+  exit 0

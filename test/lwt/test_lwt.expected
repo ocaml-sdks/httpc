@@ -1,0 +1,36 @@
+== three requests, one after the other
+200 you asked for /a
+200 you asked for /b
+200 you asked for /c
+connections opened: 1, accepted: 1
+== four at once, at most two connections
+200 you asked for /1
+200 you asked for /2
+200 you asked for /3
+200 you asked for /4
+connections opened: 2, accepted: 2
+== a request cancelled with its promise
+cancelled
+200 you asked for /after
+connections opened: 1, accepted: 1 (the cancelled one closed)
+== a timeout
+timeout (on a reused connection)
+== idle connections close
+200 you asked for /idle
+open: 1
+open after 2.5 s: 0
+== https with ocaml-tls
+200 you asked for /a
+200 you asked for /b
+connections opened: 1, accepted: 1
+== HTTP/2 over ocaml-tls: four at once
+200 HTTP/2, you asked for /1
+200 HTTP/2, you asked for /2
+200 HTTP/2, you asked for /3
+200 HTTP/2, you asked for /4
+connections opened: 1, accepted: 1
+== HTTP/2: a timeout, then no answer to the PING
+200 HTTP/2, you asked for /before
+timeout (on a reused connection)
+200 HTTP/2, you asked for /after
+connections opened: 2, open: 1

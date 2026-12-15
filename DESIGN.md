@@ -115,6 +115,24 @@ been performed, and cannot always be sent again. A request goes to the
 connection used last, so that the others go idle and close when they
 are not needed.
 
+That race matters most for a request that may not be sent twice, such
+as a POST without an idempotency key: once written, it cannot be sent
+again. The caller says which requests those are (`idempotent`, by
+default from the method). Such a request goes on an HTTP/1.1 connection
+only if it was used in the last `non_idempotent_reuse` seconds (5), or
+else on a new one; at the cap, an idle connection makes room. libcurl's
+backend in openapi-gen gives each such request a new connection; reusing
+a connection that just served a request is safe enough, and saves the
+handshakes of a run of POSTs. Over HTTP/2, a `GOAWAY` or a refused stream
+says which requests the server did not process, so the rule does not
+apply. Two things are left. The pool serves its waiting requests in
+order, so a POST that waits for a new connection holds back the
+requests behind it, which an idle connection could take. And a
+connection whose TLS handshake, through the runner's own TLS, stalls
+past `connect_timeout` fails its requests, but its socket stays open
+until the handshake ends: Eio closes it with the client's switch, Lwt
+only when the server gives up.
+
 A connection that stays busy never goes idle, so it also retires after
 `max_lifetime` (10 minutes, give or take 10%, so that connections do
 not all retire at once): it leaves the pool as after a `GOAWAY`. The
@@ -197,18 +215,26 @@ connection, as libcurl does.
 `httpc-eio`, `httpc-lwt` and `httpc-async` each give a runner: sockets,
 timers, DNS. `httpc-eio-ssl` and its siblings add OpenSSL, through
 eio-ssl, lwt_ssl and async_ssl. `httpc-eio` makes its runner with a
-functor over a TLS, which `httpc-eio-ssl` applies to eio-ssl. eio-ssl's
-release needs Eio before 1.4, so httpc pins its development version
-until the next release. JavaScript keeps `fetch`, which openapi-gen's JS backend
-already uses.
+functor over a TLS, which `httpc-eio-ssl` applies to eio-ssl, and
+`httpc-lwt` the same, for lwt_ssl. eio-ssl's release needs Eio before
+1.4, so httpc pins its development version until the next release.
+`httpc-lwt` works with OCaml 4.14, and ignores `SIGPIPE`, which Eio
+ignores itself: a write to a connection that the server closed must fail,
+not kill the program. JavaScript keeps `fetch`, which openapi-gen's JS
+backend already uses.
 
 ### openapi-gen's backends
 
 openapi-gen gets one more backend per runner, next to libcurl and
 cohttp, which an SDK opts into. The glue lives in openapi-gen: httpc does
 not depend on it. For Eio, `Openapi_eio.make` takes a transport, and the
-package openapi-eio-httpc makes one from an httpc client. Both are on
-openapi-gen's `httpc` branch, until httpc is released.
+package openapi-eio-httpc makes one from an httpc client. For Lwt, the
+package openapi-lwt-httpc implements openapi-lwt's backend
+(`Openapi_http`), with one client for the program, as libcurl's backend
+has one multi handle; a request that httpc did not send raises
+`Openapi_http.Not_sent`, so that the runner sends it again whatever its
+method. These are on openapi-gen's `httpc` branch, until httpc is
+released.
 
 ## Milestones
 
@@ -227,7 +253,11 @@ openapi-gen's `httpc` branch, until httpc is released.
    HTTP/2 servers refuse streams as they recycle connections. A
    request's timeout resets only its stream, so a PING then tells a slow
    request from a server that is gone (see the client, above).
-3. **Lwt and Async drivers**, and their backends in openapi-gen.
+3. **Lwt and Async drivers**, and their backends in openapi-gen. Lwt is
+   done: `httpc-lwt` and `httpc-lwt-ssl`, tested on real sockets as the
+   Eio driver is, and openapi-lwt on httpc gives the same outcomes as on
+   libcurl in openapi-gen's fault-injection checks. Async is left; its
+   OpenSSL waits for async_ssl to build with OpenSSL 4.
 4. **What libcurl gives**: proxies, happy eyeballs, a timeout for each
    phase, client certificates, decompression with `decompress`.
 5. **Hand-overs**: a connection given to a WebSocket after `101`, and

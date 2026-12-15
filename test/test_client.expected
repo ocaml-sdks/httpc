@@ -23,6 +23,16 @@ short: 200 conn 2 (at 2s)
 long: 200 conn 1 (at 10s)
 next: 200 conn 1 (at 13s)
 connections opened: 2, open: 2
+== a POST reuses a connection used a moment ago, not an older one
+200 conn 1 (at 0s)
+POST 2 s later: conn 1 (at 2s)
+POST 10 s later: conn 2 (at 12s)
+POST said idempotent, 10 s later: conn 2 (at 22s)
+connections opened: 2, open: 2
+== at the cap, an idle connection too old for a POST makes room
+200 conn 1 (at 0s)
+POST: conn 2 (at 10s)
+connections opened: 2, open: 1
 == past its lifetime, a connection finishes its request, then closes
 200 conn 1 (at 0s)
 200 conn 1 (at 110s)
@@ -57,7 +67,7 @@ connections opened: 1, open: 1
 first chunk: hello
 next: cancelled
 connections opened: 1, open: 0
-== a streamed request body, chunked
+== a streamed request body, chunked, with an empty chunk
 200 got "one, two, three", chunked
 connections opened: 1, open: 1
 == a reused connection closed before the response

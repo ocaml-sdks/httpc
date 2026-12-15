@@ -48,6 +48,20 @@
   (eio_main :with-test)))
 
 (package
+ (name httpc-lwt)
+ (synopsis "httpc with Lwt")
+ (depends
+  (ocaml
+   (>= 4.14))
+  (httpc
+   (= :version))
+  (lwt
+   (>= 5.6))
+  bigstringaf
+  ca-certs
+  mirage-crypto-rng))
+
+(package
  (name httpc-eio-ssl)
  (synopsis "httpc with Eio and OpenSSL")
  (description
@@ -65,5 +79,26 @@
   (ssl
    (>= 0.7.0))
   (eio_main :with-test)
+  (tls :with-test)
+  (x509 :with-test)))
+
+(package
+ (name httpc-lwt-ssl)
+ (synopsis "httpc with Lwt and OpenSSL")
+ (description
+  "httpc-lwt's runner with OpenSSL as its TLS, through ocaml-ssl and lwt_ssl.")
+ (depends
+  (ocaml
+   (>= 4.14))
+  (httpc
+   (= :version))
+  (httpc-lwt
+   (= :version))
+  (lwt
+   (>= 5.6))
+  (lwt_ssl
+   (>= 1.2.0))
+  (ssl
+   (>= 0.7.0))
   (tls :with-test)
   (x509 :with-test)))

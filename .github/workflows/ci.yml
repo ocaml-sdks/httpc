@@ -26,17 +26,17 @@ jobs:
       - uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: ${{ matrix.ocaml }}
-      # httpc on every version; httpc-eio needs OCaml 5.
+      # httpc and httpc-lwt on every version; httpc-eio needs OCaml 5.
       - if: matrix.ocaml == '4.14'
         run: |
-          opam install --deps-only --with-test ./httpc.opam
-          opam exec -- dune build -p httpc @install
-          opam exec -- dune build @@test/runtest
+          opam install --deps-only --with-test ./httpc.opam ./httpc-lwt.opam ./httpc-lwt-ssl.opam
+          opam exec -- dune build -p httpc,httpc-lwt,httpc-lwt-ssl @install
+          opam exec -- dune build @@test/runtest @test/lwt/runtest @test/lwt-ssl/runtest
       # eio-ssl's release needs Eio before 1.4: its development version,
       # at the commit in vendor/EIO_SSL_VERSION, works with later ones.
       - if: matrix.ocaml != '4.14'
         run: |
           opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
-          opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam ./httpc-eio-ssl.opam
+          opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam ./httpc-eio-ssl.opam ./httpc-lwt.opam ./httpc-lwt-ssl.opam
           opam exec -- dune build @install
           opam exec -- dune runtest

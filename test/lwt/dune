@@ -1,0 +1,20 @@
+(library
+ (name lwt_listener)
+ (modules lwt_listener)
+ (libraries httpc_test_support httpun h2 tls lwt lwt.unix unix))
+
+(executable
+ (name test_lwt)
+ (modules test_lwt)
+ (libraries httpc httpc-lwt httpc_test_support lwt_listener httpun h2 tls
+  x509 ptime ptime.clock.os lwt lwt.unix))
+
+(rule
+ (alias runtest)
+ (package httpc-lwt)
+ (action
+  (progn
+   (with-stdout-to
+    test_lwt.output
+    (run %{exe:test_lwt.exe}))
+   (diff test_lwt.expected test_lwt.output))))

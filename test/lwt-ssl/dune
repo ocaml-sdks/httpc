@@ -1,0 +1,14 @@
+(executable
+ (name test_lwt_ssl)
+ (libraries httpc httpc-lwt-ssl httpc_test_support lwt_listener httpun h2 tls
+  x509 lwt lwt.unix))
+
+(rule
+ (alias runtest)
+ (package httpc-lwt-ssl)
+ (action
+  (progn
+   (with-stdout-to
+    test_lwt_ssl.output
+    (run %{exe:test_lwt_ssl.exe}))
+   (diff test_lwt_ssl.expected test_lwt_ssl.output))))

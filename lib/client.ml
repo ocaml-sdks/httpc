@@ -39,6 +39,7 @@ type config = {
   http2 : bool;
   ping_timeout : float;
   max_lifetime : float;
+  non_idempotent_reuse : float;
 }
 
 let default_config =
@@ -50,6 +51,7 @@ let default_config =
     http2 = true;
     ping_timeout = 5.;
     max_lifetime = 600.;
+    non_idempotent_reuse = 5.;
   }
 
 type error = {
@@ -115,7 +117,13 @@ module type S = sig
     body : Body.t;
   }
 
-  val send : t -> ?timeout:float -> request -> (response, error) result io
+  val send :
+    t ->
+    ?timeout:float ->
+    ?idempotent:bool ->
+    request ->
+    (response, error) result io
+
   val connections : t -> int
   val opened : t -> int
   val close : t -> unit
@@ -151,7 +159,11 @@ module Make (R : RUNNER) = struct
     mutable lifetime_timer : unit -> unit; (* cancels it *)
   }
 
-  type waiter = { mutable done_ : bool; give : (conn, error) result -> unit }
+  type waiter = {
+    mutable done_ : bool;
+    idempotent : bool;
+    give : (conn, error) result -> unit;
+  }
 
   type host = {
     https : bool;
@@ -242,12 +254,21 @@ module Make (R : RUNNER) = struct
     | Some w -> (
         (* The connection used last: the others, if not needed, close once
            idle for long enough. *)
+        (* A request that may not be sent twice goes on an HTTP/1.1
+           connection used a moment ago, or a new one: the server may close
+           one idle for longer just as the request goes. *)
+        let fresh_enough conn =
+          w.idempotent
+          || Connection.protocol conn.c <> Some `Http1
+          || R.now () -. conn.last_used <= t.config.non_idempotent_reuse
+        in
         match
           List.fold_left
             (fun best conn ->
               if
                 conn.connected && conn.suspect = None
                 && Connection.capacity conn.c > conn.reserved
+                && fresh_enough conn
               then
                 match best with
                 | Some b when b.last_used >= conn.last_used -> best
@@ -263,7 +284,7 @@ module Make (R : RUNNER) = struct
             cancel_idle_timer conn;
             w.give (Ok conn);
             dispatch t h
-        | None ->
+        | None -> (
             (* A suspect connection counts as one opening: its PING's
                answer comes before a new connection would be ready. *)
             let opening =
@@ -277,9 +298,23 @@ module Make (R : RUNNER) = struct
               | `Http1 -> opening < live_waiters h
               | `Http2 | `Unknown -> opening = 0
             in
-            if wanted && List.length h.conns < t.config.max_connections then (
-              open_connection t h;
-              dispatch t h))
+            if wanted then
+              if List.length h.conns < t.config.max_connections then (
+                open_connection t h;
+                dispatch t h)
+              else
+                (* At the cap, an idle connection too old for this request
+                   makes room. *)
+                match
+                  List.find_opt
+                    (fun conn ->
+                      conn.ready_once && conn.connected && unused conn)
+                    h.conns
+                with
+                | Some old ->
+                    shutdown old;
+                    leave t h old
+                | None -> ()))
 
   (* Out of the pool: no request is given to it any more. Its requests in
      progress go on. *)
@@ -388,6 +423,7 @@ module Make (R : RUNNER) = struct
            else if conn.connected && Connection.is_ready c then (
              if not conn.ready_once then (
                conn.ready_once <- true;
+               conn.last_used <- R.now ();
                retire_later t h conn;
                match Connection.protocol c with
                | Some p -> h.protocol <- (p :> [ `Unknown | `Http1 | `Http2 ])
@@ -789,6 +825,9 @@ module Make (R : RUNNER) = struct
                     | _ ->
                         Connection.close_body r;
                         return ())
+                | Ok (Some "") ->
+                    (* Nothing to send. *)
+                    pump ()
                 | Ok (Some s)
                   when match length with
                        | Some n ->
@@ -827,7 +866,16 @@ module Make (R : RUNNER) = struct
     | Error e, _ -> return (Error e)
     | Ok _, None -> assert false
 
-  let rec send t ?timeout (req : request) =
+  let idempotent_method = function
+    | "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE" -> true
+    | _ -> false
+
+  let rec send t ?timeout ?idempotent (req : request) =
+    let idempotent =
+      match idempotent with
+      | Some i -> i
+      | None -> idempotent_method (String.uppercase_ascii req.meth)
+    in
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -844,7 +892,7 @@ module Make (R : RUNNER) = struct
         let h = host t u in
         let* acquired =
           R.wait (fun k ->
-              let w = { done_ = false; give = k } in
+              let w = { done_ = false; idempotent; give = k } in
               Queue.push w h.waiters;
               dispatch t h;
               fun () -> w.done_ <- true)
@@ -857,5 +905,5 @@ module Make (R : RUNNER) = struct
             else (
               (* It went away, or closed, since it was given. *)
               changed t h conn;
-              send t ?timeout req))
+              send t ?timeout ~idempotent req))
 end

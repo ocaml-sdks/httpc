@@ -116,6 +116,13 @@ type config = {
           takes no more requests, and closes once its requests are done.
           A busy connection, which never goes idle, thus follows the
           server's changes too: its address, its machines. *)
+  non_idempotent_reuse : float;
+      (** A request that may not be sent twice reuses an HTTP/1.1
+          connection only if it was used in the last [non_idempotent_reuse]
+          seconds: a server may close a connection idle for longer just as
+          the request goes, and then whether it performed the request is
+          not known. Otherwise the request gets a new connection. 0 gives
+          such requests a new connection each. *)
 }
 
 val default_config : config
@@ -196,11 +203,22 @@ module type S = sig
     body : Body.t;
   }
 
-  val send : t -> ?timeout:float -> request -> (response, error) result io
+  val send :
+    t ->
+    ?timeout:float ->
+    ?idempotent:bool ->
+    request ->
+    (response, error) result io
   (** [send t r] sends [r], and returns once the status and the headers of
       its response are known. [timeout], in seconds, counts from the moment
       [r] has a connection to the end of its response's headers. The body
-      must be read to its end, or aborted, to free the connection. *)
+      must be read to its end, or aborted, to free the connection.
+
+      [idempotent] says whether [r] may be sent twice; by default, whether
+      its method is GET, HEAD, PUT, DELETE, OPTIONS or TRACE. A request that
+      may not goes on an HTTP/1.1 connection only if it was used in the
+      last [non_idempotent_reuse] seconds, or else on a new one
+      ({!config}). *)
 
   val connections : t -> int
   (** Connections open or opening, all hosts together. *)

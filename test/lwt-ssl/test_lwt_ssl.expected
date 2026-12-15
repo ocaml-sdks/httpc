@@ -1,0 +1,30 @@
+== HTTP/1.1, one after the other
+200 HTTP/1.1, you asked for /a
+200 HTTP/1.1, you asked for /b
+connections opened: 1
+== HTTP/2, four at once
+200 HTTP/2, you asked for /1
+200 HTTP/2, you asked for /2
+200 HTTP/2, you asked for /3
+200 HTTP/2, you asked for /4
+connections opened: 2
+== HTTP/2: a timeout, then no answer to the PING
+200 HTTP/2, you asked for /before
+timeout (on a reused connection)
+200 HTTP/2, you asked for /after
+connections opened: 2, open: 1
+== a CA that the client does not know
+connect failed: TLS:...
+== a name that the certificate does not give
+connect failed: TLS:...
+== a request cancelled with its promise
+cancelled
+200 HTTP/1.1, you asked for /after
+== a timeout
+timeout (on a reused connection)
+== the server closes in the middle of a response
+body: malformed response: unexpected eof
+200 HTTP/1.1, you asked for /after
+== idle connections close
+open: 2
+open after 2.5 s: 0

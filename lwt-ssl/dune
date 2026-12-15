@@ -1,0 +1,4 @@
+(library
+ (name httpc_lwt_ssl)
+ (public_name httpc-lwt-ssl)
+ (libraries httpc httpc-lwt lwt lwt.unix lwt_ssl ssl unix))

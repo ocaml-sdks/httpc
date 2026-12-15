@@ -19,7 +19,6 @@ not worth it.
   a socket gives now go straight to httpun's or h2's buffer, and a
   download allocates 1.3 bytes for each byte of body, down from 2.3
   (`bench/run.sh` prints it). With ocaml-tls it allocates 7.6, mostly
-  in ocaml-tls's decryption. What is left on httpc's side is the string
-  that `Body.next` returns for each chunk: a variant that gives a slice
-  of a bigstring, valid until the next call, would remove it, at the
-  cost of a second way to read a body.
+  in ocaml-tls's decryption. `Body.next_slice` gives each chunk as a
+  slice of the codec's bigstring, without the string that `Body.next`
+  makes; the bench does not use it yet, so its gain is not measured.

@@ -1083,7 +1083,10 @@ let close_body r =
     wake_writer r.conn;
     release r)
 
-let read_body r ~on_chunk ~on_eof =
+(* httpun and h2 copy each chunk of a body out of the bytes read, into a
+   bigstring of its own (Angstrom's [take_bigstring]), that they hand over
+   and then forget: a slice of it stays valid. *)
+let read_body_slice r ~on_chunk ~on_eof =
   match r.reader with
   | None -> invalid_arg "Httpc.Connection.read_body: no response yet"
   | Some _ when r.ended -> on_eof ()
@@ -1098,9 +1101,7 @@ let read_body r ~on_chunk ~on_eof =
         else false
       in
       r.pending_eof <- Some (fun () -> if once () then on_eof ());
-      let on_read buf ~off ~len =
-        if once () then on_chunk (Bigstringaf.substring buf ~off ~len)
-      in
+      let on_read buf ~off ~len = if once () then on_chunk buf ~off ~len in
       let on_eof () =
         if once () then (
           if r.cut then request_error r (cut_short r) else finish r;
@@ -1111,6 +1112,12 @@ let read_body r ~on_chunk ~on_eof =
       | R2 reader ->
           H2.Body.Reader.schedule_read reader ~on_eof ~on_read;
           wake_writer r.conn)
+
+let read_body r ~on_chunk ~on_eof =
+  read_body_slice r
+    ~on_chunk:(fun buf ~off ~len ->
+      on_chunk (Bigstringaf.substring buf ~off ~len))
+    ~on_eof
 
 (* Over HTTP/2, the stream is reset, and the connection goes on; over
    HTTP/1.1, the connection closes. *)

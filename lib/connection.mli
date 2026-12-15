@@ -203,6 +203,15 @@ val read_body :
     end of the body, and when it fails: [on_error] is called first. Until
     this is called again, the connection stops reading. *)
 
+val read_body_slice :
+  request ->
+  on_chunk:(Bigstringaf.t -> off:int -> len:int -> unit) ->
+  on_eof:(unit -> unit) ->
+  unit
+(** As {!read_body}, without a copy: the chunk is [len] bytes of the
+    bigstring from [off], which stay valid until the next call on this
+    request. *)
+
 val abort : request -> unit
 (** Ends the request at once. Over HTTP/1.1, that closes the connection;
     over HTTP/2, it resets the request's stream only. [on_error] gets

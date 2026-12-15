@@ -256,6 +256,14 @@ module type S = sig
     (** The next chunk, or [None] at its end. The connection waits while
         no chunk is asked for. *)
 
+    type slice = { buf : Bigstringaf.t; off : int; len : int }
+    (** [len] bytes of [buf], from [off]. *)
+
+    val next_slice : t -> (slice option, error) result io
+    (** As {!next}, without copying the chunk: the slice is valid until the
+        next call on this body ({!next}, {!next_slice}, {!abort} or
+        {!to_string}). *)
+
     val abort : t -> unit
     (** Stops at once, and closes the connection. *)
 

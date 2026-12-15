@@ -138,6 +138,10 @@ module type S = sig
     type t
 
     val next : t -> (string option, error) result io
+
+    type slice = { buf : Bigstringaf.t; off : int; len : int }
+
+    val next_slice : t -> (slice option, error) result io
     val abort : t -> unit
     val to_string : t -> (string, error) result io
   end
@@ -776,7 +780,9 @@ module Make (R : RUNNER) = struct
         Connection.abort b.r;
         maybe_close_socket b.conn)
 
-    let next b =
+    type slice = { buf : Bigstringaf.t; off : int; len : int }
+
+    let next_slice b =
       match b.error with
       | Some e -> return (Error e)
       | None ->
@@ -790,8 +796,9 @@ module Make (R : RUNNER) = struct
                     !cancel_timer ();
                     k v)
                 in
-                Connection.read_body b.r
-                  ~on_chunk:(fun s -> settle (Ok (Some s)))
+                Connection.read_body_slice b.r
+                  ~on_chunk:(fun buf ~off ~len ->
+                    settle (Ok (Some { buf; off; len })))
                   ~on_eof:(fun () ->
                     match b.error with
                     | Some e -> settle (Error e)
@@ -820,13 +827,23 @@ module Make (R : RUNNER) = struct
                   !cancel_timer ();
                   abort b)
 
+    let next b =
+      let* chunk = next_slice b in
+      return
+        (match chunk with
+        | Ok (Some { buf; off; len }) ->
+            Ok (Some (Bigstringaf.substring buf ~off ~len))
+        | (Ok None | Error _) as r -> r)
+
     let to_string b =
       let buf = Buffer.create 1024 in
       let rec go () =
-        let* chunk = next b in
+        let* chunk = next_slice b in
         match chunk with
-        | Ok (Some s) ->
-            Buffer.add_string buf s;
+        | Ok (Some { buf = b; off; len }) ->
+            for i = off to off + len - 1 do
+              Buffer.add_char buf (Bigstringaf.unsafe_get b i)
+            done;
             go ()
         | Ok None -> return (Ok (Buffer.contents buf))
         | Error e -> return (Error e)

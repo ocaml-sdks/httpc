@@ -12,6 +12,18 @@ not worth it.
 - **Failing fast for a host that is down.** After a few failed
   connections, new requests to that host could fail at once for a short
   while, rather than each waiting for its own connect timeout.
+- **Time that no timeout counts.** A request's timeout runs from the
+  moment it has a connection to the end of the response's headers. Two
+  waits are left to the caller: waiting for a place, which never ends if
+  the server allows no HTTP/2 stream (`SETTINGS_MAX_CONCURRENT_STREAMS`
+  of 0) and keeps it so; and reading a body whose server stops sending.
+  A limit on each, off by default as in most clients, or a time without
+  a byte while the caller waits for the next chunk, would cover them.
+- **The HPACK table of what httpc sends.** h2 takes the server's
+  `SETTINGS_HEADER_TABLE_SIZE` as the size of the table it keeps of the
+  headers it sent. A server that gives a huge one makes the client keep
+  every distinct header it sent, such as each `Idempotency-Key`, for the
+  life of the connection. h2 could keep to 4 KiB, telling the server so.
 
 ## Performance
 

@@ -63,6 +63,9 @@
 == an invalid setting (ENABLE_PUSH = 2) (HTTP/2)
   error: cannot connect: PROTOCOL_ERROR (0x1): SETTINGS_ENABLE_PUSH must be 0 or 1 (the request was not sent)
   read 15 bytes, at 0s
+== no streams allowed (MAX_CONCURRENT_STREAMS = 0) (HTTP/2)
+  cancelled at the deadline
+  read 192 bytes, at 3s
 == CONTINUATION frames, for ever (HTTP/2)
   error: malformed response: headers larger than 256 KiB
   read 295708 bytes, at 2.3s
@@ -102,5 +105,11 @@
 == an upper-case header name (HTTP/2)
   200, 0 bytes ""
   read 39 bytes, at 0s
+== a body without end, not read (HTTP/1.1)
+  200, the client took 16 KiB in 5 s
+  then: it flows
+== a body without end, not read (HTTP/2)
+  200, the client took 8020 KiB in 5 s
+  then: FLOW_CONTROL_ERROR (0x3)
 == damaged responses: 2000 seeds, 0 failed checks
 == 0 failed checks in all

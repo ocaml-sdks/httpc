@@ -183,7 +183,10 @@ timeout or cancellation. `test/test_hostile.ml`
 runs the client against such servers: heads that never end, bad
 lengths, floods of frames, frames h2 must refuse, and valid responses
 damaged at random. Each request must end with a response or an error,
-leaving no connection or timer behind.
+leaving no connection or timer behind. It also checks what a client takes from a
+server sending a body that nobody reads: over HTTP/1.1, one read, as
+httpun stops asking for bytes; over HTTP/2, a stream's window, after
+which h2 resets the stream of a server that sends beyond it.
 
 A timeout closes an HTTP/1.1 connection, but over HTTP/2 it resets only
 the request's stream: the connection carries other requests. If its

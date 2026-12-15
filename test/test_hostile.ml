@@ -306,6 +306,10 @@ let () =
   case ~h2:true "an invalid setting (ENABLE_PUSH = 2)"
     ~greet:(frame ~typ:4 ~flags:0 ~stream:0 "\x00\x02\x00\x00\x00\x02")
     (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
+  case ~h2:true "no streams allowed (MAX_CONCURRENT_STREAMS = 0)"
+    ~greet:
+      (frame ~typ:4 ~flags:0 ~stream:0 "\x00\x03\x00\x00\x00\x00" ^ settings_ack)
+    (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
   case ~h2:true "CONTINUATION frames, for ever" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s (headers ~end_headers:false ~stream (block 200 []));
       endless s
@@ -382,6 +386,87 @@ let () =
   case ~h2:true "an upper-case header name" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s
         (headers ~end_stream:true ~stream (block 200 [ ("X-Upper", "a") ])))
+
+(* A body that the caller does not read: how much the client takes from a
+   server that sends without end, in 5 s. Over HTTP/1.1, what the client
+   holds stops it; this HTTP/2 server ignores the stream's window, and the
+   stream is reset once it goes beyond (the bytes that follow are read
+   and dropped). *)
+let unread ~h2 =
+  print "== a body without end, not read (%s)"
+    (if h2 then "HTTP/2" else "HTTP/1.1");
+  Vrun.reset ();
+  let config =
+    { C.default_config with tls = (if h2 then Runner_tls else No_tls) }
+  in
+  let client = Client.create ~config () in
+  host ~h2
+    ~greet:(if h2 then settings ^ settings_ack else "")
+    (fun s ~conn:_ ~stream ~n:_ ->
+      if h2 then (
+        Server.send s (headers ~stream (block 200 []));
+        endless s (data ~end_stream:false ~stream (String.make 16384 'x')))
+      else (
+        Server.send s "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        endless s ("10000\r\n" ^ String.make 65536 'x' ^ "\r\n")));
+  let url = (if h2 then "https" else "http") ^ "://example.test/" in
+  (match
+     Vrun.run ~max_time:3600. (fun () ->
+         let* r =
+           Client.send client { meth = "GET"; url; headers = []; body = Empty }
+         in
+         match r with
+         | Error e ->
+             print "  error: %s" (C.error_to_string e);
+             Vrun.return ()
+         | Ok resp ->
+             let* () = Vrun.wait (fun k -> Vrun.timer () 5. (fun () -> k ())) in
+             let took =
+               List.fold_left
+                 (fun n s -> n + s.Vrun.server.Server.sent)
+                 0 !Vrun.sockets
+             in
+             print "  %d, the client took %d KiB in 5 s" resp.status
+               (took / 1024);
+             (* Then reading: the next 64 KiB, or how the body ended. *)
+             let got = ref 0 in
+             let rec drain () =
+               let* c = Client.Body.next resp.body in
+               match c with
+               | Ok (Some c) ->
+                   got := !got + String.length c;
+                   if !got >= 65536 then Vrun.return "it flows" else drain ()
+               | Ok None -> Vrun.return "the end"
+               | Error e -> Vrun.return (C.error_to_string e)
+             in
+             let p = drain () in
+             let stop = Vrun.timer () 0.01 (fun () -> Vrun.cancel p) in
+             let* how =
+               Vrun.catch
+                 (fun () -> p)
+                 (function
+                   | Vrun.Cancelled -> Vrun.return "still going"
+                   | e -> Vrun.fail e)
+             in
+             stop ();
+             print "  then: %s" how;
+             Client.Body.abort resp.body;
+             Vrun.return ())
+   with
+  | () -> ()
+  | exception e ->
+      check (Printf.sprintf "the run failed: %s" (Printexc.to_string e)) false);
+  (match Vrun.settle ~d:100. () with
+  | () -> ()
+  | exception e ->
+      check (Printf.sprintf "settling failed: %s" (Printexc.to_string e)) false);
+  check "connections closed once idle"
+    (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets);
+  check "no timer left" (!Vrun.timers = [])
+
+let () =
+  unread ~h2:false;
+  unread ~h2:true
 
 (* Valid responses, damaged at random: a byte changed, removed or added,
    or the response cut. *)

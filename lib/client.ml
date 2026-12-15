@@ -347,11 +347,14 @@ module Make (R : RUNNER) = struct
                 dispatch t h)
               else
                 (* At the cap, an idle connection too old for this request
-                   makes room. *)
+                   makes room. Not one without room itself, such as an
+                   HTTP/2 connection whose server allows no stream: the
+                   next would be the same. *)
                 match
                   List.find_opt
                     (fun conn ->
-                      conn.ready_once && conn.connected && unused conn)
+                      conn.ready_once && conn.connected && unused conn
+                      && Connection.capacity conn.c > conn.reserved)
                     h.conns
                 with
                 | Some old ->

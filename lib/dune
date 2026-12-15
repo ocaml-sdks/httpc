@@ -1,4 +1,5 @@
 (library
  (name httpc)
  (public_name httpc)
- (libraries httpun tls x509 domain-name ipaddr bigstringaf))
+ (private_modules h2_tap)
+ (libraries httpun h2 tls x509 domain-name ipaddr bigstringaf))

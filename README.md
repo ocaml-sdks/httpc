@@ -8,28 +8,35 @@ SDKs.
 
 This is the start of it. [DESIGN.md](DESIGN.md) says what the runners
 need from a client, how httpc is built, and in which order. So far,
-there is HTTP/1.1, with:
+there is:
 
-- connections without I/O: TLS through ocaml-tls, or the runner's own,
-  and HTTP/1.1 over httpun;
+- connections without I/O: TLS through ocaml-tls, or the runner's own;
+  HTTP/1.1 over httpun, or HTTP/2 over h2, as ALPN chooses;
 - a pool: connections reused, a cap per host with a queue, idle
-  connections closed;
+  connections closed; over HTTP/2, requests at once on one connection,
+  up to the server's limit, and a new connection after GOAWAY;
 - a client written once over a runner: timeouts that start once a
   request has a connection, cancellation, streamed bodies both ways,
   errors that say whether a request was sent;
 - `httpc-eio`, the runner for Eio.
 
-The tests run the client on a virtual clock, against a server that has
-no I/O either, and `httpc-eio` on real sockets.
+The tests run the client on a virtual clock, against servers (httpun's
+and h2's) that have no I/O either, and `httpc-eio` on real sockets.
 
 ## Building
 
-httpun is built from a checkout at the commit in `vendor/HTTPUN_VERSION`:
+httpun and h2 are built from checkouts: httpun at the commit in
+`vendor/HTTPUN_VERSION`, and h2 from
+[a fork](https://github.com/ocaml-sdks/ocaml-h2), whose changes are
+proposed upstream, at the commit in `vendor/OCAML_H2_VERSION`:
 
 ```sh
 git clone https://github.com/anmonteiro/httpun.git ../httpun
 git -C ../httpun checkout $(cat vendor/HTTPUN_VERSION)
 ln -s ../../httpun vendor/httpun
+git clone https://github.com/ocaml-sdks/ocaml-h2.git ../ocaml-h2
+git -C ../ocaml-h2 checkout $(cat vendor/OCAML_H2_VERSION)
+ln -s ../../ocaml-h2 vendor/ocaml-h2
 opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam
 dune runtest
 ```

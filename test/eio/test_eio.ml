@@ -1,6 +1,6 @@
 (* httpc-eio on real sockets: the test server (Server) behind a TCP
    listener on 127.0.0.1. Reuse, the cap per host, cancellation of a
-   fibre, a timeout, idle connections, and ocaml-tls. *)
+   fibre, a timeout, idle connections, ocaml-tls, and HTTP/2. *)
 
 open Httpc_test_support
 module C = Httpc.Client
@@ -21,7 +21,7 @@ let respond ?(headers = []) reqd status body =
    function that wakes the writer, for responses made later. *)
 type listener = { port : int; mutable accepted : int }
 
-let listen ~sw ~net ~clock ?tls handler =
+let listen ~sw ~net ~clock ?tls ?h2 handler =
   let socket =
     Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
       (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
@@ -39,7 +39,9 @@ let listen ~sw ~net ~clock ?tls handler =
             let changed = Eio.Condition.create () in
             let wake () = Eio.Condition.broadcast changed in
             let server =
-              Server.create ?tls (fun reqd -> handler ~clock ~wake reqd)
+              Server.create ?tls
+                ?h2:(Option.map (fun h reqd -> h ~wake reqd) h2)
+                (fun reqd -> handler ~clock ~wake reqd)
             in
             Eio.Fiber.both
               (fun () ->
@@ -184,7 +186,56 @@ let () =
   counted ls [ secure ] (fun () ->
       fetch secure (Printf.sprintf "https://127.0.0.1:%d/a" ls.port);
       fetch secure (Printf.sprintf "https://127.0.0.1:%d/b" ls.port));
+  print "== HTTP/2 over ocaml-tls: four at once";
+  let server_tls2 =
+    Result.get_ok
+      (Tls.Config.server
+         ~certificates:(`Single ([ Certs.cert ], Certs.key))
+         ~alpn_protocols:[ "h2"; "http/1.1" ] ())
+  in
+  let h2 ~wake reqd =
+    (* The answer comes later, so that the four are in progress at once. *)
+    Eio.Fiber.fork ~sw (fun () ->
+        Eio.Time.sleep clock 0.2;
+        let body = "HTTP/2, you asked for " ^ (H2.Reqd.request reqd).target in
+        H2.Reqd.respond_with_string reqd
+          (H2.Response.create
+             ~headers:
+               (H2.Headers.of_list
+                  [ ("content-length", string_of_int (String.length body)) ])
+             `OK)
+          body;
+        wake ())
+  in
+  let l2 = listen ~sw ~net ~clock ~tls:server_tls2 ~h2 handler in
+  let secure2 =
+    Httpc_eio.create
+      ~config:{ config with tls = Ocaml_tls authenticator }
+      ~sw ~net ~clock ()
+  in
+  counted l2 [ secure2 ] (fun () ->
+      (* Sorted: they end at about the same time. *)
+      Eio.Fiber.List.map
+        (fun p ->
+          match
+            Httpc_eio.send secure2
+              {
+                meth = "GET";
+                url = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p;
+                headers = [];
+                body = Empty;
+              }
+          with
+          | Error e -> C.error_to_string e
+          | Ok resp -> (
+              match Httpc_eio.Body.to_string resp.body with
+              | Ok body -> Printf.sprintf "%d %s" resp.status body
+              | Error e -> "body: " ^ C.error_to_string e))
+        [ "/1"; "/2"; "/3"; "/4" ]
+      |> List.sort compare
+      |> List.iter (print "%s"));
   Httpc_eio.close client;
   Httpc_eio.close capped;
   Httpc_eio.close secure;
+  Httpc_eio.close secure2;
   exit 0

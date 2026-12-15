@@ -1,0 +1,106 @@
+(* The frame headers of the server's HTTP/2 bytes: the ends of the server's
+   side of its streams (END_STREAM), the server's SETTINGS (the connection is ready once the first one is in),
+   its SETTINGS_MAX_CONCURRENT_STREAMS (h2 does not limit its streams by
+   it), a RST_STREAM (h2 closes a stream reset with NO_ERROR without
+   telling it), a GOAWAY. Only these frames' payloads are kept. From gcloud's gRPC
+   client (grpc/connection.ml). *)
+
+type event =
+  | Rst_stream of { stream : int; code : int }
+  | Goaway of { last : int; code : int; debug : string }
+  | Max_concurrent_streams of int
+  | End_stream of int
+    (* the stream's last frame from the server, seen at its header *)
+  | Settings (* a SETTINGS frame, not an acknowledgement *)
+
+type t = {
+  head : Bytes.t; (* the frame header being read *)
+  mutable hfill : int;
+  mutable skip : int; (* payload bytes still to skip *)
+  mutable keep : Buffer.t option; (* the payload being kept *)
+  mutable typ : int;
+  mutable flags : int;
+  mutable stream : int;
+}
+
+let create () =
+  {
+    head = Bytes.create 9;
+    hfill = 0;
+    skip = 0;
+    keep = None;
+    typ = 0;
+    flags = 0;
+    stream = 0;
+  }
+
+let u32 s off = Int32.to_int (String.get_int32_be s off) land 0x7FFF_FFFF
+
+let event t payload =
+  match t.typ with
+  | 3 when String.length payload >= 4 ->
+      [ Rst_stream { stream = t.stream; code = u32 payload 0 } ]
+  | 7 when String.length payload >= 8 ->
+      [
+        Goaway
+          {
+            last = u32 payload 0;
+            code = u32 payload 4;
+            debug = String.sub payload 8 (String.length payload - 8);
+          };
+      ]
+  | 4 when t.flags land 1 = 0 ->
+      let rec settings off acc =
+        if off + 6 > String.length payload then List.rev acc
+        else
+          let id = String.get_uint16_be payload off in
+          let v =
+            Int32.to_int (String.get_int32_be payload (off + 2))
+            land 0xFFFF_FFFF
+          in
+          settings (off + 6)
+            (if id = 3 then Max_concurrent_streams v :: acc else acc)
+      in
+      Settings :: settings 0 []
+  | _ -> []
+
+let feed t s =
+  let n = String.length s in
+  let events = ref [] in
+  let pos = ref 0 in
+  while !pos < n do
+    if t.skip > 0 then (
+      let k = min t.skip (n - !pos) in
+      (match t.keep with
+      | Some b -> Buffer.add_substring b s !pos k
+      | None -> ());
+      t.skip <- t.skip - k;
+      pos := !pos + k;
+      if t.skip = 0 then
+        match t.keep with
+        | Some b ->
+            t.keep <- None;
+            events := List.rev_append (event t (Buffer.contents b)) !events
+        | None -> ())
+    else
+      let k = min (9 - t.hfill) (n - !pos) in
+      Bytes.blit_string s !pos t.head t.hfill k;
+      t.hfill <- t.hfill + k;
+      pos := !pos + k;
+      if t.hfill = 9 then (
+        t.hfill <- 0;
+        let len =
+          (Bytes.get_uint8 t.head 0 lsl 16) lor Bytes.get_uint16_be t.head 1
+        in
+        t.typ <- Bytes.get_uint8 t.head 3;
+        t.flags <- Bytes.get_uint8 t.head 4;
+        t.stream <- Int32.to_int (Bytes.get_int32_be t.head 5) land 0x7FFF_FFFF;
+        t.skip <- len;
+        (* DATA or HEADERS with END_STREAM *)
+        if (t.typ = 0 || t.typ = 1) && t.flags land 1 <> 0 then
+          events := End_stream t.stream :: !events;
+        if (t.typ = 3 || t.typ = 7 || t.typ = 4) && len > 0 then
+          t.keep <- Some (Buffer.create len);
+        if len = 0 then events := List.rev_append (event t "") !events)
+  done;
+  List.rev !events

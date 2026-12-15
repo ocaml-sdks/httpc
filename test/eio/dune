@@ -1,6 +1,6 @@
 (executable
  (name test_eio)
- (libraries httpc httpc-eio httpc_test_support httpun tls x509 ptime
+ (libraries httpc httpc-eio httpc_test_support httpun h2 tls x509 ptime
   ptime.clock.os eio eio_main cstruct))
 
 (rule

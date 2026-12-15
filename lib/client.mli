@@ -1,19 +1,24 @@
 (** The pool and the client, written once over a {!RUNNER}.
 
     {b The pool.} Connections are kept by scheme, host and port. A request
-    takes a connection that is free, or waits for one in its host's queue,
-    first come first served. A new connection opens while the host has
-    fewer than [max_connections] (open or opening): it serves the first
-    request in the queue, which may not be the one that asked for it. A
-    connection closes once idle for [idle_timeout], and leaves the pool
-    as soon as the server closes it.
+    takes a connection that can take it, or waits for one in its host's
+    queue, first come first served. An HTTP/1.1 connection carries one
+    request at a time; an HTTP/2 connection, as many as the server allows.
+    A new connection opens while the host has fewer than [max_connections]
+    (open or opening): over HTTP/1.1, one for each request waiting; over
+    HTTP/2, or until the host's protocol is known, one at a time. It serves
+    the first request in the queue, which may not be the one that asked
+    for it. A connection closes once idle for [idle_timeout], and leaves
+    the pool as soon as the server closes it, or (HTTP/2) sends GOAWAY: the
+    requests in progress on it then go on.
 
     {b Requests.} {!S.send} returns once the response's status and
     headers are known; its body is then read with {!S.Body.next}, which
     keeps the connection until the body's end. The wait for a connection
     is not counted in the request's timeout. A request that is cancelled
     (Lwt's [Lwt.cancel], Eio's cancellation of its fiber) gives back its
-    place in the queue, or closes its connection if it was in progress.
+    place in the queue, or ends the request if it was in progress, which
+    closes an HTTP/1.1 connection and resets an HTTP/2 stream.
 
     {b Errors.} An error says whether a byte of the request was written
     ([sent]), and whether the connection had carried a request before
@@ -91,18 +96,23 @@ type config = {
           balancer's, which may drop it without a word. *)
   connect_timeout : float;  (** Seconds for TCP and TLS. *)
   tls : tls;
+  http2 : bool;
+      (** Whether https connections offer HTTP/2, through ALPN. The server
+          chooses: HTTP/2 or HTTP/1.1. http URLs use HTTP/1.1. *)
 }
 
 val default_config : config
 (** 8 connections per host, idle for at most 30 seconds, 20 seconds to
-    connect, [No_tls]: the drivers give their TLS. *)
+    connect, [No_tls] (the drivers give their TLS), HTTP/2 offered. *)
 
 (** {1 Errors} *)
 
 type error = {
   sent : bool;
-      (** Whether a byte of the request was written: when [false], the
-          server cannot have seen it. *)
+      (** Whether a byte of the request was written, and the server did not
+          refuse it: when [false], the server did not process it. Over
+          HTTP/2, it may be [true] for a request whose bytes had not
+          left. *)
   reused : bool;  (** The connection had carried a request before. *)
   reason :
     [ `Url of string  (** The URL cannot be used. *)
@@ -111,7 +121,12 @@ type error = {
     | `Closed_before_response
       (** The connection closed before any byte of the response. *)
     | `Malformed_response of string
-    | `Failed of string  (** The connection failed after it was opened. *)
+    | `Failed of string
+      (** The connection failed after it was opened, or (HTTP/2) the
+          request's stream. *)
+    | `Refused
+      (** HTTP/2: the server did not process the request, which can be
+          sent again (REFUSED_STREAM, or GOAWAY before its stream). *)
     | `Body of string  (** The request's body failed. *) ];
 }
 

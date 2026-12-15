@@ -1,10 +1,11 @@
 (executables
- (names test_connection test_client)
- (modules vrun test_connection test_client)
+ (names test_connection test_h2 test_client)
+ (modules vrun test_connection test_h2 test_client)
  (libraries
   httpc
   httpc_test_support
   httpun
+  h2
   tls
   x509
   domain-name
@@ -29,3 +30,12 @@
     test_client.output
     (run %{exe:test_client.exe}))
    (diff test_client.expected test_client.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_h2.output
+    (run %{exe:test_h2.exe}))
+   (diff test_h2.expected test_h2.output))))

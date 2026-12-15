@@ -1,5 +1,11 @@
 (** One connection to a server, without I/O: TLS ([Tls.Engine]) under
-    HTTP/1.1 ([Httpun.Client_connection]), or HTTP/1.1 in clear.
+    HTTP/1.1 ([Httpun.Client_connection]) or HTTP/2
+    ([H2.Client_connection]), or either in clear.
+
+    Over TLS, the protocol is the one ALPN chose: HTTP/2 if the TLS
+    configuration offers ["h2"] and the server takes it, else HTTP/1.1. In
+    clear, it is given to {!create}, or later to {!choose} (for a socket
+    secured by the driver).
 
     A driver moves bytes between a socket and the connection with two
     loops. The reading loop asks {!next_read} what to do: read into the
@@ -9,19 +15,36 @@
     [`Close]; the socket is closed once both have ended.
 
     The connection keeps reading while it is idle, so that it sees at once
-    a server that closes it. It stops reading while a response body is not
-    taken ({!read_body}): the server's writes then wait, which is the
-    back-pressure on a response.
+    a server that closes it. Over HTTP/1.1, it stops reading while a
+    response body is not taken ({!read_body}): the server's writes then
+    wait, which is the back-pressure on a response. Over HTTP/2, the
+    stream's flow-control window does that.
 
-    A connection carries one request at a time ({!can_take}). It knows
-    whether a byte of a request was written to the socket, which tells
-    whether the server may have seen it ({!error}). *)
+    Over HTTP/1.1, a connection carries one request at a time. Over HTTP/2,
+    it carries as many as the server allows at once, each on its stream
+    ({!capacity}); a response body not read holds at most 4 MiB, and does
+    not hold back the other streams. A connection knows whether a byte of a
+    request was written to the socket, which tells whether the server may
+    have seen it ({!error}). *)
 
 type t
+type protocol = [ `Http1 | `Http2 ]
 
-val create : ?tls:Tls.Config.client -> unit -> t
+val create :
+  ?tls:Tls.Config.client ->
+  ?https:bool ->
+  ?protocol:[ protocol | `Chosen_later ] ->
+  unit ->
+  t
 (** A connection, over TLS with [tls], or in clear. [tls] gives the
-    server's name for SNI and for checking its certificate. *)
+    server's name for SNI and for checking its certificate, and the
+    protocols that ALPN offers. In clear, [protocol] is the protocol
+    (HTTP/1.1 by default), or [`Chosen_later] with {!choose}. [https] (by
+    default, whether there is [tls]) is the scheme of HTTP/2's
+    requests. *)
+
+val choose : t -> protocol -> unit
+(** The protocol of a connection in clear made without one. *)
 
 (** {1 The loops} *)
 
@@ -58,14 +81,30 @@ val on_writable : t -> (unit -> unit) -> unit
 
 (** {1 State} *)
 
+val protocol : t -> protocol option
+(** Once known. *)
+
 val is_ready : t -> bool
-(** The TLS handshake is done, or there is none, and the connection has
-    neither failed nor closed. *)
+(** The TLS handshake is done, or there is none, the protocol is known, the
+    server's first SETTINGS frame has arrived (HTTP/2), and the connection
+    has neither failed nor closed. *)
+
+val is_going_away : t -> bool
+(** HTTP/2: the connection takes no new request (the server sent GOAWAY),
+    but those in progress go on. *)
+
+val capacity : t -> int
+(** How many more requests {!request} may start now: over HTTP/1.1, 1 if
+    {!is_ready} and no request is in progress; over HTTP/2, what the
+    server's SETTINGS_MAX_CONCURRENT_STREAMS leaves (100 until it says), if
+    {!is_ready} and not {!is_going_away}. A request in progress has its
+    response not fully read, or its body not fully written. *)
 
 val can_take : t -> bool
-(** {!is_ready}, and no request in progress: {!request} may be called. A
-    request in progress has its response not fully read, or its body not
-    fully written. *)
+(** [capacity t > 0]. *)
+
+val active : t -> int
+(** The requests in progress. *)
 
 val is_closed : t -> bool
 (** The reading is over: the server closed the connection, it failed, or
@@ -76,11 +115,12 @@ val failure : t -> string option
 
 val set_on_change : t -> (unit -> unit) -> unit
 (** The function is called when the connection becomes ready, when a
-    request ends, and when the connection fails or closes. *)
+    request ends, when the server's settings change what it takes, when it
+    goes away, and when it fails or closes. *)
 
 val shutdown : t -> unit
-(** Closes the connection: TLS's close_notify, if any, then the end of the
-    writing. A request in progress fails. *)
+(** Closes the connection: HTTP/2's GOAWAY, TLS's close_notify, if any,
+    then the end of the writing. The requests in progress fail. *)
 
 (** {1 Requests} *)
 
@@ -89,13 +129,19 @@ type request
 type error = {
   sent : bool;
       (** Whether a byte of the request was handed to the socket, the bytes
-          of a failed write included. When it is [false], the server cannot
-          have seen the request. *)
+          of a failed write included, and the server did not refuse it.
+          When it is [false], the server did not process the request. Over
+          HTTP/2, bytes of other streams count: [sent] may be [true] for a
+          request whose bytes had not left. *)
   reason :
     [ `Closed_before_response
       (** The connection closed before any byte of the response. *)
     | `Malformed_response of string
-    | `Failed of string  (** The connection failed: TLS, the socket. *)
+    | `Failed of string
+      (** The connection failed (TLS, the socket), or the stream (HTTP/2). *)
+    | `Refused
+      (** HTTP/2: the server did not process the request (REFUSED_STREAM,
+          or GOAWAY before its stream). *)
     | `Aborted  (** {!abort} *) ];
 }
 
@@ -139,8 +185,9 @@ val read_body :
     this is called again, the connection stops reading. *)
 
 val abort : request -> unit
-(** Ends the request at once. Over HTTP/1.1, that closes the connection.
-    [on_error] gets [`Aborted] if neither function was called yet. *)
+(** Ends the request at once. Over HTTP/1.1, that closes the connection;
+    over HTTP/2, it resets the request's stream only. [on_error] gets
+    [`Aborted] if the request has not ended. *)
 
 val sent : request -> bool
 (** Whether a byte of the request was written to the socket. *)

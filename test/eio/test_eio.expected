@@ -23,3 +23,9 @@ open after 2.5 s: 0
 200 you asked for /a
 200 you asked for /b
 connections opened: 1, accepted: 1
+== HTTP/2 over ocaml-tls: four at once
+200 HTTP/2, you asked for /1
+200 HTTP/2, you asked for /2
+200 HTTP/2, you asked for /3
+200 HTTP/2, you asked for /4
+connections opened: 1, accepted: 1

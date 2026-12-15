@@ -121,8 +121,13 @@ let connect () ~host ~port =
   | Hang -> wait (fun _ -> ignore)
 
 (* The runner's own TLS, for [Runner_tls]: here, the bytes go in clear. *)
-let connect_tls () ~host ~port ~alpn:_ =
-  bind (connect () ~host ~port) (fun s -> return (s, Some "http/1.1"))
+let connect_tls () ~host ~port ~alpn =
+  bind (connect () ~host ~port) (fun s ->
+      let protocol =
+        if Server.has_h2 s.server && List.mem "h2" alpn then `Http2 else `Http1
+      in
+      Server.choose s.server protocol;
+      return (s, Some (if protocol = `Http2 then "h2" else "http/1.1")))
 
 let read s buf ~off ~len =
   let attempt k =

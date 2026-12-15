@@ -36,6 +36,7 @@ type config = {
   idle_timeout : float;
   connect_timeout : float;
   tls : tls;
+  http2 : bool;
 }
 
 let default_config =
@@ -44,6 +45,7 @@ let default_config =
     idle_timeout = 30.;
     connect_timeout = 20.;
     tls = No_tls;
+    http2 = true;
   }
 
 type error = {
@@ -56,6 +58,7 @@ type error = {
     | `Closed_before_response
     | `Malformed_response of string
     | `Failed of string
+    | `Refused
     | `Body of string ];
 }
 
@@ -68,10 +71,11 @@ let error_to_string e =
     | `Closed_before_response -> "the connection closed before the response"
     | `Malformed_response m -> "malformed response: " ^ m
     | `Failed m -> m
+    | `Refused -> "the server refused the request, without processing it"
     | `Body m -> "the request's body failed: " ^ m
   in
   reason
-  ^ (if e.sent then "" else " (the request was not sent)")
+  ^ (if e.sent || e.reason = `Refused then "" else " (the request was not sent)")
   ^ if e.reused then " (on a reused connection)" else ""
 
 module type S = sig
@@ -127,10 +131,9 @@ module Make (R : RUNNER) = struct
     mutable writing : bool; (* the writing loop runs *)
     mutable connected : bool; (* the socket is connected *)
     mutable ready_once : bool;
-    mutable busy : bool; (* given to a request, until it is done *)
-    mutable requested : bool; (* its request was started *)
+    mutable reserved : int; (* given to requests not started on it yet *)
     mutable served : int;
-    mutable idle_timer : unit -> unit;
+    mutable idle_timer : (unit -> unit) option; (* cancels it *)
     mutable shut : bool; (* closed by us *)
     mutable gone : bool; (* out of the pool *)
   }
@@ -143,6 +146,8 @@ module Make (R : RUNNER) = struct
     port : int;
     mutable conns : conn list;
     waiters : waiter Queue.t;
+    mutable protocol : [ `Unknown | `Http1 | `Http2 ];
+        (* that of the last connection ready *)
   }
 
   type t = {
@@ -180,12 +185,21 @@ module Make (R : RUNNER) = struct
          || Connection.is_closed conn.c)
     then close_socket conn
 
+  let cancel_idle_timer conn =
+    match conn.idle_timer with
+    | Some cancel ->
+        conn.idle_timer <- None;
+        cancel ()
+    | None -> ()
+
   let shutdown conn =
     if not conn.shut then (
       conn.shut <- true;
-      conn.idle_timer ();
+      cancel_idle_timer conn;
       Connection.shutdown conn.c;
       maybe_close_socket conn)
+
+  let unused conn = conn.reserved = 0 && Connection.active conn.c = 0
 
   let rec first_waiter h =
     match Queue.peek_opt h.waiters with
@@ -197,6 +211,9 @@ module Make (R : RUNNER) = struct
   let live_waiters h =
     Queue.fold (fun n w -> if w.done_ then n else n + 1) 0 h.waiters
 
+  (* Connections open while waiters have none: over HTTP/1.1, one for each
+     waiter; over HTTP/2, or before the protocol is known, one at a time,
+     since one may carry them all. *)
   let rec dispatch t h =
     match first_waiter h with
     | None -> ()
@@ -204,14 +221,14 @@ module Make (R : RUNNER) = struct
         match
           List.find_opt
             (fun conn ->
-              conn.connected && (not conn.busy) && Connection.can_take conn.c)
+              conn.connected && Connection.capacity conn.c > conn.reserved)
             h.conns
         with
         | Some conn ->
             ignore (Queue.pop h.waiters);
             w.done_ <- true;
-            conn.busy <- true;
-            conn.idle_timer ();
+            conn.reserved <- conn.reserved + 1;
+            cancel_idle_timer conn;
             w.give (Ok conn);
             dispatch t h
         | None ->
@@ -219,59 +236,89 @@ module Make (R : RUNNER) = struct
               List.length
                 (List.filter (fun conn -> not conn.ready_once) h.conns)
             in
-            if
-              opening < live_waiters h
-              && List.length h.conns < t.config.max_connections
-            then (
+            let wanted =
+              match h.protocol with
+              | `Http1 -> opening < live_waiters h
+              | `Http2 | `Unknown -> opening = 0
+            in
+            if wanted && List.length h.conns < t.config.max_connections then (
               open_connection t h;
               dispatch t h))
 
+  (* Out of the pool: no request is given to it any more. Its requests in
+     progress go on. *)
   and leave t h conn =
     if not conn.gone then (
       conn.gone <- true;
-      conn.idle_timer ();
+      cancel_idle_timer conn;
       h.conns <- List.filter (fun c -> c != conn) h.conns;
       dispatch t h)
 
   (* A connection that failed before it was ready fails the first request
-     waiting. *)
+     waiting, or all of them when it was the host's only connection and
+     they were all waiting for it (HTTP/2, or a protocol not known yet). *)
   and connect_failed t h conn msg =
     if not conn.ready_once then (
       conn.ready_once <- true;
-      match first_waiter h with
-      | Some w ->
-          ignore (Queue.pop h.waiters);
-          w.done_ <- true;
-          w.give (Error { sent = false; reused = false; reason = `Connect msg })
-      | None -> ());
+      let fail_one w =
+        w.done_ <- true;
+        w.give (Error { sent = false; reused = false; reason = `Connect msg })
+      in
+      let all =
+        h.protocol <> `Http1 && List.for_all (fun c -> c == conn) h.conns
+      in
+      if all then (
+        let ws = List.of_seq (Queue.to_seq h.waiters) in
+        Queue.clear h.waiters;
+        List.iter (fun w -> if not w.done_ then fail_one w) ws)
+      else
+        match first_waiter h with
+        | Some w ->
+            ignore (Queue.pop h.waiters);
+            fail_one w
+        | None -> ());
     leave t h conn
 
-  and idle t h conn =
-    conn.busy <- false;
-    conn.requested <- false;
+  and idle t conn =
     if t.closing then shutdown conn
-    else (
+    else if conn.idle_timer = None then
       conn.idle_timer <-
-        R.timer t.scope t.config.idle_timeout (fun () ->
-            if not conn.busy then shutdown conn);
-      dispatch t h)
+        Some
+          (R.timer t.scope t.config.idle_timeout (fun () ->
+               conn.idle_timer <- None;
+               if unused conn then shutdown conn))
 
   and changed t h conn =
-    if not conn.gone then
-      let c = conn.c in
-      match Connection.failure c with
-      | Some msg when not conn.ready_once -> connect_failed t h conn msg
-      | _ ->
-          if conn.shut || Connection.failure c <> None || Connection.is_closed c
-          then leave t h conn
-          else if conn.connected && Connection.is_ready c then (
-            conn.ready_once <- true;
-            if conn.busy && conn.requested && Connection.can_take c then
-              idle t h conn
-            else dispatch t h);
-          maybe_close_socket conn
+    let c = conn.c in
+    (if conn.gone then (
+       if
+         (* Going away: closed once its requests are done. *)
+         unused conn
+       then shutdown conn)
+     else
+       match Connection.failure c with
+       | Some msg when not conn.ready_once -> connect_failed t h conn msg
+       | _ ->
+           if
+             conn.shut || Connection.failure c <> None || Connection.is_closed c
+           then leave t h conn
+           else if Connection.is_going_away c then (
+             leave t h conn;
+             if unused conn then shutdown conn)
+           else if conn.connected && Connection.is_ready c then (
+             if not conn.ready_once then (
+               conn.ready_once <- true;
+               match Connection.protocol c with
+               | Some p -> h.protocol <- (p :> [ `Unknown | `Http1 | `Http2 ])
+               | None -> ());
+             if unused conn then idle t conn;
+             dispatch t h));
+    maybe_close_socket conn
 
   and open_connection t h =
+    let alpn =
+      if t.config.http2 then [ "h2"; "http/1.1" ] else [ "http/1.1" ]
+    in
     let tls =
       if not h.https then None
       else
@@ -291,12 +338,20 @@ module Make (R : RUNNER) = struct
             in
             match
               Tls.Config.client ~authenticator ?peer_name ?ip
-                ~alpn_protocols:[ "http/1.1" ] ()
+                ~alpn_protocols:alpn ()
             with
             | Ok c -> Some c
             | Error _ -> None)
     in
-    let c = Connection.create ?tls () in
+    let runner_tls =
+      h.https && match t.config.tls with Runner_tls -> true | _ -> false
+    in
+    let c =
+      if runner_tls then
+        Connection.create ~https:true ~protocol:`Chosen_later ()
+      else if tls <> None then Connection.create ?tls ()
+      else Connection.create ()
+    in
     let conn =
       {
         c;
@@ -305,10 +360,9 @@ module Make (R : RUNNER) = struct
         writing = false;
         connected = false;
         ready_once = false;
-        busy = false;
-        requested = false;
+        reserved = 0;
         served = 0;
-        idle_timer = ignore;
+        idle_timer = None;
         shut = false;
         gone = false;
       }
@@ -326,15 +380,14 @@ module Make (R : RUNNER) = struct
         R.catch
           (fun () ->
             let* socket =
-              if
-                h.https
-                && match t.config.tls with Runner_tls -> true | _ -> false
-              then
-                let* socket, _alpn =
-                  R.connect_tls t.scope ~host:h.name ~port:h.port
-                    ~alpn:[ "http/1.1" ]
+              if runner_tls then (
+                let* socket, chosen =
+                  R.connect_tls t.scope ~host:h.name ~port:h.port ~alpn
                 in
-                return socket
+                Connection.choose c
+                  (if chosen = Some "h2" && t.config.http2 then `Http2
+                   else `Http1);
+                return socket)
               else R.connect t.scope ~host:h.name ~port:h.port
             in
             conn.socket <- Some socket;
@@ -422,6 +475,12 @@ module Make (R : RUNNER) = struct
             port = u.port;
             conns = [];
             waiters = Queue.create ();
+            protocol =
+              (if
+                 u.https && t.config.http2
+                 && match t.config.tls with No_tls -> false | _ -> true
+               then `Unknown
+               else `Http1);
           }
         in
         Hashtbl.add t.hosts key h;
@@ -431,7 +490,7 @@ module Make (R : RUNNER) = struct
     t.closing <- true;
     Hashtbl.iter
       (fun _ h ->
-        List.iter (fun conn -> if not conn.busy then shutdown conn) h.conns)
+        List.iter (fun conn -> if unused conn then shutdown conn) h.conns)
       t.hosts
 
   (* Requests *)
@@ -457,6 +516,7 @@ module Make (R : RUNNER) = struct
         | `Closed_before_response -> `Closed_before_response
         | `Malformed_response m -> `Malformed_response m
         | `Failed m -> `Failed m
+        | `Refused -> `Refused
         | `Aborted -> `Failed "aborted");
     }
 
@@ -471,7 +531,8 @@ module Make (R : RUNNER) = struct
     let abort b =
       if not b.ended then (
         b.ended <- true;
-        b.conn.shut <- true;
+        (* Over HTTP/1.1, the connection closes with the request. *)
+        if Connection.protocol b.conn.c <> Some `Http2 then b.conn.shut <- true;
         Connection.abort b.r;
         maybe_close_socket b.conn)
 
@@ -520,7 +581,6 @@ module Make (R : RUNNER) = struct
   let perform t h conn ?timeout (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
-    conn.requested <- true;
     let headers = strip [ "content-length"; "transfer-encoding" ] req.headers in
     let headers =
       if List.exists (fun (n, _) -> String.lowercase_ascii n = "host") headers
@@ -650,7 +710,7 @@ module Make (R : RUNNER) = struct
     | Error e, _ -> return (Error e)
     | Ok _, None -> assert false
 
-  let send t ?timeout (req : request) =
+  let rec send t ?timeout (req : request) =
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -674,5 +734,11 @@ module Make (R : RUNNER) = struct
         in
         match acquired with
         | Error e -> return (Error e)
-        | Ok conn -> perform t h conn ?timeout u req)
+        | Ok conn ->
+            conn.reserved <- conn.reserved - 1;
+            if Connection.can_take conn.c then perform t h conn ?timeout u req
+            else (
+              (* It went away, or closed, since it was given. *)
+              changed t h conn;
+              send t ?timeout req))
 end

@@ -1,0 +1,53 @@
+== three streams at once
+ready before the server's SETTINGS: false
+ready: true, capacity: 100, active: 0, going away: false
+ready: true, capacity: 97, active: 3, going away: false
+200 GET /a, authority example.test
+200 GET /b, authority example.test
+200 GET /c, authority example.test
+ready: true, capacity: 100, active: 0, going away: false
+== the server's limit
+ready: true, capacity: 2, active: 0, going away: false
+ready: true, capacity: 0, active: 2, going away: false
+200 done
+200 done
+ready: true, capacity: 2, active: 0, going away: false
+== a stream reset by the client
+error: aborted
+200 second, answered
+ready: true, capacity: 100, active: 0, going away: false
+== a body not read does not hold back another stream
+big: 200, not read
+200 small
+now reading the big one
+200 (6291456 bytes)
+ready: true, capacity: 100, active: 0, going away: false
+== GOAWAY: the stream in progress goes on
+ready: true, capacity: 0, active: 1, going away: true
+200 answered after GOAWAY
+ready: false, capacity: 0, active: 0, going away: true
+== a stream refused by the server
+200 taken
+error: the server refused the request, without processing it (sent: false)
+sent: false
+ready: true, capacity: 100, active: 0, going away: false
+== an early answer, then RST_STREAM NO_ERROR
+401 no
+flushed: true
+ready: true, capacity: 100, active: 0, going away: false
+== RST_STREAM NO_ERROR before the response's end
+error: the server reset the stream before the response's end
+200 the beginning
+ready: true, capacity: 100, active: 0, going away: false
+== the server closes the connection
+error: the connection closed before the response
+closed: true
+== ALPN: both offer h2
+protocol: HTTP/2
+200 GET /alpn, authority example.test
+== ALPN: the server takes only http/1.1
+protocol: HTTP/1.1
+200 http/1.1
+== ALPN: the client offers only http/1.1
+protocol: HTTP/1.1
+200 http/1.1

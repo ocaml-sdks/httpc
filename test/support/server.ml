@@ -1,45 +1,148 @@
-(* A server without I/O, for the tests: httpun's server connection, under
-   TLS (Tls.Engine) or in clear. Bytes go in with [input] and come out of
-   [output]. *)
+(* A server without I/O, for the tests: httpun's server connection or h2's,
+   under TLS (Tls.Engine) or in clear. Over TLS, ALPN chooses: HTTP/2 if
+   the server has an HTTP/2 handler and its TLS configuration offers "h2".
+   Bytes go in with [input] and come out of [output]. *)
 
 module H = Httpun
 
 type tls = No_tls | Tls of Tls.Engine.state | Tls_closed
 
+(* The step functions of httpun's and h2's server connections. *)
+type codec = {
+  next_read_operation : unit -> [ `Read | `Yield | `Close ];
+  read : Bigstringaf.t -> off:int -> len:int -> int;
+  read_eof : Bigstringaf.t -> off:int -> len:int -> int;
+  next_write_operation : unit -> [ `Write of string list | `Yield | `Close ];
+  report_write_result : int -> unit;
+  shutdown : unit -> unit;
+}
+
 type t = {
-  h1 : H.Server_connection.t;
+  h1_handler : H.Reqd.t -> unit;
+  h2_handler : (H2.Reqd.t -> unit) option;
+  h2_config : H2.Config.t;
+  mutable codec : codec option; (* once the protocol is known *)
+  mutable protocol : [ `Http1 | `Http2 ] option;
   mutable tls : tls;
-  plain : Buffer.t; (* bytes httpun has not taken *)
+  plain : Buffer.t; (* bytes the codec has not taken *)
   out : Buffer.t; (* bytes for the client *)
   mutable out_closed : bool; (* the server closed its side *)
   mutable received : int; (* bytes received, decrypted *)
 }
 
-let create ?tls handler =
-  let h1 = H.Server_connection.create handler in
+let h1_codec handler =
+  let c = H.Server_connection.create handler in
   {
-    h1;
-    tls =
-      (match tls with None -> No_tls | Some c -> Tls (Tls.Engine.server c));
-    plain = Buffer.create 100;
-    out = Buffer.create 100;
-    out_closed = false;
-    received = 0;
+    next_read_operation =
+      (fun () ->
+        match H.Server_connection.next_read_operation c with
+        | `Read -> `Read
+        | `Yield -> `Yield
+        | `Close -> `Close);
+    read = (fun bs ~off ~len -> H.Server_connection.read c bs ~off ~len);
+    read_eof = (fun bs ~off ~len -> H.Server_connection.read_eof c bs ~off ~len);
+    next_write_operation =
+      (fun () ->
+        match H.Server_connection.next_write_operation c with
+        | `Write iovecs ->
+            `Write
+              (List.map
+                 (fun { H.IOVec.buffer; off; len } ->
+                   Bigstringaf.substring buffer ~off ~len)
+                 iovecs)
+        | `Yield -> `Yield
+        | `Close _ -> `Close);
+    report_write_result =
+      (fun n -> H.Server_connection.report_write_result c (`Ok n));
+    shutdown = (fun () -> H.Server_connection.shutdown c);
   }
 
+let h2_codec config handler =
+  let c = H2.Server_connection.create ~config handler in
+  {
+    next_read_operation =
+      (fun () ->
+        match H2.Server_connection.next_read_operation c with
+        | `Read -> `Read
+        | `Close -> `Close);
+    read = (fun bs ~off ~len -> H2.Server_connection.read c bs ~off ~len);
+    read_eof =
+      (fun bs ~off ~len -> H2.Server_connection.read_eof c bs ~off ~len);
+    next_write_operation =
+      (fun () ->
+        match H2.Server_connection.next_write_operation c with
+        | `Write iovecs ->
+            `Write
+              (List.map
+                 (fun { H2.IOVec.buffer; off; len } ->
+                   Bigstringaf.substring buffer ~off ~len)
+                 iovecs)
+        | `Yield -> `Yield
+        | `Close _ -> `Close);
+    report_write_result =
+      (fun n -> H2.Server_connection.report_write_result c (`Ok n));
+    shutdown = (fun () -> H2.Server_connection.shutdown c);
+  }
+
+let start t protocol =
+  if t.codec = None then (
+    let protocol = if t.h2_handler = None then `Http1 else protocol in
+    t.protocol <- Some protocol;
+    t.codec <-
+      Some
+        (match (protocol, t.h2_handler) with
+        | `Http2, Some h -> h2_codec t.h2_config h
+        | _ -> h1_codec t.h1_handler))
+
+(* In clear, HTTP/2 if there is [h2], unless [choose] says otherwise
+   first. [max_concurrent]: the streams the HTTP/2 server takes at once. *)
+let create ?tls ?h2 ?max_concurrent handler =
+  let t =
+    {
+      h1_handler = handler;
+      h2_handler = h2;
+      h2_config =
+        (match max_concurrent with
+        | Some n ->
+            { H2.Config.default with max_concurrent_streams = Int32.of_int n }
+        | None -> H2.Config.default);
+      codec = None;
+      protocol = None;
+      tls =
+        (match tls with None -> No_tls | Some c -> Tls (Tls.Engine.server c));
+      plain = Buffer.create 100;
+      out = Buffer.create 100;
+      out_closed = false;
+      received = 0;
+    }
+  in
+  t
+
+let protocol t = t.protocol
+let has_h2 t = t.h2_handler <> None
+
+(* In clear: the protocol, as the runner's TLS chose it. *)
+let choose t protocol = start t protocol
+
+let started t =
+  if t.codec = None && t.tls = No_tls then start t `Http2;
+  t.codec
+
 let rec feed t =
-  if Buffer.length t.plain > 0 then
-    match H.Server_connection.next_read_operation t.h1 with
-    | `Read ->
-        let s = Buffer.contents t.plain in
-        let bs = Bigstringaf.of_string s ~off:0 ~len:(String.length s) in
-        let used =
-          H.Server_connection.read t.h1 bs ~off:0 ~len:(String.length s)
-        in
-        Buffer.clear t.plain;
-        Buffer.add_string t.plain (String.sub s used (String.length s - used));
-        if used > 0 then feed t
-    | `Yield | `Close -> ()
+  match started t with
+  | None -> ()
+  | Some c -> (
+      if Buffer.length t.plain > 0 then
+        match c.next_read_operation () with
+        | `Read ->
+            let s = Buffer.contents t.plain in
+            let bs = Bigstringaf.of_string s ~off:0 ~len:(String.length s) in
+            let used = c.read bs ~off:0 ~len:(String.length s) in
+            Buffer.clear t.plain;
+            Buffer.add_string t.plain
+              (String.sub s used (String.length s - used));
+            if used > 0 then feed t
+        | `Yield | `Close -> ())
 
 let input t s =
   match t.tls with
@@ -56,6 +159,11 @@ let input t s =
           t.out_closed <- true
       | Ok (st, _eof, `Response resp, `Data data) ->
           t.tls <- Tls st;
+          if not (Tls.Engine.handshake_in_progress st) then
+            start t
+              (match Tls.Engine.epoch st with
+              | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
+              | _ -> `Http1);
           Option.iter (Buffer.add_string t.out) resp;
           Option.iter
             (fun d ->
@@ -65,42 +173,50 @@ let input t s =
           feed t)
 
 let input_eof t =
-  let s = Buffer.contents t.plain in
-  let bs = Bigstringaf.of_string s ~off:0 ~len:(String.length s) in
-  ignore
-    (H.Server_connection.read_eof t.h1 bs ~off:0 ~len:(String.length s) : int)
+  match started t with
+  | None -> ()
+  | Some c ->
+      let s = Buffer.contents t.plain in
+      let bs = Bigstringaf.of_string s ~off:0 ~len:(String.length s) in
+      ignore (c.read_eof bs ~off:0 ~len:(String.length s) : int)
 
-(* Moves httpun's output to [out]. *)
+let encrypt t data =
+  match t.tls with
+  | Tls st -> (
+      match Tls.Engine.send_application_data st data with
+      | Some (st, record) ->
+          t.tls <- Tls st;
+          Buffer.add_string t.out record
+      | None -> ())
+  | No_tls | Tls_closed -> List.iter (Buffer.add_string t.out) data
+
+(* Moves the codec's output to [out]. *)
 let rec pull t =
   if not t.out_closed then
-    match H.Server_connection.next_write_operation t.h1 with
-    | `Write iovecs ->
-        let data =
-          List.map
-            (fun { H.IOVec.buffer; off; len } ->
-              Bigstringaf.substring buffer ~off ~len)
-            iovecs
-        in
-        let n = List.fold_left (fun n s -> n + String.length s) 0 data in
-        (match t.tls with
-        | Tls st -> (
-            match Tls.Engine.send_application_data st data with
-            | Some (st, record) ->
-                t.tls <- Tls st;
-                Buffer.add_string t.out record
-            | None -> ())
-        | No_tls | Tls_closed -> List.iter (Buffer.add_string t.out) data);
-        H.Server_connection.report_write_result t.h1 (`Ok n);
-        pull t
-    | `Yield -> ()
-    | `Close _ ->
-        (match t.tls with
-        | Tls st ->
-            let _, alert = Tls.Engine.send_close_notify st in
-            Buffer.add_string t.out alert;
-            t.tls <- Tls_closed
-        | _ -> ());
-        t.out_closed <- true
+    match started t with
+    | None -> ()
+    | Some c -> (
+        match c.next_write_operation () with
+        | `Write data ->
+            encrypt t data;
+            c.report_write_result
+              (List.fold_left (fun n s -> n + String.length s) 0 data);
+            pull t
+        | `Yield -> ()
+        | `Close ->
+            (match t.tls with
+            | Tls st ->
+                let _, alert = Tls.Engine.send_close_notify st in
+                Buffer.add_string t.out alert;
+                t.tls <- Tls_closed
+            | _ -> ());
+            t.out_closed <- true)
+
+(* Bytes of our own after the codec's, such as HTTP/2 frames that h2's
+   server does not send. *)
+let inject t s =
+  pull t;
+  encrypt t [ s ]
 
 (* Up to [n] bytes for the client. *)
 let take t n =
@@ -117,6 +233,25 @@ let has_output t =
 
 (* The server closes the connection, as a server does when it is idle. *)
 let close t =
-  H.Server_connection.shutdown t.h1;
+  Option.iter (fun c -> c.shutdown ()) t.codec;
   pull t;
   t.out_closed <- true
+
+(* An HTTP/2 frame: its header, then its payload. *)
+let frame ~typ ~flags ~stream payload =
+  let b = Bytes.create 9 in
+  let n = String.length payload in
+  Bytes.set_uint8 b 0 (n lsr 16);
+  Bytes.set_uint16_be b 1 (n land 0xFFFF);
+  Bytes.set_uint8 b 3 typ;
+  Bytes.set_uint8 b 4 flags;
+  Bytes.set_int32_be b 5 (Int32.of_int stream);
+  Bytes.to_string b ^ payload
+
+let u32 n =
+  let b = Bytes.create 4 in
+  Bytes.set_int32_be b 0 (Int32.of_int n);
+  Bytes.to_string b
+
+let rst_stream ~stream ~code = frame ~typ:3 ~flags:0 ~stream (u32 code)
+let goaway ~last ~code = frame ~typ:7 ~flags:0 ~stream:0 (u32 last ^ u32 code)

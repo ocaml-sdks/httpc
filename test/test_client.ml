@@ -389,3 +389,288 @@ let () =
       let* () = fetch client "ftp://example.test/" in
       let* () = fetch client "http://example.test:99999/" in
       fetch client "http://user:pw@example.test/")
+
+(* HTTP/2 *)
+
+let respond2 reqd status body =
+  H2.Reqd.respond_with_string reqd
+    (H2.Response.create
+       ~headers:
+         (H2.Headers.of_list
+            [ ("content-length", string_of_int (String.length body)) ])
+       status)
+    body
+
+(* Each connection gets an HTTP/2 server ([tls]: chosen by ALPN, with
+   [h1] for HTTP/1.1); [handler] sees the connection's number. *)
+let serve2 ?tls ?max_concurrent ?(h1 = fun _ -> assert false) handler =
+  let n = ref 0 in
+  Vrun.hosts :=
+    fun _ ->
+      Vrun.Serve
+        (fun () ->
+          incr n;
+          let conn = !n in
+          let rec server =
+            lazy
+              (Server.create ?tls ?max_concurrent
+                 ~h2:(fun reqd -> handler (Lazy.force server) conn reqd)
+                 h1)
+          in
+          Lazy.force server)
+
+(* [n] requests at once, each fetched; returns once all are done. *)
+let at_once ?timeout client urls =
+  let done_ = ref 0 in
+  List.iter
+    (fun (label, url) ->
+      Vrun.spawn () (fun () ->
+          let* () = fetch ?timeout ~label client url in
+          incr done_;
+          Vrun.return ()))
+    urls;
+  Vrun.wait (fun k ->
+      let rec check () =
+        if !done_ = List.length urls then k () else Vrun.after 0.1 check
+      in
+      check ();
+      ignore)
+
+let runner_tls = { C.default_config with tls = Runner_tls }
+
+let numbered n =
+  List.init n (fun i ->
+      (Printf.sprintf "%d: " (i + 1), Printf.sprintf "https://example.test/%d" i))
+
+let () =
+  test "HTTP/2: eight at once on one connection" ~config:runner_tls
+    (fun client ->
+      serve2 (fun _ conn reqd ->
+          Vrun.after 1. (fun () ->
+              respond2 reqd `OK (Printf.sprintf "conn %d" conn)));
+      at_once client (numbered 8))
+
+let () =
+  test "HTTP/2: the server takes two streams at once"
+    ~config:{ runner_tls with max_connections = 2 } (fun client ->
+      serve2 ~max_concurrent:2 (fun _ conn reqd ->
+          Vrun.after 1. (fun () ->
+              respond2 reqd `OK (Printf.sprintf "conn %d" conn)));
+      at_once client (numbered 6))
+
+let server_tls2 =
+  Result.get_ok
+    (Tls.Config.server
+       ~certificates:(`Single ([ Certs.cert ], Certs.key))
+       ~alpn_protocols:[ "h2"; "http/1.1" ] ())
+
+let () =
+  test "HTTP/2 through ALPN: one connection while the protocol is unknown"
+    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
+    (fun client ->
+      serve2 ~tls:server_tls2 (fun _ conn reqd ->
+          Vrun.after 1. (fun () ->
+              respond2 reqd `OK (Printf.sprintf "HTTP/2, conn %d" conn)));
+      at_once client (numbered 4))
+
+let () =
+  test "HTTP/1.1 through ALPN: then a connection for each request"
+    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
+    (fun client ->
+      let n = ref 0 in
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               incr n;
+               let conn = !n in
+               Server.create ~tls:server_tls (fun reqd ->
+                   Vrun.after 1. (fun () ->
+                       respond reqd `OK
+                         (Printf.sprintf "HTTP/1.1, conn %d" conn)))));
+      at_once client (numbered 4))
+
+let () =
+  test "HTTP/2 not offered: HTTP/1.1" ~config:{ runner_tls with http2 = false }
+    (fun client ->
+      serve2
+        ~h1:(fun reqd -> respond reqd `OK "HTTP/1.1")
+        (fun _ _ reqd -> respond2 reqd `OK "HTTP/2");
+      fetch client "https://example.test/")
+
+let () =
+  test "HTTP/2: a timeout resets its stream, not the connection"
+    ~config:runner_tls (fun client ->
+      serve2 (fun _ conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/slow" -> ()
+          | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      let* () = fetch ~timeout:1. client "https://example.test/slow" in
+      fetch client "https://example.test/fast")
+
+let () =
+  test "HTTP/2: a body given up resets its stream, not the connection"
+    ~config:runner_tls (fun client ->
+      serve2 (fun _ conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/big" -> respond2 reqd `OK (String.make 100_000 'x')
+          | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      let* r = get client "https://example.test/big" in
+      (match r with
+      | Ok resp ->
+          print "big: %d, given up" resp.status;
+          Client.Body.abort resp.body
+      | Error e -> print "%s" (C.error_to_string e));
+      fetch client "https://example.test/after")
+
+let () =
+  test "HTTP/2: after GOAWAY, a new connection" ~config:runner_tls
+    (fun client ->
+      serve2 (fun server conn reqd ->
+          respond2 reqd `OK (Printf.sprintf "conn %d" conn);
+          Server.inject server (Server.goaway ~last:1 ~code:0));
+      let* () = fetch client "https://example.test/a" in
+      let* () = tick () in
+      fetch client "https://example.test/b")
+
+let () =
+  test "HTTP/2: a stream refused" ~config:runner_tls (fun client ->
+      serve2 (fun server _ reqd ->
+          ignore reqd;
+          Server.inject server (Server.rst_stream ~stream:1 ~code:7));
+      let* r = get client "https://example.test/" in
+      (match r with
+      | Error e -> print "%s (sent: %b)" (C.error_to_string e) e.sent
+      | Ok _ -> print "a response?");
+      Vrun.return ())
+
+let () =
+  test "HTTP/2: the server closes the connection" ~config:runner_tls
+    (fun client ->
+      serve2 (fun server conn reqd ->
+          respond2 reqd `OK (Printf.sprintf "conn %d" conn);
+          Vrun.after 1. (fun () -> Server.close server));
+      let* () = fetch client "https://example.test/a" in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 2. k;
+            ignore)
+      in
+      fetch client "https://example.test/b")
+
+let () =
+  test "https to a host that hangs: three at once fail together"
+    ~config:{ runner_tls with connect_timeout = 5. } (fun client ->
+      (Vrun.hosts := fun _ -> Vrun.Hang);
+      let* () = at_once client (numbered 3) in
+      print "all failed at %gs" (Vrun.now ());
+      Vrun.return ())
+
+let () =
+  test "HTTP/1.1: an early answer to a streamed body, then a request"
+    ~config:{ C.default_config with max_connections = 1 } (fun client ->
+      serve (fun _ conn reqd ->
+          respond reqd `Unauthorized (Printf.sprintf "no, conn %d" conn));
+      let chunks = ref 10 in
+      let next () =
+        if !chunks = 0 then Vrun.return None
+        else (
+          decr chunks;
+          let* () =
+            Vrun.wait (fun k ->
+                Vrun.after 0.5 k;
+                ignore)
+          in
+          Vrun.return (Some (String.make 1000 'x')))
+      in
+      let* r =
+        Client.send client
+          {
+            meth = "PUT";
+            url = "http://example.test/up";
+            headers = [];
+            body = Client.Stream { length = Some 10_000L; next };
+          }
+      in
+      let* () =
+        match r with
+        | Error e ->
+            print "%s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let* body = Client.Body.to_string resp.body in
+            print "%d %s" resp.status
+              (match body with Ok s -> s | Error e -> C.error_to_string e);
+            Vrun.return ()
+      in
+      fetch client "http://example.test/after")
+
+let () =
+  test "HTTP/2: GOAWAY refuses the streams after its last" ~config:runner_tls
+    (fun client ->
+      serve2 (fun server _ reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/0" ->
+              Vrun.after 1. (fun () ->
+                  Server.inject server (Server.goaway ~last:1 ~code:0);
+                  respond2 reqd `OK "the first, answered")
+          | _ -> ());
+      let* () =
+        at_once client
+          [
+            ("1: ", "https://example.test/0"); ("2: ", "https://example.test/1");
+          ]
+      in
+      Vrun.return ())
+
+let () =
+  test "HTTP/2: GOAWAY with an error" ~config:runner_tls (fun client ->
+      serve2 (fun server _ reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/0" ->
+              Vrun.after 1. (fun () ->
+                  Server.inject server (Server.goaway ~last:1 ~code:2))
+          | _ -> ());
+      at_once client
+        [ ("1: ", "https://example.test/0"); ("2: ", "https://example.test/1") ])
+
+let () =
+  test "HTTP/2: a streamed body larger than the stream's window"
+    ~config:runner_tls (fun client ->
+      serve2 (fun _ _ reqd ->
+          let body = H2.Reqd.request_body reqd in
+          let n = ref 0 in
+          let rec go () =
+            H2.Body.Reader.schedule_read body
+              ~on_eof:(fun () ->
+                respond2 reqd `OK (Printf.sprintf "got %d bytes" !n))
+              ~on_read:(fun _ ~off:_ ~len ->
+                n := !n + len;
+                go ())
+          in
+          go ());
+      let chunks = ref 20 in
+      let next () =
+        if !chunks = 0 then Vrun.return None
+        else (
+          decr chunks;
+          Vrun.return (Some (String.make 10_000 'x')))
+      in
+      let* r =
+        Client.send client
+          {
+            meth = "PUT";
+            url = "https://example.test/up";
+            headers = [];
+            body = Client.Stream { length = None; next };
+          }
+      in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let* body = Client.Body.to_string resp.body in
+          print "%d %s" resp.status
+            (match body with Ok s -> s | Error e -> C.error_to_string e);
+          Vrun.return ())

@@ -213,6 +213,41 @@ let () =
   | _ -> print "nothing to write?");
   run c s
 
+(* The server answers before the body is written, then closes; the client's
+   next write fails. The body is still read. *)
+let () =
+  print "== an early answer, then the server closes";
+  let server = ref None in
+  let s =
+    Server.create (fun reqd ->
+        respond reqd `Unauthorized "no";
+        Server.close (Option.get !server))
+  in
+  server := Some s;
+  let c = C.create () in
+  run c s;
+  let response = ref None in
+  let r =
+    C.request c ~meth:"PUT" ~target:"/upload"
+      ~headers:[ ("Host", "example.test") ]
+      ~length:(`Fixed 100_000L)
+      ~on_response:(fun resp -> response := Some resp)
+      ~on_error:report_error
+  in
+  run c s;
+  (* The client goes on with the body: the socket fails. *)
+  C.write r (String.make 1000 'x');
+  (match C.next_write c with
+  | `Write _ -> C.write_failed c "broken pipe"
+  | _ -> print "nothing to write?");
+  run c s;
+  print "closed: %b" (C.is_closed c);
+  match !response with
+  | Some resp ->
+      print "status %d" resp.C.status;
+      read_all r (fun body -> print "body: %s" body)
+  | None -> print "no response"
+
 (* The server closes the connection before the request is written: the
    request was not sent. *)
 let () =

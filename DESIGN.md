@@ -102,6 +102,10 @@ finished its TLS handshake. Until then, the requests for that host wait
 for it, instead of opening a connection each: if the server chooses
 HTTP/2, they all go on that one connection.
 
+An HTTP/2 connection whose server sends `GOAWAY` leaves the pool: its
+requests in progress go on, it closes once they are done, and it no
+longer counts against the cap, so a new connection can open at once.
+
 The pool reads from idle connections too, so it sees at once a
 connection that the server closes. Idle connections close after a
 while, before a load balancer drops them.
@@ -158,7 +162,19 @@ openapi-gen's `httpc` branch, until httpc is released.
    connections. This is done, on openapi-gen's `httpc` branch.
 2. **HTTP/2**, from the fork of h2, and ALPN's choice between the two
    protocols. gcloud's HTTP/2 connection is the model, without gRPC's
-   framing.
+   framing. This is done: the tests cover streams at once, the server's
+   limit, resets from either side, `GOAWAY`, flow control both ways, and
+   ALPN's three outcomes, on the virtual runner, and HTTP/2 over
+   ocaml-tls on real sockets. Two things are left:
+   - openapi-gen's transport turns httpc's errors into exceptions, so its
+     retry loop does not see that a refused request (`sent = false`) can
+     be sent again, whatever its method. With HTTP/2, servers refuse
+     streams as they recycle connections.
+   - A request's timeout resets its stream, and the connection stays in
+     the pool. An HTTP/2 connection whose server went silent therefore
+     takes every request until TCP gives up, where HTTP/1.1 would use a
+     new connection for the next one. A PING after a timeout (gcloud's
+     `keepalive.ml`) would tell a dead connection from a slow request.
 3. **Lwt and Async drivers**, and their backends in openapi-gen.
 4. **What libcurl gives**: proxies, happy eyeballs, a timeout for each
    phase, client certificates, decompression with `decompress`.

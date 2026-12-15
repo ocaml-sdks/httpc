@@ -73,3 +73,76 @@ not an http or https URL: ftp://example.test/ (the request was not sent)
 bad port in the URL (the request was not sent)
 credentials in the URL are not supported (the request was not sent)
 connections opened: 0, open: 0
+== HTTP/2: eight at once on one connection
+1: 200 conn 1 (at 1s)
+2: 200 conn 1 (at 1s)
+3: 200 conn 1 (at 1s)
+4: 200 conn 1 (at 1s)
+5: 200 conn 1 (at 1s)
+6: 200 conn 1 (at 1s)
+7: 200 conn 1 (at 1s)
+8: 200 conn 1 (at 1s)
+connections opened: 1, open: 1
+== HTTP/2: the server takes two streams at once
+1: 200 conn 1 (at 1s)
+2: 200 conn 1 (at 1s)
+3: 200 conn 2 (at 1s)
+4: 200 conn 2 (at 1s)
+5: 200 conn 1 (at 2s)
+6: 200 conn 1 (at 2s)
+connections opened: 2, open: 2
+== HTTP/2 through ALPN: one connection while the protocol is unknown
+1: 200 HTTP/2, conn 1 (at 1s)
+2: 200 HTTP/2, conn 1 (at 1s)
+3: 200 HTTP/2, conn 1 (at 1s)
+4: 200 HTTP/2, conn 1 (at 1s)
+connections opened: 1, open: 1
+== HTTP/1.1 through ALPN: then a connection for each request
+1: 200 HTTP/1.1, conn 1 (at 1s)
+2: 200 HTTP/1.1, conn 2 (at 1s)
+3: 200 HTTP/1.1, conn 3 (at 1s)
+4: 200 HTTP/1.1, conn 4 (at 1s)
+connections opened: 4, open: 4
+== HTTP/2 not offered: HTTP/1.1
+200 HTTP/1.1 (at 0s)
+connections opened: 1, open: 1
+== HTTP/2: a timeout resets its stream, not the connection
+timeout
+200 conn 1 (at 1s)
+connections opened: 1, open: 1
+== HTTP/2: a body given up resets its stream, not the connection
+big: 200, given up
+200 conn 1 (at 0s)
+connections opened: 1, open: 1
+== HTTP/2: after GOAWAY, a new connection
+200 conn 1 (at 0s)
+200 conn 2 (at 0s)
+connections opened: 2, open: 0
+== HTTP/2: a stream refused
+the server refused the request, without processing it (sent: false)
+connections opened: 1, open: 1
+== HTTP/2: the server closes the connection
+200 conn 1 (at 0s)
+200 conn 2 (at 2s)
+connections opened: 2, open: 1
+== https to a host that hangs: three at once fail together
+1: cannot connect: timeout (the request was not sent)
+2: cannot connect: timeout (the request was not sent)
+3: cannot connect: timeout (the request was not sent)
+all failed at 5.1s
+connections opened: 1, open: 0
+== HTTP/1.1: an early answer to a streamed body, then a request
+401 no, conn 1
+401 no, conn 2 (at 0s)
+connections opened: 2, open: 1
+== HTTP/2: GOAWAY refuses the streams after its last
+2: the server refused the request, without processing it (on a reused connection)
+1: 200 the first, answered (at 1s)
+connections opened: 1, open: 0
+== HTTP/2: GOAWAY with an error
+2: the server refused the request, without processing it (on a reused connection)
+1: INTERNAL_ERROR (0x2)
+connections opened: 1, open: 0
+== HTTP/2: a streamed body larger than the stream's window
+200 got 200000 bytes
+connections opened: 1, open: 1

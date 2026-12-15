@@ -2,17 +2,17 @@
 200 you asked for /a
 200 you asked for /b
 200 you asked for /c
-connections accepted: 1
+connections opened: 1, accepted: 1
 == four at once, at most two connections
 200 you asked for /1
 200 you asked for /2
 200 you asked for /3
 200 you asked for /4
-connections accepted: 2
+connections opened: 2, accepted: 2
 == a request cancelled with its fibre
 cancelled
 200 you asked for /after
-connections accepted: 1 (the cancelled one closed)
+connections opened: 1, accepted: 1 (the cancelled one closed)
 == a timeout
 timeout (on a reused connection)
 == idle connections close
@@ -22,4 +22,4 @@ open after 2.5 s: 0
 == https with ocaml-tls
 200 you asked for /a
 200 you asked for /b
-connections accepted: 1
+connections opened: 1, accepted: 1

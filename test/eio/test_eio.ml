@@ -108,9 +108,30 @@ let () =
   in
   let url path = Printf.sprintf "http://127.0.0.1:%d%s" l.port path in
   let client = Httpc_eio.create ~config ~sw ~net ~clock () in
+  (* [counted l clients f]: [f ()], then the connections the clients opened
+     and those [l] accepted meanwhile, once [l] has caught up (its fibre
+     may accept a connection after the requests are done). *)
+  let counted ?(note = "") l clients f =
+    let opened () =
+      List.fold_left (fun n c -> n + Httpc_eio.opened c) 0 clients
+    in
+    let opened_before = opened () and accepted_before = l.accepted in
+    f ();
+    let opened = opened () - opened_before in
+    let rec settle tries =
+      if l.accepted - accepted_before < opened && tries > 0 then begin
+        Eio.Time.sleep clock 0.01;
+        settle (tries - 1)
+      end
+    in
+    settle 500;
+    print "connections opened: %d, accepted: %d%s" opened
+      (l.accepted - accepted_before)
+      note
+  in
   print "== three requests, one after the other";
-  List.iter (fun p -> fetch client (url p)) [ "/a"; "/b"; "/c" ];
-  print "connections accepted: %d" l.accepted;
+  counted l [ client ] (fun () ->
+      List.iter (fun p -> fetch client (url p)) [ "/a"; "/b"; "/c" ]);
 
   print "== four at once, at most two connections";
   let capped =
@@ -118,20 +139,19 @@ let () =
       ~config:{ config with max_connections = 2 }
       ~sw ~net ~clock ()
   in
-  let before = l.accepted in
-  Eio.Fiber.List.iter (fun p -> fetch capped (url p)) [ "/1"; "/2"; "/3"; "/4" ];
-  print "connections accepted: %d" (l.accepted - before);
+  counted l [ capped ] (fun () ->
+      Eio.Fiber.List.iter
+        (fun p -> fetch capped (url p))
+        [ "/1"; "/2"; "/3"; "/4" ]);
 
   print "== a request cancelled with its fibre";
-  let before = l.accepted in
-  Eio.Fiber.first
-    (fun () -> fetch client (url "/slow"))
-    (fun () ->
-      Eio.Time.sleep clock 0.1;
-      print "cancelled");
-  fetch client (url "/after");
-  print "connections accepted: %d (the cancelled one closed)"
-    (l.accepted - before);
+  counted ~note:" (the cancelled one closed)" l [ client ] (fun () ->
+      Eio.Fiber.first
+        (fun () -> fetch client (url "/slow"))
+        (fun () ->
+          Eio.Time.sleep clock 0.1;
+          print "cancelled");
+      fetch client (url "/after"));
 
   print "== a timeout";
   fetch ~timeout:0.1 client (url "/slow");
@@ -161,9 +181,9 @@ let () =
       ~sw ~net ~clock ()
   in
   (* The certificate names 127.0.0.1 too. *)
-  fetch secure (Printf.sprintf "https://127.0.0.1:%d/a" ls.port);
-  fetch secure (Printf.sprintf "https://127.0.0.1:%d/b" ls.port);
-  print "connections accepted: %d" ls.accepted;
+  counted ls [ secure ] (fun () ->
+      fetch secure (Printf.sprintf "https://127.0.0.1:%d/a" ls.port);
+      fetch secure (Printf.sprintf "https://127.0.0.1:%d/b" ls.port));
   Httpc_eio.close client;
   Httpc_eio.close capped;
   Httpc_eio.close secure;

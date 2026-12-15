@@ -191,7 +191,10 @@ connection before h2 reads it. Decoded headers have the same limit,
 since a small block may repeat entries of HPACK's table. A body that
 never ends, and frames that carry nothing (`PING`, `SETTINGS`, empty
 `DATA` or `CONTINUATION`) sent for ever, are left to the caller's
-timeout or cancellation. `test/test_hostile.ml`
+timeout or cancellation. If h2 or httpun raises on what the server sent,
+as httpun does on a response that no request waits for, the connection
+reads no more and leaves the pool: its requests fail, except those whose
+response had come whole. `test/test_hostile.ml`
 runs the client against such servers: heads that never end, bad
 lengths, floods of frames, frames h2 must refuse, TLS handshakes that
 never end, bodies that stop, and valid responses damaged at random. Each request must end with a response or an error,

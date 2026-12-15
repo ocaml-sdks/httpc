@@ -81,6 +81,9 @@
 == a frame of an unknown type inside a header block (HTTP/2)
   error: PROTOCOL_ERROR (0x1): HEADERS or PUSH_PROMISE without the END_HEADERS flag set must be followed by a CONTINUATION frame for the same stream
   read 54 bytes, at 0s
+== an HPACK integer too long (HTTP/2)
+  error: COMPRESSION_ERROR (0x9): HPACK integer too large
+  read 37 bytes, at 0s
 == CONTINUATION frames, for ever (HTTP/2)
   error: malformed response: headers larger than 256 KiB
   read 295708 bytes, at 2.3s

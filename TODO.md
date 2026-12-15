@@ -9,11 +9,6 @@ not worth it.
 - **Limits on what the server sends**: response heads are capped (see
   DESIGN.md), but not how much of an error body a runner keeps. This
   matters more once httpc decompresses bodies.
-- **The HPACK table of what httpc sends.** h2 takes the server's
-  `SETTINGS_HEADER_TABLE_SIZE` as the size of the table it keeps of the
-  headers it sent. A server that gives a huge one makes the client keep
-  every distinct header it sent, such as each `Idempotency-Key`, for the
-  life of the connection. h2 could keep to 4 KiB, telling the server so.
 
 ## Performance
 

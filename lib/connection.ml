@@ -511,18 +511,58 @@ let append_plain t data =
     t.plain_len <- t.plain_len + n)
 
 (* Gives the codec what it takes of [plain]. *)
+(* The response is not one to read: its requests fail, and the connection
+   reads no more. *)
+let fail_malformed t m =
+  if t.failure = None then t.failure <- Some ("malformed response: " ^ m);
+  t.head <- None;
+  List.iter (fun r -> request_error r (`Malformed_response m)) t.active;
+  Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+  wake_writer t;
+  t.on_change ()
+
+(* h2 or httpun raising on what the server sent: h2's HPACK decoder did on
+   an integer too long, and httpun does on a response that no request waits
+   for. The connection reads no more, and leaves the pool. Its requests fail,
+   but those whose response has come whole: its body is still read from the
+   codec's buffer. *)
+let codec_raised t e =
+  t.plain_len <- 0;
+  let m =
+    Printf.sprintf "%s raised %s"
+      (match t.proto with P2 _ -> "h2" | _ -> "httpun")
+      (Printexc.to_string e)
+  in
+  if t.failure = None then t.failure <- Some ("malformed response: " ^ m);
+  t.head <- None;
+  let whole r =
+    match r.reader with
+    | Some (R1 reader) -> H.Body.Reader.is_closed reader
+    | Some (R2 _) -> r.server_ended && not r.cut
+    | None -> false
+  in
+  List.iter
+    (fun r -> if not (whole r) then request_error r (`Malformed_response m))
+    t.active;
+  Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+  wake_writer t;
+  t.on_change ()
+
 let rec pump t =
   match t.codec with
   | None -> ()
   | Some c -> (
       if t.plain_len > 0 then
         match c.next_read_operation () with
-        | `Read ->
-            let used = c.read t.plain ~off:t.plain_off ~len:t.plain_len in
-            t.plain_off <- t.plain_off + used;
-            t.plain_len <- t.plain_len - used;
-            t.codec_read <- t.codec_read + used;
-            if used > 0 then pump t
+        | `Read -> (
+            match c.read t.plain ~off:t.plain_off ~len:t.plain_len with
+            | used ->
+                t.plain_off <- t.plain_off + used;
+                t.plain_len <- t.plain_len - used;
+                t.codec_read <- t.codec_read + used;
+                if used > 0 then pump t
+            | exception (Out_of_memory as e) -> raise e
+            | exception e -> codec_raised t e)
         | `Yield | `Close -> ())
 
 (* What h2 does not report, after h2 has read the frames: a response is
@@ -572,16 +612,6 @@ let scan t events =
 
 let headers_size l =
   List.fold_left (fun n (k, v) -> n + String.length k + String.length v + 4) 0 l
-
-(* The response is not one to read: its requests fail, and the connection
-   reads no more. *)
-let fail_malformed t m =
-  if t.failure = None then t.failure <- Some ("malformed response: " ^ m);
-  t.head <- None;
-  List.iter (fun r -> request_error r (`Malformed_response m)) t.active;
-  Option.iter (fun c -> c.codec_shutdown ()) t.codec;
-  wake_writer t;
-  t.on_change ()
 
 (* The end of a head in [b], looking from [from]: an empty line. httpun
    ends lines at CRLF only, and so does this. *)
@@ -683,9 +713,11 @@ let read_eof t =
     | None -> ());
     compact t;
     (match t.codec with
-    | Some c ->
-        let used = c.read_eof t.plain ~off:t.plain_off ~len:t.plain_len in
-        t.codec_read <- t.codec_read + used
+    | Some c -> (
+        match c.read_eof t.plain ~off:t.plain_off ~len:t.plain_len with
+        | used -> t.codec_read <- t.codec_read + used
+        | exception (Out_of_memory as e) -> raise e
+        | exception e -> codec_raised t e)
     | None -> ());
     t.plain_len <- 0;
     end_reading t;

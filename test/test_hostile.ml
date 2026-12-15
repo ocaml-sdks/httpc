@@ -351,6 +351,12 @@ let () =
         (headers ~end_headers:false ~stream (block 200 [])
         ^ unknown ~stream
         ^ continuation ~end_headers:true ~stream ""));
+  (* An index that overflows to a negative number: h2's decoder used to raise
+     out of [read]. *)
+  case ~h2:true "an HPACK integer too long" (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~end_stream:true ~stream
+           ("\xff" ^ String.make 8 '\xff' ^ "\x40")));
   case ~h2:true "CONTINUATION frames, for ever" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s (headers ~end_headers:false ~stream (block 200 []));
       endless s

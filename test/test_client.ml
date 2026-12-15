@@ -113,6 +113,57 @@ let () =
           Vrun.after 31. k;
           ignore))
 
+let sleep d =
+  Vrun.wait (fun k ->
+      Vrun.after d k;
+      ignore)
+
+let () =
+  test "Keep-Alive: timeout=5: the connection closes after 4 s idle"
+    (fun client ->
+      serve (fun _ conn reqd ->
+          respond reqd `OK
+            ~headers:[ ("Keep-Alive", "timeout=5, max=100") ]
+            (Printf.sprintf "conn %d" conn));
+      let* () = fetch client "http://example.test/" in
+      let* () = sleep 3. in
+      let* () = fetch client "http://example.test/" in
+      let* () = sleep 4.5 in
+      print "open after 4.5 s idle: %d" (Client.connections client);
+      fetch client "http://example.test/")
+
+let () =
+  test "the connection used last takes the next request"
+    ~config:{ C.default_config with max_connections = 2 } (fun client ->
+      serve (fun _ conn reqd ->
+          let d = if (H.Reqd.request reqd).target = "/long" then 10. else 1. in
+          Vrun.after d (fun () ->
+              respond reqd `OK (Printf.sprintf "conn %d" conn)));
+      Vrun.spawn () (fun () ->
+          fetch ~label:"long: " client "http://example.test/long");
+      let* () = tick () in
+      let* () = fetch ~label:"short: " client "http://example.test/a" in
+      let* () = fetch ~label:"short: " client "http://example.test/b" in
+      let* () = sleep 10. in
+      (* conn 1 was freed last, at 10 s. *)
+      fetch ~label:"next: " client "http://example.test/c")
+
+let () =
+  test "past its lifetime, a connection finishes its request, then closes"
+    ~config:{ C.default_config with idle_timeout = 1000.; max_lifetime = 100. }
+    (fun client ->
+      serve (fun _ conn reqd ->
+          let d = if (H.Reqd.request reqd).target = "/long" then 30. else 0. in
+          Vrun.after d (fun () ->
+              respond reqd `OK (Printf.sprintf "conn %d" conn)));
+      let* () = fetch client "http://example.test/" in
+      let* () = sleep 80. in
+      (* Retired between 90 s and 110 s, with this request in progress. *)
+      let* () = fetch client "http://example.test/long" in
+      let* () = sleep 10. in
+      print "open at %gs: %d" (Vrun.now ()) (Client.connections client);
+      fetch client "http://example.test/")
+
 let () =
   test "the server closes an idle connection: the next request opens another"
     (fun client ->

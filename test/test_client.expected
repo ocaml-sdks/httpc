@@ -11,6 +11,24 @@ connections opened: 2, open: 2
 200 ok (at 0s)
 open after the request: 1
 connections opened: 1, open: 0
+== Keep-Alive: timeout=5: the connection closes after 4 s idle
+200 conn 1 (at 0s)
+200 conn 1 (at 3s)
+open after 4.5 s idle: 0
+200 conn 2 (at 7.5s)
+connections opened: 2, open: 1
+== the connection used last takes the next request
+short: 200 conn 2 (at 1s)
+short: 200 conn 2 (at 2s)
+long: 200 conn 1 (at 10s)
+next: 200 conn 1 (at 13s)
+connections opened: 2, open: 2
+== past its lifetime, a connection finishes its request, then closes
+200 conn 1 (at 0s)
+200 conn 1 (at 110s)
+open at 120s: 0
+200 conn 2 (at 120s)
+connections opened: 2, open: 1
 == the server closes an idle connection: the next request opens another
 200 ok (at 0s)
 open after the server's close: 0

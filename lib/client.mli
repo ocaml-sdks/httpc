@@ -93,7 +93,10 @@ type config = {
   max_connections : int;  (** Per host: open, or opening. *)
   idle_timeout : float;
       (** Seconds an idle connection stays open: less than a load
-          balancer's, which may drop it without a word. *)
+          balancer's, which may drop it without a word. An HTTP/1.1 server
+          that gives its own ([Keep-Alive: timeout=N]) gets a second less
+          than it, if that is shorter. A request goes to the connection
+          used last, so that the others close when not needed. *)
   connect_timeout : float;  (** Seconds for TCP and TLS. *)
   tls : tls;
   http2 : bool;
@@ -108,6 +111,11 @@ type config = {
           within [ping_timeout] seconds, the server is taken as gone: the
           connection fails, with its requests in progress, and the next
           requests go to a new one. *)
+  max_lifetime : float;
+      (** Seconds a connection is used for, give or take 10%: then it
+          takes no more requests, and closes once its requests are done.
+          A busy connection, which never goes idle, thus follows the
+          server's changes too: its address, its machines. *)
 }
 
 val default_config : config

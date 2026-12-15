@@ -38,6 +38,7 @@ type config = {
   tls : tls;
   http2 : bool;
   ping_timeout : float;
+  max_lifetime : float;
 }
 
 let default_config =
@@ -48,6 +49,7 @@ let default_config =
     tls = No_tls;
     http2 = true;
     ping_timeout = 5.;
+    max_lifetime = 600.;
   }
 
 type error = {
@@ -142,6 +144,11 @@ module Make (R : RUNNER) = struct
         (* HTTP/2, after a request's timeout: a PING waits for its
            acknowledgement, and the connection takes no request meanwhile.
            Cancels the PING's timer. *)
+    mutable idle_timeout : float;
+        (* the configuration's, or less if the server says it closes
+           sooner (HTTP/1.1's [Keep-Alive: timeout=N]) *)
+    mutable last_used : float; (* when it was last given or freed *)
+    mutable lifetime_timer : unit -> unit; (* cancels it *)
   }
 
   type waiter = { mutable done_ : bool; give : (conn, error) result -> unit }
@@ -159,13 +166,21 @@ module Make (R : RUNNER) = struct
   type t = {
     config : config;
     scope : R.scope;
+    random : Random.State.t; (* spreads the connections' lifetimes *)
     hosts : (string, host) Hashtbl.t;
     mutable opened : int;
     mutable closing : bool;
   }
 
   let create ?(config = default_config) scope =
-    { config; scope; hosts = Hashtbl.create 8; opened = 0; closing = false }
+    {
+      config;
+      scope;
+      random = Random.State.make_self_init ();
+      hosts = Hashtbl.create 8;
+      opened = 0;
+      closing = false;
+    }
 
   let connections t =
     Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
@@ -202,6 +217,7 @@ module Make (R : RUNNER) = struct
     if not conn.shut then (
       conn.shut <- true;
       cancel_idle_timer conn;
+      conn.lifetime_timer ();
       Connection.shutdown conn.c;
       maybe_close_socket conn)
 
@@ -224,17 +240,26 @@ module Make (R : RUNNER) = struct
     match first_waiter h with
     | None -> ()
     | Some w -> (
+        (* The connection used last: the others, if not needed, close once
+           idle for long enough. *)
         match
-          List.find_opt
-            (fun conn ->
-              conn.connected && conn.suspect = None
-              && Connection.capacity conn.c > conn.reserved)
-            h.conns
+          List.fold_left
+            (fun best conn ->
+              if
+                conn.connected && conn.suspect = None
+                && Connection.capacity conn.c > conn.reserved
+              then
+                match best with
+                | Some b when b.last_used >= conn.last_used -> best
+                | _ -> Some conn
+              else best)
+            None h.conns
         with
         | Some conn ->
             ignore (Queue.pop h.waiters);
             w.done_ <- true;
             conn.reserved <- conn.reserved + 1;
+            conn.last_used <- R.now ();
             cancel_idle_timer conn;
             w.give (Ok conn);
             dispatch t h
@@ -324,12 +349,24 @@ module Make (R : RUNNER) = struct
 
   and idle t conn =
     if t.closing then shutdown conn
-    else if conn.idle_timer = None then
+    else if conn.idle_timer = None then (
+      conn.last_used <- R.now ();
       conn.idle_timer <-
         Some
-          (R.timer t.scope t.config.idle_timeout (fun () ->
+          (R.timer t.scope conn.idle_timeout (fun () ->
                conn.idle_timer <- None;
-               if unused conn then shutdown conn))
+               if unused conn then shutdown conn)))
+
+  (* Past its lifetime, a connection leaves the pool, as after a GOAWAY,
+     so that busy connections follow the server's changes too (its
+     address, its machines). *)
+  and retire_later t h conn =
+    let d = t.config.max_lifetime *. (0.9 +. Random.State.float t.random 0.2) in
+    conn.lifetime_timer <-
+      R.timer t.scope d (fun () ->
+          if not conn.gone then (
+            leave t h conn;
+            if unused conn then shutdown conn))
 
   and changed t h conn =
     let c = conn.c in
@@ -351,6 +388,7 @@ module Make (R : RUNNER) = struct
            else if conn.connected && Connection.is_ready c then (
              if not conn.ready_once then (
                conn.ready_once <- true;
+               retire_later t h conn;
                match Connection.protocol c with
                | Some p -> h.protocol <- (p :> [ `Unknown | `Http1 | `Http2 ])
                | None -> ());
@@ -409,6 +447,9 @@ module Make (R : RUNNER) = struct
         shut = false;
         gone = false;
         suspect = None;
+        idle_timeout = t.config.idle_timeout;
+        last_used = R.now ();
+        lifetime_timer = ignore;
       }
     in
     h.conns <- conn :: h.conns;
@@ -622,6 +663,32 @@ module Make (R : RUNNER) = struct
       (fun (n, _) -> not (List.mem (String.lowercase_ascii n) names))
       headers
 
+  (* [Keep-Alive: timeout=N]: an HTTP/1.1 server that closes idle
+     connections after N seconds. The connection closes a second before,
+     rather than meet the server's close with a request. *)
+  let keep_alive_timeout headers =
+    List.find_map
+      (fun (n, v) ->
+        if String.lowercase_ascii n <> "keep-alive" then None
+        else
+          List.find_map
+            (fun param ->
+              match String.split_on_char '=' (String.trim param) with
+              | [ k; v ] when String.lowercase_ascii (String.trim k) = "timeout"
+                ->
+                  int_of_string_opt (String.trim v)
+              | _ -> None)
+            (String.split_on_char ',' v))
+      headers
+
+  let keep_alive t conn headers =
+    if Connection.protocol conn.c = Some `Http1 then
+      match keep_alive_timeout headers with
+      | Some n ->
+          conn.idle_timeout <-
+            Float.min t.config.idle_timeout (Float.max 0. (float n -. 1.))
+      | None -> ()
+
   let perform t h conn ?timeout (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
@@ -654,6 +721,7 @@ module Make (R : RUNNER) = struct
               (Connection.request conn.c ~meth:req.meth ~target:u.target
                  ~headers ~length
                  ~on_response:(fun (resp : Connection.response) ->
+                   keep_alive t conn resp.headers;
                    settle (Ok resp))
                  ~on_error:(fun e ->
                    let e = of_connection_error ~reused e in

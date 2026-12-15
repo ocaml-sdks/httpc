@@ -108,7 +108,18 @@ longer counts against the cap, so a new connection can open at once.
 
 The pool reads from idle connections too, so it sees at once a
 connection that the server closes. Idle connections close after a
-while, before a load balancer drops them.
+while, before a load balancer drops them, and a second before the
+server's own timeout when an HTTP/1.1 server gives one
+(`Keep-Alive: timeout=N`): a request sent as the server closes may have
+been performed, and cannot always be sent again. A request goes to the
+connection used last, so that the others go idle and close when they
+are not needed.
+
+A connection that stays busy never goes idle, so it also retires after
+`max_lifetime` (10 minutes, give or take 10%, so that connections do
+not all retire at once): it leaves the pool as after a `GOAWAY`. The
+pool then follows the server's changes, such as a new address for its
+name.
 
 **The client** sends a request on a place from the pool. Its timeout
 starts once the request has a place. An error says what happened, and

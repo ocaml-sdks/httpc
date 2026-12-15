@@ -66,6 +66,21 @@
 == no streams allowed (MAX_CONCURRENT_STREAMS = 0) (HTTP/2)
   cancelled at the deadline
   read 192 bytes, at 3s
+== no streams allowed, with a limit on the wait (HTTP/2)
+  error: timeout (the request was not sent)
+  read 192 bytes, at 1s
+== no window for a POST's body (INITIAL_WINDOW_SIZE = 0) (HTTP/2)
+  error: timeout
+  read 24 bytes, at 1s
+== no window for a POST's body, and an answer at once (HTTP/2)
+  200, 2 bytes "ok"
+  read 63 bytes, at 0s
+== frames of an unknown type (HTTP/2)
+  200, 2 bytes "ok"
+  read 108 bytes, at 0s
+== a frame of an unknown type inside a header block (HTTP/2)
+  error: PROTOCOL_ERROR (0x1): HEADERS or PUSH_PROMISE without the END_HEADERS flag set must be followed by a CONTINUATION frame for the same stream
+  read 54 bytes, at 0s
 == CONTINUATION frames, for ever (HTTP/2)
   error: malformed response: headers larger than 256 KiB
   read 295708 bytes, at 2.3s
@@ -111,5 +126,31 @@
 == a body without end, not read (HTTP/2)
   200, the client took 8020 KiB in 5 s
   then: FLOW_CONTROL_ERROR (0x3)
+== a body that stops, with a limit on reads
+  200, body: timeout
+  read 43 bytes, at 1s
+== a slow body, within the limit on reads
+  200, 8 bytes "abcdefgh"
+  read 46 bytes, at 2s
+== a body that stops, with a limit on reads (HTTP/2)
+  200, body: timeout
+  read 41 bytes, at 1s
+== a slow body, within the limit on reads (HTTP/2)
+  200, 8 bytes "abcdefgh"
+  read 72 bytes, at 2s
+== a body that stops, beside a slow response (HTTP/2, PING answered)
+  200, body: timeout, at 1s
+  200 "ok", at 8s
+  connections: 1
+== a body that stops, beside a slow response (HTTP/2, PING not answered)
+  200, body: timeout, at 1s
+  error: no answer to a PING within 5 s (on a reused connection)
+  connections: 1
+== a TLS handshake that never ends
+  error: cannot connect: timeout (the request was not sent)
+  read 0 bytes, at 2s
+== a TLS handshake, answered with garbage
+  error: cannot connect: TLS: record overflow 26465 (the request was not sent)
+  read 14 bytes, at 0s
 == damaged responses: 2000 seeds, 0 failed checks
 == 0 failed checks in all

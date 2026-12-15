@@ -42,39 +42,45 @@ let ok2 ~stream =
   headers ~stream (block 200 [ ("content-length", "2") ]) ^ data ~stream "ok"
 
 (* The requests seen in what the client sent, HTTP/1.1 heads or HTTP/2
-   HEADERS frames with their stream, and how many bytes were looked at:
-   the rest is incomplete. *)
+   HEADERS frames with their stream, the payloads of the PINGs, and how
+   many bytes were looked at: the rest is incomplete. *)
 let requests_in ~h2 input =
   if not h2 then
     let rec heads i acc =
       match Str.search_forward (Str.regexp_string "\r\n\r\n") input i with
       | j -> heads (j + 4) (0 :: acc)
-      | exception Not_found -> (List.rev acc, i)
+      | exception Not_found -> (List.rev acc, [], i)
     in
     heads 0 []
   else
-    let rec frames off acc =
-      if off + 9 > String.length input then (List.rev acc, off)
+    let rec frames off acc pings =
+      if off + 9 > String.length input then (List.rev acc, List.rev pings, off)
       else
         let len =
           (Char.code input.[off] lsl 16)
           lor (Char.code input.[off + 1] lsl 8)
           lor Char.code input.[off + 2]
         in
-        if off + 9 + len > String.length input then (List.rev acc, off)
+        if off + 9 + len > String.length input then
+          (List.rev acc, List.rev pings, off)
         else
           let typ = Char.code input.[off + 3] in
+          let ack = Char.code input.[off + 4] land 1 = 1 in
+          let pings =
+            if typ = 6 && not ack then String.sub input (off + 9) len :: pings
+            else pings
+          in
           let stream =
             Int32.to_int (String.get_int32_be input (off + 5)) land 0x7FFFFFFF
           in
           let acc = if typ = 1 then stream :: acc else acc in
-          frames (off + 9 + len) acc
+          frames (off + 9 + len) acc pings
     in
-    frames 0 []
+    frames 0 [] []
 
 (* Each request on a connection calls [respond server ~stream ~n], [n]
-   counting the requests from 1. *)
-let host ~h2 ~greet respond =
+   counting the requests from 1. With [pong], PINGs are answered. *)
+let host ?(pong = false) ~h2 ~greet respond =
   let conns = ref 0 in
   Vrun.hosts :=
     fun _ ->
@@ -99,7 +105,13 @@ let host ~h2 ~greet respond =
                    if not !greeted then (
                      greeted := true;
                      Server.send (Lazy.force server) greet);
-                   let reqs, used = requests_in ~h2 !input in
+                   let reqs, pings, used = requests_in ~h2 !input in
+                   if pong then
+                     List.iter
+                       (fun p ->
+                         Server.send (Lazy.force server)
+                           (frame ~typ:6 ~flags:1 ~stream:0 p))
+                       pings;
                    input := String.sub !input used (String.length !input - used);
                    List.iter
                      (fun stream ->
@@ -119,11 +131,12 @@ let check what ok =
 
 (* Sends [requests] GETs one after the other, and prints what came. *)
 let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
-    ?(quiet = false) name respond =
+    ?(quiet = false) ?(config = Fun.id) ?(https = h2) ?(meth = "GET")
+    ?(body = (Client.Empty : Client.body)) name respond =
   if not quiet then print "== %s%s" name (if h2 then " (HTTP/2)" else "");
   Vrun.reset ();
   let config =
-    { C.default_config with tls = (if h2 then Runner_tls else No_tls) }
+    config { C.default_config with tls = (if h2 then Runner_tls else No_tls) }
   in
   let client = Client.create ~config () in
   let greet =
@@ -132,13 +145,10 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     | None -> if h2 then settings ^ settings_ack else ""
   in
   host ~h2 ~greet respond;
-  let url = (if h2 then "https" else "http") ^ "://example.test/" in
+  let url = (if https then "https" else "http") ^ "://example.test/" in
   let outcomes = ref [] in
   let one () =
-    let* r =
-      Client.send client ~timeout
-        { meth = "GET"; url; headers = []; body = Empty }
-    in
+    let* r = Client.send client ~timeout { meth; url; headers = []; body } in
     match r with
     | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
     | Ok resp -> (
@@ -194,8 +204,11 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     print "  read %d bytes, at %gs" took (Vrun.now () -. 100.));
   outcomes
 
-let case ?h2 ?greet ?requests ?timeout name respond =
-  ignore (run_case ?h2 ?greet ?requests ?timeout name respond : string list)
+let case ?h2 ?greet ?requests ?timeout ?config ?https ?meth ?body name respond =
+  ignore
+    (run_case ?h2 ?greet ?requests ?timeout ?config ?https ?meth ?body name
+       respond
+      : string list)
 
 (* Sends [chunk] every 10 ms, for ever (until the client closes). *)
 let endless server chunk =
@@ -310,6 +323,34 @@ let () =
     ~greet:
       (frame ~typ:4 ~flags:0 ~stream:0 "\x00\x03\x00\x00\x00\x00" ^ settings_ack)
     (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
+  case ~h2:true "no streams allowed, with a limit on the wait"
+    ~config:(fun c -> { c with queue_timeout = 1. })
+    ~greet:
+      (frame ~typ:4 ~flags:0 ~stream:0 "\x00\x03\x00\x00\x00\x00" ^ settings_ack)
+    (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
+  let no_window =
+    frame ~typ:4 ~flags:0 ~stream:0 "\x00\x04\x00\x00\x00\x00" ^ settings_ack
+  in
+  case ~h2:true "no window for a POST's body (INITIAL_WINDOW_SIZE = 0)"
+    ~greet:no_window ~meth:"POST" ~body:(String "hello") ~timeout:1.
+    (fun _ ~conn:_ ~stream:_ ~n:_ -> ());
+  case ~h2:true "no window for a POST's body, and an answer at once"
+    ~greet:no_window ~meth:"POST" ~body:(String "hello")
+    (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
+  let unknown ~stream = frame ~typ:0xfa ~flags:0 ~stream "whatever" in
+  case ~h2:true "frames of an unknown type"
+    ~greet:(settings ^ unknown ~stream:0 ^ settings_ack)
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (unknown ~stream
+        ^ headers ~stream (block 200 [ ("content-length", "2") ])
+        ^ unknown ~stream ^ data ~stream "ok"));
+  case ~h2:true "a frame of an unknown type inside a header block"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~end_headers:false ~stream (block 200 [])
+        ^ unknown ~stream
+        ^ continuation ~end_headers:true ~stream ""));
   case ~h2:true "CONTINUATION frames, for ever" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s (headers ~end_headers:false ~stream (block 200 []));
       endless s
@@ -392,6 +433,16 @@ let () =
    holds stops it; this HTTP/2 server ignores the stream's window, and the
    stream is reset once it goes beyond (the bytes that follow are read
    and dropped). *)
+(* The end of a run: everything settles, and nothing is left. *)
+let settle_and_check () =
+  (match Vrun.settle ~d:100. () with
+  | () -> ()
+  | exception e ->
+      check (Printf.sprintf "settling failed: %s" (Printexc.to_string e)) false);
+  check "connections closed once idle"
+    (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets);
+  check "no timer left" (!Vrun.timers = [])
+
 let unread ~h2 =
   print "== a body without end, not read (%s)"
     (if h2 then "HTTP/2" else "HTTP/1.1");
@@ -456,17 +507,115 @@ let unread ~h2 =
   | () -> ()
   | exception e ->
       check (Printf.sprintf "the run failed: %s" (Printexc.to_string e)) false);
-  (match Vrun.settle ~d:100. () with
-  | () -> ()
-  | exception e ->
-      check (Printf.sprintf "settling failed: %s" (Printexc.to_string e)) false);
-  check "connections closed once idle"
-    (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets);
-  check "no timer left" (!Vrun.timers = [])
+  settle_and_check ()
 
 let () =
   unread ~h2:false;
   unread ~h2:true
+
+(* Bodies under a limit on reads: one that stops, one that is slow but
+   within the limit. *)
+let () =
+  let read_limit (c : C.config) = { c with read_timeout = 1. } in
+  List.iter
+    (fun h2 ->
+      case ~h2 "a body that stops, with a limit on reads" ~config:read_limit
+        (fun s ~conn:_ ~stream ~n:_ ->
+          if h2 then
+            Server.send s
+              (headers ~stream (block 200 [])
+              ^ data ~end_stream:false ~stream "part")
+          else Server.send s "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npart");
+      case ~h2 "a slow body, within the limit on reads" ~config:read_limit
+        (fun s ~conn:_ ~stream ~n:_ ->
+          Server.send s
+            (if h2 then headers ~stream (block 200 [])
+             else "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n");
+          List.iteri
+            (fun i c ->
+              Vrun.after
+                (0.5 *. float (i + 1))
+                (fun () ->
+                  Server.send s
+                    (if h2 then data ~end_stream:(i = 3) ~stream c else c)))
+            [ "ab"; "cd"; "ef"; "gh" ]))
+    [ false; true ]
+
+(* Two requests on one HTTP/2 connection: the first one's body stops, and
+   the second one's response comes after 8 s. The first one's read timeout
+   makes the client send a PING: with an answer, the connection carries on;
+   without, it fails after [ping_timeout]. *)
+let stalled_beside ~pong =
+  print "== a body that stops, beside a slow response (HTTP/2, PING %s)"
+    (if pong then "answered" else "not answered");
+  Vrun.reset ();
+  let config = { C.default_config with tls = Runner_tls; read_timeout = 1. } in
+  let client = Client.create ~config () in
+  host ~pong ~h2:true ~greet:(settings ^ settings_ack)
+    (fun s ~conn:_ ~stream ~n ->
+      if n = 1 then
+        Server.send s
+          (headers ~stream (block 200 [])
+          ^ data ~end_stream:false ~stream "part")
+      else Vrun.after 8. (fun () -> Server.send s (ok2 ~stream)));
+  let get () =
+    let* r =
+      Client.send client
+        {
+          meth = "GET";
+          url = "https://example.test/";
+          headers = [];
+          body = Empty;
+        }
+    in
+    match r with
+    | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
+    | Ok resp -> (
+        let* b = Client.Body.to_string resp.body in
+        match b with
+        | Ok b ->
+            Vrun.return
+              (Printf.sprintf "%d %S, at %gs" resp.status b (Vrun.now ()))
+        | Error e ->
+            Vrun.return
+              (Printf.sprintf "%d, body: %s, at %gs" resp.status
+                 (C.error_to_string e) (Vrun.now ())))
+  in
+  (match
+     Vrun.run ~max_time:3600. (fun () ->
+         let p1 = get () in
+         let p2 = get () in
+         let* a = p1 in
+         let* b = p2 in
+         print "  %s" a;
+         print "  %s" b;
+         print "  connections: %d" (List.length !Vrun.sockets);
+         Vrun.return ())
+   with
+  | () -> ()
+  | exception e ->
+      check (Printf.sprintf "the run failed: %s" (Printexc.to_string e)) false);
+  settle_and_check ()
+
+let () =
+  stalled_beside ~pong:true;
+  stalled_beside ~pong:false
+
+(* TLS with ocaml-tls, against a server that never answers the client's
+   hello, or answers with garbage. *)
+let () =
+  Mirage_crypto_rng_unix.use_default ();
+  let ocaml_tls (c : C.config) =
+    {
+      c with
+      tls = Ocaml_tls (fun ?ip:_ ~host:_ _ -> Ok None);
+      connect_timeout = 2.;
+    }
+  in
+  case "a TLS handshake that never ends" ~https:true ~config:ocaml_tls
+    (fun _ ~conn:_ ~stream:_ ~n:_ -> ());
+  case "a TLS handshake, answered with garbage" ~https:true ~config:ocaml_tls
+    ~greet:"\x00\xff garbage\r\n\r\n" (fun _ ~conn:_ ~stream:_ ~n:_ -> ())
 
 (* Valid responses, damaged at random: a byte changed, removed or added,
    or the response cut. *)

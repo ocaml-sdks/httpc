@@ -15,7 +15,8 @@
     {b Requests.} {!S.send} returns once the response's status and
     headers are known; its body is then read with {!S.Body.next}, which
     keeps the connection until the body's end. The wait for a connection
-    is not counted in the request's timeout. A request that is cancelled
+    is not counted in the request's timeout, but in [queue_timeout], and
+    the wait for the body's bytes in [read_timeout] ({!config}). A request that is cancelled
     (Lwt's [Lwt.cancel], Eio's cancellation of its fiber) gives back its
     place in the queue, or ends the request if it was in progress, which
     closes an HTTP/1.1 connection and resets an HTTP/2 stream.
@@ -136,6 +137,18 @@ type config = {
           the request goes, and then whether it performed the request is
           not known. Otherwise the request gets a new connection. 0 gives
           such requests a new connection each. *)
+  queue_timeout : float;
+      (** Seconds a request may wait for a place on a connection: then it
+          fails with [`Timeout], not sent. A request waits when the host
+          has [max_connections] busy, or when an HTTP/2 server allows no
+          more streams, maybe none at all. [infinity] by default: no
+          limit. *)
+  read_timeout : float;
+      (** Seconds that {!S.Body.next} may wait without a byte: then the
+          body fails with [`Timeout], and the request ends, as with
+          {!S.Body.abort}. Only the time the caller waits counts. [infinity]
+          by default: no limit, as a stream of events may be quiet for long.
+          {!S.send} may give its own. *)
 }
 
 val default_config : config
@@ -219,6 +232,7 @@ module type S = sig
   val send :
     t ->
     ?timeout:float ->
+    ?read_timeout:float ->
     ?idempotent:bool ->
     request ->
     (response, error) result io
@@ -226,6 +240,7 @@ module type S = sig
       its response are known. [timeout], in seconds, counts from the moment
       [r] has a connection to the end of its response's headers. The body
       must be read to its end, or aborted, to free the connection.
+      [read_timeout] replaces the configuration's for this response's body.
 
       [idempotent] says whether [r] may be sent twice; by default, whether
       its method is GET, HEAD, PUT, DELETE, OPTIONS or TRACE. A request that

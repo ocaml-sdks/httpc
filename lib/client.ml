@@ -40,6 +40,8 @@ type config = {
   ping_timeout : float;
   max_lifetime : float;
   non_idempotent_reuse : float;
+  queue_timeout : float;
+  read_timeout : float;
 }
 
 let default_config =
@@ -52,6 +54,8 @@ let default_config =
     ping_timeout = 5.;
     max_lifetime = 600.;
     non_idempotent_reuse = 5.;
+    queue_timeout = infinity;
+    read_timeout = infinity;
   }
 
 type error = {
@@ -120,6 +124,7 @@ module type S = sig
   val send :
     t ->
     ?timeout:float ->
+    ?read_timeout:float ->
     ?idempotent:bool ->
     request ->
     (response, error) result io
@@ -700,6 +705,10 @@ module Make (R : RUNNER) = struct
       r : Connection.request;
       mutable error : error option; (* the response failed *)
       mutable ended : bool;
+      reused : bool;
+      read_timeout : float;
+      timer : float -> (unit -> unit) -> unit -> unit;
+      stalled : unit -> unit; (* after a read's timeout *)
     }
 
     let abort b =
@@ -717,15 +726,42 @@ module Make (R : RUNNER) = struct
           if b.ended then return (Ok None)
           else
             R.wait (fun k ->
+                let settled = ref false and cancel_timer = ref ignore in
+                let settle v =
+                  if not !settled then (
+                    settled := true;
+                    !cancel_timer ();
+                    k v)
+                in
                 Connection.read_body b.r
-                  ~on_chunk:(fun s -> k (Ok (Some s)))
+                  ~on_chunk:(fun s -> settle (Ok (Some s)))
                   ~on_eof:(fun () ->
                     match b.error with
-                    | Some e -> k (Error e)
+                    | Some e -> settle (Error e)
                     | None ->
                         b.ended <- true;
-                        k (Ok None));
-                fun () -> abort b)
+                        settle (Ok None));
+                (* The time without a byte, while the caller waits. *)
+                if (not !settled) && Float.is_finite b.read_timeout then
+                  cancel_timer :=
+                    b.timer b.read_timeout (fun () ->
+                        if not !settled then (
+                          settled := true;
+                          let e =
+                            {
+                              sent = true;
+                              reused = b.reused;
+                              reason = `Timeout;
+                            }
+                          in
+                          abort b;
+                          b.error <- Some e;
+                          b.stalled ();
+                          k (Error e)));
+                fun () ->
+                  settled := true;
+                  !cancel_timer ();
+                  abort b)
 
     let to_string b =
       let buf = Buffer.create 1024 in
@@ -778,7 +814,7 @@ module Make (R : RUNNER) = struct
             Float.min t.config.idle_timeout (Float.max 0. (float n -. 1.))
       | None -> ()
 
-  let perform t h conn ?timeout (u : Url.t) (req : request) =
+  let perform t h conn ?timeout ~read_timeout (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
     let headers = strip [ "content-length"; "transfer-encoding" ] req.headers in
@@ -815,12 +851,23 @@ module Make (R : RUNNER) = struct
                  ~on_error:(fun e ->
                    let e = of_connection_error ~reused e in
                    (match !body_ref with
-                   | Some (b : Body.t) -> b.error <- Some e
-                   | None -> ());
+                   | Some (b : Body.t) when b.error = None -> b.error <- Some e
+                   | _ -> ());
                    settle (Error e)))
           in
           let r = Lazy.force r in
-          let b = { Body.conn; r; error = None; ended = false } in
+          let b =
+            {
+              Body.conn;
+              r;
+              error = None;
+              ended = false;
+              reused;
+              read_timeout;
+              timer = R.timer t.scope;
+              stalled = (fun () -> check_alive t h conn);
+            }
+          in
           body_ref := Some b;
           let fail_with e =
             if not !settled then (
@@ -936,16 +983,27 @@ module Make (R : RUNNER) = struct
     | `Closed_before_response -> e.reused && (idempotent || not e.sent)
     | _ -> false
 
-  let rec send t ?timeout ?idempotent (req : request) =
+  let rec send t ?timeout ?read_timeout ?idempotent (req : request) =
     let idempotent =
       match idempotent with
       | Some i -> i
       | None -> idempotent_method (String.uppercase_ascii req.meth)
     in
-    let* r = attempt t ?timeout ~idempotent ~unused_only:false req in
+    let read_timeout =
+      Option.value read_timeout ~default:t.config.read_timeout
+    in
+    (* One wait for a place for both attempts. *)
+    let queued_until = R.now () +. t.config.queue_timeout in
+    let* r =
+      attempt t ?timeout ~read_timeout ~queued_until ~idempotent
+        ~unused_only:false req
+    in
     match r with
     | Error e when send_again ~idempotent req e -> (
-        let* r = attempt t ?timeout ~idempotent ~unused_only:true req in
+        let* r =
+          attempt t ?timeout ~read_timeout ~queued_until ~idempotent
+            ~unused_only:true req
+        in
         match r with
         | Error e' ->
             (* Sent if either was. *)
@@ -953,7 +1011,8 @@ module Make (R : RUNNER) = struct
         | Ok _ -> return r)
     | r -> return r
 
-  and attempt t ?timeout ~idempotent ~unused_only (req : request) =
+  and attempt t ?timeout ~read_timeout ~queued_until ~idempotent ~unused_only
+      (req : request) =
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -968,20 +1027,40 @@ module Make (R : RUNNER) = struct
              })
     | Ok u -> (
         let h = host t u in
+        let not_placed = { sent = false; reused = false; reason = `Timeout } in
+        let left = queued_until -. R.now () in
         let* acquired =
-          R.wait (fun k ->
-              let w = { done_ = false; idempotent; unused_only; give = k } in
-              Queue.push w h.waiters;
-              dispatch t h;
-              fun () -> w.done_ <- true)
+          if left <= 0. then return (Error not_placed)
+          else
+            R.wait (fun k ->
+                let cancel_timer = ref ignore in
+                let give v =
+                  !cancel_timer ();
+                  k v
+                in
+                let w = { done_ = false; idempotent; unused_only; give } in
+                Queue.push w h.waiters;
+                if Float.is_finite left then
+                  cancel_timer :=
+                    R.timer t.scope left (fun () ->
+                        if not w.done_ then (
+                          w.done_ <- true;
+                          k (Error not_placed);
+                          dispatch t h));
+                dispatch t h;
+                fun () ->
+                  w.done_ <- true;
+                  !cancel_timer ())
         in
         match acquired with
         | Error e -> return (Error e)
         | Ok conn ->
             conn.reserved <- conn.reserved - 1;
-            if Connection.can_take conn.c then perform t h conn ?timeout u req
+            if Connection.can_take conn.c then
+              perform t h conn ?timeout ~read_timeout u req
             else (
               (* It went away, or closed, since it was given. *)
               changed t h conn;
-              attempt t ?timeout ~idempotent ~unused_only req))
+              attempt t ?timeout ~read_timeout ~queued_until ~idempotent
+                ~unused_only req))
 end

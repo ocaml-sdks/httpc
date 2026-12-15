@@ -277,6 +277,12 @@ let run_seed seed =
         (if Random.State.bool rng then 2. +. Random.State.float rng 20.
          else 600.);
       non_idempotent_reuse = Random.State.float rng 5.;
+      queue_timeout =
+        (if Random.State.int rng 4 = 0 then 0.5 +. Random.State.float rng 5.
+         else infinity);
+      read_timeout =
+        (if Random.State.int rng 4 = 0 then 0.5 +. Random.State.float rng 5.
+         else infinity);
     }
   in
   trace "seed %d: %s, HTTP/2 %b, cap %d, idle %.2fs, lifetime %.2fs" seed

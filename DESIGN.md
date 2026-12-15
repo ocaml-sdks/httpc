@@ -140,8 +140,13 @@ pool then follows the server's changes, such as a new address for its
 name.
 
 **The client** sends a request on a place from the pool. Its timeout
-starts once the request has a place. An error says what happened, and
-whether the request left:
+starts once the request has a place, and ends with the response's
+headers. Two other limits, off by default, cover the waits before and
+after: `queue_timeout`, for the wait for a place, which never ends if an
+HTTP/2 server allows no stream; and `read_timeout`, for the time without
+a byte while the caller waits for the body's next chunk. A stream of
+events may stay quiet for long, so `send` may give its own. An error
+says what happened, and whether the request left:
 
 - nothing was written: the connection or TLS failed, or HTTP/2 refused
   the stream (`REFUSED_STREAM`, or a `GOAWAY` whose last stream is below
@@ -181,8 +186,8 @@ never ends, and frames that carry nothing (`PING`, `SETTINGS`, empty
 `DATA` or `CONTINUATION`) sent for ever, are left to the caller's
 timeout or cancellation. `test/test_hostile.ml`
 runs the client against such servers: heads that never end, bad
-lengths, floods of frames, frames h2 must refuse, and valid responses
-damaged at random. Each request must end with a response or an error,
+lengths, floods of frames, frames h2 must refuse, TLS handshakes that
+never end, bodies that stop, and valid responses damaged at random. Each request must end with a response or an error,
 leaving no connection or timer behind. It also checks what a client takes from a
 server sending a body that nobody reads: over HTTP/1.1, one read, as
 httpun stops asking for bytes; over HTTP/2, a stream's window, after
@@ -197,8 +202,9 @@ a PING, and gives the connection no request until the answer; requests
 wait for it as they wait for a connection that opens. A `GOAWAY` counts
 as an answer. Without one within `ping_timeout` (5 s), the connection
 fails with its requests, and the next requests go to a new one. A body
-given up sends no PING: that is routine, after a redirect for instance,
-and the next request's timeout catches a server that is gone. gcloud's `keepalive.ml` sends PINGs on a
+whose read times out sends one too. A body given up sends none: that is
+routine, after a redirect for instance, and the next request's timeout
+catches a server that is gone. gcloud's `keepalive.ml` sends PINGs on a
 timer instead, which long gRPC streams need; requests with a timeout
 need them only after it.
 

@@ -26,9 +26,10 @@
   (tls
    (>= 2.0))
   bigstringaf
-  (x509 :with-test)
-  (domain-name :with-test)
-  (ptime :with-test)
+  x509
+  domain-name
+  ipaddr
+  ptime
   (mirage-crypto-rng :with-test)))
 
 (package

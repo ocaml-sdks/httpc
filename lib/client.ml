@@ -162,6 +162,9 @@ module Make (R : RUNNER) = struct
   type waiter = {
     mutable done_ : bool;
     idempotent : bool;
+    unused_only : bool;
+        (* sent again after a reused connection closed: over HTTP/1.1, only
+           a connection that has carried no request *)
     give : (conn, error) result -> unit;
   }
 
@@ -173,26 +176,21 @@ module Make (R : RUNNER) = struct
     waiters : waiter Queue.t;
     mutable protocol : [ `Unknown | `Http1 | `Http2 ];
         (* that of the last connection ready *)
+    mutable tickets : (Tls.Core.psk13 * Tls.Core.epoch_data) list;
+        (* ocaml-tls: the server's TLS 1.3 tickets, oldest first, to
+           resume its sessions *)
   }
 
   type t = {
     config : config;
     scope : R.scope;
-    random : Random.State.t; (* spreads the connections' lifetimes *)
     hosts : (string, host) Hashtbl.t;
     mutable opened : int;
     mutable closing : bool;
   }
 
   let create ?(config = default_config) scope =
-    {
-      config;
-      scope;
-      random = Random.State.make_self_init ();
-      hosts = Hashtbl.create 8;
-      opened = 0;
-      closing = false;
-    }
+    { config; scope; hosts = Hashtbl.create 8; opened = 0; closing = false }
 
   let connections t =
     Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
@@ -201,7 +199,19 @@ module Make (R : RUNNER) = struct
 
   (* Connections *)
 
+  let cancel_idle_timer conn =
+    match conn.idle_timer with
+    | Some cancel ->
+        conn.idle_timer <- None;
+        cancel ()
+    | None -> ()
+
+  (* The end of a connection, however it ends: its timers go too, or they
+     would keep it for up to its lifetime. *)
   let close_socket conn =
+    cancel_idle_timer conn;
+    conn.lifetime_timer ();
+    conn.lifetime_timer <- ignore;
     match conn.socket with
     | Some s when not conn.socket_closed ->
         conn.socket_closed <- true;
@@ -217,13 +227,6 @@ module Make (R : RUNNER) = struct
          || Connection.failure conn.c <> None
          || Connection.is_closed conn.c)
     then close_socket conn
-
-  let cancel_idle_timer conn =
-    match conn.idle_timer with
-    | Some cancel ->
-        conn.idle_timer <- None;
-        cancel ()
-    | None -> ()
 
   let shutdown conn =
     if not conn.shut then (
@@ -248,6 +251,45 @@ module Make (R : RUNNER) = struct
   (* Connections open while waiters have none: over HTTP/1.1, one for each
      waiter; over HTTP/2, or before the protocol is known, one at a time,
      since one may carry them all. *)
+  (* TLS 1.3 session resumption, with ocaml-tls: a new connection offers a
+     ticket that the server gave on an earlier one, and skips the
+     certificate's checks if the server takes it. Each ticket is offered
+     once, as RFC 8446 asks, before its lifetime ends. *)
+  let max_tickets = 4
+
+  let timestamp () =
+    Option.value (Ptime.of_float_s (R.now ())) ~default:Ptime.epoch
+
+  let ticket_cache h =
+    {
+      Tls.Config.lookup = (fun _ -> None);
+      ticket_granted =
+        (fun psk epoch ->
+          let tickets = h.tickets @ [ (psk, epoch) ] in
+          h.tickets <-
+            List.filteri
+              (fun i _ -> i >= List.length tickets - max_tickets)
+              tickets);
+      lifetime = 0l;
+      timestamp;
+    }
+
+  (* The newest ticket still valid, with a minute to spare. *)
+  let take_ticket h =
+    let now = timestamp () in
+    let valid ((psk : Tls.Core.psk13), _) =
+      let age = Ptime.Span.to_float_s (Ptime.diff now psk.issued_at) in
+      let lifetime = Float.min (Int32.to_float psk.lifetime) (7. *. 86400.) in
+      age >= 0. && age < lifetime -. 60.
+    in
+    match List.rev (List.filter valid h.tickets) with
+    | [] ->
+        h.tickets <- [];
+        None
+    | ticket :: _ ->
+        h.tickets <- List.filter (fun x -> x != ticket && valid x) h.tickets;
+        Some ticket
+
   let rec dispatch t h =
     match first_waiter h with
     | None -> ()
@@ -258,9 +300,10 @@ module Make (R : RUNNER) = struct
            connection used a moment ago, or a new one: the server may close
            one idle for longer just as the request goes. *)
         let fresh_enough conn =
-          w.idempotent
-          || Connection.protocol conn.c <> Some `Http1
-          || R.now () -. conn.last_used <= t.config.non_idempotent_reuse
+          Connection.protocol conn.c <> Some `Http1
+          || ((not w.unused_only) || conn.served = 0)
+             && (w.idempotent
+                || R.now () -. conn.last_used <= t.config.non_idempotent_reuse)
         in
         match
           List.fold_left
@@ -396,7 +439,10 @@ module Make (R : RUNNER) = struct
      so that busy connections follow the server's changes too (its
      address, its machines). *)
   and retire_later t h conn =
-    let d = t.config.max_lifetime *. (0.9 +. Random.State.float t.random 0.2) in
+    (* Spread over 90% to 110% of [max_lifetime], by the golden ratio's
+       sequence: evenly, and the same from one run to the next. *)
+    let spread = Float.rem (float t.opened *. 0.6180339887) 1. in
+    let d = t.config.max_lifetime *. (0.9 +. (0.2 *. spread)) in
     conn.lifetime_timer <-
       R.timer t.scope d (fun () ->
           if not conn.gone then (
@@ -428,8 +474,10 @@ module Make (R : RUNNER) = struct
                match Connection.protocol c with
                | Some p -> h.protocol <- (p :> [ `Unknown | `Http1 | `Http2 ])
                | None -> ());
-             if unused conn then idle t conn;
-             dispatch t h));
+             (* Given to a request first: after [close], an idle connection
+                closes, and the request would open another, and so on. *)
+             dispatch t h;
+             if unused conn then idle t conn));
     maybe_close_socket conn
 
   and open_connection t h =
@@ -455,6 +503,7 @@ module Make (R : RUNNER) = struct
             in
             match
               Tls.Config.client ~authenticator ?peer_name ?ip
+                ?cached_ticket:(take_ticket h) ~ticket_cache:(ticket_cache h)
                 ~alpn_protocols:alpn ()
             with
             | Ok c -> Some c
@@ -596,6 +645,7 @@ module Make (R : RUNNER) = struct
             port = u.port;
             conns = [];
             waiters = Queue.create ();
+            tickets = [];
             protocol =
               (if
                  u.https && t.config.http2
@@ -870,12 +920,37 @@ module Make (R : RUNNER) = struct
     | "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE" -> true
     | _ -> false
 
+  (* Whether a request that failed so can go again at once: the server did
+     not process it ([Refused]), or a connection that had carried requests
+     closed before any byte of the response, as servers close idle
+     connections, and the request may be sent twice, or was not sent. A
+     streamed body cannot be sent again. *)
+  let send_again ~idempotent (req : request) (e : error) =
+    (match req.body with Stream _ -> false | Empty | String _ -> true)
+    &&
+    match e.reason with
+    | `Refused -> true
+    | `Closed_before_response -> e.reused && (idempotent || not e.sent)
+    | _ -> false
+
   let rec send t ?timeout ?idempotent (req : request) =
     let idempotent =
       match idempotent with
       | Some i -> i
       | None -> idempotent_method (String.uppercase_ascii req.meth)
     in
+    let* r = attempt t ?timeout ~idempotent ~unused_only:false req in
+    match r with
+    | Error e when send_again ~idempotent req e -> (
+        let* r = attempt t ?timeout ~idempotent ~unused_only:true req in
+        match r with
+        | Error e' ->
+            (* Sent if either was. *)
+            return (Error { e' with sent = e.sent || e'.sent })
+        | Ok _ -> return r)
+    | r -> return r
+
+  and attempt t ?timeout ~idempotent ~unused_only (req : request) =
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -892,7 +967,7 @@ module Make (R : RUNNER) = struct
         let h = host t u in
         let* acquired =
           R.wait (fun k ->
-              let w = { done_ = false; idempotent; give = k } in
+              let w = { done_ = false; idempotent; unused_only; give = k } in
               Queue.push w h.waiters;
               dispatch t h;
               fun () -> w.done_ <- true)
@@ -905,5 +980,5 @@ module Make (R : RUNNER) = struct
             else (
               (* It went away, or closed, since it was given. *)
               changed t h conn;
-              send t ?timeout ~idempotent req))
+              attempt t ?timeout ~idempotent ~unused_only req))
 end

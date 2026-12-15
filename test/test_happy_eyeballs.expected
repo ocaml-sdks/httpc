@@ -1,0 +1,45 @@
+== the first connects at once
+0.00s: try A
+0.10s: connected to A
+== the first does not answer: the second, 250 ms later
+0.00s: try A
+0.25s: try B
+0.35s: cancel A
+0.35s: connected to B
+== the first fails: the second at once
+0.00s: try A
+0.10s: try B
+0.20s: connected to B
+== three, the first two do not answer
+0.00s: try A
+0.25s: try B
+0.50s: try C
+0.55s: cancel B
+0.55s: cancel A
+0.55s: connected to C
+== the first answers after the second started, and wins
+0.00s: try A
+0.25s: try B
+0.30s: cancel B
+0.30s: connected to A
+== all fail
+0.00s: try A
+0.10s: try B
+0.35s: try C
+0.60s: failed: Failure("A refused"), Failure("C refused"), Failure("B refused")
+== no address
+0.00s: failed: 
+== a loser that connects all the same is closed
+0.00s: try A
+0.25s: try B
+0.35s: connected to B
+1.00s: close A, too late
+== cancelled by the caller
+0.00s: try A
+0.25s: try B
+0.40s: cancel B
+0.40s: cancel A
+0.40s: cancelled
+== interleave
+6a 4a 6b 4b 6c
+4a 6a 4b 6b

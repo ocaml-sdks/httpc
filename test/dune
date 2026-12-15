@@ -1,6 +1,7 @@
 (executables
- (names test_connection test_h2 test_client)
- (modules vrun test_connection test_h2 test_client)
+ (names test_connection test_h2 test_client test_random test_happy_eyeballs)
+ (modules vrun test_connection test_h2 test_client test_random
+  test_happy_eyeballs)
  (libraries
   httpc
   httpc_test_support
@@ -39,3 +40,21 @@
     test_h2.output
     (run %{exe:test_h2.exe}))
    (diff test_h2.expected test_h2.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_random.output
+    (run %{exe:test_random.exe}))
+   (diff test_random.expected test_random.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_happy_eyeballs.output
+    (run %{exe:test_happy_eyeballs.exe}))
+   (diff test_happy_eyeballs.expected test_happy_eyeballs.output))))

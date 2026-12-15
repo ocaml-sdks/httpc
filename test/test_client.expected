@@ -7,6 +7,11 @@ first: 200 conn 1 (at 1s)
 second: 200 conn 2 (at 1s)
 third: 200 conn 1 (at 2s)
 connections opened: 2, open: 2
+== after close, requests still go, each on a connection of its own
+200 conn 1 (at 0s)
+200 conn 2 (at 0s)
+200 conn 3 (at 0s)
+connections opened: 3, open: 0
 == an idle connection closes after idle_timeout
 200 ok (at 0s)
 open after the request: 1
@@ -70,7 +75,11 @@ connections opened: 1, open: 0
 == a streamed request body, chunked, with an empty chunk
 200 got "one, two, three", chunked
 connections opened: 1, open: 1
-== a reused connection closed before the response
+== a reused connection closed before the response: a GET goes again
+200 first (at 0s)
+200 sent again, conn 2 (at 0s)
+connections opened: 2, open: 1
+== a reused connection closed before the response: a POST does not
 200 first (at 0s)
 the connection closed before the response (on a reused connection)
 connections opened: 1, open: 0
@@ -93,6 +102,12 @@ connections opened: 1, open: 1
 200 over ocaml-tls (at 0s)
 200 over ocaml-tls (at 0s)
 connections opened: 1, open: 1
+== https with ocaml-tls, sessions resumed
+200 ok (at 0s)
+200 ok (at 0s)
+200 ok (at 0s)
+tickets given: 2, connections resumed: 2
+connections opened: 3, open: 0
 == https with ocaml-tls, a certificate for another name
 cannot connect: TLS: authentication failure: leaf certificate X.509 certificate ...
 connections opened: 1, open: 0
@@ -162,8 +177,8 @@ connections opened: 1, open: 1
 200 conn 1 (at 0s)
 200 conn 2 (at 0s)
 connections opened: 2, open: 0
-== HTTP/2: a stream refused
-the server refused the request, without processing it (sent: false)
+== HTTP/2: a stream refused, sent again once
+the server refused the request, without processing it (on a reused connection) (sent: false), streams: 2
 connections opened: 1, open: 1
 == HTTP/2: the server closes the connection
 200 conn 1 (at 0s)
@@ -179,14 +194,14 @@ connections opened: 1, open: 0
 401 no, conn 1
 401 no, conn 2 (at 0s)
 connections opened: 2, open: 1
-== HTTP/2: GOAWAY refuses the streams after its last
-2: the server refused the request, without processing it (on a reused connection)
+== HTTP/2: GOAWAY refuses the streams after its last, sent again
 1: 200 the first, answered (at 1s)
-connections opened: 1, open: 0
-== HTTP/2: GOAWAY with an error
-2: the server refused the request, without processing it (on a reused connection)
+2: 200 sent again, conn 2 (at 1s)
+connections opened: 2, open: 1
+== HTTP/2: GOAWAY with an error, then the stream sent again
 1: INTERNAL_ERROR (0x2)
-connections opened: 1, open: 0
+2: 200 sent again, conn 2 (at 1s)
+connections opened: 2, open: 1
 == HTTP/2: a streamed body larger than the stream's window
 200 got 200000 bytes
 connections opened: 1, open: 1

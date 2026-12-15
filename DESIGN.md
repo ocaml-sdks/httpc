@@ -147,9 +147,25 @@ whether the request left:
   the stream (`REFUSED_STREAM`, or a `GOAWAY` whose last stream is below
   it). The request can be sent again whatever its method;
 - some was written: the connection closed, timed out, or broke the
-  protocol. A reused HTTP/1.1 connection that closes before any byte of
-  the response is reported as such, so that a runner can retry an
-  idempotent request at once.
+  protocol.
+
+Two of those failures say little about the server, and the client sends
+the request again at once, a single time, before it reports anything: a
+refused stream, and a connection that had carried requests and closes
+before any byte of the response. Servers close idle connections, and
+one may do so just as a request goes; the other idle connections are
+likely closed too, so over HTTP/1.1 the second time goes on a connection
+that has carried no request. A request that may not be sent twice, and
+was written, is not sent again, nor one whose body is streamed. A runner
+retries after this, with its own delays.
+
+`test/test_random.ml` runs the client against servers drawn at random:
+late answers, closed connections, silent servers, `GOAWAY`, refused or
+hanging connects, with cancellations and timeouts on the client's side.
+For each of a thousand seeds, it checks that every request ends, gets
+its own response, is never said not sent when the server saw it, and is
+never processed twice if it is a POST; that the cap holds; and that once
+idle, the client has no connection or timer left.
 
 A timeout closes an HTTP/1.1 connection, but over HTTP/2 it resets only
 the request's stream: the connection carries other requests. If its
@@ -204,6 +220,17 @@ faster. Most API calls are small requests on a reused connection,
 so ocaml-tls stays the default, and OpenSSL is for large transfers and
 for programs that open many connections.
 
+With ocaml-tls, a client resumes its TLS 1.3 sessions: the server gives
+tickets on each connection, and the next connection to the same host
+offers one, so that the server skips its certificate and the client its
+checks. Each ticket is offered once, as RFC 8446 asks, and not after its
+lifetime. The bench's last row, one client opening 500 connections one
+after the other, measures it. On a busy machine, where OpenSSL's rows,
+which do not resume, varied by up to a third from one run to the next,
+two runs gave 2.0 and 3.8 times as many connections a second as without
+resumption over HTTP/1.1, and 1.4 and 1.6 times over HTTP/2. OpenSSL does
+not resume yet (see TODO.md).
+
 The first measures found something else: HTTP/2 lost about 40 ms at a
 time, for at most 1 200 small requests and 20 new connections a second. Nagle's
 algorithm held a write back until the server acknowledged the one
@@ -222,6 +249,18 @@ functor over a TLS, which `httpc-eio-ssl` applies to eio-ssl, and
 ignores itself: a write to a connection that the server closed must fail,
 not kill the program. JavaScript keeps `fetch`, which openapi-gen's JS
 backend already uses.
+
+Both drivers connect to a host's addresses as RFC 8305 asks ("happy
+eyeballs"), with `Happy_eyeballs` in httpc, written once over the
+runner's primitives and tested on the virtual clock. The addresses
+alternate between IPv6 and IPv4, starting with the resolver's first; a
+new attempt starts every 250 ms, or at once when one fails, and the
+first connection wins. An IPv6 address that does not answer thus costs a
+quarter of a second, not the connect timeout. The opam package
+happy-eyeballs does the same, but its versions since 2.0 are under the
+AGPL, which would bind the programs that use httpc. One difference with
+the RFC: the resolver gives both families at once, so a slow answer for
+one delays the other.
 
 ### openapi-gen's backends
 
@@ -258,8 +297,8 @@ released.
    Eio driver is, and openapi-lwt on httpc gives the same outcomes as on
    libcurl in openapi-gen's fault-injection checks. Async is left; its
    OpenSSL waits for async_ssl to build with OpenSSL 4.
-4. **What libcurl gives**: proxies, happy eyeballs, a timeout for each
-   phase, client certificates, decompression with `decompress`.
+4. **What libcurl gives**: proxies, happy eyeballs (done), a timeout for
+   each phase, client certificates, decompression with `decompress`.
 5. **Hand-overs**: a connection given to a WebSocket after `101`, and
    what gcloud's gRPC client needs to move onto httpc.
 

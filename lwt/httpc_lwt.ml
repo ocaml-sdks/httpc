@@ -95,8 +95,39 @@ module Make_runner (T : TLS) = struct
             Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()));
         Lwt.fail e)
 
-  (* The addresses in order, until one connects. *)
-  let connect_raw ~host ~port =
+  let close_fd fd =
+    Lwt.async (fun () ->
+        Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
+
+  module Race = Httpc.Happy_eyeballs.Make (struct
+    type nonrec 'a io = 'a io
+    type nonrec scope = scope
+
+    let return = return
+    let bind = bind
+    let catch = catch
+    let wait = wait
+    let spawn = spawn
+    let timer = timer
+  end)
+
+  (* An attempt that the race can stop: it then fails with [Failure], not
+     [Lwt.Canceled], which would end its [Lwt.async]. *)
+  let attempt addr ~on_cancel =
+    let stopped = ref false in
+    let p = connect_one addr in
+    on_cancel (fun () ->
+        stopped := true;
+        Lwt.cancel p);
+    Lwt.catch
+      (fun () -> p)
+      (function
+        | Lwt.Canceled when !stopped -> Lwt.fail (Failure "cancelled")
+        | e -> Lwt.fail e)
+
+  (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
+     until one connects (RFC 8305). *)
+  let connect_raw scope ~host ~port =
     Lwt.bind
       (Lwt.catch
          (fun () ->
@@ -106,29 +137,28 @@ module Make_runner (T : TLS) = struct
            | Lwt.Canceled as e -> Lwt.fail e
            | e -> Lwt.fail (Failure (host ^ ": " ^ message e))))
       (fun addresses ->
-        let rec any = function
-          | [] -> Lwt.fail (Failure (host ^ ": no address"))
-          | [ a ] ->
-              catch
-                (fun () -> connect_one a.Unix.ai_addr)
-                (fun e -> Lwt.fail (Failure (message e)))
-          | a :: rest ->
-              catch (fun () -> connect_one a.Unix.ai_addr) (fun _ -> any rest)
+        let addresses =
+          Httpc.Happy_eyeballs.interleave
+            ~is_ipv6:(fun a -> Unix.domain_of_sockaddr a = Unix.PF_INET6)
+            (List.map (fun a -> a.Unix.ai_addr) addresses)
         in
-        any addresses)
+        Lwt.bind (Race.connect scope ~attempt ~close:close_fd addresses)
+          (function
+          | Ok fd -> Lwt.return fd
+          | Error [] -> Lwt.fail (Failure (host ^ ": no address"))
+          | Error errors ->
+              (* The last failure. *)
+              Lwt.fail
+                (Failure (message (List.nth errors (List.length errors - 1))))))
 
-  let connect _ ~host ~port =
+  let connect scope ~host ~port =
     Lwt.map
       (fun fd -> { fd; flow = plain fd; closed = false })
-      (connect_raw ~host ~port)
-
-  let close_fd fd =
-    Lwt.async (fun () ->
-        Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
+      (connect_raw scope ~host ~port)
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
-  let connect_tls { tls } ~host ~port ~alpn =
-    Lwt.bind (connect_raw ~host ~port) (fun fd ->
+  let connect_tls ({ tls } as scope) ~host ~port ~alpn =
+    Lwt.bind (connect_raw scope ~host ~port) (fun fd ->
         Lwt.catch
           (fun () ->
             Lwt.map

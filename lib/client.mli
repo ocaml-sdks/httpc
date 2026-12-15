@@ -23,7 +23,15 @@
     {b Errors.} An error says whether a byte of the request was written
     ([sent]), and whether the connection had carried a request before
     ([reused]). A request that was not sent can be sent again whatever its
-    method. httpc follows no redirect and retries nothing. *)
+    method.
+
+    httpc follows no redirect, and sends a request a second time in one case
+    only, at once: when the server did not process it (HTTP/2's refused
+    streams), or when a connection that had carried requests closes before
+    any byte of the response, as servers close idle connections, and the
+    request may be sent twice or was not sent. A streamed body is not sent
+    again. Over HTTP/1.1, the second time goes on a connection that has
+    carried no request. *)
 
 (** {1 Runners} *)
 
@@ -84,13 +92,18 @@ end
 type tls =
   | Ocaml_tls of X509.Authenticator.t
       (** ocaml-tls, inside the connection: the runner moves encrypted
-          bytes. The authenticator checks server certificates. *)
+          bytes. The authenticator checks server certificates. A new
+          connection resumes a TLS 1.3 session with a ticket from an earlier
+          one to the same host, when the server gives tickets. *)
   | Runner_tls
       (** The runner's own TLS ({!RUNNER.connect_tls}), such as OpenSSL. *)
   | No_tls  (** https URLs fail. *)
 
 type config = {
-  max_connections : int;  (** Per host: open, or opening. *)
+  max_connections : int;
+      (** Per host: open, or opening. A connection that left the pool (after
+          GOAWAY, or past its lifetime) does not count while its last
+          requests end. *)
   idle_timeout : float;
       (** Seconds an idle connection stays open: less than a load
           balancer's, which may drop it without a word. An HTTP/1.1 server

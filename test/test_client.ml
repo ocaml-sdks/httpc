@@ -105,6 +105,16 @@ let () =
           ignore))
 
 let () =
+  test "after close, requests still go, each on a connection of its own"
+    (fun client ->
+      serve (fun _ conn reqd ->
+          respond reqd `OK (Printf.sprintf "conn %d" conn));
+      let* () = fetch client "http://example.test/a" in
+      Client.close client;
+      let* () = fetch client "http://example.test/b" in
+      fetch client "http://example.test/c")
+
+let () =
   test "an idle connection closes after idle_timeout" (fun client ->
       serve (fun _ _ reqd -> respond reqd `OK "ok");
       let* () = fetch client "http://example.test/" in
@@ -362,12 +372,36 @@ let () =
           Vrun.return ())
 
 let () =
-  test "a reused connection closed before the response" (fun client ->
-      serve (fun s _ reqd ->
+  test "a reused connection closed before the response: a GET goes again"
+    (fun client ->
+      serve (fun s conn reqd ->
           if (H.Reqd.request reqd).target = "/1" then respond reqd `OK "first"
-          else Server.close s);
+          else if conn = 1 then Server.close s
+          else respond reqd `OK (Printf.sprintf "sent again, conn %d" conn));
       let* () = fetch client "http://example.test/1" in
       fetch client "http://example.test/2")
+
+let () =
+  test "a reused connection closed before the response: a POST does not"
+    (fun client ->
+      serve (fun s conn reqd ->
+          if (H.Reqd.request reqd).target = "/1" then respond reqd `OK "first"
+          else if conn = 1 then Server.close s
+          else respond reqd `OK (Printf.sprintf "sent again, conn %d" conn));
+      let* () = fetch client "http://example.test/1" in
+      let* r =
+        Client.send client
+          {
+            meth = "POST";
+            url = "http://example.test/2";
+            headers = [];
+            body = Client.String "{}";
+          }
+      in
+      (match r with
+      | Error e -> print "%s" (C.error_to_string e)
+      | Ok _ -> print "a response?");
+      Vrun.return ())
 
 let () =
   test "a request body that fails" (fun client ->
@@ -454,6 +488,50 @@ let () =
                    respond reqd `OK "over ocaml-tls")));
       let* () = fetch client "https://example.test/" in
       fetch client "https://example.test/")
+
+(* A server that gives TLS 1.3 tickets, and counts the connections that
+   offer one it gave. *)
+let tickets = Hashtbl.create 8
+let resumed = ref 0
+
+let server_tls_tickets =
+  Result.get_ok
+    (Tls.Config.server
+       ~certificates:(`Single ([ Certs.cert ], Certs.key))
+       ~alpn_protocols:[ "http/1.1" ]
+       ~ticket_cache:
+         {
+           lookup =
+             (fun id ->
+               let t = Hashtbl.find_opt tickets id in
+               if t <> None then incr resumed;
+               t);
+           ticket_granted =
+             (fun psk epoch ->
+               Hashtbl.replace tickets psk.identifier (psk, epoch));
+           lifetime = 300l;
+           timestamp =
+             (fun () -> Option.get (Ptime.of_float_s (1e9 +. Vrun.now ())));
+         }
+       ())
+
+let () =
+  test "https with ocaml-tls, sessions resumed"
+    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
+    (fun client ->
+      (* Each connection closes after its request. *)
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               Server.create ~tls:server_tls_tickets (fun reqd ->
+                   respond ~headers:[ ("Connection", "close") ] reqd `OK "ok")));
+      let* () = fetch client "https://example.test/" in
+      let* () = fetch client "https://example.test/" in
+      let* () = fetch client "https://example.test/" in
+      print "tickets given: %d, connections resumed: %d"
+        (Hashtbl.length tickets) !resumed;
+      Vrun.return ())
 
 let () =
   test "https with ocaml-tls, a certificate for another name"
@@ -694,13 +772,20 @@ let () =
       fetch client "https://example.test/b")
 
 let () =
-  test "HTTP/2: a stream refused" ~config:runner_tls (fun client ->
+  test "HTTP/2: a stream refused, sent again once" ~config:runner_tls
+    (fun client ->
+      (* The client's streams: 1, 3... *)
+      let streams = ref 0 in
       serve2 (fun server _ reqd ->
           ignore reqd;
-          Server.inject server (Server.rst_stream ~stream:1 ~code:7));
+          incr streams;
+          Server.inject server
+            (Server.rst_stream ~stream:((2 * !streams) - 1) ~code:7));
       let* r = get client "https://example.test/" in
       (match r with
-      | Error e -> print "%s (sent: %b)" (C.error_to_string e) e.sent
+      | Error e ->
+          print "%s (sent: %b), streams: %d" (C.error_to_string e) e.sent
+            !streams
       | Ok _ -> print "a response?");
       Vrun.return ())
 
@@ -766,15 +851,18 @@ let () =
       fetch client "http://example.test/after")
 
 let () =
-  test "HTTP/2: GOAWAY refuses the streams after its last" ~config:runner_tls
-    (fun client ->
-      serve2 (fun server _ reqd ->
+  test "HTTP/2: GOAWAY refuses the streams after its last, sent again"
+    ~config:runner_tls (fun client ->
+      serve2 (fun server conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/0" ->
               Vrun.after 1. (fun () ->
                   Server.inject server (Server.goaway ~last:1 ~code:0);
                   respond2 reqd `OK "the first, answered")
-          | _ -> ());
+          | _ ->
+              (* Sent again, on a new connection. *)
+              if conn > 1 then
+                respond2 reqd `OK (Printf.sprintf "sent again, conn %d" conn));
       let* () =
         at_once client
           [
@@ -784,13 +872,17 @@ let () =
       Vrun.return ())
 
 let () =
-  test "HTTP/2: GOAWAY with an error" ~config:runner_tls (fun client ->
-      serve2 (fun server _ reqd ->
+  test "HTTP/2: GOAWAY with an error, then the stream sent again"
+    ~config:runner_tls (fun client ->
+      serve2 (fun server conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/0" ->
               Vrun.after 1. (fun () ->
                   Server.inject server (Server.goaway ~last:1 ~code:2))
-          | _ -> ());
+          | _ ->
+              (* Sent again, on a new connection. *)
+              if conn > 1 then
+                respond2 reqd `OK (Printf.sprintf "sent again, conn %d" conn));
       at_once client
         [ ("1: ", "https://example.test/0"); ("2: ", "https://example.test/1") ])
 

@@ -99,6 +99,18 @@ let () =
                     total := !total + Httpc_eio_ssl.opened c;
                     Httpc_eio_ssl.close c)
               done;
-              fun ~wall -> Printf.sprintf "%.0f handshakes/s" (500. /. wall)))
+              fun ~wall -> Printf.sprintf "%.0f handshakes/s" (500. /. wall));
+          (* One client: its connections resume the session (ocaml-tls). *)
+          Eio.Switch.run (fun sw ->
+              let c = client () sw in
+              measure
+                ~opened:(fun () -> Httpc_eio_ssl.opened c)
+                "500 new connections, one client"
+                (fun () ->
+                  for _ = 1 to 500 do
+                    ignore (get c "/small" : int);
+                    Httpc_eio_ssl.close c
+                  done;
+                  fun ~wall -> Printf.sprintf "%.0f handshakes/s" (500. /. wall))))
         [ ("ocaml-tls", ocaml_tls); ("OpenSSL", C.Runner_tls) ])
     [ ("HTTP/1.1", false); ("HTTP/2", true) ]

@@ -89,15 +89,29 @@ module Make_runner (T : TLS) = struct
 
   (* The socket belongs to a switch of its own, in a fibre of the scope's
      switch, released when the socket is closed or the scope's switch
-     ends. *)
-  let connect_one { sw; net; _ } addr =
+     ends. The function given to [on_cancel] stops the connection while it
+     is being made. *)
+  let connect_one { sw; net; _ } addr ~on_cancel =
     let ready, set_ready = Eio.Promise.create () in
     let released, release = Eio.Promise.create () in
+    let stopped = ref false and context = ref None in
+    on_cancel (fun () ->
+        if not !stopped then (
+          stopped := true;
+          Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context));
     Eio.Fiber.fork_daemon ~sw (fun () ->
         (try
            Eio.Switch.run (fun sw ->
-               match Eio.Net.connect ~sw net addr with
+               match
+                 Eio.Cancel.sub (fun c ->
+                     context := Some c;
+                     if !stopped then failwith "cancelled";
+                     Eio.Net.connect ~sw net addr)
+               with
+               | exception Eio.Cancel.Cancelled _ when !stopped ->
+                   Eio.Promise.resolve set_ready (Error (Failure "cancelled"))
                | flow ->
+                   context := None;
                    (* Requests are written whole: Nagle's algorithm would
                       only hold back the next one, or an HTTP/2 frame,
                       until the server acknowledges the last. *)
@@ -123,26 +137,45 @@ module Make_runner (T : TLS) = struct
     | Error (Eio.Cancel.Cancelled _ as e) -> raise e
     | Error e -> failwith (message e)
 
-  (* The addresses in order, until one connects. *)
+  module Race = Httpc.Happy_eyeballs.Make (struct
+    type nonrec 'a io = 'a io
+    type nonrec scope = scope
+
+    let return = return
+    let bind = bind
+    let catch = catch
+    let wait = wait
+    let spawn = spawn
+    let timer = timer
+  end)
+
+  let is_ipv6 = function
+    | `Tcp (ip, _) ->
+        Eio.Net.Ipaddr.fold ~v4:(fun _ -> false) ~v6:(fun _ -> true) ip
+    | `Unix _ -> false
+
+  (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
+     until one connects (RFC 8305). *)
   let connect_raw ({ net; _ } as scope) ~host ~port =
     let addresses =
       match
         Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host
       with
-      | l -> l
+      | l -> Httpc.Happy_eyeballs.interleave ~is_ipv6 l
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception e -> failwith (host ^ ": " ^ message e)
     in
-    let rec any = function
-      | [] -> failwith (host ^ ": no address")
-      | [ addr ] -> connect_one scope addr
-      | addr :: rest -> (
-          match connect_one scope addr with
-          | s -> s
-          | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-          | exception _ -> any rest)
-    in
-    any addresses
+    match
+      Race.connect scope ~attempt:(connect_one scope)
+        ~close:(fun (_, release) ->
+          ignore (Eio.Promise.try_resolve release () : bool))
+        addresses
+    with
+    | Ok s -> s
+    | Error [] -> failwith (host ^ ": no address")
+    | Error errors ->
+        (* The last failure. *)
+        failwith (message (List.nth errors (List.length errors - 1)))
 
   let connect scope ~host ~port =
     let flow, release = connect_raw scope ~host ~port in

@@ -65,14 +65,32 @@ let show_exn = function
   | Vrun.Cancelled -> "cancelled"
   | e -> Printexc.to_string e
 
+(* The counters other than [opened], when not 0. *)
+let stats (s : C.stats) =
+  String.concat ""
+    (List.filter_map
+       (fun (name, n) ->
+         if n = 0 then None else Some (Printf.sprintf ", %s: %d" name n))
+       [
+         ("connect failures", s.connect_failures);
+         ("failures", s.failures);
+         ("retired", s.retired);
+         ("goaways", s.goaways);
+         ("requests", s.requests);
+         ("reused", s.reused);
+         ("sent again", s.sent_again);
+         ("unanswered pings", s.unanswered_pings);
+       ])
+
 let test name ?(config = C.default_config) f =
   print "== %s" name;
   Vrun.reset ();
   let client = Client.create ~config () in
   Vrun.run (fun () -> f client);
   Vrun.settle ();
-  print "connections opened: %d, open: %d" (Client.opened client)
+  print "connections opened: %d, open: %d%s" (Client.opened client)
     (Client.connections client)
+    (stats (Client.stats client))
 
 let () =
   test "two requests, one after the other, reuse one connection" (fun client ->

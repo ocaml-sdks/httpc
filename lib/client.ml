@@ -72,6 +72,31 @@ type error = {
     | `Body of string ];
 }
 
+type stats = {
+  opened : int;
+  connect_failures : int;
+  failures : int;
+  retired : int;
+  goaways : int;
+  requests : int;
+  reused : int;
+  sent_again : int;
+  unanswered_pings : int;
+}
+
+let no_stats =
+  {
+    opened = 0;
+    connect_failures = 0;
+    failures = 0;
+    retired = 0;
+    goaways = 0;
+    requests = 0;
+    reused = 0;
+    sent_again = 0;
+    unanswered_pings = 0;
+  }
+
 let error_to_string e =
   let reason =
     match e.reason with
@@ -131,6 +156,7 @@ module type S = sig
 
   val connections : t -> int
   val opened : t -> int
+  val stats : t -> stats
   val close : t -> unit
 end
 
@@ -162,6 +188,7 @@ module Make (R : RUNNER) = struct
            sooner (HTTP/1.1's [Keep-Alive: timeout=N]) *)
     mutable last_used : float; (* when it was last given or freed *)
     mutable lifetime_timer : unit -> unit; (* cancels it *)
+    mutable failure_counted : bool;
   }
 
   type waiter = {
@@ -190,17 +217,25 @@ module Make (R : RUNNER) = struct
     config : config;
     scope : R.scope;
     hosts : (string, host) Hashtbl.t;
-    mutable opened : int;
+    mutable stats : stats;
     mutable closing : bool;
   }
 
   let create ?(config = default_config) scope =
-    { config; scope; hosts = Hashtbl.create 8; opened = 0; closing = false }
+    {
+      config;
+      scope;
+      hosts = Hashtbl.create 8;
+      stats = no_stats;
+      closing = false;
+    }
 
   let connections t =
     Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
 
-  let opened t = t.opened
+  let opened t = t.stats.opened
+  let stats t = t.stats
+  let count t f = t.stats <- f t.stats
 
   (* Connections *)
 
@@ -382,6 +417,8 @@ module Make (R : RUNNER) = struct
   and connect_failed t h conn msg =
     if not conn.ready_once then (
       conn.ready_once <- true;
+      conn.failure_counted <- true;
+      count t (fun s -> { s with connect_failures = s.connect_failures + 1 });
       let fail_one w =
         w.done_ <- true;
         w.give (Error { sent = false; reused = false; reason = `Connect msg })
@@ -426,6 +463,8 @@ module Make (R : RUNNER) = struct
                  if conn.suspect <> None then (
                    conn.suspect <- None;
                    if not (Connection.is_going_away conn.c) then (
+                     count t (fun s ->
+                         { s with unanswered_pings = s.unanswered_pings + 1 });
                      Connection.fail conn.c
                        (Printf.sprintf "no answer to a PING within %g s"
                           t.config.ping_timeout);
@@ -449,16 +488,24 @@ module Make (R : RUNNER) = struct
   and retire_later t h conn =
     (* Spread over 90% to 110% of [max_lifetime], by the golden ratio's
        sequence: evenly, and the same from one run to the next. *)
-    let spread = Float.rem (float t.opened *. 0.6180339887) 1. in
+    let spread = Float.rem (float t.stats.opened *. 0.6180339887) 1. in
     let d = t.config.max_lifetime *. (0.9 +. (0.2 *. spread)) in
     conn.lifetime_timer <-
       R.timer t.scope d (fun () ->
           if not conn.gone then (
+            count t (fun s -> { s with retired = s.retired + 1 });
             leave t h conn;
             if unused conn then shutdown conn))
 
   and changed t h conn =
     let c = conn.c in
+    (* Not one that the client closed itself. *)
+    if
+      conn.ready_once && (not conn.failure_counted) && (not conn.shut)
+      && Connection.failure c <> None
+    then (
+      conn.failure_counted <- true;
+      count t (fun s -> { s with failures = s.failures + 1 }));
     (if conn.gone then (
        if
          (* Going away: closed once its requests are done. *)
@@ -472,6 +519,7 @@ module Make (R : RUNNER) = struct
              conn.shut || Connection.failure c <> None || Connection.is_closed c
            then leave t h conn
            else if Connection.is_going_away c then (
+             count t (fun s -> { s with goaways = s.goaways + 1 });
              leave t h conn;
              if unused conn then shutdown conn)
            else if conn.connected && Connection.is_ready c then (
@@ -543,10 +591,11 @@ module Make (R : RUNNER) = struct
         idle_timeout = t.config.idle_timeout;
         last_used = R.now ();
         lifetime_timer = ignore;
+        failure_counted = false;
       }
     in
     h.conns <- conn :: h.conns;
-    t.opened <- t.opened + 1;
+    count t (fun s -> { s with opened = s.opened + 1 });
     Connection.set_on_change c (fun () -> changed t h conn);
     let cancel_connect_timer =
       R.timer t.scope t.config.connect_timeout (fun () ->
@@ -817,6 +866,12 @@ module Make (R : RUNNER) = struct
   let perform t h conn ?timeout ~read_timeout (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
+    count t (fun s ->
+        {
+          s with
+          requests = s.requests + 1;
+          reused = (s.reused + if reused then 1 else 0);
+        });
     let headers = strip [ "content-length"; "transfer-encoding" ] req.headers in
     let headers =
       if List.exists (fun (n, _) -> String.lowercase_ascii n = "host") headers
@@ -1000,6 +1055,7 @@ module Make (R : RUNNER) = struct
     in
     match r with
     | Error e when send_again ~idempotent req e -> (
+        count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
           attempt t ?timeout ~read_timeout ~queued_until ~idempotent
             ~unused_only:true req

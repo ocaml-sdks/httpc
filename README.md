@@ -16,8 +16,9 @@ there is:
   connections closed; over HTTP/2, requests at once on one connection,
   up to the server's limit, and a new connection after GOAWAY;
 - a client written once over a runner: timeouts that start once a
-  request has a connection, cancellation, streamed bodies both ways,
-  errors that say whether a request was sent;
+  request has a connection, limits on the wait for one and on reads of
+  a body, cancellation, streamed bodies both ways, errors that say
+  whether a request was sent, and counters of what happened;
 - `httpc-eio`, the runner for Eio, and `httpc-eio-ssl`, which gives it
   OpenSSL as its TLS;
 - `httpc-lwt` and `httpc-lwt-ssl`, the same for Lwt.

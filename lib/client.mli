@@ -182,6 +182,39 @@ type error = {
 
 val error_to_string : error -> string
 
+(** {1 Counters} *)
+
+type stats = {
+  opened : int;  (** Connections opened, or tried. *)
+  connect_failures : int;
+      (** Connections that failed before they could carry a request: TCP,
+          TLS, or [connect_timeout]. *)
+  failures : int;
+      (** Connections that failed later, while the client still used them:
+          the server broke the protocol or sent a GOAWAY with an error, a
+          read or a write failed, or a PING got no answer. A server that
+          closes an idle HTTP/1.1 connection does not count, nor does a
+          connection that the client closed, after a timeout for
+          instance. *)
+  retired : int;  (** Connections that left the pool past [max_lifetime]. *)
+  goaways : int;
+      (** HTTP/2 connections that left after a GOAWAY without an error. *)
+  requests : int;
+      (** Requests given to a connection, each sending counted, the second
+          one too. *)
+  reused : int;
+      (** Of those, the ones on a connection that had carried a request
+          before. *)
+  sent_again : int;
+      (** Requests sent a second time, at once: refused by an HTTP/2
+          server, or on a reused connection that closed before any byte of
+          the response. *)
+  unanswered_pings : int;
+      (** HTTP/2 connections given up because a PING, sent after a
+          timeout or a cancellation, got no answer within
+          [ping_timeout]. *)
+}
+
 (** {1 The client} *)
 
 module type S = sig
@@ -252,7 +285,10 @@ module type S = sig
   (** Connections open or opening, all hosts together. *)
 
   val opened : t -> int
-  (** Connections opened so far. *)
+  (** Connections opened so far: [(stats t).opened]. *)
+
+  val stats : t -> stats
+  (** What happened so far, all hosts together. *)
 
   val close : t -> unit
   (** Closes the idle connections, and those that become idle. *)

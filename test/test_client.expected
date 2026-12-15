@@ -1,116 +1,116 @@
 == two requests, one after the other, reuse one connection
 200 conn 1 (at 0s)
 200 conn 1 (at 0s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 2, reused: 1
 == three at once, at most two connections
 first: 200 conn 1 (at 1s)
 second: 200 conn 2 (at 1s)
 third: 200 conn 1 (at 2s)
-connections opened: 2, open: 2
+connections opened: 2, open: 2, requests: 3, reused: 1
 == after close, requests still go, each on a connection of its own
 200 conn 1 (at 0s)
 200 conn 2 (at 0s)
 200 conn 3 (at 0s)
-connections opened: 3, open: 0
+connections opened: 3, open: 0, requests: 3
 == an idle connection closes after idle_timeout
 200 ok (at 0s)
 open after the request: 1
-connections opened: 1, open: 0
+connections opened: 1, open: 0, requests: 1
 == Keep-Alive: timeout=5: the connection closes after 4 s idle
 200 conn 1 (at 0s)
 200 conn 1 (at 3s)
 open after 4.5 s idle: 0
 200 conn 2 (at 7.5s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, requests: 3, reused: 1
 == the connection used last takes the next request
 short: 200 conn 2 (at 1s)
 short: 200 conn 2 (at 2s)
 long: 200 conn 1 (at 10s)
 next: 200 conn 1 (at 13s)
-connections opened: 2, open: 2
+connections opened: 2, open: 2, requests: 4, reused: 2
 == a POST reuses a connection used a moment ago, not an older one
 200 conn 1 (at 0s)
 POST 2 s later: conn 1 (at 2s)
 POST 10 s later: conn 2 (at 12s)
 POST said idempotent, 10 s later: conn 2 (at 22s)
-connections opened: 2, open: 2
+connections opened: 2, open: 2, requests: 4, reused: 2
 == at the cap, an idle connection too old for a POST makes room
 200 conn 1 (at 0s)
 POST: conn 2 (at 10s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, requests: 2
 == past its lifetime, a connection finishes its request, then closes
 200 conn 1 (at 0s)
 200 conn 1 (at 110s)
 open at 120s: 0
 200 conn 2 (at 120s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, retired: 1, requests: 3, reused: 1
 == the server closes an idle connection: the next request opens another
 200 ok (at 0s)
 open after the server's close: 0
 200 ok (at 1s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, requests: 2
 == connection refused
 cannot connect: connection refused (the request was not sent)
-connections opened: 1, open: 0
+connections opened: 1, open: 0, connect failures: 1
 == a host that does not answer: connect timeout
 cannot connect: timeout (the request was not sent)
-connections opened: 1, open: 0
+connections opened: 1, open: 0, connect failures: 1
 == a slow response: timeout
 timeout
-connections opened: 1, open: 0
+connections opened: 1, open: 0, requests: 1
 == the wait for a connection is not in the timeout
 slow: 200 slow (at 8s)
 queued, 5 s timeout: 200 fast (at 8s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 2, reused: 1
 == a request cancelled in the queue gives its place back
 cancelling the second, queued
 second: cancelled
 first: 200 ok (at 2s)
 third: 200 ok (at 4s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 2, reused: 1
 == a body cancelled while it arrives closes the connection
 first chunk: hello
 next: cancelled
-connections opened: 1, open: 0
+connections opened: 1, open: 0, requests: 1
 == a streamed request body, chunked, with an empty chunk
 200 got "one, two, three", chunked
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 1
 == a reused connection closed before the response: a GET goes again
 200 first (at 0s)
 200 sent again, conn 2 (at 0s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, requests: 3, reused: 1, sent again: 1
 == a reused connection closed before the response: a POST does not
 200 first (at 0s)
 the connection closed before the response (on a reused connection)
-connections opened: 1, open: 0
+connections opened: 1, open: 0, requests: 2, reused: 1
 == a request body that fails
 the request's body failed: the file went away
-connections opened: 1, open: 0
+connections opened: 1, open: 0, requests: 1
 == a request body shorter than its length
 the request's body failed: shorter than its length (8 of 10 bytes)
-connections opened: 1, open: 0
+connections opened: 1, open: 0, requests: 1
 == a request body longer than its length
 the request's body failed: longer than its length (10 bytes)
-connections opened: 1, open: 0
+connections opened: 1, open: 0, requests: 1
 == https without TLS configured
 https needs TLS in the configuration (the request was not sent)
 connections opened: 0, open: 0
 == https with the runner's TLS
 200 over the runner's TLS (at 0s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 1
 == https with ocaml-tls, twice on one connection
 200 over ocaml-tls (at 0s)
 200 over ocaml-tls (at 0s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 2, reused: 1
 == https with ocaml-tls, sessions resumed
 200 ok (at 0s)
 200 ok (at 0s)
 200 ok (at 0s)
 tickets given: 2, connections resumed: 2
-connections opened: 3, open: 0
+connections opened: 3, open: 0, requests: 3
 == https with ocaml-tls, a certificate for another name
 cannot connect: TLS: authentication failure: leaf certificate X.509 certificate ...
-connections opened: 1, open: 0
+connections opened: 1, open: 0, connect failures: 1
 == bad URLs
 not an http or https URL: ftp://example.test/ (the request was not sent)
 bad port in the URL (the request was not sent)
@@ -125,7 +125,7 @@ connections opened: 0, open: 0
 6: 200 conn 1 (at 1s)
 7: 200 conn 1 (at 1s)
 8: 200 conn 1 (at 1s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 8, reused: 7
 == HTTP/2: the server takes two streams at once
 1: 200 conn 1 (at 1s)
 2: 200 conn 1 (at 1s)
@@ -133,75 +133,75 @@ connections opened: 1, open: 1
 4: 200 conn 2 (at 1s)
 5: 200 conn 1 (at 2s)
 6: 200 conn 1 (at 2s)
-connections opened: 2, open: 2
+connections opened: 2, open: 2, requests: 6, reused: 4
 == HTTP/2 through ALPN: one connection while the protocol is unknown
 1: 200 HTTP/2, conn 1 (at 1s)
 2: 200 HTTP/2, conn 1 (at 1s)
 3: 200 HTTP/2, conn 1 (at 1s)
 4: 200 HTTP/2, conn 1 (at 1s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 4, reused: 3
 == HTTP/1.1 through ALPN: then a connection for each request
 1: 200 HTTP/1.1, conn 1 (at 1s)
 2: 200 HTTP/1.1, conn 2 (at 1s)
 3: 200 HTTP/1.1, conn 3 (at 1s)
 4: 200 HTTP/1.1, conn 4 (at 1s)
-connections opened: 4, open: 4
+connections opened: 4, open: 4, requests: 4
 == HTTP/2 not offered: HTTP/1.1
 200 HTTP/1.1 (at 0s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 1
 == HTTP/2: a timeout resets its stream, not the connection
 timeout
 200 conn 1 (at 1s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a timeout, then no answer to the PING: a new connection
 timed out: timeout (on a reused connection)
 at 1s
 in progress: no answer to a PING within 5 s
 next: 200 conn 2 (at 6s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, unanswered pings: 1
 == HTTP/2: a timeout, then GOAWAY instead of the PING's answer
 timed out: timeout (on a reused connection)
 next: 200 conn 2 (at 2s)
 first: 200 the first, answered (at 8s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, goaways: 1, requests: 3, reused: 1
 == HTTP/2: a request cancelled, then no answer to the PING
 cancelled
 slow: cancelled
 next: 200 conn 2 (at 6s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, failures: 1, requests: 2, unanswered pings: 1
 == HTTP/2: a body given up resets its stream, not the connection
 big: 200, given up
 200 conn 1 (at 0s)
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: after GOAWAY, a new connection
 200 conn 1 (at 0s)
 200 conn 2 (at 0s)
-connections opened: 2, open: 0
+connections opened: 2, open: 0, goaways: 2, requests: 2
 == HTTP/2: a stream refused, sent again once
 the server refused the request, without processing it (on a reused connection) (sent: false), streams: 2
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 2, reused: 1, sent again: 1
 == HTTP/2: the server closes the connection
 200 conn 1 (at 0s)
 200 conn 2 (at 2s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, failures: 1, requests: 2
 == https to a host that hangs: three at once fail together
 1: cannot connect: timeout (the request was not sent)
 2: cannot connect: timeout (the request was not sent)
 3: cannot connect: timeout (the request was not sent)
 all failed at 5.1s
-connections opened: 1, open: 0
+connections opened: 1, open: 0, connect failures: 1
 == HTTP/1.1: an early answer to a streamed body, then a request
 401 no, conn 1
 401 no, conn 2 (at 0s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, requests: 2
 == HTTP/2: GOAWAY refuses the streams after its last, sent again
 1: 200 the first, answered (at 1s)
 2: 200 sent again, conn 2 (at 1s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, goaways: 1, requests: 3, reused: 1, sent again: 1
 == HTTP/2: GOAWAY with an error, then the stream sent again
 1: INTERNAL_ERROR (0x2)
 2: 200 sent again, conn 2 (at 1s)
-connections opened: 2, open: 1
+connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, sent again: 1
 == HTTP/2: a streamed body larger than the stream's window
 200 got 200000 bytes
-connections opened: 1, open: 1
+connections opened: 1, open: 1, requests: 1

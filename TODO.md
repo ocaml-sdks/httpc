@@ -28,9 +28,3 @@ not worth it.
   whether reusing buffers is worth it.
 - **`Expect: 100-continue` for large uploads**, so that a server that
   refuses the request (401, 413) does so before the body is sent.
-
-## Observability
-
-- **Counters on the client**: connections opened, reused, retired and
-  failed, and PINGs that got no answer. Long runs next to libcurl, before
-  httpc becomes a default, need them.

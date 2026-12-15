@@ -17,3 +17,6 @@ val create : max_block:int -> unit -> t
 val feed : t -> string -> event list
 (* The events of the frames that end in these bytes, the server's next
    ones. *)
+
+val feed_bigstring : t -> Bigstringaf.t -> len:int -> event list
+(* The same, for the first [len] bytes of a bigstring. *)

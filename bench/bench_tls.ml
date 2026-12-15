@@ -70,12 +70,16 @@ let () =
               in
               ignore (get c "/small" : int);
               measure "256 MiB, one connection" (fun () ->
-                  let n = ref 0 in
+                  let n = ref 0 and a0 = Gc.allocated_bytes () in
                   for _ = 1 to 4 do
                     n := !n + get c "/big"
                   done;
+                  (* What reading allocates, for each byte of the body. *)
+                  let per_byte = (Gc.allocated_bytes () -. a0) /. float !n in
                   fun ~wall ->
-                    Printf.sprintf "%.0f MiB/s" (float !n /. 1048576. /. wall));
+                    Printf.sprintf "%.0f MiB/s, %.2f B alloc/B"
+                      (float !n /. 1048576. /. wall)
+                      per_byte);
               measure "5000 small, one by one" (fun () ->
                   for _ = 1 to 5000 do
                     ignore (get c "/small" : int)

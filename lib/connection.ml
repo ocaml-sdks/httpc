@@ -480,8 +480,19 @@ let compact t =
       ~len:t.plain_len;
     t.plain_off <- 0)
 
+(* Plain bytes from the server: decrypted by ocaml-tls, or the first [n]
+   bytes of the reading buffer, as the socket gave them (no TLS, or the
+   runner's). *)
+type input = Str of string | Big of Bigstringaf.t * int
+
+let input_length = function Str s -> String.length s | Big (_, n) -> n
+
+let input_string = function
+  | Str s -> s
+  | Big (b, n) -> Bigstringaf.substring b ~off:0 ~len:n
+
 let append_plain t data =
-  let n = String.length data in
+  let n = input_length data in
   if n > 0 then (
     compact t;
     if t.plain_len + n > Bigstringaf.length t.plain then (
@@ -491,8 +502,12 @@ let append_plain t data =
       in
       Bigstringaf.blit t.plain ~src_off:0 bigger ~dst_off:0 ~len:t.plain_len;
       t.plain <- bigger);
-    Bigstringaf.blit_from_string data ~src_off:0 t.plain ~dst_off:t.plain_len
-      ~len:n;
+    (match data with
+    | Str s ->
+        Bigstringaf.blit_from_string s ~src_off:0 t.plain ~dst_off:t.plain_len
+          ~len:n
+    | Big (b, _) ->
+        Bigstringaf.blit b ~src_off:0 t.plain ~dst_off:t.plain_len ~len:n);
     t.plain_len <- t.plain_len + n)
 
 (* Gives the codec what it takes of [plain]. *)
@@ -623,14 +638,18 @@ let rec head_bytes t b data =
         head_bytes t b (String.sub s i (String.length s - i)))
   | Some _ ->
       t.head <- None;
-      append_plain t (Buffer.contents b);
+      append_plain t (Str (Buffer.contents b));
       pump t
 
 let feed t data =
   match t.proto with
   | P2 h ->
       if t.failure = None then
-        let events = H2_tap.feed h.tap data in
+        let events =
+          match data with
+          | Str s -> H2_tap.feed h.tap s
+          | Big (b, n) -> H2_tap.feed_bigstring h.tap b ~len:n
+        in
         if List.mem H2_tap.Header_block_too_large events then
           fail_malformed t
             (Printf.sprintf "headers larger than %d KiB" (max_head / 1024))
@@ -644,7 +663,7 @@ let feed t data =
           tap_events t h events)
   | P1 _ -> (
       match t.head with
-      | Some b -> if t.failure = None then head_bytes t b data
+      | Some b -> if t.failure = None then head_bytes t b (input_string data)
       | None ->
           append_plain t data;
           pump t)
@@ -659,7 +678,7 @@ let read_eof t =
     (match t.head with
     | Some b ->
         t.head <- None;
-        append_plain t (Buffer.contents b);
+        append_plain t (Str (Buffer.contents b));
         pump t
     | None -> ());
     compact t;
@@ -707,11 +726,11 @@ let tls_failure t failure alert =
 let read_done t n =
   if n <= 0 then read_eof t
   else
-    let bytes = Bigstringaf.substring t.raw ~off:0 ~len:n in
     match t.tls with
-    | No_tls -> feed t bytes
+    | No_tls -> feed t (Big (t.raw, n))
     | Tls_closed -> ()
     | Handshaking st | Established st -> (
+        let bytes = Bigstringaf.substring t.raw ~off:0 ~len:n in
         let was_handshaking =
           match t.tls with Handshaking _ -> true | _ -> false
         in
@@ -728,7 +747,7 @@ let read_done t n =
                   | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
                   | _ -> `Http1);
                 t.on_change ()));
-            Option.iter (feed t) data;
+            Option.iter (fun d -> feed t (Str d)) data;
             wake_writer t;
             if eof <> None then read_eof t)
 

@@ -70,16 +70,15 @@ let event t payload =
       Settings :: settings 0 []
   | _ -> []
 
-let feed t s =
-  let n = String.length s in
+(* The bytes come from [blit] and [add], which copy [k] of them from
+   position [pos] into bytes or a buffer. *)
+let feed_from t n ~blit ~add =
   let events = ref [] in
   let pos = ref 0 in
   while !pos < n do
     if t.skip > 0 then (
       let k = min t.skip (n - !pos) in
-      (match t.keep with
-      | Some b -> Buffer.add_substring b s !pos k
-      | None -> ());
+      (match t.keep with Some b -> add b !pos k | None -> ());
       t.skip <- t.skip - k;
       pos := !pos + k;
       if t.skip = 0 then
@@ -90,7 +89,7 @@ let feed t s =
         | None -> ())
     else
       let k = min (9 - t.hfill) (n - !pos) in
-      Bytes.blit_string s !pos t.head t.hfill k;
+      blit !pos t.head t.hfill k;
       t.hfill <- t.hfill + k;
       pos := !pos + k;
       if t.hfill = 9 then (
@@ -119,3 +118,15 @@ let feed t s =
         if len = 0 then events := List.rev_append (event t "") !events)
   done;
   List.rev !events
+
+let feed t s =
+  feed_from t (String.length s)
+    ~blit:(fun pos b off k -> Bytes.blit_string s pos b off k)
+    ~add:(fun b pos k -> Buffer.add_substring b s pos k)
+
+let feed_bigstring t buf ~len =
+  feed_from t len
+    ~blit:(fun pos b off k ->
+      Bigstringaf.blit_to_bytes buf ~src_off:pos b ~dst_off:off ~len:k)
+    ~add:(fun b pos k ->
+      Buffer.add_string b (Bigstringaf.substring buf ~off:pos ~len:k))

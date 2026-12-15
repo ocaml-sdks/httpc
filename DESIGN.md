@@ -145,7 +145,9 @@ already uses.
 
 openapi-gen gets one more backend per runner, next to libcurl and
 cohttp, which an SDK opts into. The glue lives in openapi-gen: httpc does
-not depend on it.
+not depend on it. For Eio, `Openapi_eio.make` takes a transport, and the
+package openapi-eio-httpc makes one from an httpc client. Both are on
+openapi-gen's `httpc` branch, until httpc is released.
 
 ## Milestones
 
@@ -153,7 +155,7 @@ not depend on it.
    httpun; the pool; the client; the Eio driver; tests on the virtual
    runner. Done when openapi-gen's Eio runner, on httpc, gives the same
    outcomes as on libcurl in its fault-injection checks, and keeps its
-   connections.
+   connections. This is done, on openapi-gen's `httpc` branch.
 2. **HTTP/2**, from the fork of h2, and ALPN's choice between the two
    protocols. gcloud's HTTP/2 connection is the model, without gRPC's
    framing.

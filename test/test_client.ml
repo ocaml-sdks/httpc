@@ -260,6 +260,27 @@ let () =
       fetch client "http://example.test/")
 
 let () =
+  test
+    "a host that does not answer, with fail_fast: the next requests fail at \
+     once"
+    ~config:{ C.default_config with fail_fast = 10.; connect_timeout = 5. }
+    (fun client ->
+      (Vrun.hosts := fun _ -> Vrun.Hang);
+      let* () = fetch client "http://example.test/" in
+      print "at %gs" (Vrun.now ());
+      let* () = fetch client "http://example.test/" in
+      print "at %gs" (Vrun.now ());
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 10. k;
+            ignore)
+      in
+      (* Past fail_fast: a new try, which the server answers. *)
+      serve (fun _ conn reqd ->
+          respond reqd `OK (Printf.sprintf "conn %d" conn));
+      fetch client "http://example.test/")
+
+let () =
   test "a slow response: timeout" (fun client ->
       serve (fun _ _ reqd -> Vrun.after 10. (fun () -> respond reqd `OK "late"));
       fetch ~timeout:5. client "http://example.test/")

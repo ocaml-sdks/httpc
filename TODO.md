@@ -9,9 +9,6 @@ not worth it.
 - **Limits on what the server sends**: response heads are capped (see
   DESIGN.md), but not how much of an error body a runner keeps. This
   matters more once httpc decompresses bodies.
-- **Failing fast for a host that is down.** After a few failed
-  connections, new requests to that host could fail at once for a short
-  while, rather than each waiting for its own connect timeout.
 - **The HPACK table of what httpc sends.** h2 takes the server's
   `SETTINGS_HEADER_TABLE_SIZE` as the size of the table it keeps of the
   headers it sent. A server that gives a huge one makes the client keep

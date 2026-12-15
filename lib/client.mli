@@ -149,6 +149,12 @@ type config = {
           {!S.Body.abort}. Only the time the caller waits counts. [infinity]
           by default: no limit, as a stream of events may be quiet for long.
           {!S.send} may give its own. *)
+  fail_fast : float;
+      (** Seconds during which, once a connection to a host failed to open,
+          new requests to that host fail at once with the same error,
+          rather than each wait for its own [connect_timeout]. A connection
+          that opens ends it. Requests already waiting are not affected.
+          [0.] by default: off. *)
 }
 
 val default_config : config

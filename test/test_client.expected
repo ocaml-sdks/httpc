@@ -55,6 +55,13 @@ connections opened: 1, open: 0, connect failures: 1
 == a host that does not answer: connect timeout
 cannot connect: timeout (the request was not sent)
 connections opened: 1, open: 0, connect failures: 1
+== a host that does not answer, with fail_fast: the next requests fail at once
+cannot connect: timeout (the request was not sent)
+at 5s
+cannot connect: timeout, a moment ago (the request was not sent)
+at 5s
+200 conn 1 (at 15s)
+connections opened: 2, open: 1, connect failures: 1, requests: 1
 == a slow response: timeout
 timeout
 connections opened: 1, open: 0, requests: 1

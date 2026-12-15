@@ -283,6 +283,8 @@ let run_seed seed =
       read_timeout =
         (if Random.State.int rng 4 = 0 then 0.5 +. Random.State.float rng 5.
          else infinity);
+      fail_fast =
+        (if Random.State.int rng 4 = 0 then Random.State.float rng 5. else 0.);
     }
   in
   trace "seed %d: %s, HTTP/2 %b, cap %d, idle %.2fs, lifetime %.2fs" seed

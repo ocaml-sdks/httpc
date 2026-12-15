@@ -42,6 +42,7 @@ type config = {
   non_idempotent_reuse : float;
   queue_timeout : float;
   read_timeout : float;
+  fail_fast : float;
 }
 
 let default_config =
@@ -56,6 +57,7 @@ let default_config =
     non_idempotent_reuse = 5.;
     queue_timeout = infinity;
     read_timeout = infinity;
+    fail_fast = 0.;
   }
 
 type error = {
@@ -208,6 +210,8 @@ module Make (R : RUNNER) = struct
     waiters : waiter Queue.t;
     mutable protocol : [ `Unknown | `Http1 | `Http2 ];
         (* that of the last connection ready *)
+    mutable down : (float * string) option;
+        (* with [fail_fast]: until when requests fail at once, and why *)
     mutable tickets : (Tls.Core.psk13 * Tls.Core.epoch_data) list;
         (* ocaml-tls: the server's TLS 1.3 tickets, oldest first, to
            resume its sessions *)
@@ -419,6 +423,8 @@ module Make (R : RUNNER) = struct
       conn.ready_once <- true;
       conn.failure_counted <- true;
       count t (fun s -> { s with connect_failures = s.connect_failures + 1 });
+      if t.config.fail_fast > 0. then
+        h.down <- Some (R.now () +. t.config.fail_fast, msg);
       let fail_one w =
         w.done_ <- true;
         w.give (Error { sent = false; reused = false; reason = `Connect msg })
@@ -525,6 +531,7 @@ module Make (R : RUNNER) = struct
            else if conn.connected && Connection.is_ready c then (
              if not conn.ready_once then (
                conn.ready_once <- true;
+               h.down <- None;
                conn.last_used <- R.now ();
                retire_later t h conn;
                match Connection.protocol c with
@@ -702,6 +709,7 @@ module Make (R : RUNNER) = struct
             port = u.port;
             conns = [];
             waiters = Queue.create ();
+            down = None;
             tickets = [];
             protocol =
               (if
@@ -1083,40 +1091,52 @@ module Make (R : RUNNER) = struct
              })
     | Ok u -> (
         let h = host t u in
-        let not_placed = { sent = false; reused = false; reason = `Timeout } in
-        let left = queued_until -. R.now () in
-        let* acquired =
-          if left <= 0. then return (Error not_placed)
-          else
-            R.wait (fun k ->
-                let cancel_timer = ref ignore in
-                let give v =
-                  !cancel_timer ();
-                  k v
-                in
-                let w = { done_ = false; idempotent; unused_only; give } in
-                Queue.push w h.waiters;
-                if Float.is_finite left then
-                  cancel_timer :=
-                    R.timer t.scope left (fun () ->
-                        if not w.done_ then (
-                          w.done_ <- true;
-                          k (Error not_placed);
-                          dispatch t h));
-                dispatch t h;
-                fun () ->
-                  w.done_ <- true;
-                  !cancel_timer ())
-        in
-        match acquired with
-        | Error e -> return (Error e)
-        | Ok conn ->
-            conn.reserved <- conn.reserved - 1;
-            if Connection.can_take conn.c then
-              perform t h conn ?timeout ~read_timeout u req
-            else (
-              (* It went away, or closed, since it was given. *)
-              changed t h conn;
-              attempt t ?timeout ~read_timeout ~queued_until ~idempotent
-                ~unused_only req))
+        match h.down with
+        | Some (until, msg) when R.now () < until ->
+            return
+              (Error
+                 {
+                   sent = false;
+                   reused = false;
+                   reason = `Connect (msg ^ ", a moment ago");
+                 })
+        | _ -> (
+            let not_placed =
+              { sent = false; reused = false; reason = `Timeout }
+            in
+            let left = queued_until -. R.now () in
+            let* acquired =
+              if left <= 0. then return (Error not_placed)
+              else
+                R.wait (fun k ->
+                    let cancel_timer = ref ignore in
+                    let give v =
+                      !cancel_timer ();
+                      k v
+                    in
+                    let w = { done_ = false; idempotent; unused_only; give } in
+                    Queue.push w h.waiters;
+                    if Float.is_finite left then
+                      cancel_timer :=
+                        R.timer t.scope left (fun () ->
+                            if not w.done_ then (
+                              w.done_ <- true;
+                              k (Error not_placed);
+                              dispatch t h));
+                    dispatch t h;
+                    fun () ->
+                      w.done_ <- true;
+                      !cancel_timer ())
+            in
+            match acquired with
+            | Error e -> return (Error e)
+            | Ok conn ->
+                conn.reserved <- conn.reserved - 1;
+                if Connection.can_take conn.c then
+                  perform t h conn ?timeout ~read_timeout u req
+                else (
+                  (* It went away, or closed, since it was given. *)
+                  changed t h conn;
+                  attempt t ?timeout ~read_timeout ~queued_until ~idempotent
+                    ~unused_only req)))
 end

@@ -601,6 +601,63 @@ let () =
   stalled_beside ~pong:true;
   stalled_beside ~pong:false
 
+(* A PUT with [Expect: 100-continue] and a body of 1000 bytes, over
+   HTTP/1.1: whether the body reached the server. *)
+let expect name respond =
+  print "== Expect: 100-continue, %s" name;
+  Vrun.reset ();
+  let client = Client.create () in
+  host ~h2:false ~greet:"" respond;
+  (match
+     Vrun.run ~max_time:3600. (fun () ->
+         let* r =
+           Client.send client
+             {
+               meth = "PUT";
+               url = "http://example.test/";
+               headers = [ ("Expect", "100-continue") ];
+               body = String (String.make 1000 'x');
+             }
+         in
+         let* o =
+           match r with
+           | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
+           | Ok resp -> (
+               let* b = Client.Body.to_string resp.body in
+               match b with
+               | Ok b ->
+                   Vrun.return
+                     (Printf.sprintf "%d %S, at %gs" resp.status b (Vrun.now ()))
+               | Error e ->
+                   Vrun.return
+                     (Printf.sprintf "%d, body: %s" resp.status
+                        (C.error_to_string e)))
+         in
+         let got =
+           List.fold_left
+             (fun n s -> n + s.Vrun.server.Server.received)
+             0 !Vrun.sockets
+         in
+         print "  %s" o;
+         print "  the body %s"
+           (if got >= 1000 then "was sent" else "was not sent");
+         Vrun.return ())
+   with
+  | () -> ()
+  | exception e ->
+      check (Printf.sprintf "the run failed: %s" (Printexc.to_string e)) false);
+  settle_and_check ()
+
+let () =
+  expect "a 100, then the response" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s "HTTP/1.1 100 Continue\r\n\r\n";
+      Vrun.after 0.5 (fun () -> Server.send s ok1));
+  expect "a 413 at once" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+  expect "no answer for 2 s" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Vrun.after 2. (fun () -> Server.send s ok1))
+
 (* TLS with ocaml-tls, against a server that never answers the client's
    hello, or answers with garbage. *)
 let () =

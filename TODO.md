@@ -23,5 +23,3 @@ not worth it.
 - **Fewer copies when reading.** Each chunk goes from a bigstring to a
   string. Counting allocations in the download benchmark would say
   whether reusing buffers is worth it.
-- **`Expect: 100-continue` for large uploads**, so that a server that
-  refuses the request (401, 413) does so before the body is sent.

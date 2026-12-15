@@ -871,6 +871,15 @@ module Make (R : RUNNER) = struct
             Float.min t.config.idle_timeout (Float.max 0. (float n -. 1.))
       | None -> ()
 
+  let continue_wait = 1.
+
+  let expects_continue headers =
+    List.exists
+      (fun (n, v) ->
+        String.lowercase_ascii n = "expect"
+        && String.lowercase_ascii (String.trim v) = "100-continue")
+      headers
+
   let perform t h conn ?timeout ~read_timeout (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
@@ -946,74 +955,97 @@ module Make (R : RUNNER) = struct
                         { sent = Connection.sent r; reused; reason = `Timeout };
                       check_alive t h conn))
           | None -> ());
-          (match req.body with
-          | Empty -> Connection.close_body r
-          | String s ->
-              Connection.write r s;
-              Connection.close_body r
-          | Stream { next; length } ->
-              let written = ref 0L in
-              let body_error m =
-                fail_with { sent = Connection.sent r; reused; reason = `Body m }
-              in
-              let rec pump () =
-                let* chunk =
-                  R.catch
-                    (fun () ->
-                      let* c = next () in
-                      return (Ok c))
-                    (fun e -> return (Error e))
+          let send_body () =
+            match req.body with
+            | Empty -> Connection.close_body r
+            | String s ->
+                Connection.write r s;
+                Connection.close_body r
+            | Stream { next; length } ->
+                let written = ref 0L in
+                let body_error m =
+                  fail_with
+                    { sent = Connection.sent r; reused; reason = `Body m }
                 in
-                match chunk with
-                | Error e ->
-                    fail_with
-                      {
-                        sent = Connection.sent r;
-                        reused;
-                        reason =
-                          `Body
-                            (match e with
-                            | Failure m -> m
-                            | e -> Printexc.to_string e);
-                      };
-                    return ()
-                | Ok None -> (
-                    match length with
-                    | Some n when !written < n ->
-                        body_error
-                          (Printf.sprintf
-                             "shorter than its length (%Ld of %Ld bytes)"
-                             !written n);
-                        return ()
-                    | _ ->
-                        Connection.close_body r;
-                        return ())
-                | Ok (Some "") ->
-                    (* Nothing to send. *)
-                    pump ()
-                | Ok (Some s)
-                  when match length with
-                       | Some n ->
-                           Int64.add !written (Int64.of_int (String.length s))
-                           > n
-                       | None -> false ->
-                    body_error
-                      (Printf.sprintf "longer than its length (%Ld bytes)"
-                         (Option.get length));
-                    return ()
-                | Ok (Some s) ->
-                    written :=
-                      Int64.add !written (Int64.of_int (String.length s));
-                    Connection.write r s;
-                    let* () =
-                      R.wait (fun k ->
-                          Connection.flush r k;
-                          ignore)
-                    in
-                    if b.ended || (!settled && b.error <> None) then return ()
-                    else pump ()
-              in
-              R.spawn t.scope pump);
+                let rec pump () =
+                  let* chunk =
+                    R.catch
+                      (fun () ->
+                        let* c = next () in
+                        return (Ok c))
+                      (fun e -> return (Error e))
+                  in
+                  match chunk with
+                  | Error e ->
+                      fail_with
+                        {
+                          sent = Connection.sent r;
+                          reused;
+                          reason =
+                            `Body
+                              (match e with
+                              | Failure m -> m
+                              | e -> Printexc.to_string e);
+                        };
+                      return ()
+                  | Ok None -> (
+                      match length with
+                      | Some n when !written < n ->
+                          body_error
+                            (Printf.sprintf
+                               "shorter than its length (%Ld of %Ld bytes)"
+                               !written n);
+                          return ()
+                      | _ ->
+                          Connection.close_body r;
+                          return ())
+                  | Ok (Some "") ->
+                      (* Nothing to send. *)
+                      pump ()
+                  | Ok (Some s)
+                    when match length with
+                         | Some n ->
+                             Int64.add !written (Int64.of_int (String.length s))
+                             > n
+                         | None -> false ->
+                      body_error
+                        (Printf.sprintf "longer than its length (%Ld bytes)"
+                           (Option.get length));
+                      return ()
+                  | Ok (Some s) ->
+                      written :=
+                        Int64.add !written (Int64.of_int (String.length s));
+                      Connection.write r s;
+                      let* () =
+                        R.wait (fun k ->
+                            Connection.flush r k;
+                            ignore)
+                      in
+                      if b.ended || (!settled && b.error <> None) then return ()
+                      else pump ()
+                in
+                R.spawn t.scope pump
+          in
+          (* [Expect: 100-continue]: over HTTP/1.1, the body waits for the
+             server's 100, for a second at most, as curl does. When its
+             response comes first, the body is not sent, and the
+             connection closes after the response. *)
+          if
+            (match req.body with Empty -> false | String _ | Stream _ -> true)
+            && expects_continue req.headers
+          then (
+            let started = ref false and cancel_wait = ref ignore in
+            let start v =
+              if not !started then (
+                started := true;
+                !cancel_wait ();
+                match v with `Continue -> send_body () | `Final -> ())
+            in
+            Connection.on_continue r start;
+            if not !started then
+              cancel_wait :=
+                R.timer t.scope continue_wait (fun () -> start `Continue))
+          else send_body ();
           (* Cancelled: over HTTP/2, the connection is checked as after a
              timeout, which is how a runner may time a request out. *)
           fun () ->

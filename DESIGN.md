@@ -134,11 +134,11 @@ until the handshake ends: Eio closes it with the client's switch, Lwt
 only when the server gives up.
 
 A host that does not answer costs each request `connect_timeout` (20 s),
-and a runner's retries as much again. With `fail_fast`, off by default,
-the requests that come after a failed connection fail at once with its
-error, for that many seconds or until a connection to the host opens.
-Off by default, since a runner then spends its retries within that
-time: it suits a runner that waits longer between them.
+and a runner's retries as much again. With `fail_fast`, the requests
+that come after a failed connection fail at once with its error, for
+that many seconds or until a connection to the host opens. It is off by
+default, since a runner then spends its retries within that time: it
+suits a runner that waits longer between them.
 
 A connection that stays busy never goes idle, so it also retires after
 `max_lifetime` (10 minutes, give or take 10%, so that connections do

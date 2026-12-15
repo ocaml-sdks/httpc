@@ -281,6 +281,12 @@ module type S = sig
       must be read to its end, or aborted, to free the connection.
       [read_timeout] replaces the configuration's for this response's body.
 
+      With an [Expect: 100-continue] header and a body, over HTTP/1.1, the
+      body waits for the server's [100 Continue], for a second at most. A
+      response that comes first, such as 401 or 413, means that the body is
+      not sent, and the connection closes after the response. Over HTTP/2,
+      the body goes at once.
+
       [idempotent] says whether [r] may be sent twice; by default, whether
       its method is GET, HEAD, PUT, DELETE, OPTIONS or TRACE. A request that
       may not goes on an HTTP/1.1 connection only if it was used in the

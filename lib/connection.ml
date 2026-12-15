@@ -78,6 +78,7 @@ type request = {
          the body's end *)
   mutable flushes : (unit -> unit) list; (* waiting for [flush] *)
   mutable pending_eof : (unit -> unit) option;
+  mutable on_continue : ([ `Continue | `Final ] -> unit) option;
       (* the [on_eof] of a read in progress, called if the request fails *)
   on_response : response -> unit;
   on_error : error -> unit;
@@ -208,7 +209,16 @@ let release r =
     remove r;
     r.conn.on_change ())
 
+(* [Expect: 100-continue]: what the server said first. *)
+let continue_ r v =
+  match r.on_continue with
+  | Some k ->
+      r.on_continue <- None;
+      k v
+  | None -> ()
+
 let request_error r reason =
+  continue_ r `Final;
   if not r.ended then (
     if reason = `Refused then r.refused <- true;
     r.ended <- true;
@@ -260,6 +270,7 @@ let shutdown t =
    over HTTP/2, the stream is reset; over HTTP/1.1, the connection closes,
    since the server would take what follows for the next request. *)
 let finish r =
+  continue_ r `Final;
   if not r.ended then (
     r.ended <- true;
     if not r.body_closed then (
@@ -601,6 +612,8 @@ let rec head_bytes t b data =
         (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
   | Some i when is_interim (Buffer.sub b 0 (min i 12)) ->
       let s = Buffer.contents b in
+      (if String.sub s 9 3 = "100" then
+         match t.active with r :: _ -> continue_ r `Continue | [] -> ());
       t.interim <- t.interim + 1;
       if t.interim > max_interim then
         fail_malformed t
@@ -872,6 +885,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
       cut = false;
       flushes = [];
       pending_eof = None;
+      on_continue = None;
       on_response;
       on_error;
     }
@@ -911,6 +925,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
         request_error r reason
       in
       let response_handler (resp : H.Response.t) body =
+        continue_ r `Final;
         if not r.ended then (
           r.responded <- true;
           r.reader <- Some (R1 body);
@@ -999,6 +1014,13 @@ let flush r k =
     | W2 w -> H2.Body.Writer.flush w (fun _ -> once ())
     | No_writer -> once ());
     wake_writer r.conn
+
+let on_continue r k =
+  if r.ended || r.responded then k `Final
+  else
+    match r.conn.proto with
+    | P1 _ -> r.on_continue <- Some k
+    | P2 _ | Pending -> k `Continue
 
 let close_body r =
   if not r.body_closed then (

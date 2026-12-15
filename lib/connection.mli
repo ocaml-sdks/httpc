@@ -187,6 +187,15 @@ val flush : request -> (unit -> unit) -> unit
 val close_body : request -> unit
 (** The request's body is complete. *)
 
+val on_continue : request -> ([ `Continue | `Final ] -> unit) -> unit
+(** For a request sent with [Expect: 100-continue]: calls the function
+    once the server said whether to send the body. [`Continue] when it
+    sent [100 Continue]; [`Final] when its response came first, or the
+    request ended. Over HTTP/2, [`Continue] at once (h2 drops interim
+    responses). A body left open when the response ends closes an
+    HTTP/1.1 connection, since the server would take what follows for the
+    next request. *)
+
 val read_body :
   request -> on_chunk:(string -> unit) -> on_eof:(unit -> unit) -> unit
 (** After [on_response]: asks for the next chunk of the response's body.

@@ -146,6 +146,15 @@
   200, body: timeout, at 1s
   error: no answer to a PING within 5 s (on a reused connection)
   connections: 1
+== Expect: 100-continue, a 100, then the response
+  200 "ok", at 0.5s
+  the body was sent
+== Expect: 100-continue, a 413 at once
+  413 "", at 0s
+  the body was not sent
+== Expect: 100-continue, no answer for 2 s
+  200 "ok", at 2s
+  the body was sent
 == a TLS handshake that never ends
   error: cannot connect: timeout (the request was not sent)
   read 0 bytes, at 2s

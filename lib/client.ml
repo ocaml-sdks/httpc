@@ -37,6 +37,7 @@ type config = {
   connect_timeout : float;
   tls : tls;
   http2 : bool;
+  ping_timeout : float;
 }
 
 let default_config =
@@ -46,6 +47,7 @@ let default_config =
     connect_timeout = 20.;
     tls = No_tls;
     http2 = true;
+    ping_timeout = 5.;
   }
 
 type error = {
@@ -136,6 +138,10 @@ module Make (R : RUNNER) = struct
     mutable idle_timer : (unit -> unit) option; (* cancels it *)
     mutable shut : bool; (* closed by us *)
     mutable gone : bool; (* out of the pool *)
+    mutable suspect : (unit -> unit) option;
+        (* HTTP/2, after a request's timeout: a PING waits for its
+           acknowledgement, and the connection takes no request meanwhile.
+           Cancels the PING's timer. *)
   }
 
   type waiter = { mutable done_ : bool; give : (conn, error) result -> unit }
@@ -221,7 +227,8 @@ module Make (R : RUNNER) = struct
         match
           List.find_opt
             (fun conn ->
-              conn.connected && Connection.capacity conn.c > conn.reserved)
+              conn.connected && conn.suspect = None
+              && Connection.capacity conn.c > conn.reserved)
             h.conns
         with
         | Some conn ->
@@ -232,9 +239,13 @@ module Make (R : RUNNER) = struct
             w.give (Ok conn);
             dispatch t h
         | None ->
+            (* A suspect connection counts as one opening: its PING's
+               answer comes before a new connection would be ready. *)
             let opening =
               List.length
-                (List.filter (fun conn -> not conn.ready_once) h.conns)
+                (List.filter
+                   (fun conn -> (not conn.ready_once) || conn.suspect <> None)
+                   h.conns)
             in
             let wanted =
               match h.protocol with
@@ -278,6 +289,38 @@ module Make (R : RUNNER) = struct
             fail_one w
         | None -> ());
     leave t h conn
+
+  (* After a request's timeout on an HTTP/2 connection: a PING tells a slow
+     request from a connection whose server is gone, which takes every
+     request until TCP gives up. Without an acknowledgement in time, the
+     connection fails, and its requests with it. *)
+  and check_alive t h conn =
+    if
+      conn.suspect = None && (not conn.gone) && (not conn.shut) && not t.closing
+    then
+      let answered acked =
+        match conn.suspect with
+        | Some cancel ->
+            conn.suspect <- None;
+            cancel ();
+            if acked then dispatch t h
+        | None -> ()
+      in
+      if Connection.ping conn.c answered then
+        conn.suspect <-
+          Some
+            (R.timer t.scope t.config.ping_timeout (fun () ->
+                 (* A GOAWAY is an answer too: the connection finishes
+                    its requests. *)
+                 if conn.suspect <> None then (
+                   conn.suspect <- None;
+                   if not (Connection.is_going_away conn.c) then (
+                     Connection.fail conn.c
+                       (Printf.sprintf "no answer to a PING within %g s"
+                          t.config.ping_timeout);
+                     shutdown conn;
+                     (* Its writes may wait for a peer that is gone. *)
+                     close_socket conn))))
 
   and idle t conn =
     if t.closing then shutdown conn
@@ -365,6 +408,7 @@ module Make (R : RUNNER) = struct
         idle_timer = None;
         shut = false;
         gone = false;
+        suspect = None;
       }
     in
     h.conns <- conn :: h.conns;
@@ -630,8 +674,10 @@ module Make (R : RUNNER) = struct
           | Some d ->
               cancel_timer :=
                 R.timer t.scope d (fun () ->
-                    fail_with
-                      { sent = Connection.sent r; reused; reason = `Timeout })
+                    if not !settled then (
+                      fail_with
+                        { sent = Connection.sent r; reused; reason = `Timeout };
+                      check_alive t h conn))
           | None -> ());
           (match req.body with
           | Empty -> Connection.close_body r
@@ -698,12 +744,15 @@ module Make (R : RUNNER) = struct
                     else pump ()
               in
               R.spawn t.scope pump);
+          (* Cancelled: over HTTP/2, the connection is checked as after a
+             timeout, which is how a runner may time a request out. *)
           fun () ->
+            let before_response = not !settled in
             settled := true;
             !cancel_timer ();
-            Body.abort b)
+            Body.abort b;
+            if before_response then check_alive t h conn)
     in
-    ignore h;
     match (result, !body_ref) with
     | Ok (resp : Connection.response), Some body ->
         return (Ok { status = resp.status; headers = resp.headers; body })

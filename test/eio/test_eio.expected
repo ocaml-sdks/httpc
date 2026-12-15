@@ -29,3 +29,8 @@ connections opened: 1, accepted: 1
 200 HTTP/2, you asked for /3
 200 HTTP/2, you asked for /4
 connections opened: 1, accepted: 1
+== HTTP/2: a timeout, then no answer to the PING
+200 HTTP/2, you asked for /before
+timeout (on a reused connection)
+200 HTTP/2, you asked for /after
+connections opened: 2, open: 1

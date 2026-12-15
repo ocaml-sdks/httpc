@@ -28,6 +28,9 @@ type t = {
   out : Buffer.t; (* bytes for the client *)
   mutable out_closed : bool; (* the server closed its side *)
   mutable received : int; (* bytes received, decrypted *)
+  mutable silent : bool;
+      (* a server gone silent, such as behind a dead network: what it
+         receives is lost, and it sends nothing *)
 }
 
 let h1_codec handler =
@@ -114,6 +117,7 @@ let create ?tls ?h2 ?max_concurrent handler =
       out = Buffer.create 100;
       out_closed = false;
       received = 0;
+      silent = false;
     }
   in
   t
@@ -145,32 +149,33 @@ let rec feed t =
         | `Yield | `Close -> ())
 
 let input t s =
-  match t.tls with
-  | No_tls ->
-      t.received <- t.received + String.length s;
-      Buffer.add_string t.plain s;
-      feed t
-  | Tls_closed -> ()
-  | Tls st -> (
-      match Tls.Engine.handle_tls st s with
-      | Error (_, `Response alert) ->
-          Buffer.add_string t.out alert;
-          t.tls <- Tls_closed;
-          t.out_closed <- true
-      | Ok (st, _eof, `Response resp, `Data data) ->
-          t.tls <- Tls st;
-          if not (Tls.Engine.handshake_in_progress st) then
-            start t
-              (match Tls.Engine.epoch st with
-              | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
-              | _ -> `Http1);
-          Option.iter (Buffer.add_string t.out) resp;
-          Option.iter
-            (fun d ->
-              t.received <- t.received + String.length d;
-              Buffer.add_string t.plain d)
-            data;
-          feed t)
+  if not t.silent then
+    match t.tls with
+    | No_tls ->
+        t.received <- t.received + String.length s;
+        Buffer.add_string t.plain s;
+        feed t
+    | Tls_closed -> ()
+    | Tls st -> (
+        match Tls.Engine.handle_tls st s with
+        | Error (_, `Response alert) ->
+            Buffer.add_string t.out alert;
+            t.tls <- Tls_closed;
+            t.out_closed <- true
+        | Ok (st, _eof, `Response resp, `Data data) ->
+            t.tls <- Tls st;
+            if not (Tls.Engine.handshake_in_progress st) then
+              start t
+                (match Tls.Engine.epoch st with
+                | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
+                | _ -> `Http1);
+            Option.iter (Buffer.add_string t.out) resp;
+            Option.iter
+              (fun d ->
+                t.received <- t.received + String.length d;
+                Buffer.add_string t.plain d)
+              data;
+            feed t)
 
 let input_eof t =
   match started t with
@@ -220,16 +225,20 @@ let inject t s =
 
 (* Up to [n] bytes for the client. *)
 let take t n =
-  pull t;
-  let s = Buffer.contents t.out in
-  let k = min n (String.length s) in
-  Buffer.clear t.out;
-  Buffer.add_string t.out (String.sub s k (String.length s - k));
-  String.sub s 0 k
+  if t.silent then ""
+  else (
+    pull t;
+    let s = Buffer.contents t.out in
+    let k = min n (String.length s) in
+    Buffer.clear t.out;
+    Buffer.add_string t.out (String.sub s k (String.length s - k));
+    String.sub s 0 k)
 
 let has_output t =
-  pull t;
-  Buffer.length t.out > 0
+  (not t.silent)
+  &&
+  (pull t;
+   Buffer.length t.out > 0)
 
 (* The server closes the connection, as a server does when it is idle. *)
 let close t =

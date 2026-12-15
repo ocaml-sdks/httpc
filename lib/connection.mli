@@ -118,6 +118,16 @@ val set_on_change : t -> (unit -> unit) -> unit
     request ends, when the server's settings change what it takes, when it
     goes away, and when it fails or closes. *)
 
+val fail : t -> string -> unit
+(** Fails the connection, and its requests in progress, such as when the
+    server stopped answering. *)
+
+val ping : t -> (bool -> unit) -> bool
+(** [ping t k] sends an HTTP/2 PING, and calls [k true] once the server
+    acknowledges it, or [k false] if the connection closes first. It is
+    false, and sends nothing, over HTTP/1.1 or on a connection that
+    failed or closed. *)
+
 val shutdown : t -> unit
 (** Closes the connection: HTTP/2's GOAWAY, TLS's close_notify, if any,
     then the end of the writing. The requests in progress fail. *)

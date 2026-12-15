@@ -125,19 +125,21 @@ let () =
          ~certificates:(`Single ([ Certs.cert ], Certs.key))
          ~alpn_protocols:[ "h2"; "http/1.1" ] ())
   in
-  let h2 ~wake reqd =
-    (* The answer comes later, so that the four are in progress at once. *)
-    Eio.Fiber.fork ~sw (fun () ->
-        Eio.Time.sleep clock 0.2;
-        let body = "HTTP/2, you asked for " ^ (H2.Reqd.request reqd).target in
-        H2.Reqd.respond_with_string reqd
-          (H2.Response.create
-             ~headers:
-               (H2.Headers.of_list
-                  [ ("content-length", string_of_int (String.length body)) ])
-             `OK)
-          body;
-        wake ())
+  let h2 ~wake ~silence reqd =
+    if (H2.Reqd.request reqd).target = "/silent" then silence ()
+    else
+      (* The answer comes later, so that the four are in progress at once. *)
+      Eio.Fiber.fork ~sw (fun () ->
+          Eio.Time.sleep clock 0.2;
+          let body = "HTTP/2, you asked for " ^ (H2.Reqd.request reqd).target in
+          H2.Reqd.respond_with_string reqd
+            (H2.Response.create
+               ~headers:
+                 (H2.Headers.of_list
+                    [ ("content-length", string_of_int (String.length body)) ])
+               `OK)
+            body;
+          wake ())
   in
   let l2 = listen ~sw ~net ~clock ~tls:server_tls2 ~h2 handler in
   let secure2 =
@@ -169,5 +171,18 @@ let () =
   Httpc_eio.close client;
   Httpc_eio.close capped;
   Httpc_eio.close secure;
+  print "== HTTP/2: a timeout, then no answer to the PING";
+  let pinging =
+    Httpc_eio.create
+      ~config:{ config with tls = Ocaml_tls authenticator; ping_timeout = 0.5 }
+      ~sw ~net ~clock ()
+  in
+  let u p = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p in
+  fetch pinging (u "/before");
+  fetch ~timeout:0.3 pinging (u "/silent");
+  fetch pinging (u "/after");
+  print "connections opened: %d, open: %d" (Httpc_eio.opened pinging)
+    (Httpc_eio.connections pinging);
+  Httpc_eio.close pinging;
   Httpc_eio.close secure2;
   exit 0

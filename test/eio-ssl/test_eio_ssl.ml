@@ -55,19 +55,21 @@ let () =
             close ())
     | target -> respond reqd `OK ("HTTP/1.1, you asked for " ^ target)
   in
-  let h2 ~wake reqd =
-    (* Later, so that the requests are in progress at once. *)
-    Eio.Fiber.fork ~sw (fun () ->
-        Eio.Time.sleep clock 0.2;
-        let body = "HTTP/2, you asked for " ^ (H2.Reqd.request reqd).target in
-        H2.Reqd.respond_with_string reqd
-          (H2.Response.create
-             ~headers:
-               (H2.Headers.of_list
-                  [ ("content-length", string_of_int (String.length body)) ])
-             `OK)
-          body;
-        wake ())
+  let h2 ~wake ~silence reqd =
+    if (H2.Reqd.request reqd).target = "/silent" then silence ()
+    else
+      (* Later, so that the requests are in progress at once. *)
+      Eio.Fiber.fork ~sw (fun () ->
+          Eio.Time.sleep clock 0.2;
+          let body = "HTTP/2, you asked for " ^ (H2.Reqd.request reqd).target in
+          H2.Reqd.respond_with_string reqd
+            (H2.Response.create
+               ~headers:
+                 (H2.Headers.of_list
+                    [ ("content-length", string_of_int (String.length body)) ])
+               `OK)
+            body;
+          wake ())
   in
   let server_tls alpn =
     Result.get_ok
@@ -97,6 +99,20 @@ let () =
   |> List.sort compare
   |> List.iter (print "%s");
   print "connections opened: %d" (Httpc_eio_ssl.opened client);
+  print "== HTTP/2: a timeout, then no answer to the PING";
+  let pinging =
+    Httpc_eio_ssl.create
+      ~config:{ config with ping_timeout = 0.5 }
+      ~context ~sw ~net ~clock ()
+  in
+  List.iter
+    (fun (timeout, p) ->
+      print "%s" (fetch ?timeout pinging (url l2 "127.0.0.1" p)))
+    [ (None, "/before"); (Some 0.3, "/silent"); (None, "/after") ];
+  print "connections opened: %d, open: %d"
+    (Httpc_eio_ssl.opened pinging)
+    (Httpc_eio_ssl.connections pinging);
+  Httpc_eio_ssl.close pinging;
   print "== a CA that the client does not know";
   let stranger = Httpc_eio_ssl.create ~sw ~net ~clock () in
   print "%s" (fetch stranger (url l1 "127.0.0.1" "/a"));

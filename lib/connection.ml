@@ -215,6 +215,16 @@ let fail t msg =
   List.iter (fun r -> request_error r (`Failed msg)) t.active;
   t.on_change ()
 
+(* Over HTTP/2, a PING: [k true] once acknowledged, [k false] if the
+   connection closes first. *)
+let ping t k =
+  match t.proto with
+  | P2 h2 when t.failure = None && (not t.shut) && not t.reading_ended ->
+      H2.Client_connection.ping h2.h2 (fun r -> k (Result.is_ok r));
+      wake_writer t;
+      true
+  | _ -> false
+
 let shutdown t =
   if not t.shut then (
     t.shut <- true;

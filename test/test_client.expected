@@ -110,6 +110,22 @@ connections opened: 1, open: 1
 timeout
 200 conn 1 (at 1s)
 connections opened: 1, open: 1
+== HTTP/2: a timeout, then no answer to the PING: a new connection
+timed out: timeout (on a reused connection)
+at 1s
+in progress: no answer to a PING within 5 s
+next: 200 conn 2 (at 6s)
+connections opened: 2, open: 1
+== HTTP/2: a timeout, then GOAWAY instead of the PING's answer
+timed out: timeout (on a reused connection)
+next: 200 conn 2 (at 2s)
+first: 200 the first, answered (at 8s)
+connections opened: 2, open: 1
+== HTTP/2: a request cancelled, then no answer to the PING
+cancelled
+slow: cancelled
+next: 200 conn 2 (at 6s)
+connections opened: 2, open: 1
 == HTTP/2: a body given up resets its stream, not the connection
 big: 200, given up
 200 conn 1 (at 0s)

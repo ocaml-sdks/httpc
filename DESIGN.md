@@ -122,6 +122,20 @@ whether the request left:
   the response is reported as such, so that a runner can retry an
   idempotent request at once.
 
+A timeout closes an HTTP/1.1 connection, but over HTTP/2 it resets only
+the request's stream: the connection carries other requests. If its
+server is gone, though, the connection would take every request until
+TCP gives up. So after a timeout, or a cancellation before the
+response (how openapi-gen's runners time requests out), the client sends
+a PING, and gives the connection no request until the answer; requests
+wait for it as they wait for a connection that opens. A `GOAWAY` counts
+as an answer. Without one within `ping_timeout` (5 s), the connection
+fails with its requests, and the next requests go to a new one. A body
+given up sends no PING: that is routine, after a redirect for instance,
+and the next request's timeout catches a server that is gone. gcloud's `keepalive.ml` sends PINGs on a
+timer instead, which long gRPC streams need; requests with a timeout
+need them only after it.
+
 ### Two kinds of TLS
 
 TLS is either ocaml-tls, inside the connection, or the runner's own,
@@ -199,13 +213,9 @@ openapi-gen's `httpc` branch, until httpc is released.
    ALPN's three outcomes, on the virtual runner, and HTTP/2 over
    ocaml-tls on real sockets. openapi-gen's retry loop sends a request
    that httpc did not send (`sent = false`) again, whatever its method:
-   HTTP/2 servers refuse streams as they recycle connections. One thing
-   is left: a request's timeout resets its stream, and the connection
-   stays in the pool. An HTTP/2 connection whose server went silent
-   therefore takes every request until TCP gives up, where HTTP/1.1
-   would use a new connection for the next one. A PING after a timeout
-   (gcloud's `keepalive.ml`) would tell a dead connection from a slow
-   request.
+   HTTP/2 servers refuse streams as they recycle connections. A
+   request's timeout resets only its stream, so a PING then tells a slow
+   request from a server that is gone (see the client, above).
 3. **Lwt and Async drivers**, and their backends in openapi-gen.
 4. **What libcurl gives**: proxies, happy eyeballs, a timeout for each
    phase, client certificates, decompression with `decompress`.

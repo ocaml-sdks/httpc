@@ -99,6 +99,15 @@ type config = {
   http2 : bool;
       (** Whether https connections offer HTTP/2, through ALPN. The server
           chooses: HTTP/2 or HTTP/1.1. http URLs use HTTP/1.1. *)
+  ping_timeout : float;
+      (** After a request's timeout on an HTTP/2 connection, which carries
+          other requests, or its cancellation before the response, the
+          client sends a PING, and gives the connection no request until
+          the answer: requests wait for it, for up to [ping_timeout]
+          seconds, before their own timeouts start. Without an answer
+          within [ping_timeout] seconds, the server is taken as gone: the
+          connection fails, with its requests in progress, and the next
+          requests go to a new one. *)
 }
 
 val default_config : config

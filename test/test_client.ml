@@ -501,12 +501,81 @@ let () =
 let () =
   test "HTTP/2: a timeout resets its stream, not the connection"
     ~config:runner_tls (fun client ->
+      (* The server answers the PING that follows the timeout. *)
       serve2 (fun _ conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/slow" -> ()
           | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
       let* () = fetch ~timeout:1. client "https://example.test/slow" in
       fetch client "https://example.test/fast")
+
+let () =
+  test "HTTP/2: a timeout, then no answer to the PING: a new connection"
+    ~config:runner_tls (fun client ->
+      serve2 (fun server conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/hang" -> ()
+          | "/slow" ->
+              (* The server, or the network, is gone from now on. *)
+              server.silent <- true
+          | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      Vrun.spawn () (fun () ->
+          fetch ~label:"in progress: " client "https://example.test/hang");
+      let* () = tick () in
+      let* () =
+        fetch ~label:"timed out: " ~timeout:1. client
+          "https://example.test/slow"
+      in
+      print "at %gs" (Vrun.now ());
+      fetch ~label:"next: " client "https://example.test/next")
+
+let () =
+  test "HTTP/2: a timeout, then GOAWAY instead of the PING's answer"
+    ~config:runner_tls (fun client ->
+      serve2 (fun server conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/first" ->
+              Vrun.after 8. (fun () -> respond2 reqd `OK "the first, answered")
+          | "/slow" ->
+              (* Silent for a while, then going away. *)
+              server.silent <- true;
+              Vrun.after 2. (fun () ->
+                  server.silent <- false;
+                  Server.inject server (Server.goaway ~last:3 ~code:0))
+          | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      Vrun.spawn () (fun () ->
+          fetch ~label:"first: " client "https://example.test/first");
+      let* () = tick () in
+      let* () =
+        fetch ~label:"timed out: " ~timeout:1. client
+          "https://example.test/slow"
+      in
+      let* () = fetch ~label:"next: " client "https://example.test/next" in
+      Vrun.wait (fun k ->
+          Vrun.after 10. k;
+          ignore))
+
+let () =
+  test "HTTP/2: a request cancelled, then no answer to the PING"
+    ~config:runner_tls (fun client ->
+      serve2 (fun server conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/slow" -> server.silent <- true
+          | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      let p = get client "https://example.test/slow" in
+      Vrun.after 1. (fun () ->
+          print "cancelled";
+          Vrun.cancel p);
+      let* () =
+        Vrun.catch
+          (fun () ->
+            let* _ = p in
+            Vrun.return ())
+          (fun e ->
+            print "slow: %s" (show_exn e);
+            Vrun.return ())
+      in
+      fetch ~label:"next: " client "https://example.test/next")
 
 let () =
   test "HTTP/2: a body given up resets its stream, not the connection"

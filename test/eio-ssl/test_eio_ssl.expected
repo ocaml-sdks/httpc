@@ -8,6 +8,11 @@ connections opened: 1
 200 HTTP/2, you asked for /3
 200 HTTP/2, you asked for /4
 connections opened: 2
+== HTTP/2: a timeout, then no answer to the PING
+200 HTTP/2, you asked for /before
+timeout (on a reused connection)
+200 HTTP/2, you asked for /after
+connections opened: 2, open: 1
 == a CA that the client does not know
 connect failed: TLS:...
 == a name that the certificate does not give

@@ -44,7 +44,17 @@ let listen ~sw ~net ~clock ?tls ?h2 handler =
             in
             let server =
               Server.create ?tls
-                ?h2:(Option.map (fun h reqd -> h ~wake reqd) h2)
+                ?h2:
+                  (Option.map
+                     (fun h reqd ->
+                       (* [silence ()]: the server is gone from now on. *)
+                       let silence () =
+                         Option.iter
+                           (fun (s : Server.t) -> s.silent <- true)
+                           !self
+                       in
+                       h ~wake ~silence reqd)
+                     h2)
                 (fun reqd -> handler ~clock ~wake ~close reqd)
             in
             self := Some server;

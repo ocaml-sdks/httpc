@@ -32,8 +32,11 @@ jobs:
           opam install --deps-only --with-test ./httpc.opam
           opam exec -- dune build -p httpc @install
           opam exec -- dune build @@test/runtest
+      # eio-ssl's release needs Eio before 1.4: its development version,
+      # at the commit in vendor/EIO_SSL_VERSION, works with later ones.
       - if: matrix.ocaml != '4.14'
         run: |
-          opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam
+          opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
+          opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam ./httpc-eio-ssl.opam
           opam exec -- dune build @install
           opam exec -- dune runtest

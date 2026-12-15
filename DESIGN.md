@@ -133,16 +133,48 @@ connection sees plain HTTP. The configuration chooses: `Ocaml_tls` with
 an authenticator, or `Runner_tls`.
 
 ocaml-tls keeps TLS inside the tests on a virtual clock. OpenSSL is
-there for its speed and its maturity; which is faster, for handshakes
-and for transfers, is to be measured once both run under Eio. A driver's
-OpenSSL support is a package of its own, so that a program that does not
-want OpenSSL does not depend on it.
+there for its speed and its maturity. A driver's OpenSSL support is a
+package of its own, so that a program that does not want OpenSSL does
+not depend on it.
+
+`bench/run.sh` measures both from httpc-eio, against lighttpd on the
+same machine, with TLS 1.3, AES-128-GCM and X25519 on both sides. On
+2026-12-15, with OCaml 5.4.0, tls 2.1.5, mirage-crypto 2.4.1, ocaml-ssl
+0.8.1 over OpenSSL 4.0.3, and lighttpd 1.4.85, on an Intel i7-1165G7,
+one run gave:
+
+| | ocaml-tls | OpenSSL |
+|---|---|---|
+| download, HTTP/1.1 | 241 MiB/s | 668 MiB/s |
+| download, HTTP/2 | 284 MiB/s | 482 MiB/s |
+| new connections, HTTP/1.1 | 405 /s | 1 102 /s |
+| new connections, HTTP/2 | 318 /s | 606 /s |
+| small requests, one by one, HTTP/1.1 | 26 100 /s | 25 800 /s |
+| small requests, one by one, HTTP/2 | 20 200 /s | 19 100 /s |
+| small requests, 50 at once, HTTP/1.1 | 38 400 /s | 26 400 /s |
+| small requests, 50 at once, HTTP/2 | 30 000 /s | 30 600 /s |
+
+OpenSSL moves bytes 1.7 to 2.8 times as fast, and opens connections 1.9
+to 2.7 times as fast. For small requests, TLS is not what costs: the rates are
+about the same, except 50 at once over HTTP/1.1, where ocaml-tls was
+faster. Most API calls are small requests on a reused connection,
+so ocaml-tls stays the default, and OpenSSL is for large transfers and
+for programs that open many connections.
+
+The first measures found something else: HTTP/2 lost about 40 ms at a
+time, for at most 1 200 small requests and 20 new connections a second. Nagle's
+algorithm held a write back until the server acknowledged the one
+before, which servers delay. httpc-eio now sets `TCP_NODELAY` on every
+connection, as libcurl does.
 
 ### Drivers
 
 `httpc-eio`, `httpc-lwt` and `httpc-async` each give a runner: sockets,
 timers, DNS. `httpc-eio-ssl` and its siblings add OpenSSL, through
-eio-ssl, lwt_ssl and async_ssl. JavaScript keeps `fetch`, which openapi-gen's JS backend
+eio-ssl, lwt_ssl and async_ssl. `httpc-eio` makes its runner with a
+functor over a TLS, which `httpc-eio-ssl` applies to eio-ssl. eio-ssl's
+release needs Eio before 1.4, so httpc pins its development version
+until the next release. JavaScript keeps `fetch`, which openapi-gen's JS backend
 already uses.
 
 ### openapi-gen's backends
@@ -165,16 +197,15 @@ openapi-gen's `httpc` branch, until httpc is released.
    framing. This is done: the tests cover streams at once, the server's
    limit, resets from either side, `GOAWAY`, flow control both ways, and
    ALPN's three outcomes, on the virtual runner, and HTTP/2 over
-   ocaml-tls on real sockets. Two things are left:
-   - openapi-gen's transport turns httpc's errors into exceptions, so its
-     retry loop does not see that a refused request (`sent = false`) can
-     be sent again, whatever its method. With HTTP/2, servers refuse
-     streams as they recycle connections.
-   - A request's timeout resets its stream, and the connection stays in
-     the pool. An HTTP/2 connection whose server went silent therefore
-     takes every request until TCP gives up, where HTTP/1.1 would use a
-     new connection for the next one. A PING after a timeout (gcloud's
-     `keepalive.ml`) would tell a dead connection from a slow request.
+   ocaml-tls on real sockets. openapi-gen's retry loop sends a request
+   that httpc did not send (`sent = false`) again, whatever its method:
+   HTTP/2 servers refuse streams as they recycle connections. One thing
+   is left: a request's timeout resets its stream, and the connection
+   stays in the pool. An HTTP/2 connection whose server went silent
+   therefore takes every request until TCP gives up, where HTTP/1.1
+   would use a new connection for the next one. A PING after a timeout
+   (gcloud's `keepalive.ml`) would tell a dead connection from a slow
+   request.
 3. **Lwt and Async drivers**, and their backends in openapi-gen.
 4. **What libcurl gives**: proxies, happy eyeballs, a timeout for each
    phase, client certificates, decompression with `decompress`.

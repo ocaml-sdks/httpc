@@ -46,3 +46,24 @@
   ca-certs
   mirage-crypto-rng
   (eio_main :with-test)))
+
+(package
+ (name httpc-eio-ssl)
+ (synopsis "httpc with Eio and OpenSSL")
+ (description
+  "httpc-eio's runner with OpenSSL as its TLS, through ocaml-ssl and eio-ssl.")
+ (depends
+  (ocaml
+   (>= 5.1))
+  (httpc
+   (= :version))
+  (httpc-eio
+   (= :version))
+  (eio
+   (>= 1.4))
+  eio-ssl
+  (ssl
+   (>= 0.7.0))
+  (eio_main :with-test)
+  (tls :with-test)
+  (x509 :with-test)))

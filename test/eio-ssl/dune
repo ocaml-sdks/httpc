@@ -1,0 +1,14 @@
+(executable
+ (name test_eio_ssl)
+ (libraries httpc httpc-eio-ssl httpc_test_support listener httpun h2 tls
+  x509 eio eio_main))
+
+(rule
+ (alias runtest)
+ (package httpc-eio-ssl)
+ (action
+  (progn
+   (with-stdout-to
+    test_eio_ssl.output
+    (run %{exe:test_eio_ssl.exe}))
+   (diff test_eio_ssl.expected test_eio_ssl.output))))

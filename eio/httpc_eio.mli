@@ -20,15 +20,47 @@
     The connections belong to the switch: they close when it ends, and
     they do not keep it open. A request is cancelled with its fibre. *)
 
-module Runner :
-  Httpc.Client.RUNNER
-    with type 'a io = 'a
-     and type scope =
-      Eio.Switch.t
-      * [ `Generic ] Eio.Net.ty Eio.Resource.t
-      * float Eio.Time.clock_ty Eio.Resource.t
+(** The runner, over a network whose sockets have the type [tag], with a
+    TLS of its own: what [Runner_tls] uses ({!Httpc.Client.tls}). *)
+module type TLS = sig
+  type tag = private [> `Generic ]
+
+  type config
+  (** What the TLS needs from each client, such as a context. *)
+
+  val connect :
+    config ->
+    host:string ->
+    alpn:string list ->
+    tag Eio.Net.stream_socket_ty Eio.Resource.t ->
+    Eio.Flow.two_way_ty Eio.Resource.t * string option
+  (** [connect config ~host ~alpn socket] secures a connected socket, checking the
+      server's certificate against [host], and offering [alpn]. It returns
+      the secured flow, and the protocol ALPN chose. It raises on failure:
+      [Failure] with a message, or the TLS library's exception. *)
+end
+
+module Make_runner (T : TLS) : sig
+  type scope = {
+    sw : Eio.Switch.t;  (** Owns the background tasks and the connections. *)
+    net : T.tag Eio.Net.ty Eio.Resource.t;
+    clock : float Eio.Time.clock_ty Eio.Resource.t;
+    tls : T.config;
+  }
+
+  include Httpc.Client.RUNNER with type 'a io = 'a and type scope := scope
+end
+
+module No_tls : TLS with type tag = [ `Generic ] and type config = unit
+
+module Runner : module type of Make_runner (No_tls)
+(** Without a TLS of its own: [Runner_tls] fails. *)
 
 include Httpc.Client.S with type 'a io = 'a and type scope = Runner.scope
+
+val seed_rng : unit -> unit
+(** Seeds Mirage_crypto_rng's generator, which ocaml-tls needs, from the
+    system, unless it is seeded already. {!create} calls it. *)
 
 val default_config : unit -> Httpc.Client.config
 (** {!Httpc.Client.default_config} with ocaml-tls, which checks server

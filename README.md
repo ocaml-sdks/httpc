@@ -18,10 +18,12 @@ there is:
 - a client written once over a runner: timeouts that start once a
   request has a connection, cancellation, streamed bodies both ways,
   errors that say whether a request was sent;
-- `httpc-eio`, the runner for Eio.
+- `httpc-eio`, the runner for Eio, and `httpc-eio-ssl`, which gives it
+  OpenSSL as its TLS.
 
 The tests run the client on a virtual clock, against servers (httpun's
 and h2's) that have no I/O either, and `httpc-eio` on real sockets.
+`bench/run.sh` compares ocaml-tls with OpenSSL against lighttpd.
 
 ## Building
 
@@ -37,8 +39,17 @@ ln -s ../../httpun vendor/httpun
 git clone https://github.com/ocaml-sdks/ocaml-h2.git ../ocaml-h2
 git -C ../ocaml-h2 checkout $(cat vendor/OCAML_H2_VERSION)
 ln -s ../../ocaml-h2 vendor/ocaml-h2
-opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam
+opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
+opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam ./httpc-eio-ssl.opam
 dune runtest
+```
+
+eio-ssl is pinned because its release needs Eio before 1.4; its
+development version, at the commit in `vendor/EIO_SSL_VERSION`, works
+with later ones. Without it, build the other packages alone:
+
+```sh
+dune build -p httpc,httpc-eio @install @runtest
 ```
 
 ## License

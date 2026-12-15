@@ -1,4 +1,24 @@
-module Runner = struct
+module type TLS = sig
+  type tag = private [> `Generic ]
+  type config
+
+  val connect :
+    config ->
+    host:string ->
+    alpn:string list ->
+    tag Eio.Net.stream_socket_ty Eio.Resource.t ->
+    Eio.Flow.two_way_ty Eio.Resource.t * string option
+end
+
+module No_tls = struct
+  type tag = [ `Generic ]
+  type config = unit
+
+  let connect () ~host:_ ~alpn:_ _ =
+    failwith "httpc-eio has no TLS of its own: use Ocaml_tls"
+end
+
+module Make_runner (T : TLS) = struct
   type 'a io = 'a
 
   let return x = x
@@ -22,19 +42,21 @@ module Runner = struct
         undo ();
         raise e
 
-  type scope =
-    Eio.Switch.t
-    * [ `Generic ] Eio.Net.ty Eio.Resource.t
-    * float Eio.Time.clock_ty Eio.Resource.t
+  type scope = {
+    sw : Eio.Switch.t;
+    net : T.tag Eio.Net.ty Eio.Resource.t;
+    clock : float Eio.Time.clock_ty Eio.Resource.t;
+    tls : T.config;
+  }
 
   let now = Unix.gettimeofday
 
-  let spawn ((sw, _, _) : scope) f =
+  let spawn { sw; _ } f =
     Eio.Fiber.fork_daemon ~sw (fun () ->
         f ();
         `Stop_daemon)
 
-  let timer ((sw, _, clock) : scope) d f =
+  let timer { sw; clock; _ } d f =
     let cancelled = ref false in
     let context = ref None in
     Eio.Fiber.fork_daemon ~sw (fun () ->
@@ -52,20 +74,23 @@ module Runner = struct
         Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context)
 
   type socket = {
-    flow : [ `Generic ] Eio.Net.stream_socket_ty Eio.Resource.t;
+    flow : Eio.Flow.two_way_ty Eio.Resource.t;
+    tcp : Eio.Flow.two_way_ty Eio.Resource.t;
+        (* The TCP socket, under the TLS that [flow] may add. *)
     release : unit Eio.Promise.u;
     mutable closed : bool;
   }
 
   let message = function
     | Failure m -> m
+    | End_of_file -> "the connection closed"
     | Eio.Io _ as e -> Fmt.str "%a" Eio.Exn.pp e
     | e -> Printexc.to_string e
 
   (* The socket belongs to a switch of its own, in a fibre of the scope's
      switch, released when the socket is closed or the scope's switch
      ends. *)
-  let connect_one (sw, net, _) addr =
+  let connect_one { sw; net; _ } addr =
     let ready, set_ready = Eio.Promise.create () in
     let released, release = Eio.Promise.create () in
     Eio.Fiber.fork_daemon ~sw (fun () ->
@@ -73,6 +98,16 @@ module Runner = struct
            Eio.Switch.run (fun sw ->
                match Eio.Net.connect ~sw net addr with
                | flow ->
+                   (* Requests are written whole: Nagle's algorithm would
+                      only hold back the next one, or an HTTP/2 frame,
+                      until the server acknowledges the last. *)
+                   (match Eio_unix.Resource.fd_opt flow with
+                   | Some fd -> (
+                       try
+                         Eio_unix.Fd.use_exn "TCP_NODELAY" fd (fun fd ->
+                             Unix.setsockopt fd Unix.TCP_NODELAY true)
+                       with Unix.Unix_error _ -> ())
+                   | None -> ());
                    Eio.Promise.resolve set_ready (Ok flow);
                    Eio.Promise.await released
                | exception (Eio.Cancel.Cancelled _ as e) -> raise e
@@ -84,12 +119,12 @@ module Runner = struct
         | e -> ignore (Eio.Promise.try_resolve set_ready (Error e) : bool));
         `Stop_daemon);
     match Eio.Promise.await ready with
-    | Ok flow -> { flow; release; closed = false }
+    | Ok flow -> (flow, release)
     | Error (Eio.Cancel.Cancelled _ as e) -> raise e
     | Error e -> failwith (message e)
 
   (* The addresses in order, until one connects. *)
-  let connect ((_, net, _) as scope) ~host ~port =
+  let connect_raw ({ net; _ } as scope) ~host ~port =
     let addresses =
       match
         Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host
@@ -109,8 +144,26 @@ module Runner = struct
     in
     any addresses
 
-  let connect_tls _ ~host:_ ~port:_ ~alpn:_ =
-    failwith "httpc-eio has no TLS of its own: use Ocaml_tls"
+  let connect scope ~host ~port =
+    let flow, release = connect_raw scope ~host ~port in
+    let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
+    { flow; tcp = flow; release; closed = false }
+
+  (* TLS on the socket, by [T]: the socket is closed if it fails. *)
+  let connect_tls scope ~host ~port ~alpn =
+    let flow, release = connect_raw scope ~host ~port in
+    match T.connect scope.tls ~host ~alpn flow with
+    | tls, chosen ->
+        ( {
+            flow = tls;
+            tcp = (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
+            release;
+            closed = false;
+          },
+          chosen )
+    | exception e ->
+        ignore (Eio.Promise.try_resolve release () : bool);
+        raise e
 
   let read s buf ~off ~len =
     if s.closed then 0
@@ -118,23 +171,45 @@ module Runner = struct
       match Eio.Flow.single_read s.flow (Cstruct.of_bigarray buf ~off ~len) with
       | n -> n
       | exception End_of_file -> 0
-      | exception Eio.Io _ when s.closed -> 0
-      | exception (Eio.Io _ as e) -> failwith (message e)
+      | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+      | exception _ when s.closed -> 0
+      | exception e -> failwith (message e)
 
+  (* Small writes go as one: a TLS of the runner's own, such as eio-ssl,
+     makes a record of each buffer. *)
   let write s strings =
-    match Eio.Flow.write s.flow (List.map Cstruct.of_string strings) with
+    let buffers =
+      match strings with
+      | [ _ ] | [] -> List.map Cstruct.of_string strings
+      | _ ->
+          let length =
+            List.fold_left (fun n s -> n + String.length s) 0 strings
+          in
+          if length <= 65536 then
+            [ Cstruct.of_string (String.concat "" strings) ]
+          else List.map Cstruct.of_string strings
+    in
+    match Eio.Flow.write s.flow buffers with
     | () -> ()
-    | exception (Eio.Io _ as e) -> failwith (message e)
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+    | exception e -> failwith (message e)
 
+  (* TLS's close, then TCP's, which also wakes a read in progress. The
+     socket's switch may have ended already. *)
   let close s =
     if not s.closed then (
       s.closed <- true;
-      (* The socket's switch may have ended already. *)
-      (try Eio.Flow.shutdown s.flow `All
-       with Eio.Io _ | Invalid_argument _ -> ());
+      let shutdown flow =
+        try Eio.Flow.shutdown flow `All with
+        | Eio.Cancel.Cancelled _ as e -> raise e
+        | _ -> ()
+      in
+      shutdown s.flow;
+      if s.tcp != s.flow then shutdown s.tcp;
       ignore (Eio.Promise.try_resolve s.release () : bool))
 end
 
+module Runner = Make_runner (No_tls)
 include Httpc.Client.Make (Runner)
 
 (* ocaml-tls needs Mirage_crypto_rng's generator. *)
@@ -156,6 +231,9 @@ let create ?config ~sw ~net ~clock () =
   seed_rng ();
   let config = match config with Some c -> c | None -> default_config () in
   create ~config
-    ( sw,
-      (net :> [ `Generic ] Eio.Net.ty Eio.Resource.t),
-      (clock :> float Eio.Time.clock_ty Eio.Resource.t) )
+    {
+      Runner.sw;
+      net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
+      clock :> float Eio.Time.clock_ty Eio.Resource.t;
+      tls = ();
+    }

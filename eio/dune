@@ -1,0 +1,5 @@
+(library
+ (name httpc_eio)
+ (public_name httpc-eio)
+ (libraries httpc eio cstruct fmt unix ca-certs mirage-crypto-rng
+  mirage-crypto-rng.unix))

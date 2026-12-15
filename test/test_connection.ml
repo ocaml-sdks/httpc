@@ -1,3 +1,4 @@
+open Httpc_test_support
 (* Httpc.Connection against a server without I/O (Server), bytes moved by
    hand: requests reused on one connection, request bodies, back-pressure,
    a server that closes, errors that say whether the request left, TLS. *)

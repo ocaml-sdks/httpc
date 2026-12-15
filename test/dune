@@ -1,8 +1,9 @@
 (executables
  (names test_connection test_client)
- (modules server certs vrun test_connection test_client)
+ (modules vrun test_connection test_client)
  (libraries
   httpc
+  httpc_test_support
   httpun
   tls
   x509

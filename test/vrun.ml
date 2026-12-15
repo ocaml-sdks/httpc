@@ -1,3 +1,4 @@
+open Httpc_test_support
 (* A deterministic runner for Httpc.Client.Make: promises run by a loop, a
    virtual clock that moves only when nothing else can run, and sockets
    connected in memory to servers without I/O (Server). Promises can be

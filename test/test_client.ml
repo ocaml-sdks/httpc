@@ -1,3 +1,4 @@
+open Httpc_test_support
 (* Httpc.Client on the virtual runner (Vrun): the pool, its queue and its
    limits, timeouts, cancellation, request bodies, errors, and both kinds
    of TLS. *)

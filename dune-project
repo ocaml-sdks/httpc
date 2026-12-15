@@ -29,3 +29,19 @@
   (domain-name :with-test)
   (ptime :with-test)
   (mirage-crypto-rng :with-test)))
+
+(package
+ (name httpc-eio)
+ (synopsis "httpc with Eio")
+ (depends
+  (ocaml
+   (>= 5.1))
+  (httpc
+   (= :version))
+  (eio
+   (>= 1.0))
+  cstruct
+  fmt
+  ca-certs
+  mirage-crypto-rng
+  (eio_main :with-test)))

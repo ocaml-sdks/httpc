@@ -1,5 +1,5 @@
 (* Certificates made for the tests: a CA, and the certificate it signs
-   for example.test. *)
+   for example.test and 127.0.0.1. *)
 
 let () = Mirage_crypto_rng_unix.use_default ()
 
@@ -35,7 +35,11 @@ let certificates name =
       ~extensions:
         X509.Extension.(
           singleton Subject_alt_name
-            (false, X509.General_name.(singleton DNS [ name ])))
+            ( false,
+              X509.General_name.(
+                add IP
+                  [ Ipaddr.V4.to_octets Ipaddr.V4.localhost ]
+                  (singleton DNS [ name ])) ))
   in
   (ca, cert, key)
 

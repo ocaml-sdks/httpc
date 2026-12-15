@@ -7,6 +7,10 @@ on:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        ocaml: ["5.4", "4.14"]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -17,7 +21,15 @@ jobs:
           git -C vendor/httpun checkout -q FETCH_HEAD
       - uses: ocaml/setup-ocaml@v3
         with:
-          ocaml-compiler: "5.4"
-      - run: opam install --deps-only --with-test ./httpc.opam
-      - run: opam exec -- dune build @install
-      - run: opam exec -- dune runtest
+          ocaml-compiler: ${{ matrix.ocaml }}
+      # httpc on every version; httpc-eio needs OCaml 5.
+      - if: matrix.ocaml == '4.14'
+        run: |
+          opam install --deps-only --with-test ./httpc.opam
+          opam exec -- dune build -p httpc @install
+          opam exec -- dune build @@test/runtest
+      - if: matrix.ocaml != '4.14'
+        run: |
+          opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam
+          opam exec -- dune build @install
+          opam exec -- dune runtest

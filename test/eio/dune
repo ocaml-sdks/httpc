@@ -1,0 +1,14 @@
+(executable
+ (name test_eio)
+ (libraries httpc httpc-eio httpc_test_support httpun tls x509 ptime
+  ptime.clock.os eio eio_main cstruct))
+
+(rule
+ (alias runtest)
+ (package httpc-eio)
+ (action
+  (progn
+   (with-stdout-to
+    test_eio.output
+    (run %{exe:test_eio.exe}))
+   (diff test_eio.expected test_eio.output))))

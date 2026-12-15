@@ -167,9 +167,10 @@ let () =
   run c server;
   print "sent: %b, closed: %b" (C.sent r2) (C.is_closed c)
 
-(* The socket fails before the request is written. *)
+(* A write fails: its bytes may have left, so the request counts as sent;
+   the error comes once the reading ends. *)
 let () =
-  print "== the socket fails before the request is written";
+  print "== a write fails";
   let s = Server.create (fun reqd -> respond reqd `OK "") in
   let c = C.create () in
   run c s;
@@ -178,6 +179,50 @@ let () =
   (match C.next_write c with
   | `Write _ -> C.write_failed c "broken pipe"
   | _ -> print "nothing to write?");
+  print "sent: %b, can take: %b" (C.sent r) (C.can_take c);
+  C.read_done c 0
+
+(* The server answers before the body is written, then stops reading: the
+   write fails, and the answer is read. *)
+let () =
+  print "== an early answer, then a failed write";
+  let s = Server.create (fun reqd -> respond reqd `Unauthorized "no") in
+  let c = C.create () in
+  run c s;
+  let rr = ref None in
+  let r =
+    C.request c ~meth:"PUT" ~target:"/upload"
+      ~headers:[ ("Host", "example.test") ]
+      ~length:(`Fixed 100_000L)
+      ~on_response:(fun resp ->
+        print "status %d" resp.C.status;
+        read_all (Option.get !rr) (fun body -> print "body: %s" body))
+      ~on_error:report_error
+  in
+  rr := Some r;
+  (* The head goes out, and the server answers it. *)
+  (match C.next_write c with
+  | `Write strings ->
+      List.iter (Server.input s) strings;
+      C.write_done c
+  | _ -> print "nothing to write?");
+  C.write r (String.make 100_000 'x');
+  C.close_body r;
+  (match C.next_write c with
+  | `Write _ -> C.write_failed c "broken pipe"
+  | _ -> print "nothing to write?");
+  run c s
+
+(* The server closes the connection before the request is written: the
+   request was not sent. *)
+let () =
+  print "== closed before the request is written";
+  let s = Server.create (fun reqd -> respond reqd `OK "") in
+  let c = C.create () in
+  run c s;
+  let r = get c ~target:"/" ~on_error:report_error (fun _ -> ()) in
+  C.close_body r;
+  C.read_done c 0;
   print "sent: %b" (C.sent r)
 
 (* A response body that is not read: the client stops reading. *)

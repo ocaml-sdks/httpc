@@ -296,6 +296,40 @@ let () =
       | Ok _ -> print "a response?");
       Vrun.return ())
 
+(* A body of another length than announced: an error at once, as the
+   server would wait for the rest, or take the extra bytes for the next
+   request. *)
+let () =
+  List.iter
+    (fun (name, chunks) ->
+      test name (fun client ->
+          serve (fun _ _ _ -> ());
+          let chunks = ref chunks in
+          let next () =
+            match !chunks with
+            | [] -> Vrun.return None
+            | c :: rest ->
+                chunks := rest;
+                Vrun.return (Some c)
+          in
+          let* r =
+            Client.send client
+              {
+                meth = "PUT";
+                url = "http://example.test/";
+                headers = [];
+                body = Client.Stream { length = Some 10L; next };
+              }
+          in
+          (match r with
+          | Error e -> print "%s" (C.error_to_string e)
+          | Ok _ -> print "a response?");
+          Vrun.return ()))
+    [
+      ("a request body shorter than its length", [ "12345"; "678" ]);
+      ("a request body longer than its length", [ "12345"; "678"; "9abc" ]);
+    ]
+
 let () =
   test "https without TLS configured" (fun client ->
       fetch client "https://example.test/")

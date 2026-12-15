@@ -578,7 +578,11 @@ module Make (R : RUNNER) = struct
           | String s ->
               Connection.write r s;
               Connection.close_body r
-          | Stream { next; _ } ->
+          | Stream { next; length } ->
+              let written = ref 0L in
+              let body_error m =
+                fail_with { sent = Connection.sent r; reused; reason = `Body m }
+              in
               let rec pump () =
                 let* chunk =
                   R.catch
@@ -600,10 +604,30 @@ module Make (R : RUNNER) = struct
                             | e -> Printexc.to_string e);
                       };
                     return ()
-                | Ok None ->
-                    Connection.close_body r;
+                | Ok None -> (
+                    match length with
+                    | Some n when !written < n ->
+                        body_error
+                          (Printf.sprintf
+                             "shorter than its length (%Ld of %Ld bytes)"
+                             !written n);
+                        return ()
+                    | _ ->
+                        Connection.close_body r;
+                        return ())
+                | Ok (Some s)
+                  when match length with
+                       | Some n ->
+                           Int64.add !written (Int64.of_int (String.length s))
+                           > n
+                       | None -> false ->
+                    body_error
+                      (Printf.sprintf "longer than its length (%Ld bytes)"
+                         (Option.get length));
                     return ()
                 | Ok (Some s) ->
+                    written :=
+                      Int64.add !written (Int64.of_int (String.length s));
                     Connection.write r s;
                     let* () =
                       R.wait (fun k ->

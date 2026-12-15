@@ -49,7 +49,8 @@ val write_done : t -> unit
 (** The strings of the last [`Write] were written. *)
 
 val write_failed : t -> string -> unit
-(** The socket failed while writing. *)
+(** The socket failed while writing. The reading goes on: the server may
+    have answered, before it stopped reading. *)
 
 val on_writable : t -> (unit -> unit) -> unit
 (** After [`Yield] from {!next_write}: the function is called once there
@@ -87,8 +88,9 @@ type request
 
 type error = {
   sent : bool;
-      (** Whether a byte of the request was written to the socket. When it
-          is [false], the server cannot have seen the request. *)
+      (** Whether a byte of the request was handed to the socket, the bytes
+          of a failed write included. When it is [false], the server cannot
+          have seen the request. *)
   reason :
     [ `Closed_before_response
       (** The connection closed before any byte of the response. *)

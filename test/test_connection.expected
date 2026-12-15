@@ -19,8 +19,14 @@ closed: true
 body: first
 error: the connection closed before the response
 sent: true, closed: true
-== the socket fails before the request is written
-error: write: broken pipe (the request was not sent)
+== a write fails
+sent: true, can take: false
+error: write: broken pipe
+== an early answer, then a failed write
+status 401
+body: no
+== closed before the request is written
+error: the connection closed before the response (the request was not sent)
 sent: false
 == back-pressure on a response body
 status 200

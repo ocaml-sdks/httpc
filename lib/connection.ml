@@ -63,6 +63,9 @@ and t = {
   mutable eof : bool; (* the input ended *)
   mutable reading_ended : bool;
   mutable failure : string option;
+  mutable write_failure : string option;
+      (* The socket failed while writing: the reading goes on, since the
+         server may have answered (an early error, typically). *)
   mutable current : request option;
   mutable writer_waiter : (unit -> unit) option;
   mutable h1_writer_waiting : bool;
@@ -75,7 +78,8 @@ let is_closed t = t.reading_ended
 let set_on_change t f = t.on_change <- f
 
 let is_ready t =
-  t.failure = None && (not t.reading_ended) && (not t.shut)
+  t.failure = None && t.write_failure = None && (not t.reading_ended)
+  && (not t.shut)
   && match t.tls with No_tls | Established _ -> true | _ -> false
 
 let can_take t = is_ready t && t.current = None
@@ -105,6 +109,7 @@ let create ?tls () =
     eof = false;
     reading_ended = false;
     failure = None;
+    write_failure = None;
     current = None;
     writer_waiter = None;
     h1_writer_waiting = false;
@@ -333,11 +338,18 @@ let write_done t =
       t.h1_written <- t.h1_written + n;
       if n > 0 then H.Client_connection.report_write_result t.h1 (`Ok n)
 
+(* The bytes of a failed write may have left, in part: they count as
+   written, so that [sent] is [false] only when no byte of a request was
+   handed to the socket. *)
 let write_failed t msg =
+  (match t.writing with
+  | Some n -> t.h1_written <- t.h1_written + n
+  | None -> ());
   t.writing <- None;
+  if t.write_failure = None then t.write_failure <- Some ("write: " ^ msg);
   H.Client_connection.report_write_result t.h1 `Closed;
-  fail t ("write: " ^ msg);
-  wake_writer t
+  wake_writer t;
+  t.on_change ()
 
 let shutdown t =
   if not t.shut then (
@@ -371,8 +383,10 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
          let reason =
            match e with
            | `Malformed_response "unexpected eof"
-             when (not r.responded) && t.h1_read = r.start_read ->
-               `Closed_before_response
+             when (not r.responded) && t.h1_read = r.start_read -> (
+               match t.write_failure with
+               | Some m -> `Failed m
+               | None -> `Closed_before_response)
            | `Malformed_response m -> `Malformed_response m
            | `Invalid_response_body_length _ ->
                `Malformed_response "invalid body length"

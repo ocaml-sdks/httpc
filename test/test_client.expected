@@ -49,6 +49,12 @@ connections opened: 1, open: 0
 == a request body that fails
 the request's body failed: the file went away
 connections opened: 1, open: 0
+== a request body shorter than its length
+the request's body failed: shorter than its length (8 of 10 bytes)
+connections opened: 1, open: 0
+== a request body longer than its length
+the request's body failed: longer than its length (10 bytes)
+connections opened: 1, open: 0
 == https without TLS configured
 https needs TLS in the configuration (the request was not sent)
 connections opened: 0, open: 0

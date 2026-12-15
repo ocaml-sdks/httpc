@@ -19,6 +19,9 @@
 == 100 Continue, then the response
   200, 2 bytes "ok"
   read 105 bytes, at 0s
+== an empty line of bare LFs, then a header that never ends
+  error: malformed response: a head larger than 256 KiB
+  read 262169 bytes, at 0.63s
 == 100 Continue, for ever
   error: malformed response: more than 16 interim responses (1xx)
   read 425 bytes, at 0.16s
@@ -69,6 +72,9 @@
 == a header of 4 KiB, then 16,000 references to it (HTTP/2)
   error: malformed response: headers larger than 256 KiB
   read 20045 bytes, at 0s
+== 100 Continue and 103 Early Hints, then the response (HTTP/2)
+  200, 2 bytes "ok"
+  read 85 bytes, at 0s
 == PINGs, for ever (HTTP/2)
   cancelled at the deadline
   read 327506 bytes, at 3s

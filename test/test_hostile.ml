@@ -245,6 +245,10 @@ let () =
          Content-Length: 2\r\n\
          \r\n\
          ok");
+  case "an empty line of bare LFs, then a header that never ends"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s "HTTP/1.1 200 OK\r\nX-a: b\n\n";
+      endless s (String.make 4096 'b'));
   case "100 Continue, for ever" (fun s ~conn:_ ~stream:_ ~n:_ ->
       endless s "HTTP/1.1 100 Continue\r\n\r\n");
   case "a negative Content-Length" (fun s ~conn:_ ~stream:_ ~n:_ ->
@@ -339,6 +343,12 @@ let () =
           ^ frames (off + k)
       in
       Server.send s (frames 0));
+  case ~h2:true "100 Continue and 103 Early Hints, then the response"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream "\x08\x03100"
+        ^ headers ~stream "\x08\x03103"
+        ^ ok2 ~stream));
   case ~h2:true "PINGs, for ever" (fun s ~conn:_ ~stream:_ ~n:_ ->
       endless s
         (String.concat ""

@@ -557,16 +557,18 @@ let fail_malformed t m =
   wake_writer t;
   t.on_change ()
 
-(* The end of a head in [s], from [from]: an empty line, after CRLF or LF
-   alone. *)
-let head_end s from =
-  let n = String.length s in
+(* The end of a head in [b], looking from [from]: an empty line. httpun
+   ends lines at CRLF only, and so does this. *)
+let head_end b from =
+  let n = Buffer.length b in
   let rec go i =
-    if i >= n then None
-    else if s.[i] = '\n' then
-      if i + 1 < n && s.[i + 1] = '\n' then Some (i + 2)
-      else if i + 2 < n && s.[i + 1] = '\r' && s.[i + 2] = '\n' then Some (i + 3)
-      else go (i + 1)
+    if i + 3 >= n then None
+    else if
+      Buffer.nth b i = '\r'
+      && Buffer.nth b (i + 1) = '\n'
+      && Buffer.nth b (i + 2) = '\r'
+      && Buffer.nth b (i + 3) = '\n'
+    then Some (i + 4)
     else go (i + 1)
   in
   go from
@@ -587,10 +589,9 @@ let is_interim s =
    Interim responses are dropped (httpun would take them for the
    response); a head too large, or too many interim ones, fail. *)
 let rec head_bytes t b data =
-  let from = max 0 (Buffer.length b - 2) in
+  let from = max 0 (Buffer.length b - 3) in
   Buffer.add_string b data;
-  let s = Buffer.contents b in
-  match head_end s from with
+  match head_end b from with
   | None ->
       if Buffer.length b > max_head then
         fail_malformed t
@@ -598,7 +599,8 @@ let rec head_bytes t b data =
   | Some i when i > max_head ->
       fail_malformed t
         (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
-  | Some i when is_interim s ->
+  | Some i when is_interim (Buffer.sub b 0 (min i 12)) ->
+      let s = Buffer.contents b in
       t.interim <- t.interim + 1;
       if t.interim > max_interim then
         fail_malformed t
@@ -608,7 +610,7 @@ let rec head_bytes t b data =
         head_bytes t b (String.sub s i (String.length s - i)))
   | Some _ ->
       t.head <- None;
-      append_plain t s;
+      append_plain t (Buffer.contents b);
       pump t
 
 let feed t data =

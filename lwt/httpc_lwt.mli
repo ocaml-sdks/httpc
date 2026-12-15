@@ -29,11 +29,13 @@ module type TLS = sig
   val connect :
     config ->
     host:string ->
+    port:int ->
     alpn:string list ->
     Lwt_unix.file_descr ->
     (flow * string option) Lwt.t
-  (** [connect config ~host ~alpn fd] secures a connected socket, checking
-      the server's certificate against [host], and offering [alpn]. It
+  (** [connect config ~host ~port ~alpn fd] secures a socket connected to
+      [host] and [port], checking the server's certificate against [host],
+      and offering [alpn]. It
       returns the secured flow, and the protocol ALPN chose. It fails with
       [Failure] and a message, or the TLS library's exception. *)
 end

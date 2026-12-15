@@ -246,8 +246,19 @@ lifetime. The bench's last row, one client opening 500 connections one
 after the other, measures it. On a busy machine, where OpenSSL's rows,
 which do not resume, varied by up to a third from one run to the next,
 two runs gave 2.0 and 3.8 times as many connections a second as without
-resumption over HTTP/1.1, and 1.4 and 1.6 times over HTTP/2. OpenSSL does
-not resume yet (see TODO.md).
+resumption over HTTP/1.1, and 1.4 and 1.6 times over HTTP/2.
+
+With OpenSSL, the drivers resume sessions too, with functions that a
+branch of ocaml-ssl adds (`Ssl.get_session`, `Ssl.set_session`; see the
+README). A connection keeps its session once it can be resumed, which
+with TLS 1.3 is after the first read that brought the server's ticket,
+and a new connection to the same host and port offers it. A TLS 1.3
+session is offered once: a connection that resumed one and got no new
+ticket gives the same session back, and it is not kept again. lighttpd
+gives no ticket on a resumed connection, so in the bench every other
+connection resumes; OpenSSL's own server gives one, and with it every
+connection would. OpenSSL's full handshake is already cheap, and on the
+busy machine the gain was lost in the noise.
 
 The first measures found something else: HTTP/2 lost about 40 ms at a
 time, for at most 1 200 small requests and 20 new connections a second. Nagle's

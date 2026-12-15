@@ -10,6 +10,7 @@ module type TLS = sig
   val connect :
     config ->
     host:string ->
+    port:int ->
     alpn:string list ->
     Lwt_unix.file_descr ->
     (flow * string option) Lwt.t
@@ -18,7 +19,7 @@ end
 module No_tls = struct
   type config = unit
 
-  let connect () ~host:_ ~alpn:_ _ =
+  let connect () ~host:_ ~port:_ ~alpn:_ _ =
     Lwt.fail (Failure "httpc-lwt has no TLS of its own: use Ocaml_tls")
 end
 
@@ -163,7 +164,7 @@ module Make_runner (T : TLS) = struct
           (fun () ->
             Lwt.map
               (fun (flow, chosen) -> ({ fd; flow; closed = false }, chosen))
-              (T.connect tls ~host ~alpn fd))
+              (T.connect tls ~host ~port ~alpn fd))
           (fun e ->
             close_fd fd;
             Lwt.fail e))

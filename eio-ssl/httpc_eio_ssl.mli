@@ -17,11 +17,7 @@ val context : ?ca_file:string -> unit -> Ssl.context
     checked against [ca_file] (PEM), or else the system's CA
     certificates. The server's name is checked for each connection. *)
 
-module Openssl :
-  Httpc_eio.TLS
-    with type tag = [ `Generic | `Unix ]
-     and type config = Ssl.context Lazy.t
-
+module Openssl : Httpc_eio.TLS with type tag = [ `Generic | `Unix ]
 module Runner : module type of Httpc_eio.Make_runner (Openssl)
 include Httpc.Client.S with type 'a io = 'a and type scope = Runner.scope
 
@@ -37,7 +33,8 @@ val create :
   unit ->
   t
 (** A client, by default with {!default_config}, and a {!context} made
-    once a connection needs it. With [Ocaml_tls] in [config], it seeds
+    once a connection needs it. A new connection resumes the TLS session of
+    an earlier one to the same host and port, when the server allows it. With [Ocaml_tls] in [config], it seeds
     ocaml-tls's generator as {!Httpc_eio.create} does. Eio's network is that of [Eio_main]
     ([Eio.Stdenv.net]), whose sockets have a Unix file descriptor, which
     OpenSSL needs. *)

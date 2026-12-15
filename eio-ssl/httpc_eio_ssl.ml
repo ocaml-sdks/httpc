@@ -22,13 +22,65 @@ let message = function
   | Invalid_argument m -> m
   | e -> Printexc.to_string e
 
+(* Sessions to resume, by host and port, the newest last: each is offered
+   to one connection only, as a TLS 1.3 ticket should be. A connection keeps
+   its session once it can be resumed: with TLS 1.3, once the server's
+   ticket has arrived, which is after the handshake. *)
+module Sessions = struct
+  type t = (string, Ssl.session list) Hashtbl.t
+
+  let create () : t = Hashtbl.create 16
+  let most = 4
+  let key ~host ~port = host ^ ":" ^ string_of_int port
+
+  let take t k =
+    match List.rev (Option.value (Hashtbl.find_opt t k) ~default:[]) with
+    | [] -> None
+    | s :: older ->
+        Hashtbl.replace t k (List.rev older);
+        Some s
+
+  let add t k s =
+    let l = Option.value (Hashtbl.find_opt t k) ~default:[] @ [ s ] in
+    Hashtbl.replace t k (if List.length l > most then List.tl l else l)
+
+  (* Before the handshake: an earlier session, if any. OpenSSL refuses one
+     made with another protocol version, for instance. *)
+  let offer t k ssl =
+    match take t k with
+    | Some s -> ( try Ssl.set_session ssl s with Invalid_argument _ -> ())
+    | None -> ()
+
+  (* After the handshake, then after reads: the connection's session, once
+     it can be resumed. With TLS 1.3, a connection that resumed a session
+     and got no new ticket gives that session back: it was used, and is not
+     kept again. A TLS 1.2 session may be resumed again. *)
+  let keeper t k ssl =
+    let used =
+      if Ssl.session_reused ssl && Ssl.version ssl = Ssl.TLSv1_3 then
+        Option.map Ssl.session_id (Ssl.get_session ssl)
+      else None
+    in
+    let kept = ref false in
+    fun () ->
+      if not !kept then
+        match Ssl.get_session ssl with
+        | Some s
+          when Ssl.session_is_resumable s && Some (Ssl.session_id s) <> used ->
+            kept := true;
+            add t k s
+        | _ -> ()
+end
+
 module Openssl = struct
   type tag = [ `Generic | `Unix ]
-  type config = Ssl.context Lazy.t
+  type config = { ctx : Ssl.context Lazy.t; sessions : Sessions.t }
 
-  let connect ctx ~host ~alpn socket =
+  let connect { ctx; sessions } ~host ~port ~alpn socket =
     let c = Eio_ssl.Context.create ~ctx:(Lazy.force ctx) socket in
     let ssl = Eio_ssl.Context.ssl_socket c in
+    let k = Sessions.key ~host ~port in
+    Sessions.offer sessions k ssl;
     (match Unix.inet_addr_of_string host with
     | _ -> Ssl.set_ip ssl host
     | exception Failure _ ->
@@ -38,7 +90,8 @@ module Openssl = struct
     match Eio_ssl.connect c with
     | flow ->
         ( (flow :> Eio.Flow.two_way_ty Eio.Resource.t),
-          Ssl.get_negotiated_alpn_protocol ssl )
+          Ssl.get_negotiated_alpn_protocol ssl,
+          Sessions.keeper sessions k ssl )
     | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> failwith ("TLS: " ^ message e)
 end
@@ -56,5 +109,11 @@ let create ?(config = default_config) ?context:ctx ~sw ~net ~clock () =
       net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
       clock :> float Eio.Time.clock_ty Eio.Resource.t;
       tls =
-        (match ctx with Some c -> Lazy.from_val c | None -> lazy (context ()));
+        {
+          ctx =
+            (match ctx with
+            | Some c -> Lazy.from_val c
+            | None -> lazy (context ()));
+          sessions = Sessions.create ();
+        };
     }

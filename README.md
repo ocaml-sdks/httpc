@@ -42,16 +42,20 @@ git clone https://github.com/ocaml-sdks/ocaml-h2.git ../ocaml-h2
 git -C ../ocaml-h2 checkout $(cat vendor/OCAML_H2_VERSION)
 ln -s ../../ocaml-h2 vendor/ocaml-h2
 opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
+opam pin add -n ssl "git+https://github.com/vouillon/ocaml-ssl.git#$(cat vendor/OCAML_SSL_VERSION)"
 opam install --deps-only --with-test ./*.opam
 dune runtest
 ```
 
 eio-ssl is pinned because its release needs Eio before 1.4; its
 development version, at the commit in `vendor/EIO_SSL_VERSION`, works
-with later ones. Without it, build the other packages alone:
+with later ones. ocaml-ssl is pinned to a branch that adds session
+resumption, at the commit in `vendor/OCAML_SSL_VERSION`, which
+`httpc-eio-ssl` and `httpc-lwt-ssl` use. Without them, build the other
+packages alone:
 
 ```sh
-dune build -p httpc,httpc-eio,httpc-lwt,httpc-lwt-ssl @install @runtest
+dune build -p httpc,httpc-eio,httpc-lwt @install @runtest
 ```
 
 ## License

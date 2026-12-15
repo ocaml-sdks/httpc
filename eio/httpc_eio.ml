@@ -5,16 +5,17 @@ module type TLS = sig
   val connect :
     config ->
     host:string ->
+    port:int ->
     alpn:string list ->
     tag Eio.Net.stream_socket_ty Eio.Resource.t ->
-    Eio.Flow.two_way_ty Eio.Resource.t * string option
+    Eio.Flow.two_way_ty Eio.Resource.t * string option * (unit -> unit)
 end
 
 module No_tls = struct
   type tag = [ `Generic ]
   type config = unit
 
-  let connect () ~host:_ ~alpn:_ _ =
+  let connect () ~host:_ ~port:_ ~alpn:_ _ =
     failwith "httpc-eio has no TLS of its own: use Ocaml_tls"
 end
 
@@ -78,6 +79,7 @@ module Make_runner (T : TLS) = struct
     tcp : Eio.Flow.two_way_ty Eio.Resource.t;
         (* The TCP socket, under the TLS that [flow] may add. *)
     release : unit Eio.Promise.u;
+    after_read : unit -> unit;
     mutable closed : bool;
   }
 
@@ -180,17 +182,18 @@ module Make_runner (T : TLS) = struct
   let connect scope ~host ~port =
     let flow, release = connect_raw scope ~host ~port in
     let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
-    { flow; tcp = flow; release; closed = false }
+    { flow; tcp = flow; release; after_read = ignore; closed = false }
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let connect_tls scope ~host ~port ~alpn =
     let flow, release = connect_raw scope ~host ~port in
-    match T.connect scope.tls ~host ~alpn flow with
-    | tls, chosen ->
+    match T.connect scope.tls ~host ~port ~alpn flow with
+    | tls, chosen, after_read ->
         ( {
             flow = tls;
             tcp = (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
             release;
+            after_read;
             closed = false;
           },
           chosen )
@@ -202,7 +205,9 @@ module Make_runner (T : TLS) = struct
     if s.closed then 0
     else
       match Eio.Flow.single_read s.flow (Cstruct.of_bigarray buf ~off ~len) with
-      | n -> n
+      | n ->
+          s.after_read ();
+          n
       | exception End_of_file -> 0
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception _ when s.closed -> 0

@@ -15,10 +15,12 @@ not worth it.
 
 ## Performance
 
-- **Session resumption with OpenSSL.** httpc resumes TLS 1.3 sessions
-  with ocaml-tls, not yet with OpenSSL: ocaml-ssl has no binding to
-  OpenSSL's sessions (`SSL_get1_session`, `SSL_set_session`), which a
-  contribution to ocaml-ssl would add.
+- **Session resumption with OpenSSL, upstream.** The drivers resume
+  sessions with functions from a branch of ocaml-ssl (see the README),
+  to be proposed upstream. A connection keeps one session, the last
+  ticket it read: OpenSSL's callback for new sessions
+  (`SSL_CTX_sess_set_new_cb`) would keep each ticket, such as the two
+  that lighttpd and OpenSSL give after a full handshake.
 - **Fewer copies when reading.** Each chunk goes from a bigstring to a
   string. Counting allocations in the download benchmark would say
   whether reusing buffers is worth it.

@@ -125,6 +125,22 @@ let main ca_file =
   print "== the server closes in the middle of a response";
   let* () = show client (url l1 "127.0.0.1" "/cut") in
   let* () = show client (url l1 "127.0.0.1" "/after") in
+  (* ocaml-tls gives no new ticket on a resumed connection, and a TLS 1.3
+     session is offered once: every other connection is resumed. *)
+  print "== sessions resumed, a connection for each request";
+  let tickets = Tickets.server () in
+  let* l3 =
+    listen ~tls:tickets.config (fun ~wake:_ ~close:_ reqd ->
+        respond ~headers:[ ("Connection", "close") ] reqd `OK "once")
+  in
+  let resuming = Httpc_lwt_ssl.create ~config ~context () in
+  let* () =
+    Lwt_list.iter_s
+      (fun p -> show resuming (url l3 "127.0.0.1" p))
+      [ "/1"; "/2"; "/3"; "/4" ]
+  in
+  print "connections: %d, resumed: %d" l3.accepted tickets.resumed;
+  Httpc_lwt_ssl.close resuming;
   print "== idle connections close";
   print "open: %d" (Httpc_lwt_ssl.connections client);
   let* () = Lwt_unix.sleep 2.5 in

@@ -1,7 +1,8 @@
 (executables
- (names test_connection test_h2 test_client test_random test_happy_eyeballs)
+ (names test_connection test_h2 test_client test_random test_happy_eyeballs
+  test_hostile)
  (modules vrun test_connection test_h2 test_client test_random
-  test_happy_eyeballs)
+  test_happy_eyeballs test_hostile)
  (libraries
   httpc
   httpc_test_support
@@ -12,7 +13,8 @@
   domain-name
   ptime
   ptime.clock.os
-  mirage-crypto-rng.unix))
+  mirage-crypto-rng.unix
+  str))
 
 (rule
  (alias runtest)
@@ -58,3 +60,12 @@
     test_happy_eyeballs.output
     (run %{exe:test_happy_eyeballs.exe}))
    (diff test_happy_eyeballs.expected test_happy_eyeballs.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_hostile.output
+    (run %{exe:test_hostile.exe}))
+   (diff test_hostile.expected test_hostile.output))))

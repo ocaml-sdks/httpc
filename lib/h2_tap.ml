@@ -12,8 +12,12 @@ type event =
   | End_stream of int
     (* the stream's last frame from the server, seen at its header *)
   | Settings (* a SETTINGS frame, not an acknowledgement *)
+  | Header_block_too_large
+(* a block of headers larger than the limit given to [create] *)
 
 type t = {
+  max_block : int;
+  mutable block : int; (* bytes of the block of headers so far, or -1 *)
   head : Bytes.t; (* the frame header being read *)
   mutable hfill : int;
   mutable skip : int; (* payload bytes still to skip *)
@@ -23,8 +27,10 @@ type t = {
   mutable stream : int;
 }
 
-let create () =
+let create ~max_block () =
   {
+    max_block;
+    block = -1;
     head = Bytes.create 9;
     hfill = 0;
     skip = 0;
@@ -99,6 +105,15 @@ let feed t s =
         (* DATA or HEADERS with END_STREAM *)
         if (t.typ = 0 || t.typ = 1) && t.flags land 1 <> 0 then
           events := End_stream t.stream :: !events;
+        (* Blocks of headers: HEADERS or PUSH_PROMISE, then CONTINUATION
+           frames until END_HEADERS. *)
+        if t.typ = 1 || t.typ = 5 then t.block <- len
+        else if t.typ = 9 && t.block >= 0 then t.block <- t.block + len;
+        if (t.typ = 1 || t.typ = 5 || t.typ = 9) && t.block >= 0 then
+          if t.block > t.max_block then (
+            events := Header_block_too_large :: !events;
+            t.block <- -1)
+          else if t.flags land 4 <> 0 then t.block <- -1;
         if (t.typ = 3 || t.typ = 7 || t.typ = 4) && len > 0 then
           t.keep <- Some (Buffer.create len);
         if len = 0 then events := List.rev_append (event t "") !events)

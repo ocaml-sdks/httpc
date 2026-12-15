@@ -6,9 +6,9 @@ not worth it.
 
 ## Robustness
 
-- **Limits on what the server sends**: the size and number of headers,
-  and how much of an error body is kept. This matters more once httpc
-  decompresses bodies.
+- **Limits on what the server sends**: response heads are capped (see
+  DESIGN.md), but not how much of an error body a runner keeps. This
+  matters more once httpc decompresses bodies.
 - **Failing fast for a host that is down.** After a few failed
   connections, new requests to that host could fail at once for a short
   while, rather than each waiting for its own connect timeout.

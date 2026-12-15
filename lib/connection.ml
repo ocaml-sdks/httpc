@@ -89,6 +89,9 @@ and h2 = {
   mutable settings : bool; (* the server's first SETTINGS arrived *)
   mutable max_concurrent : int option;
   mutable next_stream : int;
+  mutable goaway_received : bool;
+      (* the server sent GOAWAY: h2 then ends the streams itself, refusing
+         those it did not process *)
 }
 
 and proto = Pending | P1 of H.Client_connection.t | P2 of h2
@@ -107,6 +110,10 @@ and t = {
   mutable taken : int; (* the codec's bytes taken for writing *)
   mutable written : int; (* the codec's bytes handed to the socket *)
   mutable codec_read : int; (* bytes the codec has taken *)
+  mutable head : Buffer.t option;
+      (* HTTP/1.1: the response's head, gathered until it is whole, before
+         httpun sees it *)
+  mutable interim : int; (* HTTP/1.1: interim responses (1xx) dropped *)
   mutable eof : bool; (* the input ended *)
   mutable reading_ended : bool;
   mutable failure : string option;
@@ -125,6 +132,11 @@ and t = {
    streams whose bodies are not read do not hold back the others. *)
 let stream_window = 4 * 1024 * 1024
 let connection_window = 0x7FFF_FFFF
+
+(* The largest response head, status line and headers, or HTTP/2 block of
+   headers; and the most interim responses (1xx) before the response. *)
+let max_head = 256 * 1024
+let max_interim = 16
 
 (* Until the server says how many streams it takes. *)
 let default_max_concurrent = 100
@@ -210,8 +222,11 @@ let request_error r reason =
     | None -> ());
     r.conn.on_change ())
 
+(* The requests fail with the connection's first failure, not with what
+   followed from it, such as reading a socket closed because of it. *)
 let fail t msg =
   if t.failure = None then t.failure <- Some msg;
+  let msg = Option.value t.failure ~default:msg in
   List.iter (fun r -> request_error r (`Failed msg)) t.active;
   t.on_change ()
 
@@ -369,24 +384,32 @@ let start_codec t protocol =
                 Some (Int32.of_int connection_window);
             }
           in
-          (* A connection's error: h2 then fails each stream, saying which
-             ones the server did not process. *)
+          (* A connection's error. After the server's GOAWAY, h2 fails each
+             stream itself, saying which ones the server did not process;
+             after an error in the server's bytes, it does not. *)
           let h2 =
             H2.Client_connection.create ~config
               ~error_handler:(fun e ->
-                if t.failure = None then
-                  t.failure <- Some (h2_error_to_string e);
-                t.on_change ())
+                match t.proto with
+                | P2 h when h.goaway_received ->
+                    if t.failure = None then
+                      t.failure <- Some (h2_error_to_string e);
+                    t.on_change ()
+                | _ ->
+                    (* An error in the server's bytes: nothing else ends
+                       the requests. *)
+                    fail t (h2_error_to_string e))
               ()
           in
           t.proto <-
             P2
               {
                 h2;
-                tap = H2_tap.create ();
+                tap = H2_tap.create ~max_block:max_head ();
                 settings = false;
                 max_concurrent = None;
                 next_stream = 1;
+                goaway_received = false;
               };
           t.codec <- Some (h2_codec h2))
 
@@ -420,6 +443,8 @@ let create ?tls ?https ?(protocol = `Http1) () =
       taken = 0;
       written = 0;
       codec_read = 0;
+      head = None;
+      interim = 0;
       eof = false;
       reading_ended = false;
       failure = None;
@@ -498,7 +523,9 @@ let tap_events t h events =
                 call_flushes r);
               release r
           | None -> ())
-      | H2_tap.Rst_stream _ | H2_tap.End_stream _ -> ())
+      | H2_tap.Rst_stream _ | H2_tap.End_stream _
+      | H2_tap.Header_block_too_large ->
+          ())
     events
 
 (* What the frames say before h2 reads them: whether a reset with NO_ERROR
@@ -517,19 +544,109 @@ let scan t events =
       | _ -> ())
     events
 
+let headers_size l =
+  List.fold_left (fun n (k, v) -> n + String.length k + String.length v + 4) 0 l
+
+(* The response is not one to read: its requests fail, and the connection
+   reads no more. *)
+let fail_malformed t m =
+  if t.failure = None then t.failure <- Some ("malformed response: " ^ m);
+  t.head <- None;
+  List.iter (fun r -> request_error r (`Malformed_response m)) t.active;
+  Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+  wake_writer t;
+  t.on_change ()
+
+(* The end of a head in [s], from [from]: an empty line, after CRLF or LF
+   alone. *)
+let head_end s from =
+  let n = String.length s in
+  let rec go i =
+    if i >= n then None
+    else if s.[i] = '\n' then
+      if i + 1 < n && s.[i + 1] = '\n' then Some (i + 2)
+      else if i + 2 < n && s.[i + 1] = '\r' && s.[i + 2] = '\n' then Some (i + 3)
+      else go (i + 1)
+    else go (i + 1)
+  in
+  go from
+
+(* An interim response's head: a status from 100 to 199, but 101, which
+   hands the connection over. *)
+let is_interim s =
+  String.length s >= 12
+  && String.sub s 0 7 = "HTTP/1."
+  && s.[8] = ' '
+  && s.[9] = '1'
+  &&
+  match (s.[10], s.[11]) with
+  | ('0' .. '9' as a), ('0' .. '9' as b) -> not (a = '0' && b = '1')
+  | _ -> false
+
+(* HTTP/1.1: the bytes of a response's head are kept until it is whole.
+   Interim responses are dropped (httpun would take them for the
+   response); a head too large, or too many interim ones, fail. *)
+let rec head_bytes t b data =
+  let from = max 0 (Buffer.length b - 2) in
+  Buffer.add_string b data;
+  let s = Buffer.contents b in
+  match head_end s from with
+  | None ->
+      if Buffer.length b > max_head then
+        fail_malformed t
+          (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
+  | Some i when i > max_head ->
+      fail_malformed t
+        (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
+  | Some i when is_interim s ->
+      t.interim <- t.interim + 1;
+      if t.interim > max_interim then
+        fail_malformed t
+          (Printf.sprintf "more than %d interim responses (1xx)" max_interim)
+      else (
+        Buffer.clear b;
+        head_bytes t b (String.sub s i (String.length s - i)))
+  | Some _ ->
+      t.head <- None;
+      append_plain t s;
+      pump t
+
 let feed t data =
-  append_plain t data;
   match t.proto with
   | P2 h ->
-      let events = H2_tap.feed h.tap data in
-      scan t events;
-      pump t;
-      tap_events t h events
-  | Pending | P1 _ -> pump t
+      if t.failure = None then
+        let events = H2_tap.feed h.tap data in
+        if List.mem H2_tap.Header_block_too_large events then
+          fail_malformed t
+            (Printf.sprintf "headers larger than %d KiB" (max_head / 1024))
+        else (
+          if
+            List.exists (function H2_tap.Goaway _ -> true | _ -> false) events
+          then h.goaway_received <- true;
+          append_plain t data;
+          scan t events;
+          pump t;
+          tap_events t h events)
+  | P1 _ -> (
+      match t.head with
+      | Some b -> if t.failure = None then head_bytes t b data
+      | None ->
+          append_plain t data;
+          pump t)
+  | Pending ->
+      append_plain t data;
+      pump t
 
 let read_eof t =
   if not t.eof then (
     t.eof <- true;
+    (* A head cut short: httpun takes its bytes, then says so. *)
+    (match t.head with
+    | Some b ->
+        t.head <- None;
+        append_plain t (Buffer.contents b);
+        pump t
+    | None -> ());
     compact t;
     (match t.codec with
     | Some c ->
@@ -771,6 +888,8 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
           ~headers:(H.Headers.of_list headers)
           (H.Method.of_string meth) target
       in
+      t.head <- Some (Buffer.create 256);
+      t.interim <- 0;
       let error_handler (e : H.Client_connection.error) =
         let reason =
           match e with
@@ -814,7 +933,8 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
         request_error r
           (match e with
           | `Protocol_error (H2.Error_code.RefusedStream, _) -> `Refused
-          | `Malformed_response "unexpected eof" when not r.responded ->
+          | `Malformed_response "unexpected eof"
+            when (not r.responded) && t.failure = None ->
               `Closed_before_response
           | `Malformed_response m -> `Malformed_response m
           | `Invalid_response_body_length _ ->
@@ -826,6 +946,19 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
       in
       let response_handler (resp : H2.Response.t) body =
         if r.ended then H2.Body.Reader.close body
+        else if headers_size (H2.Headers.to_list resp.headers) > max_head then (
+          (* A small block may stand for large headers: each byte may
+             repeat an entry of HPACK's table, up to 4 KiB. *)
+          H2.Body.Reader.close body;
+          request_error r
+            (`Malformed_response
+               (Printf.sprintf "headers larger than %d KiB" (max_head / 1024)));
+          r.body_closed <- true;
+          match r.writer with
+          | W2 w ->
+              H2.Client_connection.cancel_request h.h2 w;
+              wake_writer t
+          | W1 _ | No_writer -> ())
         else (
           r.responded <- true;
           r.reader <- Some (R2 body);

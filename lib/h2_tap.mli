@@ -7,10 +7,13 @@ type event =
   | End_stream of int
     (* the stream's last frame from the server, seen at its header *)
   | Settings  (** a SETTINGS frame, not an acknowledgement *)
+  | Header_block_too_large
+      (** a block of headers (HEADERS or PUSH_PROMISE, and its CONTINUATION
+          frames) larger than [max_block] bytes, seen before h2 reads it *)
 
 type t
 
-val create : unit -> t
+val create : max_block:int -> unit -> t
 val feed : t -> string -> event list
 (* The events of the frames that end in these bytes, the server's next
    ones. *)

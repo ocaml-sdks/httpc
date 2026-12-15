@@ -167,6 +167,21 @@ its own response, is never said not sent when the server saw it, and is
 never processed twice if it is a POST; that the cap holds; and that once
 idle, the client has no connection or timer left.
 
+A server may also send what no request should wait on. Over HTTP/1.1,
+the connection keeps a response's head until it is whole before httpun
+reads it: a head larger than 256 KiB fails the request, and interim
+responses (`100 Continue`, `103 Early Hints`) are dropped, up to 16 of
+them; httpun would take the first for the response. Over HTTP/2, the
+frame tap counts the bytes of each block of headers, `CONTINUATION`
+frames included, and a block larger than 256 KiB fails the connection
+before h2 reads it. Decoded headers have the same limit, since a small
+block may repeat entries of HPACK's table. A body that never ends is
+left to the caller's timeout or cancellation. `test/test_hostile.ml`
+runs the client against such servers: heads that never end, bad
+lengths, floods of frames, frames h2 must refuse, and valid responses
+damaged at random. Each request must end with a response or an error,
+leaving no connection or timer behind.
+
 A timeout closes an HTTP/1.1 connection, but over HTTP/2 it resets only
 the request's stream: the connection carries other requests. If its
 server is gone, though, the connection would take every request until

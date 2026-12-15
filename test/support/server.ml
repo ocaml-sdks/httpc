@@ -28,6 +28,10 @@ type t = {
   out : Buffer.t; (* bytes for the client *)
   mutable out_closed : bool; (* the server closed its side *)
   mutable received : int; (* bytes received, decrypted *)
+  mutable raw : (string -> unit) option;
+      (* a server that sends its own bytes: what it receives goes to this
+         function, and no codec answers *)
+  mutable sent : int; (* bytes the client took *)
   mutable silent : bool;
       (* a server gone silent, such as behind a dead network: what it
          receives is lost, and it sends nothing *)
@@ -117,6 +121,8 @@ let create ?tls ?h2 ?max_concurrent handler =
       out = Buffer.create 100;
       out_closed = false;
       received = 0;
+      raw = None;
+      sent = 0;
       silent = false;
     }
   in
@@ -129,8 +135,10 @@ let has_h2 t = t.h2_handler <> None
 let choose t protocol = start t protocol
 
 let started t =
-  if t.codec = None && t.tls = No_tls then start t `Http2;
-  t.codec
+  if t.raw <> None then None
+  else (
+    if t.codec = None && t.tls = No_tls then start t `Http2;
+    t.codec)
 
 let rec feed t =
   match started t with
@@ -150,32 +158,37 @@ let rec feed t =
 
 let input t s =
   if not t.silent then
-    match t.tls with
-    | No_tls ->
+    match (t.raw, t.tls) with
+    | Some f, _ ->
         t.received <- t.received + String.length s;
-        Buffer.add_string t.plain s;
-        feed t
-    | Tls_closed -> ()
-    | Tls st -> (
-        match Tls.Engine.handle_tls st s with
-        | Error (_, `Response alert) ->
-            Buffer.add_string t.out alert;
-            t.tls <- Tls_closed;
-            t.out_closed <- true
-        | Ok (st, _eof, `Response resp, `Data data) ->
-            t.tls <- Tls st;
-            if not (Tls.Engine.handshake_in_progress st) then
-              start t
-                (match Tls.Engine.epoch st with
-                | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
-                | _ -> `Http1);
-            Option.iter (Buffer.add_string t.out) resp;
-            Option.iter
-              (fun d ->
-                t.received <- t.received + String.length d;
-                Buffer.add_string t.plain d)
-              data;
-            feed t)
+        f s
+    | None, _ -> (
+        match t.tls with
+        | No_tls ->
+            t.received <- t.received + String.length s;
+            Buffer.add_string t.plain s;
+            feed t
+        | Tls_closed -> ()
+        | Tls st -> (
+            match Tls.Engine.handle_tls st s with
+            | Error (_, `Response alert) ->
+                Buffer.add_string t.out alert;
+                t.tls <- Tls_closed;
+                t.out_closed <- true
+            | Ok (st, _eof, `Response resp, `Data data) ->
+                t.tls <- Tls st;
+                if not (Tls.Engine.handshake_in_progress st) then
+                  start t
+                    (match Tls.Engine.epoch st with
+                    | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
+                    | _ -> `Http1);
+                Option.iter (Buffer.add_string t.out) resp;
+                Option.iter
+                  (fun d ->
+                    t.received <- t.received + String.length d;
+                    Buffer.add_string t.plain d)
+                  data;
+                feed t))
 
 let input_eof t =
   match started t with
@@ -232,6 +245,7 @@ let take t n =
     let k = min n (String.length s) in
     Buffer.clear t.out;
     Buffer.add_string t.out (String.sub s k (String.length s - k));
+    t.sent <- t.sent + k;
     String.sub s 0 k)
 
 let has_output t =
@@ -264,3 +278,13 @@ let u32 n =
 
 let rst_stream ~stream ~code = frame ~typ:3 ~flags:0 ~stream (u32 code)
 let goaway ~last ~code = frame ~typ:7 ~flags:0 ~stream:0 (u32 last ^ u32 code)
+
+(* A server that sends what it is told ([send]), in clear: [input] gets
+   what the client sends. [h2]: it says yes to HTTP/2 through the runner's
+   TLS. *)
+let raw ?(h2 = false) input =
+  let t = create ?h2:(if h2 then Some (fun _ -> ()) else None) (fun _ -> ()) in
+  t.raw <- Some input;
+  t
+
+let send t s = Buffer.add_string t.out s

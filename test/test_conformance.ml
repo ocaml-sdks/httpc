@@ -1294,11 +1294,6 @@ let () =
         ~rule:
           "RFC 9110 §8.6: a user agent SHOULD NOT send Content-Length when \
            there is no content and the method does not anticipate any"
-        ~verdict:
-          (Deviation
-             "httpc sends \"Content-Length: 0\" with every request without a \
-              body, GET, HEAD, DELETE, OPTIONS and TRACE included (the body \
-              Empty becomes `Fixed 0L in client.ml); curl sends none")
         "GET" (req ());
       sent
         ~rule:
@@ -1310,23 +1305,19 @@ let () =
               the program, which is the user agent, may give one. curl sends \
               its own")
         "no User-Agent" (req ());
-      sent ~rule:"RFC 9110 §8.6, as above" ~verdict:(Deviation "as for GET")
-        "HEAD" (req ~meth:"HEAD" ());
-      sent ~rule:"RFC 9110 §8.6, as above" ~verdict:(Deviation "as for GET")
-        "DELETE" (req ~meth:"DELETE" ());
-      sent ~rule:"RFC 9110 §8.6, as above" ~verdict:(Deviation "as for GET")
-        "OPTIONS" (req ~meth:"OPTIONS" ());
-      sent ~rule:"RFC 9110 §8.6, as above" ~verdict:(Deviation "as for GET")
-        "TRACE" (req ~meth:"TRACE" ());
+      sent ~rule:"RFC 9110 §8.6, as above" "HEAD" (req ~meth:"HEAD" ());
+      sent ~rule:"RFC 9110 §8.6, as above" "DELETE" (req ~meth:"DELETE" ());
+      sent ~rule:"RFC 9110 §8.6, as above" "OPTIONS" (req ~meth:"OPTIONS" ());
+      sent ~rule:"RFC 9110 §8.6, as above" "TRACE" (req ~meth:"TRACE" ());
       sent
         ~rule:
           "RFC 9112 §3.2.3: CONNECT's request target is the authority-form \
            (host:port)"
         ~verdict:
-          (Deviation
-             "httpc sends the origin-form, \"/\", where a client MUST send the \
-              host and port. Proxies, and with them CONNECT, are not supported \
-              yet (TODO.md); until they are, httpc could refuse the method")
+          (Choice
+             "proxies, and with them CONNECT, are not supported yet (TODO.md): \
+              httpc refuses the method, rather than send it with the \
+              origin-form")
         "CONNECT"
         (req ~meth:"CONNECT" ~url:"http://example.test:443" ());
       sent
@@ -1405,11 +1396,6 @@ let () =
         ~rule:
           "RFC 9110 §9.2.2: a client SHOULD NOT retry a request of a method \
            not known to be idempotent; \"get\" is not GET (§9.1)"
-        ~verdict:
-          (Deviation
-             "httpc takes \"get\" for an idempotent method (idempotent_method \
-              in client.ml uppercases the method first), and sends it again \
-              after the reused connection closes")
         "a method in lowercase, as the server closes the reused connection"
         [ [ Send ok ]; [ Close ] ];
       sent ~rule:"RFC 9110 §9.1: method = token" "a method with a space"

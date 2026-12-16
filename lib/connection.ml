@@ -917,7 +917,7 @@ let h2_headers headers ~length =
   let headers =
     match length with
     | `Fixed n -> headers @ [ ("content-length", Int64.to_string n) ]
-    | `Chunked -> headers
+    | `Chunked | `None -> headers
   in
   List.fold_left
     (fun h (n, v) ->
@@ -972,6 +972,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
         match length with
         | `Fixed n -> headers @ [ ("Content-Length", Int64.to_string n) ]
         | `Chunked -> headers @ [ ("Transfer-Encoding", "chunked") ]
+        | `None -> headers
       in
       let req =
         H.Request.create

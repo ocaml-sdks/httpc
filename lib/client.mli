@@ -240,7 +240,8 @@ type error = {
     | `Invalid_request of string
       (** The method, or a header's name or value, has characters that
           HTTP does not allow, such as line breaks: written as they are,
-          they would change the request. *)
+          they would change the request. Or the method is CONNECT, which
+          asks a proxy for a tunnel: httpc does not support proxies yet. *)
     | `Connect of string  (** TCP or TLS failed. *)
     | `Timeout
     | `Closed_before_response
@@ -319,10 +320,14 @@ module type S = sig
             is sent chunked. *)
 
   type request = {
-    meth : string;  (** In uppercase. *)
+    meth : string;
+        (** In uppercase: methods are case-sensitive, and "get" is not
+            GET. *)
     url : string;  (** Absolute: http or https. *)
     headers : (string * string) list;
-        (** [Host], [Content-Length] and [Transfer-Encoding] are added. *)
+        (** [Host], [Content-Length] and [Transfer-Encoding] are added:
+            no [Content-Length] for an empty body with GET, HEAD, DELETE,
+            OPTIONS or TRACE, whose meaning does not anticipate one. *)
     body : body;
   }
 

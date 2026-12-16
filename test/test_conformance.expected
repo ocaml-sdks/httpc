@@ -1094,46 +1094,45 @@
 
 == GET
   RFC 9110 §8.6: a user agent SHOULD NOT send Content-Length when there is no content and the method does not anticipate any
-  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"
   1. GET /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
-  DEVIATION: httpc sends "Content-Length: 0" with every request without a body, GET, HEAD, DELETE, OPTIONS and TRACE included (the body Empty becomes `Fixed 0L in client.ml); curl sends none
+  conforms
 == no User-Agent
   RFC 9110 §10.1.5: a user agent SHOULD send User-Agent, unless configured not to
-  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"
   1. GET /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
   conforms, a choice: httpc sends no User-Agent of its own, as the GET above shows; the program, which is the user agent, may give one. curl sends its own
 == HEAD
   RFC 9110 §8.6, as above
-  conn 1 <- "HEAD / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "HEAD / HTTP/1.1\r\nHost: example.test\r\n\r\n"
   1. HEAD /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
-  DEVIATION: as for GET
+  conforms
 == DELETE
   RFC 9110 §8.6, as above
-  conn 1 <- "DELETE / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "DELETE / HTTP/1.1\r\nHost: example.test\r\n\r\n"
   1. DELETE /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
-  DEVIATION: as for GET
+  conforms
 == OPTIONS
   RFC 9110 §8.6, as above
-  conn 1 <- "OPTIONS / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "OPTIONS / HTTP/1.1\r\nHost: example.test\r\n\r\n"
   1. OPTIONS /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
-  DEVIATION: as for GET
+  conforms
 == TRACE
   RFC 9110 §8.6, as above
-  conn 1 <- "TRACE / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "TRACE / HTTP/1.1\r\nHost: example.test\r\n\r\n"
   1. TRACE /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
-  DEVIATION: as for GET
+  conforms
 == CONNECT
   RFC 9112 §3.2.3: CONNECT's request target is the authority-form (host:port)
-  conn 1 <- "CONNECT / HTTP/1.1\r\nHost: example.test:443\r\nContent-Length: 0\r\n\r\n"
-  1. CONNECT http://example.test:443: 204 [] ""
-  conn 1 open; opened 1, reused 0, sent again 0
-  DEVIATION: httpc sends the origin-form, "/", where a client MUST send the host and port. Proxies, and with them CONNECT, are not supported yet (TODO.md); until they are, httpc could refuse the method
+  1. CONNECT http://example.test:443: error: invalid request: CONNECT, which needs a proxy (the request was not sent)
+  opened 0, reused 0, sent again 0
+  conforms, a choice: proxies, and with them CONNECT, are not supported yet (TODO.md): httpc refuses the method, rather than send it with the origin-form
 == POST, with a body
   RFC 9110 §8.6: SHOULD send Content-Length when the method defines a meaning for content
   conn 1 <- "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\nhello"
@@ -1184,37 +1183,37 @@
   conforms
 == the caller's Host
   RFC 9110 §7.2: Host, which the caller may give
-  conn 1 <- "GET / HTTP/1.1\r\nhost: other.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET / HTTP/1.1\r\nhost: other.test\r\n\r\n"
   1. GET /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
   conforms
 == two Host headers from the caller
   RFC 9112 §3.2: a server MUST reject a request with two Host lines
-  conn 1 <- "GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n"
   1. GET /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
   conforms, a choice: httpc sends the caller's headers as they are, two Host lines included
 == a URL without a path
   RFC 9112 §3.2.1: origin-form, "/" for an empty path
-  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"
   1. GET http://example.test: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
   conforms
 == a query and a fragment
   RFC 9112 §3.2.1: origin-form = absolute-path [ "?" query ], without the fragment
-  conn 1 <- "GET /?a=b&c=%20 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET /?a=b&c=%20 HTTP/1.1\r\nHost: example.test\r\n\r\n"
   1. GET http://example.test?a=b&c=%20#frag: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
   conforms
 == a port in the URL
   RFC 9110 §7.2: Host = uri-host [ ":" port ]
-  conn 1 <- "GET /x HTTP/1.1\r\nHost: example.test:8080\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET /x HTTP/1.1\r\nHost: example.test:8080\r\n\r\n"
   1. GET http://example.test:8080/x: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
   conforms
 == the default port, written
   RFC 9110 §7.2
-  conn 1 <- "GET /x HTTP/1.1\r\nHost: example.test:80\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET /x HTTP/1.1\r\nHost: example.test:80\r\n\r\n"
   1. GET http://example.test:80/x: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
   conforms
@@ -1229,10 +1228,9 @@
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Content-Length: "2"] "ok"
   conn 1 <- get /next HTTP/1.1
-  conn 2 <- get /next HTTP/1.1
-  2. get /next: 200 [Content-Length: "4"] "next"
-  conn 1 closed; conn 2 open; opened 2, reused 1, sent again 1
-  DEVIATION: httpc takes "get" for an idempotent method (idempotent_method in client.ml uppercases the method first), and sends it again after the reused connection closes
+  2. get /next: error: the connection closed before the response (on a reused connection)
+  conn 1 closed; opened 1, reused 1, sent again 0
+  conforms
 == a method with a space
   RFC 9110 §9.1: method = token
   1. GE T /: error: invalid request: a method "GE T" (the request was not sent)
@@ -1255,7 +1253,7 @@
   conforms
 == a header value with bytes from 0x80
   RFC 9110 §5.5: obs-text is allowed
-  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\nX-A: caf\195\169\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\nX-A: caf\195\169\r\n\r\n"
   1. GET /: 204 [] ""
   conn 1 open; opened 1, reused 0, sent again 0
   conforms
@@ -1266,11 +1264,11 @@
   conforms
 == the caller's Connection: close
   RFC 9112 §9.6: a client that sends close MUST NOT send further requests on the connection
-  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+  conn 1 <- "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
   1. GET /: 204 [] ""
-  conn 2 <- "GET /next HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n"
+  conn 2 <- "GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n"
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
   conforms
 
-163 cases, 14 deviations, 0 failed
+163 cases, 7 deviations, 0 failed

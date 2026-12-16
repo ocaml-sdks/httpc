@@ -981,10 +981,22 @@ module Make (R : RUNNER) = struct
         && String.lowercase_ascii (String.trim v) = "100-continue")
       headers
 
-  (* A method or a header that would change the request's lines. *)
+  (* Whether a request without a body goes without a Content-Length: a
+     user agent SHOULD NOT send one when the method's semantics do not
+     anticipate content (RFC 9110 §8.6). POST, PUT, PATCH and the methods
+     httpc does not know keep "Content-Length: 0", which some servers
+     require of them. *)
+  let no_content_expected = function
+    | "GET" | "HEAD" | "DELETE" | "OPTIONS" | "TRACE" -> true
+    | _ -> false
+
+  (* A method or a header that would change the request's lines. CONNECT
+     asks a proxy for a tunnel, with a target of its own (RFC 9112 §3.2.3);
+     httpc does not support proxies yet. *)
   let invalid_request (req : request) =
     if not (Syntax.is_token req.meth) then
       Some (Printf.sprintf "a method %S" req.meth)
+    else if req.meth = "CONNECT" then Some "CONNECT, which needs a proxy"
     else
       List.find_map
         (fun (n, v) ->
@@ -1048,6 +1060,7 @@ module Make (R : RUNNER) = struct
     in
     let length =
       match req.body with
+      | Empty when no_content_expected req.meth -> `None
       | Empty -> `Fixed 0L
       | String s -> `Fixed (Int64.of_int (String.length s))
       | Stream { length = Some n; _ } -> `Fixed n
@@ -1268,6 +1281,7 @@ module Make (R : RUNNER) = struct
     | Error e, _ -> return (Error e)
     | Ok _, None -> assert false
 
+  (* Methods are case-sensitive (RFC 9110 §9.1): "get" is not GET. *)
   let idempotent_method = function
     | "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE" -> true
     | _ -> false
@@ -1288,9 +1302,7 @@ module Make (R : RUNNER) = struct
   let rec send t ?timeout ?response_timeout ?read_timeout ?idempotent
       ?decompress (req : request) =
     let idempotent =
-      match idempotent with
-      | Some i -> i
-      | None -> idempotent_method (String.uppercase_ascii req.meth)
+      match idempotent with Some i -> i | None -> idempotent_method req.meth
     in
     let response_timeout =
       Option.value response_timeout ~default:t.config.response_timeout

@@ -164,14 +164,14 @@ val request :
   meth:string ->
   target:string ->
   headers:(string * string) list ->
-  length:[ `Fixed of int64 | `Chunked ] ->
+  length:[ `Fixed of int64 | `Chunked | `None ] ->
   on_response:(response -> unit) ->
   on_error:(error -> unit) ->
   request
 (** [request t ~meth ~target ~headers ~length ~on_response ~on_error]
     starts a request, if {!can_take}. [target] is the path and the query;
     [headers] must include [Host]. [length] is that of the body, written
-    with {!write}. [on_response] is called once the status and the headers
+    with {!write}; [`None] is an empty body without a [Content-Length]. [on_response] is called once the status and the headers
     are known; [on_error] if the request fails, before or after. At most
     one of the two is called, unless the response's body fails after
     [on_response], which calls [on_error]. Raises [Invalid_argument] if

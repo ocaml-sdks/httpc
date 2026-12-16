@@ -15,6 +15,14 @@ not worth it.
 - **Session resumption with OpenSSL, upstream.** The drivers resume
   sessions with functions from a branch of ocaml-ssl (see the README),
   to be proposed upstream.
+- **Read-ahead with OpenSSL.** OpenSSL reads each record in two
+  system calls, its header then the rest. With `SSL_CTX_set_read_ahead`,
+  a small request takes two reads instead of three, and a large HTTP/1.1
+  download about 11% less CPU; HTTP/2 does not change. ocaml-ssl has no
+  binding for it yet: a branch of vouillon/ocaml-ssl, `read-ahead`, adds
+  `Ssl.set_read_ahead`, and is proposed upstream. Once ocaml-ssl has it,
+  the OpenSSL drivers' default context can turn it on: both call
+  `SSL_read` before they wait for the socket, which read-ahead needs.
 - **One copy fewer when reading.** With OpenSSL or plain TCP, the bytes
   a socket gives now go straight to httpun's or h2's buffer, and a
   download allocates 1.3 bytes for each byte of body, down from 2.3

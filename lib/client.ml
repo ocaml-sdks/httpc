@@ -647,6 +647,15 @@ module Make (R : RUNNER) = struct
      else
        match Connection.failure c with
        | Some msg when not conn.ready_once -> connect_failed t h conn msg
+       | None
+         when (not conn.ready_once) && (not conn.shut) && Connection.is_closed c
+         ->
+           (* The server closed it during the TLS handshake (ocaml-tls's):
+              a failure to connect, not a connection to open again at
+              once. *)
+           connect_failed t h conn
+             "the server closed the connection before it could carry a request";
+           shutdown conn
        | _ ->
            if
              conn.shut || Connection.failure c <> None || Connection.is_closed c

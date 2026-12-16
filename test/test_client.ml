@@ -773,6 +773,25 @@ let () =
       | Ok _ -> print "a response?");
       Vrun.return ())
 
+(* A server that accepts the connection, then closes it before it can
+   carry a request: the request fails, rather than the pool open
+   connection after connection. *)
+let closing () =
+  Vrun.hosts :=
+    fun _ ->
+      Vrun.Serve
+        (fun () ->
+          let s = Server.raw ignore in
+          Server.close s;
+          s)
+
+let () =
+  test "https with ocaml-tls, a server that closes during the handshake"
+    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
+    (fun client ->
+      closing ();
+      fetch client "https://example.test/")
+
 let () =
   test "bad URLs" (fun client ->
       let* () = fetch client "ftp://example.test/" in

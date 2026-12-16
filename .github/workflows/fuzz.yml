@@ -52,10 +52,12 @@ jobs:
             echo "::error::AFL found crashes in fuzz_$TARGET"
             exit 1
           fi
+      # AFL's file names hold colons, which artifacts do not allow: the
+      # inputs go in a tarball.
+      - if: failure()
+        run: tar czf crashes.tar.gz -C out/default crashes hangs
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: crashes-${{ matrix.target }}
-          path: |
-            out/default/crashes
-            out/default/hangs
+          path: crashes.tar.gz

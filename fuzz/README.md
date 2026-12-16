@@ -7,8 +7,16 @@ Three harnesses, for the codecs under httpc:
   frame, for a GET.
 - `fuzz_hpack`: HPACK decodes header blocks, and what it decodes encodes
   and decodes back to the same headers.
+- `fuzz_client`: the whole client, over the tests' virtual runner
+  (`test/vrun.ml`), with up to four requests, at once or in turn, GETs
+  and POSTs, over HTTP/1.1 or HTTP/2, against servers that answer each
+  request with the bytes the input gives. The comment at the top of
+  `fuzz_client.ml` says how the input reads.
 
-Each checks that no exception escapes. The clients' harnesses check that
+Each checks that no exception escapes. `fuzz_client` also checks that
+the run does not hang, that every request ends, that no connection or
+timer is left once idle, that every header the caller gets is well
+formed, and that no POST is written twice over HTTP/1.1. The clients' harnesses check that
 the trace is the same whether the bytes come at once, in two pieces (cut
 where the input's first byte says), or one byte at a time; `fuzz_h2` also
 checks that every header the client gives is well formed (httpc checks

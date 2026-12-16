@@ -1,9 +1,19 @@
-; Fuzzing the codecs that httpc uses: httpun's and h2's clients, and
-; HPACK. See README.md here. The tests replay the corpus.
+; Fuzzing the codecs that httpc uses (httpun's and h2's clients, HPACK)
+; and the client itself. See README.md here. The tests replay the corpus.
 
 (executables
  (names fuzz_h1 fuzz_h2 fuzz_hpack)
+ (modules fuzz_h1 fuzz_h2 fuzz_hpack)
  (libraries unix httpun h2 hpack angstrom faraday bigstringaf))
+
+; The whole client, over the tests' virtual runner.
+
+(copy_files# ../test/vrun.ml)
+
+(executable
+ (name fuzz_client)
+ (modules vrun fuzz_client)
+ (libraries unix httpc httpc_test_support bigstringaf))
 
 (rule
  (alias runtest)
@@ -13,4 +23,5 @@
   (progn
    (run %{exe:fuzz_h1.exe} corpus/h1)
    (run %{exe:fuzz_h2.exe} corpus/h2)
-   (run %{exe:fuzz_hpack.exe} corpus/hpack))))
+   (run %{exe:fuzz_hpack.exe} corpus/hpack)
+   (run %{exe:fuzz_client.exe} corpus/client))))

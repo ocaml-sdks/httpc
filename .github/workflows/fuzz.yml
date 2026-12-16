@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [h1, h2, hpack]
+        target: [h1, h2, hpack, client]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -36,7 +36,7 @@ jobs:
           ocaml-compiler: ocaml-variants.5.4.0+options,ocaml-option-afl
       - run: sudo apt-get install -y afl++
       - run: |
-          opam install --deps-only ./httpc.opam
+          opam install --deps-only --with-test ./httpc.opam
           opam exec -- dune build fuzz/fuzz_${{ matrix.target }}.exe
       - env:
           TARGET: ${{ matrix.target }}

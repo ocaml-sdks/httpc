@@ -406,6 +406,11 @@ let () =
     (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s
         (ok2 ~stream ^ headers ~end_stream:true ~stream (block 200 [])));
+  case ~h2:true "a header name that is not a token"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [ ("x-{", "1"); ("content-length", "2") ])
+        ^ data ~stream "ok"));
   case ~h2:true "a Content-Length in hexadecimal" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s
         (headers ~stream (block 200 [ ("content-length", "0x2") ])

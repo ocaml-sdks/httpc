@@ -148,7 +148,7 @@
 == bare LF line endings, then the connection closes
   RFC 9112 §2.2, as above
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: unexpected eof
+  1. GET /: error: malformed response: a line that does not end with CRLF, or a control character in the status line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0
@@ -156,15 +156,15 @@
 == a bare LF after the status line, hiding the next line
   RFC 9112 §4: reason-phrase = 1*( HTAB / SP / VCHAR / obs-text ), without LF; RFC 9112 §2.2: a bare LF ends a line or is invalid
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [], body: error: timeout
+  1. GET /: error: malformed response: a line that does not end with CRLF, or a control character in the status line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
-  DEVIATION: httpun reads the reason phrase up to the CR, LF included, so the Content-Length line becomes part of it: the response has no length, and its body lasts until the connection closes. curl sees the Content-Length. Two readers frame the response differently, as in response splitting; httpun should fail on an LF (or a control character) in the reason phrase
+  conforms
 == a bare CR in the status line
   RFC 9112 §2.2: a bare CR MUST be taken as invalid, or replaced by SP
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: eol: string
+  1. GET /: error: malformed response: a line that does not end with CRLF, or a control character in the status line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -183,11 +183,11 @@
 == obs-fold
   RFC 9112 §5.2: a user agent MUST replace each obs-fold in a response with SP
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: header: char ':'
-  conn 2 <- GET /next HTTP/1.1
+  1. GET /: 200 [X-A: "b c"; Content-Length: "2"] "ok"
+  conn 1 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
-  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
-  DEVIATION: httpun's parser fails on the continuation line, and the request fails; curl unfolds. The failure is safe, but obs-fold is allowed in responses to user agents
+  conn 1 open; opened 1, reused 1, sent again 0
+  conforms
 == a field line with leading whitespace, first
   RFC 9112 §2.2: whitespace before the first field line: reject, or ignore the line
   conn 1 <- GET / HTTP/1.1
@@ -231,7 +231,7 @@
 == a NUL in a value
   RFC 9110 §5.5: CR, LF and NUL in a value: MUST reject the message or replace them with SP
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: a control character in the value of X-A
+  1. GET /: error: malformed response: a CR, LF or NUL inside a header line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -271,7 +271,7 @@
 == a bare CR in a value
   RFC 9112 §2.2: a bare CR MUST be taken as invalid, or replaced by SP
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: header>eol: string
+  1. GET /: error: malformed response: a CR, LF or NUL inside a header line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -378,7 +378,7 @@
 == negative (-2)
   RFC 9112 §6.3 (5), as above
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: invalid body length
+  1. GET /: error: malformed response: a Content-Length of "-2"
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -418,7 +418,7 @@
 == a list of the same value (2, 2)
   RFC 9110 §8.6: a recipient MAY reject "2, 2" or take 2; RFC 9112 §6.3 (5) describes taking 2
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: invalid body length
+  1. GET /: error: malformed response: a Content-Length of "2, 2"
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -426,7 +426,7 @@
 == a list of two values (2, 3)
   RFC 9112 §6.3 (5): invalid
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: invalid body length
+  1. GET /: error: malformed response: a Content-Length of "2, 3"
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -458,7 +458,7 @@
 == two numbers (2 2)
   RFC 9112 §6.3 (5): invalid
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: invalid body length
+  1. GET /: error: malformed response: a Content-Length of "2 2"
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -466,7 +466,7 @@
 == an empty value
   RFC 9112 §6.3 (5): invalid
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: invalid body length
+  1. GET /: error: malformed response: a Content-Length of ""
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -525,11 +525,11 @@
 == gzip, chunked
   RFC 9112 §6.3 (4): chunked last: the body is the chunked data, decoded
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "gzip, chunked"] "2\r\nok\r\n0\r\n\r\n"
+  1. GET /: 200 [Transfer-Encoding: "gzip, chunked"] "ok"
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0
-  DEVIATION: httpun takes chunked only when the last Transfer-Encoding line is exactly "chunked", not when chunked ends a list: the body then lasts until the connection closes, and the caller gets the chunks' framing as data. curl fails, since it was not asked to decode gzip; decoding the chunks, then failing or giving the gzip bytes, would follow the RFC
+  conforms
 == two lines, gzip then chunked
   RFC 9110 §5.3: field lines combine into a list, in order
   conn 1 <- GET / HTTP/1.1
@@ -590,10 +590,10 @@
   RFC 9112 §6.1, as above, with keep-alive
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Connection: "keep-alive"; Transfer-Encoding: "chunked"] "ok"
-  conn 1 <- GET /next HTTP/1.1
+  conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
-  conn 1 open; opened 1, reused 1, sent again 0
-  DEVIATION: httpun decodes the chunks and keeps the connection, as for HTTP/1.1, as curl does; the RFC says to close it
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
+  conforms
 
 # The chunked coding
 
@@ -664,7 +664,7 @@
 == a chunk size in 0x form
   RFC 9112 §7.1: 1*HEXDIG
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: eol: string
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: a line that does not end with CRLF, or a control character in the status line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -680,7 +680,7 @@
 == a chunk longer than its size
   RFC 9112 §7.1: chunk = chunk-size CRLF chunk-data CRLF
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: eol: string
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: a line that does not end with CRLF, or a control character in the status line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -688,7 +688,7 @@
 == no CRLF after a chunk
   RFC 9112 §7.1: chunk-data CRLF
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: eol: string
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: a line that does not end with CRLF, or a control character in the status line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -704,7 +704,7 @@
 == bare LF in the chunked framing
   RFC 9112 §2.2: a recipient MAY take a bare LF for a line terminator
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: eol: string
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: a line that does not end with CRLF, or a control character in the status line
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -922,26 +922,26 @@
   RFC 9110 §7.6.1: connection options are case-insensitive
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Connection: "Close"; Content-Length: "2"] "ok"
-  conn 1 <- GET /next HTTP/1.1
+  conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
-  conn 1 open; opened 1, reused 1, sent again 0
-  DEVIATION: httpun matches the value "close" exactly (Message.persistent_connection), so the connection is reused after "Close"; curl closes it
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
+  conforms
 == Connection: keep-alive, close
   RFC 9110 §7.6.1: Connection is a list of options
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Connection: "keep-alive, close"; Content-Length: "2"] "ok"
-  conn 1 <- GET /next HTTP/1.1
+  conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
-  conn 1 open; opened 1, reused 1, sent again 0
-  DEVIATION: httpun does not read the value as a list, and reuses the connection; curl closes it
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
+  conforms
 == Connection: close, then Connection: keep-alive
   RFC 9110 §5.3: two lines are one list
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Connection: "close"; Connection: "keep-alive"; Content-Length: "2"] "ok"
-  conn 1 <- GET /next HTTP/1.1
+  conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
-  conn 1 open; opened 1, reused 1, sent again 0
-  DEVIATION: httpun reads the last Connection line only, and reuses the connection; curl closes it
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
+  conforms
 == HTTP/1.0, the server keeps the connection
   RFC 9112 §9.3 (4): HTTP/1.0 without keep-alive closes
   conn 1 <- GET / HTTP/1.1
@@ -962,10 +962,10 @@
   RFC 9112 §9.3 (3): the client may honour keep-alive; options are case-insensitive
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Connection: "Keep-Alive"; Content-Length: "2"] "ok"
-  conn 2 <- GET /next HTTP/1.1
+  conn 1 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
-  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
-  conforms, a choice: httpun matches "keep-alive" exactly, so the connection closes after "Keep-Alive", the usual spelling; that is allowed, but loses the reuse. curl reuses it
+  conn 1 open; opened 1, reused 1, sent again 0
+  conforms
 == Keep-Alive: timeout=1
   RFC 9112 §9.5: a server closes idle connections after a time; DESIGN.md: httpc closes them a second before the server's Keep-Alive timeout
   conn 1 <- GET / HTTP/1.1
@@ -1271,4 +1271,4 @@
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
   conforms
 
-163 cases, 7 deviations, 0 failed
+163 cases, 0 deviations, 0 failed

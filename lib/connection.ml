@@ -929,6 +929,15 @@ let h2_headers headers ~length =
     | None -> H2.Headers.empty)
     headers
 
+(* httpun's parse errors, in words: a line it reads ends at a CR, LF or
+   NUL, then must end with CRLF. *)
+let parse_error = function
+  | "header>eol: string" -> "a CR, LF or NUL inside a header line"
+  | "eol: string" ->
+      "a line that does not end with CRLF, or a control character in the \
+       status line"
+  | m -> m
+
 let request t ~meth ~target ~headers ~length ~on_response ~on_error =
   if not (can_take t) then
     invalid_arg "Httpc.Connection.request: the connection cannot take it";
@@ -991,9 +1000,11 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
               match t.write_failure with
               | Some m -> `Failed m
               | None -> `Closed_before_response)
-          | `Malformed_response m -> `Malformed_response m
-          | `Invalid_response_body_length _ ->
-              `Malformed_response "invalid body length"
+          | `Malformed_response m -> `Malformed_response (parse_error m)
+          | `Invalid_response_body_length resp ->
+              `Malformed_response
+                (Option.value ~default:"invalid body length"
+                   (Syntax.bad_header (H.Headers.to_list resp.headers)))
           | `Exn e -> (
               match t.failure with
               | Some m -> `Failed m

@@ -19,17 +19,6 @@ is not worth it.
   give, and PINGs on a timer while long streams are busy, as gcloud's
   `keepalive.ml` sends; httpc sends them only on idle connections and
   after a timeout.
-- **The deviations of the HTTP/1.1 conformance corpus**
-  (`test/test_conformance.ml`, the cases marked DEVIATION). The corpus is
-  one of the conditions for httpc to become a default, with h2spec,
-  fuzzed parsers and long runs next to libcurl, which are done. In
-  httpun: an LF in the reason phrase is taken as part of it, so a
-  Content-Length on the next line is lost; obs-fold fails the response,
-  where a user agent must unfold it; `gzip, chunked` is read until the
-  connection closes, not as chunks; the `close` option is matched
-  exactly, on the last Connection line only, so `Close` or
-  `keep-alive, close` leave the connection open; an HTTP/1.0 response
-  with Transfer-Encoding and keep-alive keeps the connection.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
   It waits for the h2 and httpun fixes, for now in forks
   (`vendor/OCAML_H2_VERSION`, `vendor/HTTPUN_VERSION`), and for eio-ssl's

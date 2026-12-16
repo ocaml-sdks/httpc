@@ -59,7 +59,9 @@ type verdict =
   | Choice of string
       (** The RFC allows what httpc does, or leaves it open: why httpc's
           choice. *)
-  | Deviation of string  (** httpc breaks the rule: how. *)
+  | Deviation of string
+      (** httpc breaks the rule: how. None is left, for now. *)
+[@@warning "-37"]
 
 type case = {
   name : string;
@@ -593,14 +595,6 @@ let () =
         ~rule:
           "RFC 9112 §4: reason-phrase = 1*( HTAB / SP / VCHAR / obs-text ), \
            without LF; RFC 9112 §2.2: a bare LF ends a line or is invalid"
-        ~verdict:
-          (Deviation
-             "httpun reads the reason phrase up to the CR, LF included, so the \
-              Content-Length line becomes part of it: the response has no \
-              length, and its body lasts until the connection closes. curl \
-              sees the Content-Length. Two readers frame the response \
-              differently, as in response splitting; httpun should fail on an \
-              LF (or a control character) in the reason phrase")
         "a bare LF after the status line, hiding the next line"
         "HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\nok";
       (* curl 8.20.0 takes it, the CR in the reason phrase, which the
@@ -629,11 +623,6 @@ let () =
         ~rule:
           "RFC 9112 §5.2: a user agent MUST replace each obs-fold in a \
            response with SP"
-        ~verdict:
-          (Deviation
-             "httpun's parser fails on the continuation line, and the request \
-              fails; curl unfolds. The failure is safe, but obs-fold is \
-              allowed in responses to user agents")
         "obs-fold"
         (r200 [ "X-A: b"; " c"; "Content-Length: 2" ] "ok");
       (* curl 8.20.0 takes the response. Both conform. *)
@@ -841,21 +830,13 @@ let () =
         ~close:true "chunked, gzip"
         (r200 [ "Transfer-Encoding: chunked, gzip" ] chunked_ok);
       (* curl 8.20.0 fails: "Unsolicited Transfer-Encoding (gzip)
-         found". *)
+         found". httpc decodes the chunks and gives the body still in
+         gzip, as for the two lines below. *)
       resp
         ~rule:
           "RFC 9112 §6.3 (4): chunked last: the body is the chunked data, \
            decoded"
-        ~close:true
-        ~verdict:
-          (Deviation
-             "httpun takes chunked only when the last Transfer-Encoding line \
-              is exactly \"chunked\", not when chunked ends a list: the body \
-              then lasts until the connection closes, and the caller gets the \
-              chunks' framing as data. curl fails, since it was not asked to \
-              decode gzip; decoding the chunks, then failing or giving the \
-              gzip bytes, would follow the RFC")
-        "gzip, chunked"
+        ~close:true "gzip, chunked"
         (r200 [ "Transfer-Encoding: gzip, chunked" ] chunked_ok);
       (* curl 8.20.0 fails: "Unsolicited Transfer-Encoding (gzip)
          found". httpc decodes the chunks and gives the body still in
@@ -926,10 +907,6 @@ let () =
            chunked_ok);
       (* curl 8.20.0 decodes the chunks, and reuses the connection too. *)
       resp ~rule:"RFC 9112 §6.1, as above, with keep-alive"
-        ~verdict:
-          (Deviation
-             "httpun decodes the chunks and keeps the connection, as for \
-              HTTP/1.1, as curl does; the RFC says to close it")
         "chunked on HTTP/1.0, with keep-alive"
         (response ~status:"HTTP/1.0 200 OK"
            [ "Connection: keep-alive"; "Transfer-Encoding: chunked" ]
@@ -1136,27 +1113,14 @@ let () =
         (r200 [ "Connection: close"; "Content-Length: 2" ] "ok");
       (* curl 8.20.0 closes the connection. *)
       resp ~rule:"RFC 9110 §7.6.1: connection options are case-insensitive"
-        ~verdict:
-          (Deviation
-             "httpun matches the value \"close\" exactly \
-              (Message.persistent_connection), so the connection is reused \
-              after \"Close\"; curl closes it")
         "Connection: Close"
         (r200 [ "Connection: Close"; "Content-Length: 2" ] "ok");
       (* curl 8.20.0 closes the connection. *)
       resp ~rule:"RFC 9110 §7.6.1: Connection is a list of options"
-        ~verdict:
-          (Deviation
-             "httpun does not read the value as a list, and reuses the \
-              connection; curl closes it")
         "Connection: keep-alive, close"
         (r200 [ "Connection: keep-alive, close"; "Content-Length: 2" ] "ok");
       (* curl 8.20.0 closes the connection. *)
       resp ~rule:"RFC 9110 §5.3: two lines are one list"
-        ~verdict:
-          (Deviation
-             "httpun reads the last Connection line only, and reuses the \
-              connection; curl closes it")
         "Connection: close, then Connection: keep-alive"
         (r200
            [
@@ -1176,11 +1140,6 @@ let () =
         ~rule:
           "RFC 9112 §9.3 (3): the client may honour keep-alive; options are \
            case-insensitive"
-        ~verdict:
-          (Choice
-             "httpun matches \"keep-alive\" exactly, so the connection closes \
-              after \"Keep-Alive\", the usual spelling; that is allowed, but \
-              loses the reuse. curl reuses it")
         "HTTP/1.0, Connection: Keep-Alive"
         (response ~status:"HTTP/1.0 200 OK"
            [ "Connection: Keep-Alive"; "Content-Length: 2" ]

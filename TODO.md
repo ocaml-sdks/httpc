@@ -1,8 +1,48 @@
 # To do
 
-Ideas to make httpc more robust or faster, besides the milestones in
-DESIGN.md. Each one is waiting for someone to do it, or to decide it is
-not worth it.
+What DESIGN.md plans but httpc does not do yet, and ideas to make it more
+robust or faster. Each one is waiting for someone to do it, or to decide it
+is not worth it.
+
+## From the design
+
+- **The Async driver** (milestone 3), `httpc-async`, and its backend in
+  openapi-gen. Its OpenSSL package, `httpc-async-ssl`, waits for async_ssl
+  to build with OpenSSL 4.
+- **Proxies** (milestone 4): `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`,
+  as libcurl reads them, with `CONNECT` for https.
+- **Client certificates** (milestone 4), with ocaml-tls and with OpenSSL.
+- **Decompression** (milestone 4) with `decompress`: gzip, which the
+  runners ask for on JSON responses. A limit on the decompressed size goes
+  with it (see Robustness).
+- **WebSockets** (milestone 5): a connection handed over after
+  `101 Switching Protocols`, for the OpenAI SDK's WebSocket transports.
+- **gRPC** (milestone 5): what gcloud's gRPC client needs to move onto
+  httpc. The response's trailers, which h2 reads but the client does not
+  give, and PINGs on a timer while long streams are busy, as gcloud's
+  `keepalive.ml` sends; httpc sends them only on idle connections and
+  after a timeout.
+- **An HTTP/1.1 conformance corpus**, one of the conditions for httpc to
+  become a default, with h2spec, fuzzed parsers and long runs next to
+  libcurl, which are done.
+- **A release**, after which openapi-gen's `httpc` branch can be merged.
+  It waits for the h2 and httpun fixes, for now in forks
+  (`vendor/OCAML_H2_VERSION`, `vendor/HTTPUN_VERSION`), and for eio-ssl's
+  next release.
+
+## Limits the design admits
+
+- **A waiting POST holds back the queue.** The pool serves its waiting
+  requests in order, so a request that may not be sent twice, waiting for
+  a new connection, holds back the requests behind it, which an idle
+  connection could take.
+- **A stalled handshake with the runner's TLS.** A connection whose
+  OpenSSL handshake stalls past `connect_timeout` fails its requests, but
+  its socket stays open until the handshake ends: Eio closes it with the
+  client's switch, Lwt only when the server gives up.
+- **Both address families resolved at once.** The resolver gives IPv6 and
+  IPv4 together, so a slow answer for one delays the other, where RFC 8305
+  starts with the first answer.
 
 ## Robustness
 
@@ -14,14 +54,13 @@ not worth it.
 
 - **Session resumption with OpenSSL, upstream.** The drivers resume
   sessions with functions from a branch of ocaml-ssl (see the README),
-  to be proposed upstream.
+  proposed upstream as savonet/ocaml-ssl#190.
 - **Read-ahead with OpenSSL.** OpenSSL reads each record in two
   system calls, its header then the rest. With `SSL_CTX_set_read_ahead`,
   a small request takes two reads instead of three, and a large HTTP/1.1
-  download about 11% less CPU; HTTP/2 does not change. ocaml-ssl has no
-  binding for it yet: a branch of vouillon/ocaml-ssl, `read-ahead`, adds
-  `Ssl.set_read_ahead`, and is proposed upstream. Once ocaml-ssl has it,
-  the OpenSSL drivers' default context can turn it on: both call
+  download about 11% less CPU; HTTP/2 does not change. ocaml-ssl has
+  `Ssl.set_read_ahead` since savonet/ocaml-ssl#199, not released yet. The
+  OpenSSL drivers' default context can then turn it on: both call
   `SSL_read` before they wait for the socket, which read-ahead needs.
 - **One copy fewer when reading.** With OpenSSL or plain TCP, the bytes
   a socket gives now go straight to httpun's or h2's buffer, and a

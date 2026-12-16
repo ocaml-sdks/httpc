@@ -146,14 +146,24 @@ not all retire at once): it leaves the pool as after a `GOAWAY`. The
 pool then follows the server's changes, such as a new address for its
 name.
 
-**The client** sends a request on a place from the pool. Its timeout
-starts once the request has a place, and ends with the response's
-headers. Two other limits, off by default, cover the waits before and
-after: `queue_timeout`, for the wait for a place, which never ends if an
-HTTP/2 server allows no stream; and `read_timeout`, for the time without
-a byte while the caller waits for the body's next chunk. A stream of
-events may stay quiet for long, so `send` may give its own. An error
-says what happened, and whether the request left:
+**The client** sends a request on a place from the pool. Each wait has
+its limit:
+
+- `queue_timeout`, off by default, for the wait for a place, which never
+  ends if an HTTP/2 server allows no stream;
+- `connect_timeout` (20 s), for a new connection's TCP and TLS;
+- `response_timeout` (60 s), for the time without progress until the
+  response's head: it starts again each time a piece of the request's
+  body is written, so that a long upload is not cut, but one that the
+  server stops reading is;
+- `read_timeout` (60 s), for the time without a byte while the caller
+  waits for the body's next chunk.
+
+A language model may think for longer before it answers, and a stream
+of events may stay quiet for longer, so `send` may give its own limits,
+as well as a total one (`timeout`). openapi-gen's runners time requests
+themselves, and turn the last two off. An error says what happened, and
+whether the request left:
 
 - nothing was written: the connection or TLS failed, or HTTP/2 refused
   the stream (`REFUSED_STREAM`, or a `GOAWAY` whose last stream is below
@@ -347,7 +357,8 @@ released.
    libcurl in openapi-gen's fault-injection checks. Async is left; its
    OpenSSL waits for async_ssl to build with OpenSSL 4.
 4. **What libcurl gives**: proxies, happy eyeballs (done), a timeout for
-   each phase, client certificates, decompression with `decompress`.
+   each phase (done), client certificates, decompression with
+   `decompress`.
 5. **Hand-overs**: a connection given to a WebSocket after `101`, and
    what gcloud's gRPC client needs to move onto httpc.
 

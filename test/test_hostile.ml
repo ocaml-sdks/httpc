@@ -402,6 +402,10 @@ let () =
   case ~h2:true "a DATA frame after the response, in the same write"
     (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s (ok2 ~stream ^ data ~stream "late"));
+  case ~h2:true "a HEADERS frame after the response, in the same write"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (ok2 ~stream ^ headers ~end_stream:true ~stream (block 200 [])));
   case ~h2:true "a Content-Length in hexadecimal" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s
         (headers ~stream (block 200 [ ("content-length", "0x2") ])

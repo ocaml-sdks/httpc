@@ -52,6 +52,9 @@
 == two Content-Lengths that differ
   error: malformed response: invalid body length
   read 59 bytes, at 0s
+== a status code of one digit
+  error: malformed response: : status-code too short: "2"
+  read 38 bytes, at 0s
 == a chunk size too large for an integer
   200, body: malformed response: : hex
   read 74 bytes, at 0s
@@ -81,6 +84,12 @@
 == a header value with CR and LF (HTTP/2)
   error: malformed response: invalid response headers
   read 72 bytes, at 0s
+== an empty HEADERS frame, the block in a CONTINUATION frame (HTTP/2)
+  200, 2 bytes "ok"
+  read 66 bytes, at 0s
+== a PING on a stream, then the response, in one write (HTTP/2)
+  error: PROTOCOL_ERROR (0x1): PING must be associated with stream id 0x0
+  read 74 bytes, at 0s
 == a Content-Length in hexadecimal (HTTP/2)
   error: malformed response: invalid body length
   read 59 bytes, at 0s

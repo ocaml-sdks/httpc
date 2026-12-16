@@ -320,6 +320,8 @@ let () =
   case "two Content-Lengths that differ" (fun s ~conn:_ ~stream:_ ~n:_ ->
       Server.send s
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nok");
+  case "a status code of one digit" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s "HTTP/1.1 2 OK\r\nContent-Length: 2\r\n\r\nok");
   case "a chunk size too large for an integer" (fun s ~conn:_ ~stream:_ ~n:_ ->
       Server.send s
         "HTTP/1.1 200 OK\r\n\
@@ -379,6 +381,16 @@ let () =
         (headers ~stream
            (block 200 [ ("x-a", "b\r\nx-b: c"); ("content-length", "2") ])
         ^ data ~stream "ok"));
+  case ~h2:true "an empty HEADERS frame, the block in a CONTINUATION frame"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~end_headers:false ~stream ""
+        ^ continuation ~end_headers:true ~stream
+            (block 200 [ ("content-length", "2") ])
+        ^ data ~stream "ok"));
+  case ~h2:true "a PING on a stream, then the response, in one write"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s (frame ~typ:6 ~flags:0 ~stream:1 "12345678" ^ ok2 ~stream));
   case ~h2:true "a Content-Length in hexadecimal" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s
         (headers ~stream (block 200 [ ("content-length", "0x2") ])

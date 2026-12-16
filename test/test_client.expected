@@ -241,3 +241,17 @@ connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, sent again:
 == HTTP/2: a streamed body larger than the stream's window
 200 got 200000 bytes
 connections opened: 1, open: 1, requests: 1
+== no answer: the request fails after 60 s
+timeout
+at 60s
+connections opened: 1, open: 0, requests: 1
+== an upload of 3 minutes that goes on is not cut
+200 6000 bytes (at 180s)
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: an upload that the server stops reading fails 60 s later
+timeout (at 62s)
+connections opened: 1, open: 1, requests: 1
+== a body that stops coming fails after 60 s
+body: timeout
+at 60s
+connections opened: 1, open: 0, requests: 1

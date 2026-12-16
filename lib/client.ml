@@ -44,6 +44,7 @@ type config = {
   max_lifetime : float;
   non_idempotent_reuse : float;
   queue_timeout : float;
+  response_timeout : float;
   read_timeout : float;
   fail_fast : float;
 }
@@ -62,7 +63,8 @@ let default_config =
     max_lifetime = 600.;
     non_idempotent_reuse = 5.;
     queue_timeout = infinity;
-    read_timeout = infinity;
+    response_timeout = 60.;
+    read_timeout = 60.;
     fail_fast = 0.;
   }
 
@@ -165,6 +167,7 @@ module type S = sig
   val send :
     t ->
     ?timeout:float ->
+    ?response_timeout:float ->
     ?read_timeout:float ->
     ?idempotent:bool ->
     request ->
@@ -944,7 +947,11 @@ module Make (R : RUNNER) = struct
           else None)
         req.headers
 
-  let perform t h conn ?timeout ~read_timeout (u : Url.t) (req : request) =
+  (* A string body larger than this is written in pieces of this size. *)
+  let body_piece = 65536
+
+  let perform t h conn ?timeout ~response_timeout ~read_timeout (u : Url.t)
+      (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
     count t (fun s ->
@@ -971,10 +978,12 @@ module Make (R : RUNNER) = struct
     let* result =
       R.wait (fun k ->
           let cancel_timer = ref ignore in
+          let cancel_progress_timer = ref ignore in
           let settle v =
             if not !settled then (
               settled := true;
               !cancel_timer ();
+              !cancel_progress_timer ();
               k v)
           in
           let r =
@@ -1010,6 +1019,20 @@ module Make (R : RUNNER) = struct
               settle (Error e);
               Body.abort b)
           in
+          (* [response_timeout]: no progress for that long before the
+             response's head, where progress is a piece of the body written
+             to the socket. *)
+          let progress () =
+            if (not !settled) && Float.is_finite response_timeout then (
+              !cancel_progress_timer ();
+              cancel_progress_timer :=
+                R.timer t.scope response_timeout (fun () ->
+                    if not !settled then (
+                      fail_with
+                        { sent = Connection.sent r; reused; reason = `Timeout };
+                      check_alive t h conn)))
+          in
+          progress ();
           (match timeout with
           | Some d ->
               cancel_timer :=
@@ -1022,9 +1045,29 @@ module Make (R : RUNNER) = struct
           let send_body () =
             match req.body with
             | Empty -> Connection.close_body r
-            | String s ->
+            | String s when String.length s <= body_piece ->
                 Connection.write r s;
                 Connection.close_body r
+            | String s ->
+                (* In pieces, each one progress once written. *)
+                let n = String.length s in
+                let rec pump off =
+                  if off >= n then (
+                    Connection.close_body r;
+                    return ())
+                  else
+                    let len = min body_piece (n - off) in
+                    Connection.write r (String.sub s off len);
+                    let* () =
+                      R.wait (fun k ->
+                          Connection.flush r k;
+                          ignore)
+                    in
+                    progress ();
+                    if b.ended || (!settled && b.error <> None) then return ()
+                    else pump (off + len)
+                in
+                R.spawn t.scope (fun () -> pump 0)
             | Stream { next; length } ->
                 let written = ref 0L in
                 let body_error m =
@@ -1085,6 +1128,7 @@ module Make (R : RUNNER) = struct
                             Connection.flush r k;
                             ignore)
                       in
+                      progress ();
                       if b.ended || (!settled && b.error <> None) then return ()
                       else pump ()
                 in
@@ -1142,11 +1186,15 @@ module Make (R : RUNNER) = struct
     | `Closed_before_response -> e.reused && (idempotent || not e.sent)
     | _ -> false
 
-  let rec send t ?timeout ?read_timeout ?idempotent (req : request) =
+  let rec send t ?timeout ?response_timeout ?read_timeout ?idempotent
+      (req : request) =
     let idempotent =
       match idempotent with
       | Some i -> i
       | None -> idempotent_method (String.uppercase_ascii req.meth)
+    in
+    let response_timeout =
+      Option.value response_timeout ~default:t.config.response_timeout
     in
     let read_timeout =
       Option.value read_timeout ~default:t.config.read_timeout
@@ -1154,15 +1202,15 @@ module Make (R : RUNNER) = struct
     (* One wait for a place for both attempts. *)
     let queued_until = R.now () +. t.config.queue_timeout in
     let* r =
-      attempt t ?timeout ~read_timeout ~queued_until ~idempotent
-        ~unused_only:false req
+      attempt t ?timeout ~response_timeout ~read_timeout ~queued_until
+        ~idempotent ~unused_only:false req
     in
     match r with
     | Error e when send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
-          attempt t ?timeout ~read_timeout ~queued_until ~idempotent
-            ~unused_only:true req
+          attempt t ?timeout ~response_timeout ~read_timeout ~queued_until
+            ~idempotent ~unused_only:true req
         in
         match r with
         | Error e' ->
@@ -1171,8 +1219,8 @@ module Make (R : RUNNER) = struct
         | Ok _ -> return r)
     | r -> return r
 
-  and attempt t ?timeout ~read_timeout ~queued_until ~idempotent ~unused_only
-      (req : request) =
+  and attempt t ?timeout ~response_timeout ~read_timeout ~queued_until
+      ~idempotent ~unused_only (req : request) =
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -1237,10 +1285,11 @@ module Make (R : RUNNER) = struct
             | Ok conn ->
                 conn.reserved <- conn.reserved - 1;
                 if Connection.can_take conn.c then
-                  perform t h conn ?timeout ~read_timeout u req
+                  perform t h conn ?timeout ~response_timeout ~read_timeout u
+                    req
                 else (
                   (* It went away, or closed, since it was given. *)
                   changed t h conn;
-                  attempt t ?timeout ~read_timeout ~queued_until ~idempotent
-                    ~unused_only req)))
+                  attempt t ?timeout ~response_timeout ~read_timeout
+                    ~queued_until ~idempotent ~unused_only req)))
 end

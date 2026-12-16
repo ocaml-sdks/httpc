@@ -283,6 +283,8 @@ let run_seed seed =
       queue_timeout =
         (if Random.State.int rng 4 = 0 then 0.5 +. Random.State.float rng 5.
          else infinity);
+      (* Not drawn, so that the seeds keep their scenarios. *)
+      response_timeout = infinity;
       read_timeout =
         (if Random.State.int rng 4 = 0 then 0.5 +. Random.State.float rng 5.
          else infinity);

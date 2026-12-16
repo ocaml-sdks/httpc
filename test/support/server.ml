@@ -102,17 +102,27 @@ let start t protocol =
         | _ -> h1_codec t.h1_handler))
 
 (* In clear, HTTP/2 if there is [h2], unless [choose] says otherwise
-   first. [max_concurrent]: the streams the HTTP/2 server takes at once. *)
-let create ?tls ?h2 ?max_concurrent handler =
+   first. [max_concurrent]: the streams the HTTP/2 server takes at once.
+   [window]: the window that it gives each stream, 128 MiB by default (h2's
+   own). *)
+let create ?tls ?h2 ?max_concurrent ?window handler =
   let t =
     {
       h1_handler = handler;
       h2_handler = h2;
       h2_config =
-        (match max_concurrent with
-        | Some n ->
-            { H2.Config.default with max_concurrent_streams = Int32.of_int n }
-        | None -> H2.Config.default);
+        (let c =
+           match max_concurrent with
+           | Some n ->
+               {
+                 H2.Config.default with
+                 max_concurrent_streams = Int32.of_int n;
+               }
+           | None -> H2.Config.default
+         in
+         match window with
+         | Some n -> { c with initial_window_size = Int32.of_int n }
+         | None -> c);
       codec = None;
       protocol = None;
       tls =

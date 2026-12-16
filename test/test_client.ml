@@ -758,7 +758,7 @@ let respond2 reqd status body =
 
 (* Each connection gets an HTTP/2 server ([tls]: chosen by ALPN, with
    [h1] for HTTP/1.1); [handler] sees the connection's number. *)
-let serve2 ?tls ?max_concurrent ?(h1 = fun _ -> assert false) handler =
+let serve2 ?tls ?max_concurrent ?window ?(h1 = fun _ -> assert false) handler =
   let n = ref 0 in
   Vrun.hosts :=
     fun _ ->
@@ -768,7 +768,7 @@ let serve2 ?tls ?max_concurrent ?(h1 = fun _ -> assert false) handler =
           let conn = !n in
           let rec server =
             lazy
-              (Server.create ?tls ?max_concurrent
+              (Server.create ?tls ?max_concurrent ?window
                  ~h2:(fun reqd -> handler (Lazy.force server) conn reqd)
                  h1)
           in
@@ -1145,3 +1145,89 @@ let () =
           print "%d %s" resp.status
             (match body with Ok s -> s | Error e -> C.error_to_string e);
           Vrun.return ())
+
+(* The default timeouts: [response_timeout] and [read_timeout], 60 s. *)
+
+(* Sends a PUT whose body comes in [chunks] pieces of [size] bytes, one
+   every [every] seconds; prints what happened. *)
+let upload ?(label = "") client url ~chunks ~size ~every =
+  let left = ref chunks in
+  let next () =
+    if !left = 0 then Vrun.return None
+    else (
+      decr left;
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after every k;
+            ignore)
+      in
+      Vrun.return (Some (String.make size 'x')))
+  in
+  let* r =
+    Client.send client
+      {
+        meth = "PUT";
+        url;
+        headers = [];
+        body =
+          Client.Stream { length = Some (Int64.of_int (chunks * size)); next };
+      }
+  in
+  match r with
+  | Error e ->
+      print "%s%s (at %gs)" label (C.error_to_string e) (Vrun.now ());
+      Vrun.return ()
+  | Ok resp ->
+      let* body = Client.Body.to_string resp.body in
+      print "%s%d %s (at %gs)" label resp.status
+        (match body with Ok s -> s | Error e -> C.error_to_string e)
+        (Vrun.now ());
+      Vrun.return ()
+
+(* Reads the request's body to its end, then answers with its length. *)
+let respond_after_body reqd =
+  let body = H.Reqd.request_body reqd in
+  let n = ref 0 in
+  let rec read () =
+    H.Body.Reader.schedule_read body
+      ~on_eof:(fun () -> respond reqd `OK (Printf.sprintf "%d bytes" !n))
+      ~on_read:(fun _ ~off:_ ~len ->
+        n := !n + len;
+        read ())
+  in
+  read ()
+
+let () =
+  test "no answer: the request fails after 60 s" (fun client ->
+      serve (fun _ _ _ -> ());
+      let* () = fetch client "http://example.test/" in
+      print "at %gs" (Vrun.now ());
+      Vrun.return ())
+
+let () =
+  test "an upload of 3 minutes that goes on is not cut" (fun client ->
+      serve (fun _ _ reqd -> respond_after_body reqd);
+      upload client "http://example.test/up" ~chunks:6 ~size:1000 ~every:30.)
+
+let () =
+  test "HTTP/2: an upload that the server stops reading fails 60 s later"
+    ~config:runner_tls (fun client ->
+      (* The server does not read the body: no credit comes back past the
+         first 65,535 bytes, which the third piece goes beyond. *)
+      serve2 ~window:65535 (fun _ _ _ -> ());
+      upload client "https://example.test/up" ~chunks:4 ~size:30_000 ~every:1.)
+
+let () =
+  test "a body that stops coming fails after 60 s" (fun client ->
+      serve (fun _ _ reqd ->
+          let body =
+            H.Reqd.respond_with_streaming reqd
+              (H.Response.create
+                 ~headers:(H.Headers.of_list [ ("Content-Length", "10") ])
+                 `OK)
+          in
+          H.Body.Writer.write_string body "first";
+          H.Body.Writer.flush body ignore);
+      let* () = fetch client "http://example.test/" in
+      print "at %gs" (Vrun.now ());
+      Vrun.return ())

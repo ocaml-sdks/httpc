@@ -15,8 +15,9 @@
     {b Requests.} {!S.send} returns once the response's status and
     headers are known; its body is then read with {!S.Body.next}, which
     keeps the connection until the body's end. The wait for a connection
-    is not counted in the request's timeout, but in [queue_timeout], and
-    the wait for the body's bytes in [read_timeout] ({!config}). A request that is cancelled
+    is not counted in the request's timeouts, but in [queue_timeout]; the
+    wait for the response's head counts in [response_timeout], and the
+    wait for the body's bytes in [read_timeout] ({!config}). A request that is cancelled
     (Lwt's [Lwt.cancel], Eio's cancellation of its fiber) gives back its
     place in the queue, or ends the request if it was in progress, which
     closes an HTTP/1.1 connection and resets an HTTP/2 stream.
@@ -163,11 +164,22 @@ type config = {
           has [max_connections] busy, or when an HTTP/2 server allows no
           more streams, maybe none at all. [infinity] by default: no
           limit. *)
+  response_timeout : float;
+      (** Seconds a request may go without progress before its response's
+          head: then it fails with [`Timeout]. The wait starts when the
+          request has a connection, and starts again each time a piece of
+          its body is written to the socket, so that a long upload is not
+          cut, but one that the server stops reading is. Once the body is
+          written, it is the time the server takes to answer. [60.] by
+          default; a server that may think for longer before answering,
+          such as a language model's, needs more, and [infinity] turns the
+          limit off. {!S.send} may give its own. *)
   read_timeout : float;
       (** Seconds that {!S.Body.next} may wait without a byte: then the
           body fails with [`Timeout], and the request ends, as with
-          {!S.Body.abort}. Only the time the caller waits counts. [infinity]
-          by default: no limit, as a stream of events may be quiet for long.
+          {!S.Body.abort}. Only the time the caller waits counts. [60.] by
+          default; a stream of events that may be quiet for longer, such as
+          server-sent events, needs more, or [infinity] for no limit.
           {!S.send} may give its own. *)
   fail_fast : float;
       (** Seconds during which, once a connection to a host failed to open,
@@ -308,6 +320,7 @@ module type S = sig
   val send :
     t ->
     ?timeout:float ->
+    ?response_timeout:float ->
     ?read_timeout:float ->
     ?idempotent:bool ->
     request ->
@@ -316,7 +329,8 @@ module type S = sig
       its response are known. [timeout], in seconds, counts from the moment
       [r] has a connection to the end of its response's headers. The body
       must be read to its end, or aborted, to free the connection.
-      [read_timeout] replaces the configuration's for this response's body.
+      [response_timeout] and [read_timeout] replace the configuration's for
+      this request.
 
       With an [Expect: 100-continue] header and a body, over HTTP/1.1, the
       body waits for the server's [100 Continue], for a second at most. A

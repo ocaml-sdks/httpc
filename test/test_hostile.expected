@@ -201,16 +201,16 @@
   200, body: malformed response: Pseudo-header fields must not appear in trailers (on a reused connection)
   read 104 bytes, at 0s
 == trailers with an upper-case name (HTTP/2)
-  200, body: malformed response: Pseudo-header fields must not appear in trailers
-  200, body: malformed response: Pseudo-header fields must not appear in trailers (on a reused connection)
+  200, body: malformed response: Invalid field name in trailers
+  200, body: malformed response: Invalid field name in trailers (on a reused connection)
   read 108 bytes, at 0s
 == trailers with a name that is not a token (HTTP/2)
-  200, body: malformed response: Pseudo-header fields must not appear in trailers
-  200, body: malformed response: Pseudo-header fields must not appear in trailers (on a reused connection)
+  200, body: malformed response: Invalid field name in trailers
+  200, body: malformed response: Invalid field name in trailers (on a reused connection)
   read 92 bytes, at 0s
 == trailers with CR and LF in a value (HTTP/2)
-  200, body: malformed response: Pseudo-header fields must not appear in trailers
-  200, body: malformed response: Pseudo-header fields must not appear in trailers (on a reused connection)
+  200, body: malformed response: Invalid field value in trailers
+  200, body: malformed response: Invalid field value in trailers (on a reused connection)
   read 108 bytes, at 0s
 == trailers with a Content-Length in hexadecimal (HTTP/2)
   200, body: malformed response: in the trailers, a Content-Length of "0x2"

@@ -1330,10 +1330,8 @@ let stream2 ?(trailers = []) ?(headers = []) reqd pieces =
   in
   let rec go = function
     | [] ->
-        (* Not on a stream that the client reset: h2 raises. *)
-        (if trailers <> [] then
-           try H2.Reqd.schedule_trailers reqd (H2.Headers.of_list trailers)
-           with Failure _ -> ());
+        if trailers <> [] then
+          H2.Reqd.schedule_trailers reqd (H2.Headers.of_list trailers);
         H2.Body.Writer.close w
     | (d, s) :: rest ->
         Vrun.after d (fun () ->

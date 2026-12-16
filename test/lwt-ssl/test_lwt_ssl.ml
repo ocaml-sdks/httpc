@@ -148,6 +148,10 @@ let main ca_file =
   print "connections: %d, resumed: %d" l3.accepted tickets.resumed;
   Httpc_lwt_ssl.close resuming;
   print "== idle connections close";
+  (* Both connections used just now: how long the steps above took, with
+     idle connections closed after 2 s, doesn't matter. *)
+  let* () = show client (url l1 "127.0.0.1" "/a") in
+  let* () = show client (url l2 "127.0.0.1" "/1") in
   print "open: %d" (Httpc_lwt_ssl.connections client);
   let* () = Lwt_unix.sleep 2.5 in
   print "open after 2.5 s: %d" (Httpc_lwt_ssl.connections client);

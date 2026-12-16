@@ -32,5 +32,7 @@ body: malformed response: unexpected eof
 200 once
 connections: 4, resumed: 2
 == idle connections close
+200 HTTP/1.1, you asked for /a
+200 HTTP/2, you asked for /1
 open: 2
 open after 2.5 s: 0

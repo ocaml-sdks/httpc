@@ -152,6 +152,10 @@ let () =
   print "connections: %d, resumed: %d" l3.accepted tickets.resumed;
   Httpc_eio_ssl.close resuming;
   print "== idle connections close";
+  (* Both connections used just now: how long the steps above took, with
+     idle connections closed after 2 s, doesn't matter. *)
+  print "%s" (fetch client (url l1 "127.0.0.1" "/a"));
+  print "%s" (fetch client (url l2 "127.0.0.1" "/1"));
   print "open: %d" (Httpc_eio_ssl.connections client);
   Eio.Time.sleep clock 2.5;
   print "open after 2.5 s: %d" (Httpc_eio_ssl.connections client);

@@ -93,6 +93,55 @@ let () =
   ask 1;
   print "requests seen by the server: %d" !n
 
+(* Interim responses, then the response, in pieces of a few bytes: the
+   end of each head is found across reads. *)
+let () =
+  print "== interim responses, in pieces";
+  let response =
+    "HTTP/1.1 100 Continue\r\n\
+     \r\n\
+     HTTP/1.1 103 Early Hints\r\n\
+     Link: </a>\r\n\
+     \r\n\
+     HTTP/1.1 200 OK\r\n\
+     Content-Length: 5\r\n\
+     \r\n\
+     hello"
+  in
+  List.iter
+    (fun piece ->
+      let c = C.create () in
+      let r = ref None in
+      r :=
+        Some
+          (get c ~target:"/" ~on_error:report_error (fun resp ->
+               read_all (Option.get !r) (fun body ->
+                   print "pieces of %d bytes: status %d, body %s" piece
+                     resp.C.status body)));
+      C.close_body (Option.get !r);
+      let rec write () =
+        match C.next_write c with
+        | `Write _ ->
+            C.write_done c;
+            write ()
+        | `Yield | `Close -> ()
+      in
+      write ();
+      let rec feed off =
+        if off < String.length response then
+          match C.next_read c with
+          | `Read (buf, boff, len) ->
+              let n = min (min piece len) (String.length response - off) in
+              Bigstringaf.blit_from_string response ~src_off:off buf
+                ~dst_off:boff ~len:n;
+              C.read_done c n;
+              feed (off + n)
+          | `Yield | `Close ->
+              print "pieces of %d bytes: stopped at %d" piece off
+      in
+      feed 0)
+    [ 1; 2; 3; 5; 7; 1000 ]
+
 (* A request body written in two parts, with flush. *)
 let () =
   print "== a body in two parts";

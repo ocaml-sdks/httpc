@@ -111,9 +111,9 @@ and t = {
   mutable taken : int; (* the codec's bytes taken for writing *)
   mutable written : int; (* the codec's bytes handed to the socket *)
   mutable codec_read : int; (* bytes the codec has taken *)
-  mutable head : Buffer.t option;
-      (* HTTP/1.1: the response's head, gathered until it is whole, before
-         httpun sees it *)
+  mutable head : int option;
+      (* HTTP/1.1: a response's head is awaited; [plain] holds it until it
+         is whole, before httpun sees it: the bytes looked at so far *)
   mutable interim : int; (* HTTP/1.1: interim responses (1xx) dropped *)
   mutable eof : bool; (* the input ended *)
   mutable reading_ended : bool;
@@ -487,10 +487,6 @@ type input = Str of string | Big of Bigstringaf.t * int
 
 let input_length = function Str s -> String.length s | Big (_, n) -> n
 
-let input_string = function
-  | Str s -> s
-  | Big (b, n) -> Bigstringaf.substring b ~off:0 ~len:n
-
 let append_plain t data =
   let n = input_length data in
   if n > 0 then (
@@ -551,6 +547,7 @@ let codec_raised t e =
 let rec pump t =
   match t.codec with
   | None -> ()
+  | Some _ when t.head <> None -> ()
   | Some c -> (
       if t.plain_len > 0 then
         match c.next_read_operation () with
@@ -613,17 +610,17 @@ let scan t events =
 let headers_size l =
   List.fold_left (fun n (k, v) -> n + String.length k + String.length v + 4) 0 l
 
-(* The end of a head in [b], looking from [from]: an empty line. httpun
-   ends lines at CRLF only, and so does this. *)
-let head_end b from =
-  let n = Buffer.length b in
+(* The end of the head in [plain], looking from [from] bytes in: an empty
+   line. httpun ends lines at CRLF only, and so does this. *)
+let head_end t from =
+  let b = t.plain and o = t.plain_off and n = t.plain_len in
   let rec go i =
     if i + 3 >= n then None
     else if
-      Buffer.nth b i = '\r'
-      && Buffer.nth b (i + 1) = '\n'
-      && Buffer.nth b (i + 2) = '\r'
-      && Buffer.nth b (i + 3) = '\n'
+      Bigstringaf.get b (o + i) = '\r'
+      && Bigstringaf.get b (o + i + 1) = '\n'
+      && Bigstringaf.get b (o + i + 2) = '\r'
+      && Bigstringaf.get b (o + i + 3) = '\n'
     then Some (i + 4)
     else go (i + 1)
   in
@@ -641,35 +638,40 @@ let is_interim s =
   | ('0' .. '9' as a), ('0' .. '9' as b) -> not (a = '0' && b = '1')
   | _ -> false
 
-(* HTTP/1.1: the bytes of a response's head are kept until it is whole.
-   Interim responses are dropped (httpun would take them for the
-   response); a head too large, or too many interim ones, fail. *)
-let rec head_bytes t b data =
-  let from = max 0 (Buffer.length b - 3) in
-  Buffer.add_string b data;
-  match head_end b from with
+(* HTTP/1.1: a response's head stays in [plain], away from httpun, until it
+   is whole ([t.head] is the number of bytes looked at). Interim responses
+   are dropped (httpun would take them for the response); a head too large,
+   or too many interim ones, fail, and the bytes waiting are dropped. *)
+let rec head_bytes t scanned =
+  let failed m =
+    t.plain_len <- 0;
+    fail_malformed t m
+  in
+  match head_end t (max 0 (scanned - 3)) with
   | None ->
-      if Buffer.length b > max_head then
-        fail_malformed t
-          (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
+      if t.plain_len > max_head then
+        failed (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
+      else t.head <- Some t.plain_len
   | Some i when i > max_head ->
-      fail_malformed t
-        (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
-  | Some i when is_interim (Buffer.sub b 0 (min i 12)) ->
-      let s = Buffer.contents b in
-      (if String.sub s 9 3 = "100" then
-         match t.active with r :: _ -> continue_ r `Continue | [] -> ());
-      t.interim <- t.interim + 1;
-      if t.interim > max_interim then
-        fail_malformed t
-          (Printf.sprintf "more than %d interim responses (1xx)" max_interim)
+      failed (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
+  | Some i ->
+      let start =
+        Bigstringaf.substring t.plain ~off:t.plain_off ~len:(min i 12)
+      in
+      if is_interim start then (
+        (if String.sub start 9 3 = "100" then
+           match t.active with r :: _ -> continue_ r `Continue | [] -> ());
+        t.interim <- t.interim + 1;
+        if t.interim > max_interim then
+          failed
+            (Printf.sprintf "more than %d interim responses (1xx)" max_interim)
+        else (
+          t.plain_off <- t.plain_off + i;
+          t.plain_len <- t.plain_len - i;
+          head_bytes t 0))
       else (
-        Buffer.clear b;
-        head_bytes t b (String.sub s i (String.length s - i)))
-  | Some _ ->
-      t.head <- None;
-      append_plain t (Str (Buffer.contents b));
-      pump t
+        t.head <- None;
+        pump t)
 
 let feed t data =
   match t.proto with
@@ -693,7 +695,10 @@ let feed t data =
           tap_events t h events)
   | P1 _ -> (
       match t.head with
-      | Some b -> if t.failure = None then head_bytes t b (input_string data)
+      | Some scanned ->
+          if t.failure = None then (
+            append_plain t data;
+            head_bytes t scanned)
       | None ->
           append_plain t data;
           pump t)
@@ -705,12 +710,9 @@ let read_eof t =
   if not t.eof then (
     t.eof <- true;
     (* A head cut short: httpun takes its bytes, then says so. *)
-    (match t.head with
-    | Some b ->
-        t.head <- None;
-        append_plain t (Str (Buffer.contents b));
-        pump t
-    | None -> ());
+    if t.head <> None then (
+      t.head <- None;
+      pump t);
     compact t;
     (match t.codec with
     | Some c -> (
@@ -955,7 +957,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
           ~headers:(H.Headers.of_list headers)
           (H.Method.of_string meth) target
       in
-      t.head <- Some (Buffer.create 256);
+      t.head <- Some 0;
       t.interim <- 0;
       let error_handler (e : H.Client_connection.error) =
         let reason =

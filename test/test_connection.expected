@@ -7,6 +7,13 @@ status 200
 body: response 2
 can take: true
 requests seen by the server: 2
+== interim responses, in pieces
+pieces of 1 bytes: status 200, body hello
+pieces of 2 bytes: status 200, body hello
+pieces of 3 bytes: status 200, body hello
+pieces of 5 bytes: status 200, body hello
+pieces of 7 bytes: status 200, body hello
+pieces of 1000 bytes: status 200, body hello
 == a body in two parts
 flushed the first part
 status 200

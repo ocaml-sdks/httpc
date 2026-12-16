@@ -194,7 +194,11 @@ let check input =
     host ~h2 ~pong ~pieces ~all;
     let config =
       let c =
-        { C.default_config with tls = (if h2 then Runner_tls else No_tls) }
+        {
+          C.default_config with
+          tls = (if h2 then Runner_tls else No_tls);
+          proxy = No_proxy;
+        }
       in
       if short then
         {

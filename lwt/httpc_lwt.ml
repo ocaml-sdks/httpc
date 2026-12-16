@@ -158,16 +158,17 @@ module Make_runner (T : TLS) = struct
       (connect_raw scope ~host ~port)
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
-  let connect_tls ({ tls } as scope) ~host ~port ~alpn =
-    Lwt.bind (connect_raw scope ~host ~port) (fun fd ->
-        Lwt.catch
-          (fun () ->
-            Lwt.map
-              (fun (flow, chosen) -> ({ fd; flow; closed = false }, chosen))
-              (T.connect tls ~host ~port ~alpn fd))
-          (fun e ->
-            close_fd fd;
-            Lwt.fail e))
+  let start_tls { tls } s ~host ~port ~alpn =
+    Lwt.catch
+      (fun () ->
+        Lwt.map
+          (fun (flow, chosen) -> ({ s with flow; closed = false }, chosen))
+          (T.connect tls ~host ~port ~alpn s.fd))
+      (fun e ->
+        if not s.closed then (
+          s.closed <- true;
+          close_fd s.fd);
+        Lwt.fail e)
 
   let read s buf ~off ~len =
     if s.closed then Lwt.return 0

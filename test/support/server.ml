@@ -35,6 +35,9 @@ type t = {
   mutable silent : bool;
       (* a server gone silent, such as behind a dead network: what it
          receives is lost, and it sends nothing *)
+  mutable tunnel : t option;
+      (* a proxy's tunnel, once open: what the client sends goes to this
+         server, and what it sends comes back *)
 }
 
 let h1_codec handler =
@@ -134,6 +137,7 @@ let create ?tls ?h2 ?max_concurrent ?window handler =
       raw = None;
       sent = 0;
       silent = false;
+      tunnel = None;
     }
   in
   t
@@ -166,9 +170,12 @@ let rec feed t =
             if used > 0 then feed t
         | `Yield | `Close -> ())
 
-let input t s =
+let rec input t s =
   if not t.silent then
     match (t.raw, t.tls) with
+    | _ when t.tunnel <> None ->
+        t.received <- t.received + String.length s;
+        input (Option.get t.tunnel) s
     | Some f, _ ->
         t.received <- t.received + String.length s;
         f s
@@ -200,13 +207,16 @@ let input t s =
                   data;
                 feed t))
 
-let input_eof t =
-  match started t with
-  | None -> ()
-  | Some c ->
-      let s = Buffer.contents t.plain in
-      let bs = Bigstringaf.of_string s ~off:0 ~len:(String.length s) in
-      ignore (c.read_eof bs ~off:0 ~len:(String.length s) : int)
+let rec input_eof t =
+  match t.tunnel with
+  | Some inner -> input_eof inner
+  | None -> (
+      match started t with
+      | None -> ()
+      | Some c ->
+          let s = Buffer.contents t.plain in
+          let bs = Bigstringaf.of_string s ~off:0 ~len:(String.length s) in
+          ignore (c.read_eof bs ~off:0 ~len:(String.length s) : int))
 
 let encrypt t data =
   match t.tls with
@@ -218,36 +228,36 @@ let encrypt t data =
       | None -> ())
   | No_tls | Tls_closed -> List.iter (Buffer.add_string t.out) data
 
-(* Moves the codec's output to [out]. *)
+(* Moves the codec's output to [out], or the tunnel's. *)
 let rec pull t =
   if not t.out_closed then
-    match started t with
-    | None -> ()
-    | Some c -> (
-        match c.next_write_operation () with
-        | `Write data ->
-            encrypt t data;
-            c.report_write_result
-              (List.fold_left (fun n s -> n + String.length s) 0 data);
-            pull t
-        | `Yield -> ()
-        | `Close ->
-            (match t.tls with
-            | Tls st ->
-                let _, alert = Tls.Engine.send_close_notify st in
-                Buffer.add_string t.out alert;
-                t.tls <- Tls_closed
-            | _ -> ());
-            t.out_closed <- true)
-
-(* Bytes of our own after the codec's, such as HTTP/2 frames that h2's
-   server does not send. *)
-let inject t s =
-  pull t;
-  encrypt t [ s ]
+    match t.tunnel with
+    | Some inner ->
+        Buffer.add_string t.out (take inner max_int);
+        if inner.out_closed && Buffer.length inner.out = 0 then
+          t.out_closed <- true
+    | None -> (
+        match started t with
+        | None -> ()
+        | Some c -> (
+            match c.next_write_operation () with
+            | `Write data ->
+                encrypt t data;
+                c.report_write_result
+                  (List.fold_left (fun n s -> n + String.length s) 0 data);
+                pull t
+            | `Yield -> ()
+            | `Close ->
+                (match t.tls with
+                | Tls st ->
+                    let _, alert = Tls.Engine.send_close_notify st in
+                    Buffer.add_string t.out alert;
+                    t.tls <- Tls_closed
+                | _ -> ());
+                t.out_closed <- true))
 
 (* Up to [n] bytes for the client. *)
-let take t n =
+and take t n =
   if t.silent then ""
   else (
     pull t;
@@ -257,6 +267,12 @@ let take t n =
     Buffer.add_string t.out (String.sub s k (String.length s - k));
     t.sent <- t.sent + k;
     String.sub s 0 k)
+
+(* Bytes of our own after the codec's, such as HTTP/2 frames that h2's
+   server does not send. *)
+let inject t s =
+  pull t;
+  encrypt t [ s ]
 
 let has_output t =
   (not t.silent)
@@ -298,3 +314,12 @@ let raw ?(h2 = false) input =
   t
 
 let send t s = Buffer.add_string t.out s
+
+(* A proxy's tunnel, from now on, to [inner]: what the client sends next
+   goes to [inner], and what [inner] sends comes back, after what [t] sent
+   so far. *)
+let open_tunnel t inner = t.tunnel <- Some inner
+
+(* The server at the end of the tunnels, if any. *)
+let rec innermost t =
+  match t.tunnel with Some inner -> innermost inner | None -> t

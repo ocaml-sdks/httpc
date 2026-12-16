@@ -1,6 +1,8 @@
 (** The pool and the client, written once over a {!RUNNER}.
 
-    {b The pool.} Connections are kept by scheme, host and port. A request
+    {b The pool.} Connections are kept by scheme, host and port, and by
+    proxy ({!config}'s [proxy]): an http request through a proxy takes a
+    connection to the proxy, whatever its host. A request
     takes a connection that can take it, or waits for one in its host's
     queue, first come first served. An HTTP/1.1 connection carries one
     request at a time; an HTTP/2 connection, as many as the server allows.
@@ -70,17 +72,21 @@ module type RUNNER = sig
   val connect : scope -> host:string -> port:int -> socket io
   (** A TCP connection; fails with [Failure] and a message. *)
 
-  val connect_tls :
+  val start_tls :
     scope ->
+    socket ->
     host:string ->
     port:int ->
     alpn:string list ->
     (socket * string option) io
-  (** A TLS connection made by the runner itself, such as OpenSSL's, for
-      [Runner_tls]: its socket reads and writes plain bytes. The result
-      also gives the protocol that ALPN chose, if any. The server's
-      certificate is checked against [host]. A runner without its own TLS
-      fails with [Failure]. *)
+  (** [start_tls scope socket ~host ~port ~alpn]: TLS by the runner itself,
+      such as OpenSSL, for [Runner_tls], on a socket from {!connect}, to
+      [host] and [port], directly or through a proxy's tunnel. The socket
+      of the result reads and writes plain bytes; closing it closes
+      [socket] too. The result also gives the protocol that ALPN chose, if
+      any. The server's certificate is checked against [host]. On failure,
+      with [Failure] and a message, [socket] is closed. A runner without
+      its own TLS fails. *)
 
   val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
   (** At most [len] bytes; [0] at the end of the input. *)
@@ -99,8 +105,24 @@ type tls =
           connection resumes a TLS 1.3 session with a ticket from an earlier
           one to the same host, when the server gives tickets. *)
   | Runner_tls
-      (** The runner's own TLS ({!RUNNER.connect_tls}), such as OpenSSL. *)
+      (** The runner's own TLS ({!RUNNER.start_tls}), such as OpenSSL. *)
   | No_tls  (** https URLs fail. *)
+
+(** Where the proxies come from: see {!Proxy.config}. *)
+type proxy = Proxy.config =
+  | From_env
+      (** From the environment, as libcurl reads it: [http_proxy] for http
+          URLs (lowercase only: [HTTP_PROXY] may come from a request's
+          [Proxy] header in a CGI program), [https_proxy] or [HTTPS_PROXY]
+          for https URLs, else [all_proxy] or [ALL_PROXY]; and [no_proxy]
+          or [NO_PROXY], the hosts to reach directly ({!Proxy.no_proxy}).
+          The lowercase name comes first; an empty variable counts as
+          unset. The environment is read once, by {!S.create}. *)
+  | No_proxy  (** Every request goes directly. *)
+  | Proxy of { url : string; no_proxy : string }
+      (** Every request goes through the proxy at [url]
+          ({!Proxy.of_url}), but those to the hosts in [no_proxy], a list
+          as [NO_PROXY]'s. The environment is not read. *)
 
 type config = {
   max_connections : int;
@@ -146,7 +168,7 @@ type config = {
           GOAWAY ([ENHANCE_YOUR_CALM], "too_many_pings") a connection that
           keeps sending them more often than every 5 minutes while the
           server sends nothing. *)
-  connect_timeout : float;  (** Seconds for TCP and TLS. *)
+  connect_timeout : float;  (** Seconds for TCP, a proxy's tunnel, and TLS. *)
   tls : tls;
   http2 : bool;
       (** Whether https connections offer HTTP/2, through ALPN. The server
@@ -231,13 +253,31 @@ type config = {
           have no limit; {!S.Body.to_string} may give one. Neither limit
           stops a body that gives nothing, such as gzip data with an
           endless file name: the caller's timeout or cancellation does. *)
+  proxy : proxy;
+      (** The proxy that requests go through, if any. [From_env] by
+          default, as libcurl. Only http:// proxies are supported: an
+          https:// or SOCKS proxy fails the requests that would go through
+          it ([`Connect], not sent).
+
+          An http request goes to the proxy, in absolute form ([GET
+          http://host/path]); the connections to a proxy carry the requests
+          of every host, and [max_connections] is the proxy's. An https
+          request goes through a tunnel that the proxy opens (CONNECT),
+          then TLS with the host, and ALPN's choice of HTTP/1.1 or HTTP/2:
+          the tunnels are the host's connections. A proxy that refuses the
+          tunnel, with a status other than 2xx, fails the request
+          ([`Connect], not sent), with the status but not the body. The
+          proxy's URL may give a user and a password: they go to the proxy
+          as [Proxy-Authorization: Basic], with each http request or with
+          the CONNECT request, never to the host; error messages do not
+          give them. The connect timeout covers the tunnel too. *)
 }
 
 val default_config : config
 (** 8 connections per host, idle for at most 30 seconds (90 over HTTP/2),
     20 seconds to
     connect, [No_tls] (the drivers give their TLS), HTTP/2 offered, no
-    decompression, no PINGs while busy. *)
+    decompression, no PINGs while busy, proxies from the environment. *)
 
 (** {1 Errors} *)
 
@@ -257,8 +297,11 @@ type error = {
       (** The method, or a header's name or value, has characters that
           HTTP does not allow, such as line breaks: written as they are,
           they would change the request. Or the method is CONNECT, which
-          asks a proxy for a tunnel: httpc does not support proxies yet. *)
-    | `Connect of string  (** TCP or TLS failed. *)
+          asks a proxy for a tunnel: httpc opens its own ({!config}'s
+          [proxy]). *)
+    | `Connect of string
+      (** TCP or TLS failed, or the proxy: it cannot be used, it cannot be
+          reached, or it did not open the tunnel. *)
     | `Timeout
     | `Closed_before_response
       (** The connection closed before any byte of the response. *)

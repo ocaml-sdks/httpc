@@ -34,3 +34,12 @@ connections opened: 1, accepted: 1
 timeout (on a reused connection)
 200 HTTP/2, you asked for /after
 connections opened: 2, open: 1
+== https through a proxy's tunnel, HTTP/1.1 and HTTP/2
+200 you asked for /a
+200 you asked for /b
+200 HTTP/2, you asked for /c
+the proxy got: "CONNECT 127.0.0.1:<port> HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\nProxy-Authorization: Basic dXNlcjpwdw==\r\n\r\n"
+the proxy got: "CONNECT 127.0.0.1:<port> HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\nProxy-Authorization: Basic dXNlcjpwdw==\r\n\r\n"
+connections opened: 2
+== a proxy that wants other credentials
+cannot connect: proxy 127.0.0.1:<port>: it answered CONNECT with 407 (Proxy Authentication Required) (the request was not sent)

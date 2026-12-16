@@ -1,0 +1,253 @@
+== the environment
+-- (no variables)
+  http://example.com/: direct
+  https://example.com/: direct
+-- http_proxy=http://p1.test:3128
+  http://example.com/: via p1.test:3128
+  https://example.com/: direct
+-- HTTP_PROXY=http://evil.test:80
+  http://example.com/: direct
+  https://example.com/: direct
+-- HTTPS_PROXY=p2.test:8080
+  http://example.com/: direct
+  https://example.com/: via p2.test:8080
+-- https_proxy=http://lower.test:1 HTTPS_PROXY=http://upper.test:2
+  http://example.com/: direct
+  https://example.com/: via lower.test:1
+-- https_proxy= HTTPS_PROXY=http://upper.test:2
+  http://example.com/: direct
+  https://example.com/: via upper.test:2
+-- ALL_PROXY=http://all.test:3
+  http://example.com/: via all.test:3
+  https://example.com/: via all.test:3
+-- all_proxy=http://lower.test:3 ALL_PROXY=http://upper.test:3
+  http://example.com/: via lower.test:3
+  https://example.com/: via lower.test:3
+-- http_proxy=http://p1.test:3128 ALL_PROXY=http://all.test:3
+  http://example.com/: via p1.test:3128
+  https://example.com/: via all.test:3
+-- https_proxy=http://p2.test all_proxy=http://all.test:3
+  http://example.com/: via all.test:3
+  https://example.com/: via p2.test:1080
+-- http_proxy=http://user:s3cret@p1.test:3128
+  http://example.com/: via p1.test:3128 (Basic dXNlcjpzM2NyZXQ=)
+  https://example.com/: direct
+-- https_proxy=https://secure.test
+  http://example.com/: direct
+  https://example.com/: error: an https:// proxy: httpc supports http:// proxies only
+-- https_proxy=socks5://user:s3cret@socks.test:1080
+  http://example.com/: direct
+  https://example.com/: error: a socks5:// proxy: httpc supports http:// proxies only
+== NO_PROXY
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=*
+  http://example.com/: direct
+  https://10.0.0.1/: direct
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=example.com
+  http://example.com/: direct
+  http://www.example.com/: direct
+  http://a.b.example.com:8080/: direct
+  http://notexample.com/: via p.test:1
+  http://example.com.evil.test/: via p.test:1
+  http://EXAMPLE.com/: direct
+  http://example.com./: direct
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=.example.com
+  http://example.com/: direct
+  http://www.example.com/: direct
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=Example.Com.
+  http://www.example.com/: direct
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY= localhost , 127.0.0.1,,::1 
+  http://localhost/: direct
+  http://127.0.0.1/: direct
+  http://[::1]/: direct
+  http://127.0.0.2/: via p.test:1
+  http://localhost.localdomain/: via p.test:1
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=10.0.0.0/8,fd00::/8,192.168.1.1/32
+  http://10.1.2.3/: direct
+  http://11.0.0.1/: via p.test:1
+  http://[fd12::1]/: direct
+  http://[fe80::1]/: via p.test:1
+  http://192.168.1.1/: direct
+  http://192.168.1.2/: via p.test:1
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=127.0.0.1/0,::1/0
+  http://127.0.0.1/: direct
+  http://127.0.0.2/: via p.test:1
+  http://[::1]/: direct
+  http://[::2]/: via p.test:1
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=localhost,10.0.0.1
+  http://127.0.0.1/: via p.test:1
+  http://10.0.0.1.example/: via p.test:1
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=example.com:443
+  https://example.com/: via p.test:1
+  https://example.com:443/: via p.test:1
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=a.test b.test,c.test
+  http://a.test/: direct
+  http://b.test/: via p.test:1
+  http://c.test/: via p.test:1
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=*,x.test
+  http://example.com/: via p.test:1
+  http://x.test/: direct
+-- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=*.example.com
+  http://www.example.com/: via p.test:1
+-- http_proxy=http://p.test:1 no_proxy=a.test NO_PROXY=b.test
+  http://a.test/: direct
+  http://b.test/: via p.test:1
+-- https_proxy=socks5://socks.test NO_PROXY=example.com
+  https://example.com/: direct
+  https://other.test/: error: a socks5:// proxy: httpc supports http:// proxies only
+== the configuration
+-- No_proxy, with http_proxy and NO_PROXY set
+  http://example.com: direct
+  http://other.test: direct
+  https://other.test: direct
+-- Proxy, with its own list: the environment is not read
+  http://example.com: via given.test:8080
+  http://other.test: direct
+  https://other.test: direct
+-- Proxy, not valid
+  http://example.com: error: a socks5:// proxy: httpc supports http:// proxies only
+  http://other.test: error: a socks5:// proxy: httpc supports http:// proxies only
+  https://other.test: error: a socks5:// proxy: httpc supports http:// proxies only
+== the proxy's URL
+  http://proxy.test:3128: via proxy.test:3128
+  proxy.test: via proxy.test:1080
+  HTTP://Proxy.Test:3128/path?query: via proxy.test:3128
+  http://[::1]:3128/: via [::1]:3128
+  http://10.0.0.1: via 10.0.0.1:1080
+  (with the password): via proxy.test:3128 (Basic dXNlcjpzM2NyZXQ=)
+  http://user:s%33cret@proxy.test:3128: via proxy.test:3128 (Basic dXNlcjpzM2NyZXQ=)
+  http://user@proxy.test: via proxy.test:1080 (Basic dXNlcjo=)
+  http://us%3Aer:pa:ss@proxy.test: via proxy.test:1080 (Basic dXM6ZXI6cGE6c3M=)
+  http://a@b:c@proxy.test: via proxy.test:1080 (Basic YUBiOmM=)
+  http://@proxy.test: via proxy.test:1080
+  http://proxy.test:0: error: the proxy's URL has a bad port
+  http://proxy.test:65536: error: the proxy's URL has a bad port
+  http://proxy.test:3128x: error: the proxy's URL has a bad port
+  http://:3128: error: the proxy's URL has no host
+  (with the password): error: the proxy's URL has no host
+  http://pro xy.test: error: the proxy's host has characters that a URL does not allow there
+  https://proxy.test: error: an https:// proxy: httpc supports http:// proxies only
+  (with the password): error: a socks5h:// proxy: httpc supports http:// proxies only
+  socks4://proxy.test: error: a socks4:// proxy: httpc supports http:// proxies only
+  ftp://proxy.test: error: a proxy with the scheme ftp: httpc supports http:// proxies only
+  (with the password): error: a proxy URL with a bad scheme
+== the answer to CONNECT
+  "HTTP/1.1 200 Connection established\r\n\r\n": established
+  "HTTP/1.0 200 OK\r\n\r\n": established
+  "HTTP/1.1 204\r\n\r\n": established
+  "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n": established
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n": established
+  "HTTP/1.1 200 OK\n\n": established
+  "HTTP/1.1 200 OK\r\nVia: 1.1 proxy\n\r\n": established
+  "HTTP/1.1 200 OK\r\n": more
+  "HTTP/1.1 200 OK\r\n\r\nX": malformed: bytes after the answer to CONNECT, before TLS
+  "HTTP/1.1 407 Proxy Authentication Requir...": refused: 407
+  "HTTP/1.1 502 Bad Gateway\r\n\r\n": refused: 502
+  "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n": refused: 100
+  "HTTP/1.1 2000 OK\r\n\r\n": malformed: the answer to CONNECT is not HTTP/1
+  "HTTP/2 200\r\n\r\n": malformed: the answer to CONNECT is not HTTP/1
+  "SSH-2.0-OpenSSH_9.6\r\n\r\n": malformed: the answer to CONNECT is not HTTP/1
+  a head larger than the limit: malformed: an answer to CONNECT larger than 256 KiB
+  lines without end: malformed: an answer to CONNECT larger than 256 KiB, after 261 lines
+== http through a proxy: absolute form, Host
+  200 conn 1: GET http://example.test/a?b=c HTTP/1.1
+  200 conn 1: GET http://Example.Test:8080/d HTTP/1.1
+  the proxy's connection 1 got "GET http://example.test/a?b=c HTTP/1.1\r\nHost: example.test\r\n\r\nGET http://Example.Test:8080/d HTTP/1.1\r\nHost: Example.Test:8080\r\nAuthorization: Bearer origin\r\n\r\n"
+  connections opened: 1
+== http through a proxy: one connection for two hosts
+  200 conn 1: GET http://one.test/ HTTP/1.1
+  200 conn 1: GET http://two.test/ HTTP/1.1
+  200 conn 1: GET http://one.test/again HTTP/1.1
+  the proxy's connection 1 got "GET http://one.test/ HTTP/1.1\r\nHost: one.test\r\n\r\nGET http://two.test/ HTTP/1.1\r\nHost: two.test\r\n\r\nGET http://one.test/again HTTP/1.1\r\nHost: one.test\r\n\r\n"
+  connections opened: 1
+== http through a proxy, with credentials on each request
+  200 conn 1: GET http://example.test/1 HTTP/1.1
+  200 conn 1: GET http://example.test/2 HTTP/1.1
+  the proxy's connection 1 got "GET http://example.test/1 HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\nGET http://example.test/2 HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  connections opened: 1
+== http, a host in the no-proxy list goes directly
+  200 HTTP/1.1 /
+  200 conn 1: GET http://example.test/ HTTP/1.1
+  the proxy's connection 1 got "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"
+  connections opened: 2
+== http, a proxy that cannot be used
+  cannot connect: a socks5:// proxy: httpc supports http:// proxies only (the request was not sent) [sent = false]
+  connections opened: 0
+== http, a proxy that refuses connections
+  cannot connect: proxy proxy.test:3128: connection refused (the request was not sent) [sent = false]
+  connections opened: 1
+== https through a tunnel, ocaml-tls, HTTP/1.1
+  200 HTTP/1.1 /a
+  200 HTTP/1.1 /b
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https through a tunnel, ocaml-tls, HTTP/2
+  200 HTTP/2 /a
+  200 HTTP/2 /b
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https through a tunnel, the runner's TLS, HTTP/1.1
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https through a tunnel, the runner's TLS, HTTP/2
+  200 HTTP/2 /a
+  200 HTTP/2 /b
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: a tunnel for each host
+  200 HTTP/1.1 /
+  200 HTTP/1.1 /
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "CONNECT one.test:443 HTTP/1.1\r\nHost: one.test:443\r\n\r\n"
+  the proxy's connection 2 got "CONNECT two.test:8443 HTTP/1.1\r\nHost: two.test:8443\r\n\r\n"
+  the proxy's connection 3 got "CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"
+  connections opened: 3
+== https through a tunnel, with credentials: the proxy's to the proxy, the host's to the host
+  200 HTTP/1.1 /, Authorization: Bearer origin
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  connections opened: 1
+== https: the proxy wants credentials (407)
+  cannot connect: proxy proxy.test:3128: it answered CONNECT with 407 (Proxy Authentication Required) (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: the proxy refuses the credentials (407)
+  cannot connect: proxy proxy.test:3128: it answered CONNECT with 407 (Proxy Authentication Required) (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  connections opened: 1
+== https: a refusal fails the requests that wait for the tunnel
+  first: cannot connect: proxy proxy.test:3128: it answered CONNECT with 403 (the request was not sent) [sent = false]
+  second: cannot connect: proxy proxy.test:3128: it answered CONNECT with 403 (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: the proxy closes during CONNECT
+  cannot connect: proxy proxy.test:3128: it closed the connection before answering CONNECT (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: the proxy closes in the middle of its answer
+  cannot connect: proxy proxy.test:3128: it closed the connection before answering CONNECT (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: bytes after the proxy's 200
+  cannot connect: proxy proxy.test:3128: bytes after the answer to CONNECT, before TLS (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: the proxy does not answer CONNECT, the connect timeout
+  cannot connect: proxy proxy.test:3128: timeout (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: an answer to CONNECT that is not HTTP
+  cannot connect: proxy proxy.test:3128: the answer to CONNECT is not HTTP/1 (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: an answer to CONNECT that never ends
+  cannot connect: proxy proxy.test:3128: an answer to CONNECT larger than 256 KiB (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: the tunnel opens, and the host's TLS fails
+  cannot connect: the server closed the connection before it could carry a request (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== https: the user's own CONNECT is still refused
+  invalid request: CONNECT, which asks a proxy for a tunnel: httpc opens its own (the request was not sent)
+  connections opened: 0
+== 0 failed checks

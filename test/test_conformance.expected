@@ -1130,9 +1130,9 @@
   conforms
 == CONNECT
   RFC 9112 §3.2.3: CONNECT's request target is the authority-form (host:port)
-  1. CONNECT http://example.test:443: error: invalid request: CONNECT, which needs a proxy (the request was not sent)
+  1. CONNECT http://example.test:443: error: invalid request: CONNECT, which asks a proxy for a tunnel: httpc opens its own (the request was not sent)
   opened 0, reused 0, sent again 0
-  conforms, a choice: proxies, and with them CONNECT, are not supported yet (TODO.md): httpc refuses the method, rather than send it with the origin-form
+  conforms, a choice: httpc sends CONNECT itself, for the tunnels of the configuration's proxy: it refuses the method from the caller, rather than send it with the origin-form
 == POST, with a body
   RFC 9110 §8.6: SHOULD send Content-Length when the method defines a meaning for content
   conn 1 <- "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\nhello"

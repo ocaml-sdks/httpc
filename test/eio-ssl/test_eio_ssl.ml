@@ -159,6 +159,61 @@ let () =
   print "open: %d" (Httpc_eio_ssl.connections client);
   Eio.Time.sleep clock 2.5;
   print "open after 2.5 s: %d" (Httpc_eio_ssl.connections client);
+  print "== through a proxy's tunnel, HTTP/1.1 and HTTP/2";
+  let r = relay ~sw ~net in
+  let proxied =
+    Httpc_eio_ssl.create
+      ~config:
+        {
+          config with
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "http://127.0.0.1:%d" r.relay_port;
+                no_proxy = "";
+              };
+        }
+      ~context ~sw ~net ~clock ()
+  in
+  List.iter
+    (fun (l, p) -> print "%s" (fetch proxied (url l "127.0.0.1" p)))
+    [ (l1, "/a"); (l1, "/b"); (l2, "/1"); (l2, "/2") ];
+  print "tunnels: %d, connections opened: %d" (List.length r.requests)
+    (Httpc_eio_ssl.opened proxied);
+  print "== through a proxy's tunnel, a name that the certificate does not give";
+  print "%s" (fetch proxied (url l1 "localhost" "/a"));
+  Httpc_eio_ssl.close proxied;
+  print "== a server that never answers the handshake";
+  (* The socket closes at the connect timeout, which the server sees. *)
+  let silent =
+    Eio.Net.listen ~sw ~backlog:4 ~reuse_addr:true net
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+  in
+  let silent_port =
+    match Eio.Net.listening_addr silent with
+    | `Tcp (_, port) -> port
+    | _ -> assert false
+  in
+  let seen_close = ref false in
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      Eio.Net.accept_fork ~sw silent ~on_error:ignore (fun flow _ ->
+          let b = Cstruct.create 4096 in
+          let rec drain () =
+            match Eio.Flow.single_read flow b with
+            | _ -> drain ()
+            | exception (End_of_file | Eio.Io _) -> seen_close := true
+          in
+          drain ());
+      `Stop_daemon);
+  let stalled =
+    Httpc_eio_ssl.create
+      ~config:{ config with connect_timeout = 0.5 }
+      ~context ~sw ~net ~clock ()
+  in
+  print "%s"
+    (fetch stalled (Printf.sprintf "https://127.0.0.1:%d/" silent_port));
+  Eio.Time.sleep clock 0.5;
+  print "the server saw the connection close: %b" !seen_close;
   Httpc_eio_ssl.close client;
   Httpc_eio_ssl.close stranger;
   (* The servers' connections would keep the switch open. *)

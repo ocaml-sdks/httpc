@@ -43,7 +43,7 @@ module type TLS = sig
     Async_unix.Fd.t ->
     (flow * string option) Async_kernel.Deferred.t
   (** [connect config ~host ~port ~alpn fd] secures a socket connected to
-      [host] and [port], checking the server's certificate against [host],
+      [host] and [port], or to a proxy's tunnel to them, checking the server's certificate against [host],
       and offering [alpn]. It returns the secured flow, and the protocol
       ALPN chose. It raises [Failure] with a message, or the TLS library's
       exception. *)

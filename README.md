@@ -20,6 +20,8 @@ there is:
   a body, cancellation, streamed bodies both ways, gzip decompression
   when asked, with a limit on the decompressed size, errors that say
   whether a request was sent, and counters of what happened;
+- proxies, from the environment as libcurl reads it, or from the
+  configuration: http:// proxies, with CONNECT tunnels for https;
 - `httpc-eio`, the runner for Eio, and `httpc-eio-ssl`, which gives it
   OpenSSL as its TLS;
 - `httpc-lwt` and `httpc-lwt-ssl`, the same for Lwt;

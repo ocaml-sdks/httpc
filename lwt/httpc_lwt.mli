@@ -34,7 +34,7 @@ module type TLS = sig
     Lwt_unix.file_descr ->
     (flow * string option) Lwt.t
   (** [connect config ~host ~port ~alpn fd] secures a socket connected to
-      [host] and [port], checking the server's certificate against [host],
+      [host] and [port], or to a proxy's tunnel to them, checking the server's certificate against [host],
       and offering [alpn]. It
       returns the secured flow, and the protocol ALPN chose. It fails with
       [Failure] and a message, or the TLS library's exception. *)

@@ -7,7 +7,7 @@
  (name test_eio)
  (modules test_eio)
  (libraries httpc httpc-eio httpc_test_support listener httpun h2 tls x509
-  ptime ptime.clock.os eio eio_main cstruct))
+  ptime ptime.clock.os eio eio_main cstruct str))
 
 (rule
  (alias runtest)

@@ -36,3 +36,14 @@ connections: 4, resumed: 2
 200 HTTP/2, you asked for /1
 open: 2
 open after 2.5 s: 0
+== through a proxy's tunnel, HTTP/1.1 and HTTP/2
+200 HTTP/1.1, you asked for /a
+200 HTTP/1.1, you asked for /b
+200 HTTP/2, you asked for /1
+200 HTTP/2, you asked for /2
+tunnels: 2, connections opened: 2
+== through a proxy's tunnel, a name that the certificate does not give
+connect failed: TLS:...
+== a server that never answers the handshake
+connect failed: time...
+the server saw the connection close: true

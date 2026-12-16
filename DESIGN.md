@@ -91,7 +91,8 @@ memory to servers that are also state machines (httpun's and h2's
 server connections). Every test is then deterministic, including those
 about timeouts.
 
-**The pool** keys connections by scheme, host and port. Each connection
+**The pool** keys connections by scheme, host and port, and by proxy
+(see "Proxies" below). Each connection
 has a capacity: one request at a time for HTTP/1.1, and the server's
 `SETTINGS_MAX_CONCURRENT_STREAMS` for HTTP/2. A request takes a place on
 a connection that has one, or waits in the host's queue, first come
@@ -125,13 +126,9 @@ backend in openapi-gen gives each such request a new connection; reusing
 a connection that just served a request is safe enough, and saves the
 handshakes of a run of POSTs. Over HTTP/2, a `GOAWAY` or a refused stream
 says which requests the server did not process, so the rule does not
-apply. Two things are left. The pool serves its waiting requests in
-order, so a POST that waits for a new connection holds back the
-requests behind it, which an idle connection could take. And a
-connection whose TLS handshake, through the runner's own TLS, stalls
-past `connect_timeout` fails its requests, but its socket stays open
-until the handshake ends: Eio closes it with the client's switch, Lwt
-only when the server gives up.
+apply. A POST that waits for a new connection does not hold back the
+requests behind it: the first waiting request that an open connection
+can take gets it, and the order holds among the others.
 
 A host that does not answer costs each request `connect_timeout` (20 s),
 and a runner's retries as much again. With `fail_fast`, the requests
@@ -151,7 +148,8 @@ its limit:
 
 - `queue_timeout`, off by default, for the wait for a place, which never
   ends if an HTTP/2 server allows no stream;
-- `connect_timeout` (20 s), for a new connection's TCP and TLS;
+- `connect_timeout` (20 s), for a new connection's TCP and TLS, and a
+  proxy's tunnel;
 - `response_timeout` (60 s), for the time without progress until the
   response's head: it starts again each time a piece of the request's
   body is written, so that a long upload is not cut, but one that the
@@ -326,8 +324,8 @@ how its input is cut.
 TLS is either ocaml-tls, inside the connection, or the runner's own,
 such as OpenSSL. ocaml-ssl, the binding to OpenSSL, reads and writes a
 file descriptor itself: it has no memory buffers that a connection
-without I/O could feed. So with OpenSSL, the runner opens a secured
-socket (`connect_tls`), tells which protocol ALPN chose, and the
+without I/O could feed. So with OpenSSL, the runner secures the socket
+(`start_tls`), tells which protocol ALPN chose, and the
 connection sees plain HTTP. The configuration chooses: `Ocaml_tls` with
 an authenticator, or `Runner_tls`.
 
@@ -388,6 +386,92 @@ time, for at most 1 200 small requests and 20 new connections a second. Nagle's
 algorithm held a write back until the server acknowledged the one
 before, which servers delay. httpc-eio now sets `TCP_NODELAY` on every
 connection, as libcurl does.
+
+### Proxies
+
+httpc reads its proxies from the environment by default, as libcurl
+does, which the SDKs use otherwise: a program that works behind a proxy
+with libcurl keeps working when its SDK moves to httpc. The
+configuration may also turn proxies off (`No_proxy`), or give one
+(`Proxy`), with its own list of hosts to reach directly; the
+environment is then not read. The environment is read once, when the
+client is created.
+
+The rules are those of libcurl 8.20.0, as its sources give them:
+`detect_proxy` and `create_conn_helper_init_proxy` in `lib/url.c`,
+`Curl_check_noproxy` in `lib/noproxy.c`, `curl_getenv` in
+`lib/getenv.c`, and the manual pages of `CURLOPT_PROXY` and
+`CURLOPT_NOPROXY`:
+
+- an http URL goes through `http_proxy`, in lowercase only: in a CGI
+  program, `HTTP_PROXY` may come from the `Proxy` header of the request
+  being served ("httpoxy"). An https URL goes through `https_proxy`, else
+  `HTTPS_PROXY`. Both fall back on `all_proxy`, else `ALL_PROXY`;
+- an empty variable counts as unset;
+- `no_proxy`, else `NO_PROXY`, lists the hosts to reach directly. It is
+  checked first: a host in it goes directly even when the proxy's URL is
+  not valid. Its entries are separated by commas, with blanks around
+  them or not; `*` alone matches every host. A name matches itself and
+  the names that end with it after a dot, in any case, a dot at either
+  end of the entry aside: `example.com` and `.example.com` both match
+  `www.example.com`. An IPv4 or IPv6 address, without brackets, matches
+  the same address, or with a number of bits a range (`10.0.0.0/8`,
+  since curl 7.86); `/0` stands for the address alone. Names never match
+  addresses, nor addresses names. Entries have no port. A blank followed
+  by anything but a comma ends the list;
+- the proxy's URL is `[http://][user[:password]@]host[:port]`, with 1080
+  as the port by default; the user and the password are percent-decoded.
+
+httpc departs from libcurl here:
+
+- it supports http:// proxies only: libcurl also speaks TLS to https://
+  proxies, and SOCKS. httpc fails the requests that would go through
+  one, as libcurl fails the schemes it does not know;
+- a proxy's URL without a scheme is an http:// one. libcurl guesses the
+  scheme from the name, such as ftp:// for a name that starts with
+  `ftp.`, and then refuses it;
+- with a proxy of its own, httpc does not read `NO_PROXY`; libcurl does,
+  unless `CURLOPT_NOPROXY` is set;
+- the credentials go as `Proxy-Authorization: Basic`, without waiting
+  for a 407; libcurl has other schemes when asked
+  (`CURLOPT_PROXYAUTH`);
+- libcurl adds `Proxy-Connection: Keep-Alive` to its CONNECT request,
+  and its `User-Agent` when it has one; httpc sends `Host` and the
+  credentials only.
+
+An http request goes to the proxy in absolute form (`GET
+http://example.com/path HTTP/1.1`, RFC 9112 §3.2.2), with its `Host`
+header. The pool keys these connections by the proxy and its
+credentials, whatever the request's host, and the proxy's connections
+count against `max_connections` as a host's do. An https request goes
+through a tunnel: the client sends `CONNECT example.com:443` with a
+`Host` header (RFC 9110 §9.3.6, RFC 9112 §3.2.3), and once the proxy
+answers with a 2xx, starts TLS with the host on the same socket, ALPN
+included, so that HTTP/2 works through the tunnel. Tunnels are keyed by
+host, as direct connections are, and by proxy. A status other than 2xx
+fails the request as a failure to connect, not sent, with the status in
+the message; the answer's body is not read, and the connection closes.
+Bytes after the head of a 2xx, before the client has started its TLS
+handshake, are an error: they cannot come from the host. The answer's
+head has the same limit as a response's, 256 KiB, and the connect
+timeout covers the tunnel. The proxy's credentials go with each request
+in absolute form, or with the CONNECT request, never through a tunnel;
+the host's `Authorization` never goes on the CONNECT request. Error
+messages name the proxy by its host and port, without the credentials.
+
+The CONNECT exchange takes place in the client, before the connection's
+loops start: nothing else reads or writes the socket meanwhile, and the
+TLS handshake, ocaml-tls's in the connection or the runner's, starts on
+the socket right after. The client writes and reads it with the runner's
+`write` and `read`, and the module `Proxy`, which does no I/O, makes the
+request and reads the answer: the tests on the virtual runner cover it,
+against proxies that refuse, close, stall or send too much. The runner's
+TLS thus starts on a socket that is already connected: the `RUNNER`
+signature has `start_tls`, where it had `connect_tls`, which made the
+TCP connection too. Happy eyeballs applies to the proxy's addresses.
+The client also holds the socket during the runner's handshake, and
+closes it at the connect timeout: a handshake that stalls no longer
+keeps its socket open, as it did with Eio and Lwt.
 
 ### Drivers
 
@@ -466,9 +550,11 @@ released.
    `httpc-async`, tested on real sockets as the Lwt driver is. Its
    backend in openapi-gen is left, and its OpenSSL waits for async_ssl to
    build with OpenSSL 4.
-4. **What libcurl gives**: proxies, happy eyeballs (done), a timeout for
-   each phase (done), client certificates, decompression with
-   `decompress` (done: gzip, with a limit on the decompressed size).
+4. **What libcurl gives**: proxies (done: http:// proxies, from the
+   environment as libcurl reads it, with CONNECT for https), happy
+   eyeballs (done), a timeout for each phase (done), client
+   certificates, decompression with `decompress` (done: gzip, with a
+   limit on the decompressed size).
 5. **Hand-overs**: a connection given to a WebSocket after `101`, and
    what gcloud's gRPC client needs to move onto httpc. Its first needs
    are done: the response's trailers over HTTP/2, and PINGs while

@@ -1,9 +1,17 @@
+; The tests do not go through the proxies of the environment, if any:
+; requests go directly, as with [proxy = No_proxy].
+
+(env
+ (_
+  (env-vars
+   (no_proxy "*"))))
+
 (executables
  (names test_connection test_h2 test_client test_random test_happy_eyeballs
-  test_hostile test_split test_conformance test_decompress)
+  test_hostile test_split test_conformance test_decompress test_proxy)
  (modules vrun test_connection test_h2 test_client test_random
   test_happy_eyeballs test_hostile test_split test_conformance
-  test_decompress)
+  test_decompress test_proxy)
  (libraries
   httpc
   httpc_test_support
@@ -118,3 +126,12 @@
     test_gunzip.output
     (run %{exe:test_gunzip.exe}))
    (diff test_gunzip.expected test_gunzip.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_proxy.output
+    (run %{exe:test_proxy.exe}))
+   (diff test_proxy.expected test_proxy.output))))

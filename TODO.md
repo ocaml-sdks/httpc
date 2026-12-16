@@ -8,8 +8,11 @@ is not worth it.
 
 - **Async** (milestone 3): the OpenSSL package, `httpc-async-ssl`, which
   waits for async_ssl to build with OpenSSL 4.
-- **Proxies** (milestone 4): `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`,
-  as libcurl reads them, with `CONNECT` for https.
+- **Proxies beyond http://** (milestone 4): https:// proxies, with TLS to
+  the proxy and, for https URLs, TLS inside it; SOCKS 4 and 5; and proxy
+  authentication other than Basic (Digest, NTLM, Negotiate), which
+  libcurl has when asked. httpc fails the requests that would go through
+  such a proxy.
 - **Client certificates** (milestone 4), with ocaml-tls and with OpenSSL.
 - **WebSockets** (milestone 5): a connection handed over after
   `101 Switching Protocols`, for the OpenAI SDK's WebSocket transports.
@@ -24,10 +27,6 @@ is not worth it.
 
 ## Limits the design admits
 
-- **A stalled handshake with the runner's TLS.** A connection whose
-  OpenSSL handshake stalls past `connect_timeout` fails its requests, but
-  its socket stays open until the handshake ends: Eio closes it with the
-  client's switch, Lwt only when the server gives up.
 - **No trailers over HTTP/1.1.** httpun reads the trailer section of a
   chunked body and drops it: `Body.trailers` gives them over HTTP/2
   only. gRPC runs over HTTP/2.

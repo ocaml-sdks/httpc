@@ -138,14 +138,15 @@ let connect () ~host ~port =
   | Refuse -> fail (Failure "connection refused")
   | Hang -> wait (fun _ -> ignore)
 
-(* The runner's own TLS, for [Runner_tls]: here, the bytes go in clear. *)
-let connect_tls () ~host ~port ~alpn =
-  bind (connect () ~host ~port) (fun s ->
-      let protocol =
-        if Server.has_h2 s.server && List.mem "h2" alpn then `Http2 else `Http1
-      in
-      Server.choose s.server protocol;
-      return (s, Some (if protocol = `Http2 then "h2" else "http/1.1")))
+(* The runner's own TLS, for [Runner_tls]: here, the bytes go in clear. The
+   server is the one at the end of a proxy's tunnel, if any. *)
+let start_tls () s ~host:_ ~port:_ ~alpn =
+  let server = Server.innermost s.server in
+  let protocol =
+    if Server.has_h2 server && List.mem "h2" alpn then `Http2 else `Http1
+  in
+  Server.choose server protocol;
+  return (s, Some (if protocol = `Http2 then "h2" else "http/1.1"))
 
 let read s buf ~off ~len =
   let attempt k =

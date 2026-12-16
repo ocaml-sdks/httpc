@@ -78,6 +78,8 @@ module Make_runner (T : TLS) = struct
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
     tcp : Eio.Flow.two_way_ty Eio.Resource.t;
         (* The TCP socket, under the TLS that [flow] may add. *)
+    stream : T.tag Eio.Net.stream_socket_ty Eio.Resource.t;
+        (* The same, for [T.connect]. *)
     release : unit Eio.Promise.u;
     mutable closed : bool;
   }
@@ -179,25 +181,9 @@ module Make_runner (T : TLS) = struct
         failwith (message (List.nth errors (List.length errors - 1)))
 
   let connect scope ~host ~port =
-    let flow, release = connect_raw scope ~host ~port in
-    let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
-    { flow; tcp = flow; release; closed = false }
-
-  (* TLS on the socket, by [T]: the socket is closed if it fails. *)
-  let connect_tls scope ~host ~port ~alpn =
-    let flow, release = connect_raw scope ~host ~port in
-    match T.connect scope.tls ~host ~port ~alpn flow with
-    | tls, chosen ->
-        ( {
-            flow = tls;
-            tcp = (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
-            release;
-            closed = false;
-          },
-          chosen )
-    | exception e ->
-        ignore (Eio.Promise.try_resolve release () : bool);
-        raise e
+    let stream, release = connect_raw scope ~host ~port in
+    let flow = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
+    { flow; tcp = flow; stream; release; closed = false }
 
   let read s buf ~off ~len =
     if s.closed then 0
@@ -241,6 +227,15 @@ module Make_runner (T : TLS) = struct
       shutdown s.flow;
       if s.tcp != s.flow then shutdown s.tcp;
       ignore (Eio.Promise.try_resolve s.release () : bool))
+
+  (* TLS on the socket, by [T]: the socket is closed if it fails. *)
+  let start_tls scope s ~host ~port ~alpn =
+    match T.connect scope.tls ~host ~port ~alpn s.stream with
+    | tls, chosen -> ({ s with flow = tls; closed = false }, chosen)
+    | exception e ->
+        s.closed <- true;
+        ignore (Eio.Promise.try_resolve s.release () : bool);
+        raise e
 end
 
 module Runner = Make_runner (No_tls)

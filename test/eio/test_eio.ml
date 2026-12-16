@@ -186,4 +186,64 @@ let () =
     (Httpc_eio.connections pinging);
   Httpc_eio.close pinging;
   Httpc_eio.close secure2;
+  print "== https through a proxy's tunnel, HTTP/1.1 and HTTP/2";
+  let r = relay ~sw ~net in
+  let proxied =
+    Httpc_eio.create
+      ~config:
+        {
+          config with
+          tls = Ocaml_tls authenticator;
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "http://user:pw@127.0.0.1:%d" r.relay_port;
+                no_proxy = "";
+              };
+        }
+      ~sw ~net ~clock ()
+  in
+  fetch proxied (Printf.sprintf "https://127.0.0.1:%d/a" ls.port);
+  fetch proxied (Printf.sprintf "https://127.0.0.1:%d/b" ls.port);
+  fetch proxied (Printf.sprintf "https://127.0.0.1:%d/c" l2.port);
+  List.iter
+    (fun h ->
+      (* The ports change from one run to the next. *)
+      print "the proxy got: %S"
+        (Str.global_replace (Str.regexp ":[0-9]+") ":<port>" h))
+    (List.rev r.requests);
+  print "connections opened: %d" (Httpc_eio.opened proxied);
+  Httpc_eio.close proxied;
+  print "== a proxy that wants other credentials";
+  r.deny <- true;
+  let denied =
+    Httpc_eio.create
+      ~config:
+        {
+          config with
+          tls = Ocaml_tls authenticator;
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "http://127.0.0.1:%d" r.relay_port;
+                no_proxy = "";
+              };
+        }
+      ~sw ~net ~clock ()
+  in
+  (match
+     Httpc_eio.send denied
+       {
+         meth = "GET";
+         url = Printf.sprintf "https://127.0.0.1:%d/d" ls.port;
+         headers = [];
+         body = Empty;
+       }
+   with
+  | Error e ->
+      print "%s"
+        (Str.global_replace (Str.regexp ":[0-9]+") ":<port>"
+           (C.error_to_string e))
+  | Ok resp -> print "%d" resp.status);
+  Httpc_eio.close denied;
   exit 0

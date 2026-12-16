@@ -323,15 +323,16 @@ module Make_runner (T : TLS) = struct
         { fd; flow = plain fd; plain = true; closed = false })
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
-  let connect_tls ({ tls } as scope) ~host ~port ~alpn =
-    connect_raw scope ~host ~port >>= fun fd ->
+  let start_tls { tls } s ~host ~port ~alpn =
     catch
       (fun () ->
-        Deferred.map (T.connect tls ~host ~port ~alpn fd)
+        Deferred.map (T.connect tls ~host ~port ~alpn s.fd)
           ~f:(fun (flow, chosen) ->
-            ({ fd; flow; plain = false; closed = false }, chosen)))
+            ({ s with flow; plain = false; closed = false }, chosen)))
       (fun e ->
-        close_fd fd;
+        if not s.closed then (
+          s.closed <- true;
+          close_fd s.fd);
         raise e)
 
   (* The plain flow fails with [Failure] only, and returns 0 once

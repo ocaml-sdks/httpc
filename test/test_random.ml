@@ -293,6 +293,7 @@ let run_seed seed =
          else infinity);
       fail_fast =
         (if Random.State.int rng 4 = 0 then Random.State.float rng 5. else 0.);
+      proxy = No_proxy;
     }
   in
   (* The same idle timeout for both protocols, and PINGs within it, without

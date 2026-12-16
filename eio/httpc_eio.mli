@@ -36,8 +36,8 @@ module type TLS = sig
     tag Eio.Net.stream_socket_ty Eio.Resource.t ->
     Eio.Flow.two_way_ty Eio.Resource.t * string option
   (** [connect config ~host ~port ~alpn socket] secures a socket connected
-      to [host] and [port], checking the server's certificate against
-      [host], and offering [alpn]. It returns the secured flow, and the
+      to [host] and [port], or to a proxy's tunnel to them, checking the
+      server's certificate against [host], and offering [alpn]. It returns the secured flow, and the
       protocol ALPN chose. It raises on failure: [Failure] with a message,
       or the TLS library's exception. *)
 end

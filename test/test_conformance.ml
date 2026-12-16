@@ -1274,9 +1274,9 @@ let () =
            (host:port)"
         ~verdict:
           (Choice
-             "proxies, and with them CONNECT, are not supported yet (TODO.md): \
-              httpc refuses the method, rather than send it with the \
-              origin-form")
+             "httpc sends CONNECT itself, for the tunnels of the \
+              configuration's proxy: it refuses the method from the caller, \
+              rather than send it with the origin-form")
         "CONNECT"
         (req ~meth:"CONNECT" ~url:"http://example.test:443" ());
       sent

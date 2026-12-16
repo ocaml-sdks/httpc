@@ -17,8 +17,9 @@ module type RUNNER = sig
 
   val connect : scope -> host:string -> port:int -> socket io
 
-  val connect_tls :
+  val start_tls :
     scope ->
+    socket ->
     host:string ->
     port:int ->
     alpn:string list ->
@@ -30,6 +31,11 @@ module type RUNNER = sig
 end
 
 type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
+
+type proxy = Proxy.config =
+  | From_env
+  | No_proxy
+  | Proxy of { url : string; no_proxy : string }
 
 type config = {
   max_connections : int;
@@ -50,6 +56,7 @@ type config = {
   fail_fast : float;
   decompress : bool;
   max_decompressed : int;
+  proxy : proxy;
 }
 
 let default_config =
@@ -72,6 +79,7 @@ let default_config =
     fail_fast = 0.;
     decompress = false;
     max_decompressed = 64 * 1024 * 1024;
+    proxy = From_env;
   }
 
 type error = {
@@ -241,10 +249,16 @@ module Make (R : RUNNER) = struct
     give : (conn, error) result -> unit;
   }
 
+  (* How a host's connections reach it: directly; through a proxy, which
+     takes http requests in absolute form, the host being the proxy; or
+     through a proxy's tunnel (CONNECT), for https. *)
+  type route = Direct | Forward of Proxy.t | Tunnel of Proxy.t
+
   type host = {
     https : bool;
     name : string;
     port : int;
+    route : route;
     mutable conns : conn list;
     waiters : waiter Queue.t;
     mutable protocol : [ `Unknown | `Http1 | `Http2 ];
@@ -258,6 +272,7 @@ module Make (R : RUNNER) = struct
 
   type t = {
     config : config;
+    proxy : https:bool -> host:string -> (Proxy.t option, string) result;
     scope : R.scope;
     hosts : (string, host) Hashtbl.t;
     mutable stats : stats;
@@ -267,6 +282,7 @@ module Make (R : RUNNER) = struct
   let create ?(config = default_config) scope =
     {
       config;
+      proxy = Proxy.resolve config.proxy;
       scope;
       hosts = Hashtbl.create 8;
       stats = no_stats;
@@ -743,28 +759,57 @@ module Make (R : RUNNER) = struct
     h.conns <- conn :: h.conns;
     count t (fun s -> { s with opened = s.opened + 1 });
     Connection.set_on_change c (fun () -> changed t h conn);
+    let proxy =
+      match h.route with Direct -> None | Forward p | Tunnel p -> Some p
+    in
+    let dial_host, dial_port =
+      match proxy with Some p -> (p.host, p.port) | None -> (h.name, h.port)
+    in
+    (* Until the tunnel is open, a failure is the proxy's. *)
+    let at_proxy = ref (proxy <> None) in
+    let failure msg =
+      match proxy with
+      | Some p when !at_proxy ->
+          Printf.sprintf "proxy %s: %s"
+            (Proxy.authority ~host:p.host ~port:p.port)
+            msg
+      | _ -> msg
+    in
     let cancel_connect_timer =
       R.timer t.scope t.config.connect_timeout (fun () ->
           if not conn.ready_once then (
-            connect_failed t h conn "timeout";
+            connect_failed t h conn (failure "timeout");
             shutdown conn))
     in
+    (* The connect timeout, or [close], ended the connection meanwhile: its
+       socket, if any, is closed. *)
+    let stopped () = conn.shut || conn.gone in
     R.spawn t.scope (fun () ->
         R.catch
           (fun () ->
-            let* socket =
-              if runner_tls then (
-                let* socket, chosen =
-                  R.connect_tls t.scope ~host:h.name ~port:h.port ~alpn
+            let* socket = R.connect t.scope ~host:dial_host ~port:dial_port in
+            conn.socket <- Some socket;
+            let* () =
+              match h.route with
+              | Tunnel p when not (stopped ()) ->
+                  tunnel socket p ~host:h.name ~port:h.port
+              | _ -> return ()
+            in
+            at_proxy := false;
+            let* () =
+              if runner_tls && not (stopped ()) then (
+                let* secured, chosen =
+                  R.start_tls t.scope socket ~host:h.name ~port:h.port ~alpn
                 in
+                if conn.socket_closed then R.close secured
+                else conn.socket <- Some secured;
                 Connection.choose c
                   (if chosen = Some "h2" && t.config.http2 then `Http2
                    else `Http1);
-                return socket)
-              else R.connect t.scope ~host:h.name ~port:h.port
+                return ())
+              else return ()
             in
-            conn.socket <- Some socket;
-            if conn.shut || conn.gone then (
+            if stopped () then (
               close_socket conn;
               return ())
             else (
@@ -777,11 +822,39 @@ module Make (R : RUNNER) = struct
               return ()))
           (fun e ->
             cancel_connect_timer ();
+            close_socket conn;
             let msg =
               match e with Failure m -> m | e -> Printexc.to_string e
             in
-            connect_failed t h conn msg;
+            connect_failed t h conn (failure msg);
             return ()))
+
+  (* The CONNECT exchange, before the connection's loops start: nothing
+     else reads or writes the socket meanwhile, and the TLS handshake, the
+     connection's or the runner's, starts on it right after. The proxy's
+     answer is not read past its head: a refusal's body is left. *)
+  and tunnel socket (p : Proxy.t) ~host ~port =
+    let* () = R.write socket [ Proxy.connect_request p ~host ~port ] in
+    let reader = Proxy.reader () in
+    let buf = Bigstringaf.create 4096 in
+    let rec loop () =
+      let* n = R.read socket buf ~off:0 ~len:(Bigstringaf.length buf) in
+      if n <= 0 then
+        R.fail (Failure "it closed the connection before answering CONNECT")
+      else
+        match Proxy.feed reader (Bigstringaf.substring buf ~off:0 ~len:n) with
+        | `More -> loop ()
+        | `Established -> return ()
+        | `Refused 407 ->
+            R.fail
+              (Failure
+                 "it answered CONNECT with 407 (Proxy Authentication Required)")
+        | `Refused status ->
+            R.fail
+              (Failure (Printf.sprintf "it answered CONNECT with %d" status))
+        | `Malformed m -> R.fail (Failure m)
+    in
+    loop ()
 
   and read_loop conn =
     match Connection.next_read conn.c with
@@ -837,16 +910,30 @@ module Make (R : RUNNER) = struct
         in
         write_loop conn
 
-  let host t (u : Url.t) =
-    let key = Printf.sprintf "%b/%s/%d" u.https u.host u.port in
+  (* A host's connections, by the route too: a proxy's connections carry
+     the http requests of every host, and a tunnel is to one host. *)
+  let host t (u : Url.t) route =
+    let key =
+      match route with
+      | Direct -> Printf.sprintf "%b/%s/%d" u.https u.host u.port
+      | Forward p -> "forward/" ^ p.key
+      | Tunnel p ->
+          Printf.sprintf "%b/%s/%d/tunnel/%s" u.https u.host u.port p.key
+    in
     match Hashtbl.find_opt t.hosts key with
     | Some h -> h
     | None ->
+        let name, port =
+          match route with
+          | Forward p -> (p.host, p.port)
+          | Direct | Tunnel _ -> (u.host, u.port)
+        in
         let h =
           {
             https = u.https;
-            name = u.host;
-            port = u.port;
+            name;
+            port;
+            route;
             conns = [];
             waiters = Queue.create ();
             down = None;
@@ -1089,11 +1176,12 @@ module Make (R : RUNNER) = struct
 
   (* A method or a header that would change the request's lines. CONNECT
      asks a proxy for a tunnel, with a target of its own (RFC 9112 §3.2.3);
-     httpc does not support proxies yet. *)
+     httpc opens its tunnels itself. *)
   let invalid_request (req : request) =
     if not (Syntax.is_token req.meth) then
       Some (Printf.sprintf "a method %S" req.meth)
-    else if req.meth = "CONNECT" then Some "CONNECT, which needs a proxy"
+    else if req.meth = "CONNECT" then
+      Some "CONNECT, which asks a proxy for a tunnel: httpc opens its own"
     else
       List.find_map
         (fun (n, v) ->
@@ -1155,6 +1243,19 @@ module Make (R : RUNNER) = struct
     let headers =
       if gzip then headers @ [ ("Accept-Encoding", "gzip") ] else headers
     in
+    (* Through a proxy, an http request goes in absolute form (RFC 9112
+       §3.2.2), with the proxy's credentials. *)
+    let target, headers =
+      match h.route with
+      | Forward p ->
+          ( "http://" ^ u.authority ^ u.target,
+            match p.authorization with
+            | Some v ->
+                strip [ "proxy-authorization" ] headers
+                @ [ ("Proxy-Authorization", v) ]
+            | None -> headers )
+      | Direct | Tunnel _ -> (u.target, headers)
+    in
     let length =
       match req.body with
       | Empty when no_content_expected req.meth -> `None
@@ -1178,8 +1279,7 @@ module Make (R : RUNNER) = struct
           in
           let r =
             lazy
-              (Connection.request conn.c ~meth:req.meth ~target:u.target
-                 ~headers ~length
+              (Connection.request conn.c ~meth:req.meth ~target ~headers ~length
                  ~on_response:(fun (resp : Connection.response) ->
                    keep_alive t conn resp.headers;
                    settle (Ok resp))
@@ -1457,54 +1557,65 @@ module Make (R : RUNNER) = struct
                reason = `Url "https needs TLS in the configuration";
              })
     | Ok u -> (
-        let h = host t u in
-        match h.down with
-        | Some (until, msg) when R.now () < until ->
-            return
-              (Error
-                 {
-                   sent = false;
-                   reused = false;
-                   reason = `Connect (msg ^ ", a moment ago");
-                 })
-        | _ -> (
-            let not_placed =
-              { sent = false; reused = false; reason = `Timeout }
+        match t.proxy ~https:u.https ~host:u.host with
+        | Error m ->
+            return (Error { sent = false; reused = false; reason = `Connect m })
+        | Ok proxy -> (
+            let route =
+              match proxy with
+              | None -> Direct
+              | Some p -> if u.https then Tunnel p else Forward p
             in
-            let left = queued_until -. R.now () in
-            let* acquired =
-              if left <= 0. then return (Error not_placed)
-              else
-                R.wait (fun k ->
-                    let cancel_timer = ref ignore in
-                    let give v =
-                      !cancel_timer ();
-                      k v
-                    in
-                    let w = { done_ = false; idempotent; unused_only; give } in
-                    Queue.push w h.waiters;
-                    if Float.is_finite left then
-                      cancel_timer :=
-                        R.timer t.scope left (fun () ->
-                            if not w.done_ then (
-                              w.done_ <- true;
-                              k (Error not_placed);
-                              dispatch t h));
-                    dispatch t h;
-                    fun () ->
-                      w.done_ <- true;
-                      !cancel_timer ())
-            in
-            match acquired with
-            | Error e -> return (Error e)
-            | Ok conn ->
-                conn.reserved <- conn.reserved - 1;
-                if Connection.can_take conn.c then
-                  perform t h conn ?timeout ~response_timeout ~read_timeout
-                    ~gzip u req
-                else (
-                  (* It went away, or closed, since it was given. *)
-                  changed t h conn;
-                  attempt t ?timeout ~response_timeout ~read_timeout ~gzip
-                    ~queued_until ~idempotent ~unused_only req)))
+            let h = host t u route in
+            match h.down with
+            | Some (until, msg) when R.now () < until ->
+                return
+                  (Error
+                     {
+                       sent = false;
+                       reused = false;
+                       reason = `Connect (msg ^ ", a moment ago");
+                     })
+            | _ -> (
+                let not_placed =
+                  { sent = false; reused = false; reason = `Timeout }
+                in
+                let left = queued_until -. R.now () in
+                let* acquired =
+                  if left <= 0. then return (Error not_placed)
+                  else
+                    R.wait (fun k ->
+                        let cancel_timer = ref ignore in
+                        let give v =
+                          !cancel_timer ();
+                          k v
+                        in
+                        let w =
+                          { done_ = false; idempotent; unused_only; give }
+                        in
+                        Queue.push w h.waiters;
+                        if Float.is_finite left then
+                          cancel_timer :=
+                            R.timer t.scope left (fun () ->
+                                if not w.done_ then (
+                                  w.done_ <- true;
+                                  k (Error not_placed);
+                                  dispatch t h));
+                        dispatch t h;
+                        fun () ->
+                          w.done_ <- true;
+                          !cancel_timer ())
+                in
+                match acquired with
+                | Error e -> return (Error e)
+                | Ok conn ->
+                    conn.reserved <- conn.reserved - 1;
+                    if Connection.can_take conn.c then
+                      perform t h conn ?timeout ~response_timeout ~read_timeout
+                        ~gzip u req
+                    else (
+                      (* It went away, or closed, since it was given. *)
+                      changed t h conn;
+                      attempt t ?timeout ~response_timeout ~read_timeout ~gzip
+                        ~queued_until ~idempotent ~unused_only req))))
 end

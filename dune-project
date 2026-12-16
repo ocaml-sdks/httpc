@@ -63,6 +63,26 @@
   mirage-crypto-rng))
 
 (package
+ (name httpc-async)
+ (synopsis "httpc with Async")
+ (depends
+  (ocaml
+   (>= 4.14))
+  (httpc
+   (= :version))
+  (async_kernel
+   (>= v0.16))
+  (async_unix
+   (>= v0.16))
+  (core
+   (>= v0.16))
+  (core_unix
+   (>= v0.16))
+  bigstringaf
+  ca-certs
+  mirage-crypto-rng))
+
+(package
  (name httpc-eio-ssl)
  (synopsis "httpc with Eio and OpenSSL")
  (description

@@ -1,0 +1,395 @@
+module Deferred = Async_kernel.Deferred
+module Ivar = Async_kernel.Ivar
+module Fd = Async_unix.Fd
+
+let ( >>= ) d f = Deferred.bind d ~f
+
+type flow = {
+  read : Bigstringaf.t -> off:int -> len:int -> int Deferred.t;
+  write : string -> unit Deferred.t;
+  shutdown : unit -> unit;
+}
+
+module type TLS = sig
+  type config
+
+  val connect :
+    config ->
+    host:string ->
+    port:int ->
+    alpn:string list ->
+    Fd.t ->
+    (flow * string option) Deferred.t
+end
+
+module No_tls = struct
+  type config = unit
+
+  let connect () ~host:_ ~port:_ ~alpn:_ _ =
+    failwith "httpc-async has no TLS of its own: use Ocaml_tls"
+end
+
+let message = function
+  | Failure m -> m
+  | End_of_file -> "the connection closed"
+  | Unix.Unix_error (e, f, _) -> f ^ ": " ^ Unix.error_message e
+  | e -> Printexc.to_string e
+
+let catch f h =
+  Deferred.bind (Async_kernel.Monitor.try_with ~extract_exn:true f) ~f:(function
+    | Ok v -> Deferred.return v
+    | Error e -> h e)
+
+(* Interrupts. Async cannot cancel a deferred: [with_interrupt] runs its
+   function in an execution context that carries an interrupt context,
+   and every wait of the runner started in that context (and in the
+   continuations bound in it) registers there, so that the interrupt can
+   stop it. Background tasks and timers run without it: they serve other
+   requests too. *)
+
+type context = {
+  mutable fired : bool;  (** Its interrupt is determined. *)
+  waits : (int, context -> unit) Hashtbl.t;
+      (** The waits in progress under it, nested contexts included, with
+          the function that stops each. *)
+  stopped : unit Ivar.t;
+      (** A wait was stopped: the result is [`Interrupted]. *)
+  parent : context option;
+}
+
+let key : context Core.Type_equal.Id.t =
+  Core.Type_equal.Id.create ~name:"httpc-async interrupt" (fun _ ->
+      Core.Sexp.Atom "<interrupt>")
+
+let current () = Async_kernel.Async_kernel_scheduler.find_local key
+let outside f = Async_kernel.Async_kernel_scheduler.with_local key None ~f
+
+let fire ctx =
+  ctx.fired <- true;
+  let stops = Hashtbl.fold (fun _ stop l -> stop :: l) ctx.waits [] in
+  List.iter (fun stop -> stop ctx) stops
+
+let with_interrupt ~interrupt f =
+  let ctx =
+    {
+      fired = false;
+      waits = Hashtbl.create 1;
+      stopped = Ivar.create ();
+      parent = current ();
+    }
+  in
+  let result =
+    Async_kernel.Async_kernel_scheduler.with_local key (Some ctx) ~f
+  in
+  Deferred.upon
+    (Deferred.choose
+       [
+         Deferred.choice interrupt (fun () -> true);
+         Deferred.choice result (fun _ -> false);
+       ])
+    (fun fired -> if fired then fire ctx);
+  (* [choose] takes the first of the determined: a [with_interrupt] nested
+     in this one may be determined in the same cycle, with [`Interrupted]
+     too. *)
+  Deferred.choose
+    [
+      Deferred.choice (Ivar.read ctx.stopped) (fun () -> `Interrupted);
+      Deferred.choice result (fun v -> `Ok v);
+    ]
+
+let next_wait = ref 0
+
+(* A wait under interrupt contexts: [chain] is its own and those around
+   it, innermost first. Once [k] has given the result, the wait cannot be
+   stopped; once stopped, [k] does nothing. *)
+let wait_under chain register =
+  let result = Ivar.create () in
+  let state = ref `Pending in
+  incr next_wait;
+  let id = !next_wait in
+  let forget () = List.iter (fun c -> Hashtbl.remove c.waits id) chain in
+  let undo =
+    register (fun v ->
+        if !state = `Pending then (
+          state := `Done;
+          forget ();
+          Ivar.fill_if_empty result v))
+  in
+  (* Stopped by the interrupt of [upto]: the contexts from the wait's own
+     to [upto] end with [`Interrupted]. *)
+  let stop upto =
+    if !state = `Pending then (
+      state := `Stopped;
+      forget ();
+      undo ();
+      let rec signal = function
+        | [] -> ()
+        | c :: rest ->
+            Ivar.fill_if_empty c.stopped ();
+            if c != upto then signal rest
+      in
+      signal chain)
+  in
+  (if !state = `Pending then
+     (* A wait that starts once an interrupt is determined stops at
+        once. *)
+     match List.rev (List.filter (fun c -> c.fired) chain) with
+     | upto :: _ -> stop upto
+     | [] -> List.iter (fun c -> Hashtbl.replace c.waits id stop) chain);
+  Ivar.read result
+
+let wait register =
+  match current () with
+  | None ->
+      Deferred.create (fun result ->
+          ignore (register (Ivar.fill_if_empty result) : unit -> unit))
+  | Some ctx ->
+      let rec chain c =
+        c :: (match c.parent with Some p -> chain p | None -> [])
+      in
+      wait_under (chain ctx) register
+
+(* The socket's own flow, without TLS. The file descriptor is
+   non-blocking: a read or a write that would block waits for the
+   socket to be ready. *)
+let rec plain_read fd buf ~off ~len =
+  match
+    Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+        Bigstring_unix.read_assume_fd_is_nonblocking ufd ~pos:off ~len buf)
+  with
+  | `Already_closed -> Deferred.return 0
+  | `Error e -> failwith (message e)
+  | `Ok r -> (
+      let module R = Core_unix.Syscall_result.Int in
+      if R.is_ok r then Deferred.return (R.ok_exn r)
+      else
+        match R.error_exn r with
+        | EAGAIN | EWOULDBLOCK | EINTR -> (
+            Fd.ready_to fd `Read >>= function
+            | `Ready -> plain_read fd buf ~off ~len
+            | `Closed -> Deferred.return 0
+            | `Bad_fd -> failwith "read: bad file descriptor")
+        | e -> failwith ("read: " ^ Unix.error_message e))
+
+let rec plain_write fd s off =
+  if off >= String.length s then Deferred.return ()
+  else
+    match
+      Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+          Unix.single_write_substring ufd s off (String.length s - off))
+    with
+    | `Ok n -> plain_write fd s (off + n)
+    | `Already_closed -> failwith "the connection closed"
+    | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
+        Fd.ready_to fd `Write >>= function
+        | `Ready -> plain_write fd s off
+        | `Closed -> failwith "the connection closed"
+        | `Bad_fd -> failwith "write: bad file descriptor")
+    | `Error e -> failwith (message e)
+
+let shutdown_fd fd =
+  ignore
+    (Fd.with_file_descr fd (fun ufd ->
+         try Unix.shutdown ufd Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ()));
+  ()
+
+let plain fd =
+  {
+    read = plain_read fd;
+    write = (fun s -> plain_write fd s 0);
+    shutdown = (fun () -> shutdown_fd fd);
+  }
+
+(* Closing wakes a read or a write that waits for the socket. *)
+let close_fd fd =
+  Deferred.don't_wait_for
+    (Deferred.ignore_m
+       (Async_kernel.Monitor.try_with (fun () ->
+            Fd.close
+              ~file_descriptor_handling:
+                (Close_file_descriptor Do_not_shutdown_socket) fd)))
+
+module Make_runner (T : TLS) = struct
+  type 'a io = 'a Deferred.t
+
+  let return = Deferred.return
+  let bind d f = Deferred.bind d ~f
+  let fail = raise
+  let catch = catch
+  let wait = wait
+  let now = Unix.gettimeofday
+
+  type scope = { tls : T.config }
+
+  (* Background tasks and timers serve every request: they run outside
+     the interrupt context of the request that starts them. *)
+  let spawn _ f = outside (fun () -> Deferred.don't_wait_for (f ()))
+
+  let timer _ d f =
+    (* Beyond Time_ns's range, or infinite: never. *)
+    if not (d < 1e9) then ignore
+    else
+      let event =
+        outside (fun () ->
+            Async_kernel.Clock_ns.Event.run_after
+              (Core.Time_ns.Span.of_sec (Float.max 0. d))
+              f ())
+      in
+      fun () -> Async_kernel.Clock_ns.Event.abort_if_possible event ()
+
+  type socket = { fd : Fd.t; flow : flow; plain : bool; mutable closed : bool }
+
+  (* A non-blocking connect, which [stop] interrupts. Requests are written
+     whole: Nagle's algorithm would only hold back the next one, or an
+     HTTP/2 frame, until the server acknowledges the last. *)
+  let connect_one addr ~stop =
+    let fd =
+      Fd.create (Socket `Active)
+        (Unix.socket ~cloexec:true
+           (Unix.domain_of_sockaddr addr)
+           Unix.SOCK_STREAM 0)
+        (Core.Info.of_string "httpc-async")
+    in
+    let connected () =
+      ignore
+        (Fd.with_file_descr fd (fun ufd ->
+             try Unix.setsockopt ufd Unix.TCP_NODELAY true
+             with Unix.Unix_error _ -> ()));
+      return fd
+    in
+    let failed e =
+      close_fd fd;
+      raise e
+    in
+    match
+      Fd.with_file_descr ~nonblocking:true fd (fun ufd -> Unix.connect ufd addr)
+    with
+    | `Ok () -> connected ()
+    | `Already_closed -> failed (Failure "connect: closed")
+    | `Error (Unix.Unix_error ((EINPROGRESS | EINTR | EAGAIN), _, _)) -> (
+        Fd.interruptible_ready_to fd `Write ~interrupt:stop >>= function
+        | `Ready -> (
+            match Fd.with_file_descr fd Unix.getsockopt_error with
+            | `Ok None -> connected ()
+            | `Ok (Some e) -> failed (Unix.Unix_error (e, "connect", ""))
+            | `Error e -> failed e
+            | `Already_closed -> failed (Failure "connect: closed"))
+        | `Interrupted -> failed (Failure "cancelled")
+        | `Closed | `Bad_fd -> failed (Failure "connect: closed"))
+    | `Error e -> failed e
+
+  module Race = Httpc.Happy_eyeballs.Make (struct
+    type nonrec 'a io = 'a io
+    type nonrec scope = scope
+
+    let return = return
+    let bind = bind
+    let catch = catch
+    let wait = wait
+    let spawn = spawn
+    let timer = timer
+  end)
+
+  let attempt addr ~on_cancel =
+    let stop = Ivar.create () in
+    on_cancel (fun () -> Ivar.fill_if_empty stop ());
+    connect_one addr ~stop:(Ivar.read stop)
+
+  (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
+     until one connects (RFC 8305). Async resolves names in a thread. *)
+  let connect_raw scope ~host ~port =
+    catch
+      (fun () ->
+        Async_unix.Unix.Addr_info.get ~service:(string_of_int port) ~host
+          [ AI_SOCKTYPE SOCK_STREAM ])
+      (fun e -> failwith (host ^ ": " ^ message e))
+    >>= fun addresses ->
+    let addresses =
+      Httpc.Happy_eyeballs.interleave
+        ~is_ipv6:(fun a -> Unix.domain_of_sockaddr a = Unix.PF_INET6)
+        (List.map
+           (fun (a : Async_unix.Unix.Addr_info.t) -> a.ai_addr)
+           addresses)
+    in
+    Race.connect scope ~attempt ~close:close_fd addresses >>= function
+    | Ok fd -> return fd
+    | Error [] -> failwith (host ^ ": no address")
+    | Error errors ->
+        (* The last failure. *)
+        failwith (message (List.nth errors (List.length errors - 1)))
+
+  let connect scope ~host ~port =
+    Deferred.map (connect_raw scope ~host ~port) ~f:(fun fd ->
+        { fd; flow = plain fd; plain = true; closed = false })
+
+  (* TLS on the socket, by [T]: the socket is closed if it fails. *)
+  let connect_tls ({ tls } as scope) ~host ~port ~alpn =
+    connect_raw scope ~host ~port >>= fun fd ->
+    catch
+      (fun () ->
+        Deferred.map (T.connect tls ~host ~port ~alpn fd)
+          ~f:(fun (flow, chosen) ->
+            ({ fd; flow; plain = false; closed = false }, chosen)))
+      (fun e ->
+        close_fd fd;
+        raise e)
+
+  (* The plain flow fails with [Failure] only, and returns 0 once
+     closed: it needs no monitor of its own. *)
+  let read s buf ~off ~len =
+    if s.closed then return 0
+    else if s.plain then s.flow.read buf ~off ~len
+    else
+      catch
+        (fun () -> s.flow.read buf ~off ~len)
+        (function
+          | End_of_file -> return 0
+          | _ when s.closed -> return 0
+          | e -> failwith (message e))
+
+  (* Small writes go as one: a TLS of the runner's own makes a record of
+     each write. *)
+  let write s strings =
+    let rec go = function
+      | [] -> return ()
+      | x :: rest -> s.flow.write x >>= fun () -> go rest
+    in
+    let total = List.fold_left (fun n x -> n + String.length x) 0 strings in
+    let write () =
+      if total <= 65536 then s.flow.write (String.concat "" strings)
+      else go strings
+    in
+    if s.plain then write () else catch write (fun e -> failwith (message e))
+
+  (* TLS's close, then TCP's, which also wakes a read in progress. *)
+  let close s =
+    if not s.closed then (
+      s.closed <- true;
+      (try s.flow.shutdown () with _ -> ());
+      shutdown_fd s.fd;
+      close_fd s.fd)
+end
+
+module Runner = Make_runner (No_tls)
+include Httpc.Client.Make (Runner)
+
+(* ocaml-tls needs Mirage_crypto_rng's generator. *)
+let seed_rng =
+  let seeded = ref false in
+  fun () ->
+    if not !seeded then (
+      seeded := true;
+      match Mirage_crypto_rng.generate 1 with
+      | _ -> ()
+      | exception _ -> Mirage_crypto_rng_unix.use_default ())
+
+let default_config () =
+  match Ca_certs.authenticator () with
+  | Ok a -> { Httpc.Client.default_config with tls = Ocaml_tls a }
+  | Error (`Msg m) ->
+      failwith ("httpc-async: the system's CA certificates: " ^ m)
+
+let create ?config () =
+  seed_rng ();
+  let config = match config with Some c -> c | None -> default_config () in
+  create ~config { Runner.tls = () }

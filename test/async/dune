@@ -1,0 +1,21 @@
+(library
+ (name async_listener)
+ (modules async_listener)
+ (libraries httpc_test_support httpun h2 tls async_kernel async_unix core
+  unix))
+
+(executable
+ (name test_async)
+ (modules test_async)
+ (libraries httpc httpc-async httpc_test_support async_listener httpun h2
+  tls x509 ptime ptime.clock.os async_kernel async_unix core))
+
+(rule
+ (alias runtest)
+ (package httpc-async)
+ (action
+  (progn
+   (with-stdout-to
+    test_async.output
+    (run %{exe:test_async.exe}))
+   (diff test_async.expected test_async.output))))

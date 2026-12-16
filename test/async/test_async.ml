@@ -1,0 +1,295 @@
+(* httpc-async on real sockets: the test server (Server) behind a TCP
+   listener on 127.0.0.1. Reuse, the cap per host, interrupts (while
+   waiting for the response, for a place, and for the body), a timeout,
+   idle connections, ocaml-tls, HTTP/2, and a PING that gets no answer. *)
+
+open Httpc_test_support
+open Async_listener
+module C = Httpc.Client
+module H = Httpun
+
+let fetch ?timeout ?(print = print "%s") client url =
+  let* r =
+    Httpc_async.send client ?timeout
+      { meth = "GET"; url; headers = []; body = Empty }
+  in
+  match r with
+  | Error e ->
+      print (C.error_to_string e);
+      return ()
+  | Ok resp -> (
+      let* body = Httpc_async.Body.to_string resp.body in
+      match body with
+      | Ok body ->
+          print (Printf.sprintf "%d %s" resp.status body);
+          return ()
+      | Error e ->
+          print ("body: " ^ C.error_to_string e);
+          return ())
+
+let interrupted = function
+  | `Ok () -> print "not interrupted"
+  | `Interrupted -> print "interrupted"
+
+let config =
+  { C.default_config with idle_timeout = 2.; http2_idle_timeout = 2. }
+
+(* [counted l clients f]: [f ()], then the connections the clients opened
+   and those the listener accepted. *)
+let counted ?(note = "") l clients f =
+  let opened () =
+    List.fold_left (fun n c -> n + Httpc_async.opened c) 0 clients
+  in
+  let opened_before = opened () and accepted_before = l.accepted in
+  let* () = f () in
+  let opened = opened () - opened_before in
+  let rec settle tries =
+    if l.accepted - accepted_before < opened && tries > 0 then
+      let* () = sleep 0.01 in
+      settle (tries - 1)
+    else return ()
+  in
+  let* () = settle 500 in
+  print "connections opened: %d, accepted: %d%s" opened
+    (l.accepted - accepted_before)
+    note;
+  return ()
+
+let rec iter_s f = function
+  | [] -> return ()
+  | x :: rest ->
+      let* () = f x in
+      iter_s f rest
+
+let iter_p f l = Deferred.all_unit (List.map f l)
+
+let main () =
+  let handler ~wake ~close:_ reqd =
+    match (H.Reqd.request reqd).target with
+    | "/slow" ->
+        Deferred.don't_wait_for
+          (let* () = sleep 1. in
+           respond reqd `OK "slow";
+           wake ();
+           return ())
+    | "/stream" ->
+        (* The head and a first chunk, the rest a second later. *)
+        let body =
+          H.Reqd.respond_with_streaming reqd
+            (H.Response.create
+               ~headers:(H.Headers.of_list [ ("Content-Length", "11") ])
+               `OK)
+        in
+        H.Body.Writer.write_string body "first";
+        H.Body.Writer.flush body ignore;
+        wake ();
+        Deferred.don't_wait_for
+          (let* () = sleep 1. in
+           if not (H.Body.Writer.is_closed body) then (
+             H.Body.Writer.write_string body " later";
+             H.Body.Writer.close body);
+           wake ();
+           return ())
+    | target -> respond reqd `OK ("you asked for " ^ target)
+  in
+  let* l = listen handler in
+  let url path = Printf.sprintf "http://127.0.0.1:%d%s" l.port path in
+  let client = Httpc_async.create ~config () in
+  print "== three requests, one after the other";
+  let* () =
+    counted l [ client ] (fun () ->
+        iter_s (fun p -> fetch client (url p)) [ "/a"; "/b"; "/c" ])
+  in
+  print "== four at once, at most two connections";
+  let capped =
+    Httpc_async.create ~config:{ config with max_connections = 2 } ()
+  in
+  let* () =
+    counted l [ capped ] (fun () ->
+        let lines = ref [] in
+        let* () =
+          iter_p
+            (fun p ->
+              fetch capped (url p) ~print:(fun line -> lines := line :: !lines))
+            [ "/1"; "/2"; "/3"; "/4" ]
+        in
+        (* Sorted: Async runs them in no set order. *)
+        List.iter (print "%s") (List.sort compare !lines);
+        return ())
+  in
+  print "== a request interrupted while it waits for its response";
+  let* () =
+    counted ~note:" (the interrupted one closed)" l [ client ] (fun () ->
+        let* r =
+          Httpc_async.with_interrupt ~interrupt:(sleep 0.1) (fun () ->
+              fetch client (url "/slow"))
+        in
+        interrupted r;
+        fetch client (url "/after"))
+  in
+  print "== a request interrupted while it waits for a place";
+  let single =
+    Httpc_async.create ~config:{ config with max_connections = 1 } ()
+  in
+  let* () =
+    counted l [ single ] (fun () ->
+        let slow = fetch single (url "/slow") in
+        let* r =
+          Httpc_async.with_interrupt ~interrupt:(sleep 0.1) (fun () ->
+              fetch single (url "/queued"))
+        in
+        interrupted r;
+        print "open: %d" (Httpc_async.connections single);
+        let* () = slow in
+        fetch single (url "/next"))
+  in
+  print "== a body interrupted while it is read";
+  let* () =
+    counted ~note:" (the interrupted one closed)" l [ client ] (fun () ->
+        let* r =
+          Httpc_async.send client
+            { meth = "GET"; url = url "/stream"; headers = []; body = Empty }
+        in
+        let* () =
+          match r with
+          | Error e ->
+              print "%s" (C.error_to_string e);
+              return ()
+          | Ok resp ->
+              let* r =
+                Httpc_async.with_interrupt ~interrupt:(sleep 0.2) (fun () ->
+                    let* first = Httpc_async.Body.next resp.body in
+                    (match first with
+                    | Ok (Some s) -> print "%d %s" resp.status s
+                    | Ok None -> print "%d, no body" resp.status
+                    | Error e -> print "body: %s" (C.error_to_string e));
+                    let* rest = Httpc_async.Body.to_string resp.body in
+                    (match rest with
+                    | Ok s -> print "then %S" s
+                    | Error e -> print "body: %s" (C.error_to_string e));
+                    return ())
+              in
+              interrupted r;
+              let* next = Httpc_async.Body.next resp.body in
+              (match next with
+              | Ok None -> print "the body is over"
+              | Ok (Some s) -> print "more: %S" s
+              | Error e -> print "body: %s" (C.error_to_string e));
+              return ()
+        in
+        fetch client (url "/after"))
+  in
+  print "== an interrupt already determined";
+  let* r =
+    Httpc_async.with_interrupt ~interrupt:(return ()) (fun () ->
+        fetch client (url "/never"))
+  in
+  interrupted r;
+  print "== an interrupt that comes too late";
+  let* r =
+    Httpc_async.with_interrupt ~interrupt:(sleep 0.5) (fun () ->
+        fetch client (url "/quick"))
+  in
+  interrupted r;
+  print "== a timeout";
+  let* () = fetch ~timeout:0.1 client (url "/slow") in
+  print "== idle connections close";
+  let* () = fetch client (url "/idle") in
+  print "open: %d" (Httpc_async.connections client);
+  let* () = sleep 2.5 in
+  print "open after 2.5 s: %d" (Httpc_async.connections client);
+  print "== https with ocaml-tls";
+  let server_tls alpn =
+    Result.get_ok
+      (Tls.Config.server
+         ~certificates:(`Single ([ Certs.cert ], Certs.key))
+         ~alpn_protocols:alpn ())
+  in
+  let* ls = listen ~tls:(server_tls [ "http/1.1" ]) handler in
+  let authenticator =
+    X509.Authenticator.chain_of_trust
+      ~time:(fun () -> Some (Ptime_clock.now ()))
+      [ Certs.ca ]
+  in
+  let tls_config = { config with tls = Ocaml_tls authenticator } in
+  let secure = Httpc_async.create ~config:tls_config () in
+  let* () =
+    counted ls [ secure ] (fun () ->
+        let* () =
+          fetch secure (Printf.sprintf "https://127.0.0.1:%d/a" ls.port)
+        in
+        fetch secure (Printf.sprintf "https://127.0.0.1:%d/b" ls.port))
+  in
+  print "== HTTP/2 over ocaml-tls: four at once";
+  let h2 ~wake ~silence reqd =
+    match (H2.Reqd.request reqd).target with
+    | "/silent" -> silence ()
+    | target ->
+        (* Later, so that the four are in progress at once; one second for
+           the one to interrupt. *)
+        Deferred.don't_wait_for
+          (let* () = sleep (if target = "/slow" then 1. else 0.2) in
+           respond2 reqd `OK ("HTTP/2, you asked for " ^ target);
+           wake ();
+           return ())
+  in
+  let* l2 = listen ~tls:(server_tls [ "h2"; "http/1.1" ]) ~h2 handler in
+  let u2 p = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p in
+  let secure2 = Httpc_async.create ~config:tls_config () in
+  let* () =
+    counted l2 [ secure2 ] (fun () ->
+        let lines = ref [] in
+        let* () =
+          iter_p
+            (fun p ->
+              fetch secure2 (u2 p) ~print:(fun line -> lines := line :: !lines))
+            [ "/1"; "/2"; "/3"; "/4" ]
+        in
+        (* Sorted: they end at about the same time. *)
+        List.iter (print "%s") (List.sort compare !lines);
+        return ())
+  in
+  print "== HTTP/2: a request interrupted, the connection kept";
+  let* () =
+    counted l2 [ secure2 ] (fun () ->
+        let* r =
+          Httpc_async.with_interrupt ~interrupt:(sleep 0.1) (fun () ->
+              fetch secure2 (u2 "/slow"))
+        in
+        interrupted r;
+        fetch secure2 (u2 "/after"))
+  in
+  print "== HTTP/2: the request that opened the connection interrupted";
+  let shared = Httpc_async.create ~config:tls_config () in
+  let* () =
+    counted l2 [ shared ] (fun () ->
+        (* The first opens the connection, which both then use. *)
+        let first =
+          Httpc_async.with_interrupt ~interrupt:(sleep 0.1) (fun () ->
+              fetch shared (u2 "/slow"))
+        in
+        let other = fetch shared (u2 "/slow") in
+        let* r = first in
+        interrupted r;
+        let* () = other in
+        (* The connection still writes: the PING after the interrupt, and
+           this request. *)
+        fetch shared (u2 "/after"))
+  in
+  print "== HTTP/2: a timeout, then no answer to the PING";
+  let pinging =
+    Httpc_async.create ~config:{ tls_config with ping_timeout = 0.5 } ()
+  in
+  let* () = fetch pinging (u2 "/before") in
+  let* () = fetch ~timeout:0.3 pinging (u2 "/silent") in
+  let* () = fetch pinging (u2 "/after") in
+  print "connections opened: %d, open: %d"
+    (Httpc_async.opened pinging)
+    (Httpc_async.connections pinging);
+  List.iter Httpc_async.close
+    [ client; capped; single; secure; secure2; shared; pinging ];
+  return ()
+
+let () =
+  Deferred.upon (main ()) (fun () -> Async_unix.Shutdown.shutdown 0);
+  Core.never_returns (Async_unix.Scheduler.go ())

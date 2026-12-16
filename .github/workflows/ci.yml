@@ -26,20 +26,21 @@ jobs:
       - uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: ${{ matrix.ocaml }}
-      # httpc and httpc-lwt on every version; httpc-eio needs OCaml 5.
+      # httpc, httpc-lwt and httpc-async on every version; httpc-eio needs
+      # OCaml 5.
       # ocaml-ssl with session resumption: a branch, at the commit in
       # vendor/OCAML_SSL_VERSION.
       - run: opam pin add -n ssl "git+https://github.com/vouillon/ocaml-ssl.git#$(cat vendor/OCAML_SSL_VERSION)"
       - if: matrix.ocaml == '4.14'
         run: |
-          opam install --deps-only --with-test ./httpc.opam ./httpc-lwt.opam ./httpc-lwt-ssl.opam
-          opam exec -- dune build -p httpc,httpc-lwt,httpc-lwt-ssl @install
-          opam exec -- dune build @@test/runtest @test/lwt/runtest @test/lwt-ssl/runtest @fuzz/runtest
+          opam install --deps-only --with-test ./httpc.opam ./httpc-lwt.opam ./httpc-lwt-ssl.opam ./httpc-async.opam
+          opam exec -- dune build -p httpc,httpc-lwt,httpc-lwt-ssl,httpc-async @install
+          opam exec -- dune build @@test/runtest @test/lwt/runtest @test/lwt-ssl/runtest @test/async/runtest @fuzz/runtest
       # eio-ssl's release needs Eio before 1.4: its development version,
       # at the commit in vendor/EIO_SSL_VERSION, works with later ones.
       - if: matrix.ocaml != '4.14'
         run: |
           opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
-          opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam ./httpc-eio-ssl.opam ./httpc-lwt.opam ./httpc-lwt-ssl.opam
+          opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam ./httpc-eio-ssl.opam ./httpc-lwt.opam ./httpc-lwt-ssl.opam ./httpc-async.opam
           opam exec -- dune build @install
           opam exec -- dune runtest

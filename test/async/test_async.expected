@@ -1,0 +1,62 @@
+== three requests, one after the other
+200 you asked for /a
+200 you asked for /b
+200 you asked for /c
+connections opened: 1, accepted: 1
+== four at once, at most two connections
+200 you asked for /1
+200 you asked for /2
+200 you asked for /3
+200 you asked for /4
+connections opened: 2, accepted: 2
+== a request interrupted while it waits for its response
+interrupted
+200 you asked for /after
+connections opened: 1, accepted: 1 (the interrupted one closed)
+== a request interrupted while it waits for a place
+interrupted
+open: 1
+200 slow
+200 you asked for /next
+connections opened: 1, accepted: 1
+== a body interrupted while it is read
+200 first
+interrupted
+body: aborted (on a reused connection)
+200 you asked for /after
+connections opened: 1, accepted: 1 (the interrupted one closed)
+== an interrupt already determined
+interrupted
+== an interrupt that comes too late
+200 you asked for /quick
+not interrupted
+== a timeout
+timeout (on a reused connection)
+== idle connections close
+200 you asked for /idle
+open: 1
+open after 2.5 s: 0
+== https with ocaml-tls
+200 you asked for /a
+200 you asked for /b
+connections opened: 1, accepted: 1
+== HTTP/2 over ocaml-tls: four at once
+200 HTTP/2, you asked for /1
+200 HTTP/2, you asked for /2
+200 HTTP/2, you asked for /3
+200 HTTP/2, you asked for /4
+connections opened: 1, accepted: 1
+== HTTP/2: a request interrupted, the connection kept
+interrupted
+200 HTTP/2, you asked for /after
+connections opened: 0, accepted: 0
+== HTTP/2: the request that opened the connection interrupted
+interrupted
+200 HTTP/2, you asked for /slow
+200 HTTP/2, you asked for /after
+connections opened: 1, accepted: 1
+== HTTP/2: a timeout, then no answer to the PING
+200 HTTP/2, you asked for /before
+timeout (on a reused connection)
+200 HTTP/2, you asked for /after
+connections opened: 2, open: 1

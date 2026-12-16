@@ -18,7 +18,8 @@
     is not counted in the request's timeouts, but in [queue_timeout]; the
     wait for the response's head counts in [response_timeout], and the
     wait for the body's bytes in [read_timeout] ({!config}). A request that is cancelled
-    (Lwt's [Lwt.cancel], Eio's cancellation of its fiber) gives back its
+    (Lwt's [Lwt.cancel], Eio's cancellation of its fiber, Async's
+    [Httpc_async.with_interrupt]) gives back its
     place in the queue, or ends the request if it was in progress, which
     closes an HTTP/1.1 connection and resets an HTTP/2 stream.
 

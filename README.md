@@ -21,12 +21,14 @@ there is:
   whether a request was sent, and counters of what happened;
 - `httpc-eio`, the runner for Eio, and `httpc-eio-ssl`, which gives it
   OpenSSL as its TLS;
-- `httpc-lwt` and `httpc-lwt-ssl`, the same for Lwt.
+- `httpc-lwt` and `httpc-lwt-ssl`, the same for Lwt;
+- `httpc-async`, the runner for Async, with ocaml-tls only: OpenSSL
+  waits for async_ssl to build with OpenSSL 4.
 
 The tests run the client on a virtual clock, against servers (httpun's
-and h2's) that have no I/O either, and the Eio and Lwt runners on real
-sockets. They also replay the inputs found by fuzzing httpun's and h2's
-clients and HPACK (`fuzz/`), which a weekly workflow keeps fuzzing.
+and h2's) that have no I/O either, and the Eio, Lwt and Async runners on
+real sockets. They also replay the inputs found by fuzzing httpun's and
+h2's clients and HPACK (`fuzz/`), which a weekly workflow keeps fuzzing.
 `bench/run.sh` compares ocaml-tls with OpenSSL against lighttpd.
 
 ## Building
@@ -58,7 +60,7 @@ resumption, at the commit in `vendor/OCAML_SSL_VERSION`, which
 packages alone:
 
 ```sh
-dune build -p httpc,httpc-eio,httpc-lwt @install @runtest
+dune build -p httpc,httpc-eio,httpc-lwt,httpc-async @install @runtest
 ```
 
 ## License

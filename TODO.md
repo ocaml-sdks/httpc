@@ -6,9 +6,9 @@ is not worth it.
 
 ## From the design
 
-- **The Async driver** (milestone 3), `httpc-async`, and its backend in
-  openapi-gen. Its OpenSSL package, `httpc-async-ssl`, waits for async_ssl
-  to build with OpenSSL 4.
+- **Async** (milestone 3): `httpc-async`'s backend in openapi-gen, and
+  its OpenSSL package, `httpc-async-ssl`, which waits for async_ssl to
+  build with OpenSSL 4.
 - **Proxies** (milestone 4): `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`,
   as libcurl reads them, with `CONNECT` for https.
 - **Client certificates** (milestone 4), with ocaml-tls and with OpenSSL.

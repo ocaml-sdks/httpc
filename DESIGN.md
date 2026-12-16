@@ -299,17 +299,32 @@ connection, as libcurl does.
 ### Drivers
 
 `httpc-eio`, `httpc-lwt` and `httpc-async` each give a runner: sockets,
-timers, DNS. `httpc-eio-ssl` and its siblings add OpenSSL, through
-eio-ssl, lwt_ssl and async_ssl. `httpc-eio` makes its runner with a
+timers, DNS. `httpc-eio-ssl` and `httpc-lwt-ssl` add OpenSSL, through
+eio-ssl and lwt_ssl. `httpc-eio` makes its runner with a
 functor over a TLS, which `httpc-eio-ssl` applies to eio-ssl, and
-`httpc-lwt` the same, for lwt_ssl. eio-ssl's release needs Eio before
+`httpc-lwt` the same, for lwt_ssl. `httpc-async` has the same functor,
+but no `httpc-async-ssl` applies it yet: async_ssl does not build with
+OpenSSL 4. eio-ssl's release needs Eio before
 1.4, so httpc pins its development version until the next release.
 `httpc-lwt` works with OCaml 4.14, and ignores `SIGPIPE`, which Eio
 ignores itself: a write to a connection that the server closed must fail,
-not kill the program. JavaScript keeps `fetch`, which openapi-gen's JS
+not kill the program. `httpc-async` works with OCaml 4.14 too, with
+Async v0.16, and with v0.17 on OCaml 5; Async's scheduler handles
+`SIGPIPE` itself. JavaScript keeps `fetch`, which openapi-gen's JS
 backend already uses.
 
-Both drivers connect to a host's addresses as RFC 8305 asks ("happy
+Async cannot cancel a deferred, where Lwt cancels a promise and Eio a
+fibre. `Httpc_async.with_interrupt` takes the place of cancellation: it
+runs a function with an interrupt, a deferred, in its execution context,
+and the runner's waits started there, those of `send` and of a body's
+reads, register with it. Once the interrupt is determined, the wait in
+progress is undone, as a cancelled one is with Lwt, and the result is
+`` `Interrupted ``. Background tasks and timers run outside that context,
+since they serve other requests too. Async's sockets are IPv4 only
+(`Socket.Type.tcp`), so the runner makes its own, over `Fd`, for both
+families; Async resolves names with `getaddrinfo` in a thread.
+
+The drivers connect to a host's addresses as RFC 8305 asks ("happy
 eyeballs"), with `Happy_eyeballs` in httpc, written once over the
 runner's primitives and tested on the virtual clock. The addresses
 alternate between IPv6 and IPv4, starting with the resolver's first; a
@@ -354,8 +369,10 @@ released.
 3. **Lwt and Async drivers**, and their backends in openapi-gen. Lwt is
    done: `httpc-lwt` and `httpc-lwt-ssl`, tested on real sockets as the
    Eio driver is, and openapi-lwt on httpc gives the same outcomes as on
-   libcurl in openapi-gen's fault-injection checks. Async is left; its
-   OpenSSL waits for async_ssl to build with OpenSSL 4.
+   libcurl in openapi-gen's fault-injection checks. Async is done too:
+   `httpc-async`, tested on real sockets as the Lwt driver is. Its
+   backend in openapi-gen is left, and its OpenSSL waits for async_ssl to
+   build with OpenSSL 4.
 4. **What libcurl gives**: proxies, happy eyeballs (done), a timeout for
    each phase (done), client certificates, decompression with
    `decompress`.

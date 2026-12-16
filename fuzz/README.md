@@ -1,7 +1,7 @@
 # Fuzzing
 
-Harnesses for the codecs under httpc, for its gzip decoder, and for the
-client as a whole:
+Harnesses for the codecs under httpc, for its gzip decoder and its proxy
+code, and for the client as a whole:
 
 - `fuzz_h1`: httpun's client reads the server's bytes for a GET.
 - `fuzz_h2`: h2's client reads the server's bytes, after its SETTINGS
@@ -18,6 +18,13 @@ client as a whole:
   same, and end the same way, whether the input comes at once, in two
   pieces or one byte at a time, and whatever the size of the output
   buffer.
+- `fuzz_proxy`: httpc's proxy code (`lib/proxy.ml`), chosen by the
+  input's first byte. The reader of the proxy's answer to CONNECT decides
+  the same whether the answer comes at once, in two pieces or one byte at
+  a time. A proxy URL that parses gives CONNECT requests whose lines hold
+  no stray CR or LF; one that does not gives an error that does not quote
+  its user or password. A NO_PROXY list gives the same answer whatever the
+  case of the list or of the host.
 
 Each checks that no exception escapes. `fuzz_client` also checks that
 the run does not hang, that every request ends, that no connection or

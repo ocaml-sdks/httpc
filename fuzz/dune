@@ -26,6 +26,13 @@
  (modules vrun fuzz_client)
  (libraries unix httpc httpc_test_support bigstringaf))
 
+; httpc's proxy code, which does no I/O.
+
+(executable
+ (name fuzz_proxy)
+ (modules fuzz_proxy)
+ (libraries unix httpc))
+
 (rule
  (alias runtest)
  (deps
@@ -36,4 +43,5 @@
    (run %{exe:fuzz_h2.exe} corpus/h2)
    (run %{exe:fuzz_hpack.exe} corpus/hpack)
    (run %{exe:fuzz_client.exe} corpus/client)
-   (run %{exe:fuzz_gunzip.exe} corpus/gunzip))))
+   (run %{exe:fuzz_gunzip.exe} corpus/gunzip)
+   (run %{exe:fuzz_proxy.exe} corpus/proxy))))

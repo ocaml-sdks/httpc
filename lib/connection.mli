@@ -212,6 +212,14 @@ val read_body_slice :
     bigstring from [off], which stay valid until the next call on this
     request. *)
 
+val trailers : request -> (string * string) list
+(** HTTP/2: the trailers of the response, once they have come: at the
+    latest when its body's [on_eof] is called without [on_error]. [[]]
+    before, or when there are none. Trailers with a pseudo-header, a name or a value that a header
+    may not have, or larger than a response's head may be, fail the
+    request ([`Malformed_response]), and its body. Over HTTP/1.1, always
+    [[]]: httpun reads the trailers of a chunked body, and drops them. *)
+
 val abort : request -> unit
 (** Ends the request at once. Over HTTP/1.1, that closes the connection;
     over HTTP/2, it resets the request's stream only. [on_error] gets

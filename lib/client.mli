@@ -355,6 +355,23 @@ module type S = sig
         fails with [`Too_large], and the request ends, as with {!abort}:
         a runner that keeps an error's body, for instance, need not keep
         all that a server sends. *)
+
+    val trailers : t -> (string * string) list
+    (** The response's trailers: header fields that the server sends after
+        the body, such as gRPC's [grpc-status]. They are known once
+        {!next}, {!next_slice} or {!to_string} has given the body's end;
+        before that, and after an error or {!abort}, this is [[]], as it
+        is for a response without trailers.
+
+        Only HTTP/2 gives them: over HTTP/1.1, httpun reads the trailers of
+        a chunked body and drops them, so this is always [[]]. A request
+        says that it takes trailers with [TE: trailers], which gRPC's
+        servers ask for, and which httpc passes on over HTTP/2.
+
+        Trailers are checked as the response's headers are: a
+        pseudo-header (RFC 9113 §8.1), a name or a value that a header may
+        not have, or a block of trailers larger than a response's head may
+        be (256 KiB), fails the body with [`Malformed_response]. *)
   end
 
   type response = {

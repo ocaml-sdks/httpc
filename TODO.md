@@ -14,10 +14,10 @@ is not worth it.
 - **WebSockets** (milestone 5): a connection handed over after
   `101 Switching Protocols`, for the OpenAI SDK's WebSocket transports.
 - **gRPC** (milestone 5): what gcloud's gRPC client needs to move onto
-  httpc. The response's trailers, which h2 reads but the client does not
-  give, and PINGs on a timer while long streams are busy, as gcloud's
-  `keepalive.ml` sends; httpc sends them only on idle connections and
-  after a timeout.
+  httpc. httpc gives the response's trailers over HTTP/2
+  (`Body.trailers`); PINGs on a timer while long streams are busy, as
+  gcloud's `keepalive.ml` sends, are left: httpc sends them only on idle
+  connections and after a timeout.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
   It waits for the h2 and httpun fixes, for now in forks
   (`vendor/OCAML_H2_VERSION`, `vendor/HTTPUN_VERSION`), and for eio-ssl's
@@ -29,6 +29,9 @@ is not worth it.
   OpenSSL handshake stalls past `connect_timeout` fails its requests, but
   its socket stays open until the handshake ends: Eio closes it with the
   client's switch, Lwt only when the server gives up.
+- **No trailers over HTTP/1.1.** httpun reads the trailer section of a
+  chunked body and drops it: `Body.trailers` gives them over HTTP/2
+  only. gRPC runs over HTTP/2.
 - **Both address families resolved at once.** The resolver gives IPv6 and
   IPv4 together, so a slow answer for one delays the other, where RFC 8305
   starts with the first answer.

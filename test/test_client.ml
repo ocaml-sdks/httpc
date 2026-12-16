@@ -1264,3 +1264,130 @@ let () =
       let* () = fetch client "http://example.test/" in
       print "at %gs" (Vrun.now ());
       Vrun.return ())
+
+(* Trailers, over HTTP/2 *)
+
+let show_trailers l =
+  if l = [] then "none"
+  else String.concat ", " (List.map (fun (n, v) -> n ^ ": " ^ v) l)
+
+(* A streamed response: each piece after its delay, then trailers if any,
+   and the end. *)
+let stream2 ?(trailers = []) ?(headers = []) reqd pieces =
+  let w =
+    H2.Reqd.respond_with_streaming reqd
+      (H2.Response.create ~headers:(H2.Headers.of_list headers) `OK)
+  in
+  let rec go = function
+    | [] ->
+        (* Not on a stream that the client reset: h2 raises. *)
+        (if trailers <> [] then
+           try H2.Reqd.schedule_trailers reqd (H2.Headers.of_list trailers)
+           with Failure _ -> ());
+        H2.Body.Writer.close w
+    | (d, s) :: rest ->
+        Vrun.after d (fun () ->
+            H2.Body.Writer.write_string w s;
+            H2.Body.Writer.flush w ignore;
+            go rest)
+  in
+  go pieces
+
+(* Reads a body chunk by chunk, printing when each one comes, then its
+   trailers. *)
+let read_chunks label (resp : Client.response) =
+  let rec go () =
+    let* c = Client.Body.next resp.body in
+    match c with
+    | Ok (Some c) ->
+        print "%s%S at %gs" label c (Vrun.now ());
+        go ()
+    | Ok None ->
+        print "%send at %gs, trailers: %s" label (Vrun.now ())
+          (show_trailers (Client.Body.trailers resp.body));
+        Vrun.return ()
+    | Error e ->
+        print "%sbody: %s at %gs, trailers: %s" label (C.error_to_string e)
+          (Vrun.now ())
+          (show_trailers (Client.Body.trailers resp.body));
+        Vrun.return ()
+  in
+  go ()
+
+let send_te client url =
+  Client.send client
+    { meth = "GET"; url; headers = [ ("TE", "trailers") ]; body = Client.Empty }
+
+let () =
+  test "HTTP/2: TE: trailers reaches the server, and the trailers come back"
+    ~config:runner_tls (fun client ->
+      serve2 (fun _ _ reqd ->
+          let te =
+            Option.value ~default:"none"
+              (H2.Headers.get (H2.Reqd.request reqd).headers "te")
+          in
+          stream2 reqd
+            ~trailers:[ ("grpc-status", "0"); ("x-te", te) ]
+            [ (0., "a"); (1., "b") ]);
+      let* r = send_te client "https://example.test/" in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          print "trailers before the end: %s"
+            (show_trailers (Client.Body.trailers resp.body));
+          read_chunks "" resp)
+
+let () =
+  test "HTTP/2: trailers of a gzip body, once it is decompressed"
+    ~config:{ runner_tls with decompress = true } (fun client ->
+      let gz =
+        (* "hello", compressed with gzip. *)
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00"
+      in
+      serve2 (fun _ _ reqd ->
+          stream2 reqd
+            ~headers:[ ("content-encoding", "gzip") ]
+            ~trailers:[ ("grpc-status", "0") ]
+            [ (0., gz) ]);
+      let* r = send_te client "https://example.test/" in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp -> read_chunks "" resp)
+
+let () =
+  test "HTTP/2: a body aborted before its trailers, the connection reused"
+    ~config:runner_tls (fun client ->
+      serve2 (fun _ conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/stream" ->
+              stream2 reqd
+                ~trailers:[ ("grpc-status", "0") ]
+                [ (0., "first"); (1., "second") ]
+          | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      let* r = send_te client "https://example.test/stream" in
+      let* () =
+        match r with
+        | Error e ->
+            print "%s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let* c = Client.Body.next resp.body in
+            (match c with
+            | Ok (Some c) -> print "%S" c
+            | _ -> print "no first chunk");
+            Client.Body.abort resp.body;
+            print "aborted, trailers: %s"
+              (show_trailers (Client.Body.trailers resp.body));
+            let* c = Client.Body.next resp.body in
+            (match c with
+            | Ok None -> print "then: the end"
+            | Ok (Some c) -> print "then: %S" c
+            | Error e -> print "then: %s" (C.error_to_string e));
+            Vrun.return ()
+      in
+      let* () = sleep 2. in
+      fetch client "https://example.test/next")

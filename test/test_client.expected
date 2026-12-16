@@ -260,3 +260,19 @@ connections opened: 1, open: 1, requests: 1
 body: timeout
 at 60s
 connections opened: 1, open: 0, requests: 1
+== HTTP/2: TE: trailers reaches the server, and the trailers come back
+trailers before the end: none
+"a" at 0s
+"b" at 1s
+end at 1s, trailers: grpc-status: 0, x-te: trailers
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: trailers of a gzip body, once it is decompressed
+"hello" at 0s
+end at 0s, trailers: grpc-status: 0
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: a body aborted before its trailers, the connection reused
+"first"
+aborted, trailers: none
+then: aborted
+200 conn 1 (at 2s)
+connections opened: 1, open: 1, requests: 2, reused: 1

@@ -243,6 +243,22 @@ catches a server that is gone. gcloud's `keepalive.ml` sends PINGs on a
 timer instead, which long gRPC streams need; requests with a timeout
 need them only after it.
 
+**Trailers.** A response's trailers, the fields that come after its
+body, are given once the body has ended (`Body.trailers`), over HTTP/2
+only: httpun reads the trailer section of a chunked body and drops it,
+and has no way to give it. h2 hands the trailers over as soon as their
+HEADERS frame is read, which may be before the caller has read the
+body's last bytes, so the connection keeps them until the body's end. A
+body aborted, or failed, has none. Trailers are checked as headers are.
+h2 refuses pseudo-headers, upper-case names, and names or values with
+bytes that a field may not hold (RFC 9113 §8.1 and §8.2.1); httpc checks
+them again as it checks headers, which also refuses a `Content-Length`
+that is not a number; the frame tap caps their block on the wire, and
+their decoded size is capped too, at the same 256 KiB as a head. A
+malformed block of trailers fails the body. A client says that it takes
+trailers with `TE: trailers`, which gRPC asks for: that is the only `TE`
+that HTTP/2 allows, and the only one that httpc passes on over HTTP/2.
+
 **Decompression** is asked for in the configuration (`decompress`), or
 for one request (`send ~decompress`). The request then has
 `Accept-Encoding: gzip`, and a response whose only coding is `gzip` (or
@@ -437,7 +453,8 @@ released.
    each phase (done), client certificates, decompression with
    `decompress` (done: gzip, with a limit on the decompressed size).
 5. **Hand-overs**: a connection given to a WebSocket after `101`, and
-   what gcloud's gRPC client needs to move onto httpc.
+   what gcloud's gRPC client needs to move onto httpc. The response's
+   trailers over HTTP/2 are done.
 
 httpc becomes a default only once it has earned it: h2spec, an
 HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the SDKs'

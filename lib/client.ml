@@ -165,6 +165,7 @@ module type S = sig
     val next_slice : t -> (slice option, error) result io
     val abort : t -> unit
     val to_string : ?max:int -> t -> (string, error) result io
+    val trailers : t -> (string * string) list
   end
 
   type response = {
@@ -827,6 +828,7 @@ module Make (R : RUNNER) = struct
       r : Connection.request;
       mutable error : error option; (* the response failed *)
       mutable ended : bool;
+      mutable complete : bool; (* the end given to the caller, no error *)
       reused : bool;
       read_timeout : float;
       timer : float -> (unit -> unit) -> unit -> unit;
@@ -869,6 +871,7 @@ module Make (R : RUNNER) = struct
                     | Some e -> settle (Error e)
                     | None ->
                         b.ended <- true;
+                        if b.gunzip = None then b.complete <- true;
                         settle (Ok None));
                 (* The time without a byte, while the caller waits. *)
                 if (not !settled) && Float.is_finite b.read_timeout then
@@ -911,7 +914,9 @@ module Make (R : RUNNER) = struct
               if b.decompressed > b.max_decompressed then
                 fail b (`Too_large b.max_decompressed)
               else return (Ok (Some { buf; off; len }))
-          | `End -> return (Ok None)
+          | `End ->
+              b.complete <- true;
+              return (Ok None)
           | `Error m -> fail b (`Decompression m)
           | `Await -> (
               let* chunk = raw_slice b in
@@ -948,6 +953,9 @@ module Make (R : RUNNER) = struct
         | Error e -> return (Error e)
       in
       go ()
+
+    let trailers b =
+      if b.complete && b.error = None then Connection.trailers b.r else []
   end
 
   type response = {
@@ -1115,6 +1123,7 @@ module Make (R : RUNNER) = struct
               r;
               error = None;
               ended = false;
+              complete = false;
               reused;
               read_timeout;
               timer = R.timer t.scope;

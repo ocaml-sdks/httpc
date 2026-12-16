@@ -35,6 +35,11 @@ let headers ?(end_stream = false) ?(end_headers = true) ~stream b =
 let data ?(end_stream = true) ~stream s =
   frame ~typ:0 ~flags:(if end_stream then 1 else 0) ~stream s
 
+(* A block of trailers: literal fields, without [:status]. *)
+let tblock fields =
+  let lit s = String.make 1 (Char.chr (String.length s)) ^ s in
+  String.concat "" (List.map (fun (k, v) -> "\x00" ^ lit k ^ lit v) fields)
+
 let continuation ?(end_headers = false) ~stream b =
   frame ~typ:9 ~flags:(if end_headers then 4 else 0) ~stream b
 
@@ -180,9 +185,23 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
         let* b = Client.Body.to_string resp.body in
         match b with
         | Ok b ->
+            let trailers = Client.Body.trailers resp.body in
+            check_headers trailers;
             Vrun.return
-              (Printf.sprintf "%d, %d bytes%s" resp.status (String.length b)
-                 (if String.length b <= 16 then Printf.sprintf " %S" b else ""))
+              (Printf.sprintf "%d, %d bytes%s%s" resp.status (String.length b)
+                 (if String.length b <= 16 then Printf.sprintf " %S" b else "")
+                 (if trailers = [] then ""
+                  else
+                    Printf.sprintf ", trailers %s"
+                      (String.concat ", "
+                         (List.map
+                            (fun (n, v) ->
+                              if String.length v <= 16 then
+                                Printf.sprintf "%s: %S" n v
+                              else
+                                Printf.sprintf "%s: (%d bytes)" n
+                                  (String.length v))
+                            trailers))))
         | Error e ->
             Vrun.return
               (Printf.sprintf "%d, body: %s" resp.status (C.error_to_string e)))
@@ -550,6 +569,140 @@ let () =
       Server.send s
         (headers ~end_stream:true ~stream (block 200 [ ("X-Upper", "a") ])))
 
+(* Trailers, over HTTP/2: a HEADERS frame with END_STREAM after the
+   response's headers, and its DATA if any. *)
+let () =
+  let trailers ?(end_headers = true) ~stream fields =
+    headers ~end_stream:true ~end_headers ~stream (tblock fields)
+  in
+  let status = [ ("grpc-status", "0"); ("grpc-message", "fine") ] in
+  case ~h2:true "trailers after DATA" (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~stream status));
+  case ~h2:true "trailers without DATA" (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s (headers ~stream (block 200 []) ^ trailers ~stream status));
+  case ~h2:true "trailers in a HEADERS frame and a CONTINUATION frame"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      let b = tblock status in
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ headers ~end_stream:true ~end_headers:false ~stream (String.sub b 0 7)
+        ^ continuation ~end_headers:true ~stream
+            (String.sub b 7 (String.length b - 7))));
+  case ~h2:true ~requests:2 "trailers, then RST_STREAM with NO_ERROR"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~stream status
+        ^ Server.rst_stream ~stream ~code:0));
+  case ~h2:true ~requests:2 "trailers with a pseudo-header"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~stream [ (":status", "200") ]));
+  case ~h2:true ~requests:2 "trailers with an upper-case name"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~stream [ ("Grpc-Status", "0") ]));
+  case ~h2:true ~requests:2 "trailers with a name that is not a token"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~stream [ ("x-{", "0") ]));
+  case ~h2:true ~requests:2 "trailers with CR and LF in a value"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~stream [ ("x-a", "b\r\nx-b: c") ]));
+  (* h2 takes it, as a field; httpc checks it as a header. *)
+  case ~h2:true ~requests:2 "trailers with a Content-Length in hexadecimal"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~stream [ ("content-length", "0x2") ]));
+  case ~h2:true ~requests:2 "trailers without END_STREAM"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ headers ~stream (tblock status)));
+  case ~h2:true ~requests:2 "trailers, the body shorter than its Content-Length"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [ ("content-length", "5") ])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~stream status));
+  (* In 16000-byte frames, under the server's largest frame. *)
+  let in_frames ~stream b =
+    let rec frames off =
+      if off >= String.length b then ""
+      else
+        let k = min 16000 (String.length b - off) in
+        let chunk = String.sub b off k in
+        let last = off + k >= String.length b in
+        (if off = 0 then
+           headers ~end_headers:last ~end_stream:true ~stream chunk
+         else continuation ~end_headers:last ~stream chunk)
+        ^ frames (off + k)
+    in
+    frames 0
+  in
+  case ~h2:true "trailers larger than 256 KiB" (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ in_frames ~stream
+            (tblock
+               (List.init 3000 (fun i ->
+                    (Printf.sprintf "x-%d" i, String.make 100 'b'))))));
+  case ~h2:true ~requests:2 "trailers: a field of 4 KiB, then 16,000 references"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      (* As for the headers, above: small on the wire, large decoded. *)
+      let v = String.make 4000 'b' in
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ in_frames ~stream
+            ("\x40\x03x-a"
+            ^ String.make 1 (Char.chr 0x7f)
+            ^ "\xa1\x1e" ^ v ^ String.make 16000 '\xbe')));
+  case ~h2:true
+    "trailers whose block never ends, then the end of the connection"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "ok"
+        ^ trailers ~end_headers:false ~stream status);
+      Server.close s);
+  case ~h2:true "a DATA frame with END_STREAM cut short, then the end"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      let d = data ~stream "okay" in
+      Server.send s
+        (headers ~stream (block 200 []) ^ String.sub d 0 (String.length d - 2));
+      Server.close s);
+  (* Over HTTP/1.1, httpun drops the trailers of a chunked body: the body
+     comes, without them. *)
+  case "trailers after a chunked body" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        "HTTP/1.1 200 OK\r\n\
+         Transfer-Encoding: chunked\r\n\
+         \r\n\
+         2\r\n\
+         ok\r\n\
+         0\r\n\
+         Grpc-Status: 0\r\n\
+         \r\n")
+
 (* A body that the caller does not read: how much the client takes from a
    server that sends without end, in 5 s. Over HTTP/1.1, what the client
    holds stops it; this HTTP/2 server ignores the stream's window, and the
@@ -890,6 +1043,32 @@ let () =
       print "  (seed %d, HTTP/2 %b, %S: %S)" seed h2 name value
   done;
   print "== random header bytes: %d seeds, %d failed checks" seeds
+    (!failed - before)
+
+(* The same in trailers, over HTTP/2. *)
+let () =
+  let alphabet = "aZ09-_:;, \t\r\n\x00\x01\x7f\x80\xff\"(@" in
+  let random rng =
+    String.init (Random.State.int rng 6) (fun _ ->
+        alphabet.[Random.State.int rng (String.length alphabet)])
+  in
+  let seeds = 500 in
+  let before = !failed in
+  for seed = 1 to seeds do
+    let rng = Random.State.make [| seed |] in
+    let name = random rng and value = random rng in
+    let at_seed = !failed in
+    let _ =
+      run_case ~quiet:true ~h2:true ~timeout:2.
+        (Printf.sprintf "trailer %d" seed) (fun s ~conn:_ ~stream ~n:_ ->
+          Server.send s
+            (headers ~stream (block 200 [])
+            ^ data ~end_stream:false ~stream "ok"
+            ^ headers ~end_stream:true ~stream (tblock [ (name, value) ])))
+    in
+    if !failed > at_seed then print "  (seed %d, %S: %S)" seed name value
+  done;
+  print "== random trailer bytes: %d seeds, %d failed checks" seeds
     (!failed - before)
 
 let () = print "== %d failed checks in all" !failed

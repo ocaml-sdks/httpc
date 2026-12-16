@@ -84,6 +84,7 @@ type request = {
   mutable expected : int64 option;
       (* HTTP/2: the body's length, from Content-Length *)
   mutable received : int64; (* HTTP/2: the bytes of the body read *)
+  mutable trailers : (string * string) list; (* HTTP/2: the response's *)
   on_response : response -> unit;
   on_error : error -> unit;
 }
@@ -197,6 +198,7 @@ let on_writable t k = t.writer_waiter <- Some k
 (* Requests *)
 
 let sent r = (not r.refused) && r.conn.written > r.start_taken
+let trailers r = r.trailers
 
 let call_flushes r =
   let ks = r.flushes in
@@ -969,6 +971,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
       meth;
       expected = None;
       received = 0L;
+      trailers = [];
       on_response;
       on_error;
     }
@@ -1100,9 +1103,43 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
               r.reader <- Some (R2 body);
               r.on_response { status; headers }
       in
+      (* The trailers, checked as the headers are: h2 refuses pseudo-headers,
+         upper-case names, and bytes that a field may not hold, itself. h2
+         gives them before the end of the body, which the caller may not
+         have read yet: they are kept until then. *)
+      let trailers_handler trailers =
+        if not r.ended then
+          let trailers = H2.Headers.to_list trailers in
+          let bad =
+            if headers_size trailers > max_head then
+              Some
+                (Printf.sprintf "trailers larger than %d KiB" (max_head / 1024))
+            else
+              match
+                List.find_opt
+                  (fun (n, _) -> String.length n > 0 && n.[0] = ':')
+                  trailers
+              with
+              | Some (n, _) -> Some ("a pseudo-header in the trailers: " ^ n)
+              | None ->
+                  Option.map
+                    (fun m -> "in the trailers, " ^ m)
+                    (Syntax.bad_header trailers)
+          in
+          match bad with
+          | None -> r.trailers <- trailers
+          | Some m -> (
+              request_error r (`Malformed_response m);
+              r.body_closed <- true;
+              match r.writer with
+              | W2 w ->
+                  H2.Client_connection.cancel_request h.h2 w;
+                  wake_writer t
+              | W1 _ | No_writer -> ())
+      in
       let w =
-        H2.Client_connection.request h.h2 ~flush_headers_immediately:true req
-          ~error_handler ~response_handler
+        H2.Client_connection.request h.h2 ~flush_headers_immediately:true
+          ~trailers_handler req ~error_handler ~response_handler
       in
       if not r.ended then r.writer <- W2 w);
   wake_writer t;

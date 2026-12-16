@@ -1,8 +1,9 @@
 (executables
  (names test_connection test_h2 test_client test_random test_happy_eyeballs
-  test_hostile test_split test_conformance)
+  test_hostile test_split test_conformance test_decompress)
  (modules vrun test_connection test_h2 test_client test_random
-  test_happy_eyeballs test_hostile test_split test_conformance)
+  test_happy_eyeballs test_hostile test_split test_conformance
+  test_decompress)
  (libraries
   httpc
   httpc_test_support
@@ -14,7 +15,9 @@
   ptime
   ptime.clock.os
   mirage-crypto-rng.unix
-  str))
+  str
+  decompress.de
+  decompress.gz))
 
 (rule
  (alias runtest)
@@ -78,6 +81,15 @@
     test_split.output
     (run %{exe:test_split.exe}))
    (diff test_split.expected test_split.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_decompress.output
+    (run %{exe:test_decompress.exe}))
+   (diff test_decompress.expected test_decompress.output))))
 
 ; Gunzip is private to the library: its source is copied here.
 

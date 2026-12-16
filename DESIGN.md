@@ -243,6 +243,51 @@ catches a server that is gone. gcloud's `keepalive.ml` sends PINGs on a
 timer instead, which long gRPC streams need; requests with a timeout
 need them only after it.
 
+**Decompression** is asked for in the configuration (`decompress`), or
+for one request (`send ~decompress`). The request then has
+`Accept-Encoding: gzip`, and a response whose only coding is `gzip` (or
+`x-gzip`, which RFC 9110 asks to take as `gzip`) is decompressed as the
+caller reads its body. httpc does as Go's client does, rather than
+libcurl:
+
+- it asks for gzip only. `deflate` means zlib's format, but some servers
+  send raw deflate data under that name;
+- it does not ask when the request has its own `Accept-Encoding`: the
+  caller then wants the body as the server encoded it. Nor for HEAD,
+  whose headers describe a body that is not there, nor for a `Range`,
+  which a server may apply to the compressed body;
+- a decompressed response loses its `Content-Encoding` and
+  `Content-Length`, which no longer describe its body. libcurl keeps
+  them;
+- a response with other codings comes as it is, headers and all: `br`,
+  which was not asked for, or `gzip, gzip`. libcurl decodes the codings
+  it knows, stacked or not, and fails on the others, such as `foo`.
+
+The body may hold several gzip members, one after the other, as RFC 1952
+allows and as Go's client and gzip(1) accept. Bytes after them that do
+not start a member, a member that the end of the body cuts short, and a
+CRC-32 or a length that does not match, fail the body
+(`` `Decompression ``), as other bytes after a member do with Go's client
+(gzip(1) ignores them with a warning). libcurl 8.20 fails on a second
+member, and takes a member whose trailer is cut short. A decompressed
+body fails with `` `Too_large `` past `max_decompressed` bytes, 64 MiB by
+default: deflate can compress a run of bytes about a thousand times, so a
+megabyte of gzip can make a gigabyte. `Body.to_string ~max` puts the same
+kind of limit on any body, such as an error's body that a runner keeps.
+
+The decoder takes the body's chunks as they come, with an output buffer
+of 16 KiB and a window of 32 KiB. decompress's `Gz.Inf` loses a gzip
+header cut between two chunks, so httpc reads the headers and trailers
+of members itself, and gives the deflate data to `De.Inf`. At the end of
+the deflate data, `De.Inf` may have read a few bytes of the trailer, which
+it gives back one at a time, as it is asked again; those bytes may come
+from an earlier chunk, so the decoder keeps the last few bytes it gave.
+decompress 1.6.1 raises `Invalid_argument` on some invalid deflate data,
+such as the header of a dynamic block followed by zeros: the decoder
+takes it as invalid data.
+`test/test_gunzip.ml` checks that the decoder's output does not depend on
+how its input is cut.
+
 ### Two kinds of TLS
 
 TLS is either ocaml-tls, inside the connection, or the runner's own,
@@ -390,7 +435,7 @@ released.
    build with OpenSSL 4.
 4. **What libcurl gives**: proxies, happy eyeballs (done), a timeout for
    each phase (done), client certificates, decompression with
-   `decompress`.
+   `decompress` (done: gzip, with a limit on the decompressed size).
 5. **Hand-overs**: a connection given to a WebSocket after `101`, and
    what gcloud's gRPC client needs to move onto httpc.
 

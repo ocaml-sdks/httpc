@@ -17,7 +17,8 @@ there is:
   up to the server's limit, and a new connection after GOAWAY;
 - a client written once over a runner: timeouts that start once a
   request has a connection, limits on the wait for one and on reads of
-  a body, cancellation, streamed bodies both ways, errors that say
+  a body, cancellation, streamed bodies both ways, gzip decompression
+  when asked, with a limit on the decompressed size, errors that say
   whether a request was sent, and counters of what happened;
 - `httpc-eio`, the runner for Eio, and `httpc-eio-ssl`, which gives it
   OpenSSL as its TLS;

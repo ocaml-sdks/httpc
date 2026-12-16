@@ -47,6 +47,8 @@ type config = {
   response_timeout : float;
   read_timeout : float;
   fail_fast : float;
+  decompress : bool;
+  max_decompressed : int;
 }
 
 let default_config =
@@ -66,6 +68,8 @@ let default_config =
     response_timeout = 60.;
     read_timeout = 60.;
     fail_fast = 0.;
+    decompress = false;
+    max_decompressed = 64 * 1024 * 1024;
   }
 
 type error = {
@@ -80,7 +84,9 @@ type error = {
     | `Malformed_response of string
     | `Failed of string
     | `Refused
-    | `Body of string ];
+    | `Body of string
+    | `Decompression of string
+    | `Too_large of int ];
 }
 
 type stats = {
@@ -122,6 +128,9 @@ let error_to_string e =
     | `Failed m -> m
     | `Refused -> "the server refused the request, without processing it"
     | `Body m -> "the request's body failed: " ^ m
+    | `Decompression m -> "the response's body cannot be decompressed: " ^ m
+    | `Too_large n ->
+        Printf.sprintf "the response's body is larger than %d bytes" n
   in
   reason
   ^ (if e.sent || e.reason = `Refused then "" else " (the request was not sent)")
@@ -155,7 +164,7 @@ module type S = sig
 
     val next_slice : t -> (slice option, error) result io
     val abort : t -> unit
-    val to_string : t -> (string, error) result io
+    val to_string : ?max:int -> t -> (string, error) result io
   end
 
   type response = {
@@ -170,6 +179,7 @@ module type S = sig
     ?response_timeout:float ->
     ?read_timeout:float ->
     ?idempotent:bool ->
+    ?decompress:bool ->
     request ->
     (response, error) result io
 
@@ -806,6 +816,9 @@ module Make (R : RUNNER) = struct
       read_timeout : float;
       timer : float -> (unit -> unit) -> unit -> unit;
       stalled : unit -> unit; (* after a read's timeout *)
+      mutable gunzip : Gunzip.t option; (* the body is decompressed *)
+      max_decompressed : int;
+      mutable decompressed : int; (* bytes given so far, decompressed *)
     }
 
     let abort b =
@@ -818,7 +831,8 @@ module Make (R : RUNNER) = struct
 
     type slice = { buf : Bigstringaf.t; off : int; len : int }
 
-    let next_slice b =
+    (* The body's bytes as they came. *)
+    let raw_slice b =
       match b.error with
       | Some e -> return (Error e)
       | None ->
@@ -863,6 +877,38 @@ module Make (R : RUNNER) = struct
                   !cancel_timer ();
                   abort b)
 
+    (* The body fails, after it came whole or not: over HTTP/1.1, a
+       connection whose body did not come whole closes. *)
+    let fail b reason =
+      let e = { sent = true; reused = b.reused; reason } in
+      abort b;
+      b.error <- Some e;
+      return (Error e)
+
+    let rec next_slice b =
+      match (b.gunzip, b.error) with
+      | None, _ -> raw_slice b
+      | Some _, Some e -> return (Error e)
+      | Some g, None -> (
+          match Gunzip.next g with
+          | `Output (buf, off, len) ->
+              b.decompressed <- b.decompressed + len;
+              if b.decompressed > b.max_decompressed then
+                fail b (`Too_large b.max_decompressed)
+              else return (Ok (Some { buf; off; len }))
+          | `End -> return (Ok None)
+          | `Error m -> fail b (`Decompression m)
+          | `Await -> (
+              let* chunk = raw_slice b in
+              match chunk with
+              | Ok (Some { buf; off; len }) ->
+                  Gunzip.input g buf ~off ~len;
+                  next_slice b
+              | Ok None ->
+                  Gunzip.finish g;
+                  next_slice b
+              | Error e -> return (Error e)))
+
     let next b =
       let* chunk = next_slice b in
       return
@@ -871,14 +917,16 @@ module Make (R : RUNNER) = struct
             Ok (Some (Bigstringaf.substring buf ~off ~len))
         | (Ok None | Error _) as r -> r)
 
-    let to_string b =
+    let to_string ?(max = max_int) b =
       let buf = Buffer.create 1024 in
       let rec go () =
         let* chunk = next_slice b in
         match chunk with
-        | Ok (Some { buf = b; off; len }) ->
+        | Ok (Some { len; _ }) when len > max - Buffer.length buf ->
+            fail b (`Too_large max)
+        | Ok (Some { buf = s; off; len }) ->
             for i = off to off + len - 1 do
-              Buffer.add_char buf (Bigstringaf.unsafe_get b i)
+              Buffer.add_char buf (Bigstringaf.unsafe_get s i)
             done;
             go ()
         | Ok None -> return (Ok (Buffer.contents buf))
@@ -950,8 +998,37 @@ module Make (R : RUNNER) = struct
   (* A string body larger than this is written in pieces of this size. *)
   let body_piece = 65536
 
-  let perform t h conn ?timeout ~response_timeout ~read_timeout (u : Url.t)
-      (req : request) =
+  (* The codings of a response's body, in the order they were applied. *)
+  let content_codings headers =
+    List.concat_map
+      (fun (n, v) ->
+        if String.lowercase_ascii n <> "content-encoding" then []
+        else
+          List.filter_map
+            (fun c ->
+              match String.lowercase_ascii (String.trim c) with
+              | "" -> None
+              | c -> Some c)
+            (String.split_on_char ',' v))
+      headers
+
+  (* Whether to ask for gzip: not when the caller asked for an encoding
+     itself, which it then decodes; nor for HEAD, whose headers would
+     describe a body that is not there, nor for a range, which would be a
+     range of the compressed body. As Go's client. *)
+  let asks_gzip ~decompress (req : request) =
+    decompress
+    && String.uppercase_ascii req.meth <> "HEAD"
+    && not
+         (List.exists
+            (fun (n, _) ->
+              match String.lowercase_ascii n with
+              | "accept-encoding" | "range" -> true
+              | _ -> false)
+            req.headers)
+
+  let perform t h conn ?timeout ~response_timeout ~read_timeout ~gzip
+      (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
     count t (fun s ->
@@ -965,6 +1042,9 @@ module Make (R : RUNNER) = struct
       if List.exists (fun (n, _) -> String.lowercase_ascii n = "host") headers
       then headers
       else ("Host", u.authority) :: headers
+    in
+    let headers =
+      if gzip then headers @ [ ("Accept-Encoding", "gzip") ] else headers
     in
     let length =
       match req.body with
@@ -1011,6 +1091,9 @@ module Make (R : RUNNER) = struct
               read_timeout;
               timer = R.timer t.scope;
               stalled = (fun () -> check_alive t h conn);
+              gunzip = None;
+              max_decompressed = t.config.max_decompressed;
+              decompressed = 0;
             }
           in
           body_ref := Some b;
@@ -1165,7 +1248,23 @@ module Make (R : RUNNER) = struct
     in
     match (result, !body_ref) with
     | Ok (resp : Connection.response), Some body ->
-        return (Ok { status = resp.status; headers = resp.headers; body })
+        (* A body that the server compressed with gzip, as asked, is
+           decompressed, and its headers no longer describe it: they go.
+           Not a body that cannot be there (204, 304), nor one with other
+           codings, which comes as it is. *)
+        let headers =
+          if
+            gzip && resp.status <> 204 && resp.status <> 304
+            &&
+            match content_codings resp.headers with
+            | [ ("gzip" | "x-gzip") ] -> true
+            | _ -> false
+          then (
+            body.gunzip <- Some (Gunzip.create ());
+            strip [ "content-encoding"; "content-length" ] resp.headers)
+          else resp.headers
+        in
+        return (Ok { status = resp.status; headers; body })
     | Error e, _ -> return (Error e)
     | Ok _, None -> assert false
 
@@ -1187,7 +1286,7 @@ module Make (R : RUNNER) = struct
     | _ -> false
 
   let rec send t ?timeout ?response_timeout ?read_timeout ?idempotent
-      (req : request) =
+      ?decompress (req : request) =
     let idempotent =
       match idempotent with
       | Some i -> i
@@ -1199,17 +1298,22 @@ module Make (R : RUNNER) = struct
     let read_timeout =
       Option.value read_timeout ~default:t.config.read_timeout
     in
+    let gzip =
+      asks_gzip
+        ~decompress:(Option.value decompress ~default:t.config.decompress)
+        req
+    in
     (* One wait for a place for both attempts. *)
     let queued_until = R.now () +. t.config.queue_timeout in
     let* r =
-      attempt t ?timeout ~response_timeout ~read_timeout ~queued_until
+      attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~queued_until
         ~idempotent ~unused_only:false req
     in
     match r with
     | Error e when send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
-          attempt t ?timeout ~response_timeout ~read_timeout ~queued_until
+          attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~queued_until
             ~idempotent ~unused_only:true req
         in
         match r with
@@ -1219,7 +1323,7 @@ module Make (R : RUNNER) = struct
         | Ok _ -> return r)
     | r -> return r
 
-  and attempt t ?timeout ~response_timeout ~read_timeout ~queued_until
+  and attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~queued_until
       ~idempotent ~unused_only (req : request) =
     match Url.parse req.url with
     | Error m ->
@@ -1285,11 +1389,11 @@ module Make (R : RUNNER) = struct
             | Ok conn ->
                 conn.reserved <- conn.reserved - 1;
                 if Connection.can_take conn.c then
-                  perform t h conn ?timeout ~response_timeout ~read_timeout u
-                    req
+                  perform t h conn ?timeout ~response_timeout ~read_timeout
+                    ~gzip u req
                 else (
                   (* It went away, or closed, since it was given. *)
                   changed t h conn;
-                  attempt t ?timeout ~response_timeout ~read_timeout
+                  attempt t ?timeout ~response_timeout ~read_timeout ~gzip
                     ~queued_until ~idempotent ~unused_only req)))
 end

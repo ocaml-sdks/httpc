@@ -188,12 +188,40 @@ type config = {
           rather than each wait for its own [connect_timeout]. A connection
           that opens ends it. Requests already waiting are not affected.
           [0.] by default: off. *)
+  decompress : bool;
+      (** Whether requests ask for gzip ([Accept-Encoding: gzip]), and
+          decompress the bodies that come with it. [false] by default.
+          {!S.send} may say otherwise for a request. A request does not ask
+          when its headers have an [Accept-Encoding] (the caller then gets
+          the body as the server encoded it), or a [Range], or when its
+          method is HEAD.
+
+          A response whose [Content-Encoding] is [gzip] (or [x-gzip]), and
+          nothing else, is decompressed as its body is read, and its
+          headers lose [Content-Encoding] and [Content-Length], which
+          describe the compressed body. A response with other codings, such
+          as [br], or [gzip, gzip], comes as it is, with its headers, as do
+          204 and 304. The body may hold several gzip members, one after the
+          other, as RFC 1952 allows; anything else after them, a truncated
+          member, or a CRC-32 that does not match, fails the body with
+          [`Decompression]. An empty body stays empty. *)
+  max_decompressed : int;
+      (** The most bytes that a decompressed body may give: past them, the
+          body fails with [`Too_large], and the request ends, as with
+          {!S.Body.abort}. deflate can compress a run of bytes about a
+          thousand times: a megabyte of gzip can decompress to a gigabyte.
+          64 MiB by default, for every request: a larger download needs a
+          client with a larger limit. Bodies that are not decompressed
+          have no limit; {!S.Body.to_string} may give one. Neither limit
+          stops a body that gives nothing, such as gzip data with an
+          endless file name: the caller's timeout or cancellation does. *)
 }
 
 val default_config : config
 (** 8 connections per host, idle for at most 30 seconds (90 over HTTP/2),
     20 seconds to
-    connect, [No_tls] (the drivers give their TLS), HTTP/2 offered. *)
+    connect, [No_tls] (the drivers give their TLS), HTTP/2 offered, no
+    decompression. *)
 
 (** {1 Errors} *)
 
@@ -224,7 +252,15 @@ type error = {
     | `Refused
       (** HTTP/2: the server did not process the request, which can be
           sent again (REFUSED_STREAM, or GOAWAY before its stream). *)
-    | `Body of string  (** The request's body failed. *) ];
+    | `Body of string  (** The request's body failed. *)
+    | `Decompression of string
+      (** The response's body is not valid gzip data, or ends inside a gzip
+          member ([decompress]). *)
+    | `Too_large of int
+      (** The response's body is larger than the limit, in bytes: that of
+          a decompressed body ([max_decompressed]), or that of
+          {!S.Body.to_string}. *)
+    ];
 }
 
 val error_to_string : error -> string
@@ -304,12 +340,16 @@ module type S = sig
     val next_slice : t -> (slice option, error) result io
     (** As {!next}, without copying the chunk: the slice is valid until the
         next call on this body ({!next}, {!next_slice}, {!abort} or
-        {!to_string}). *)
+        {!to_string}). A decompressed body gives slices of at most 16 KiB. *)
 
     val abort : t -> unit
     (** Stops at once, and closes the connection. *)
 
-    val to_string : t -> (string, error) result io
+    val to_string : ?max:int -> t -> (string, error) result io
+    (** The rest of the body. With [max], a body longer than [max] bytes
+        fails with [`Too_large], and the request ends, as with {!abort}:
+        a runner that keeps an error's body, for instance, need not keep
+        all that a server sends. *)
   end
 
   type response = {
@@ -324,6 +364,7 @@ module type S = sig
     ?response_timeout:float ->
     ?read_timeout:float ->
     ?idempotent:bool ->
+    ?decompress:bool ->
     request ->
     (response, error) result io
   (** [send t r] sends [r], and returns once the status and the headers of
@@ -343,7 +384,10 @@ module type S = sig
       its method is GET, HEAD, PUT, DELETE, OPTIONS or TRACE. A request that
       may not goes on an HTTP/1.1 connection only if it was used in the
       last [non_idempotent_reuse] seconds, or else on a new one
-      ({!config}). *)
+      ({!config}).
+
+      [decompress] replaces the configuration's for this request: whether
+      it asks for gzip, and decompresses the body ({!config}). *)
 
   val connections : t -> int
   (** Connections open or opening, all hosts together. *)

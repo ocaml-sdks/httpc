@@ -12,9 +12,6 @@ is not worth it.
 - **Proxies** (milestone 4): `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`,
   as libcurl reads them, with `CONNECT` for https.
 - **Client certificates** (milestone 4), with ocaml-tls and with OpenSSL.
-- **Decompression** (milestone 4) with `decompress`: gzip, which the
-  runners ask for on JSON responses. A limit on the decompressed size goes
-  with it (see Robustness).
 - **WebSockets** (milestone 5): a connection handed over after
   `101 Switching Protocols`, for the OpenAI SDK's WebSocket transports.
 - **gRPC** (milestone 5): what gcloud's gRPC client needs to move onto
@@ -58,8 +55,9 @@ is not worth it.
 ## Robustness
 
 - **Limits on what the server sends**: response heads are capped (see
-  DESIGN.md), but not how much of an error body a runner keeps. This
-  matters more once httpc decompresses bodies.
+  DESIGN.md), and so are decompressed bodies (`max_decompressed`).
+  `Body.to_string ~max` caps any body, but openapi-gen's runners do not
+  pass it yet, for the error bodies they keep.
 
 ## Performance
 

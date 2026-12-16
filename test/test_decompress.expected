@@ -1,0 +1,212 @@
+== twice, on one connection
+  asked: GET, Accept-Encoding: gzip
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\n"
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== off in the configuration
+  asked: GET, Accept-Encoding: none
+  200 [Content-Length: 33, Content-Encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== off for the request
+  asked: GET, Accept-Encoding: none
+  200 [Content-Length: 33, Content-Encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== on for the request
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== the caller's own Accept-Encoding
+  asked: GET, Accept-Encoding: gzip
+  200 [Content-Length: 33, Content-Encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== a range
+  asked: GET, Accept-Encoding: none
+  200 [Content-Length: 33, Content-Encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== HEAD
+  asked: HEAD, Accept-Encoding: none
+  200 [Content-Encoding: gzip, Content-Length: 33] ""
+  connections opened: 1, open: 0
+== 204
+  asked: GET, Accept-Encoding: gzip
+  204 [Content-Encoding: gzip] ""
+  connections opened: 1, open: 0
+== 304
+  asked: GET, Accept-Encoding: gzip
+  304 [Content-Encoding: gzip] ""
+  connections opened: 1, open: 0
+== an empty body
+  asked: GET, Accept-Encoding: gzip
+  200 [] ""
+  connections opened: 1, open: 0
+== x-gzip, in capitals
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== br, which was not asked for
+  asked: GET, Accept-Encoding: gzip
+  200 [Content-Length: 10, Content-Encoding: br] "not brotli"
+  connections opened: 1, open: 0
+== gzip twice
+  asked: GET, Accept-Encoding: gzip
+  200 [Content-Length: 33, Content-Encoding: gzip, gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== gzip twice, in two headers
+  asked: GET, Accept-Encoding: gzip
+  200 [Content-Length: 33, Content-Encoding: gzip, Content-Encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== two members
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\naaaaaaaaaaaaaaaaaaaaaaaa"
+  connections opened: 1, open: 0
+== not gzip
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: not gzip data
+  connections opened: 1, open: 0
+== garbage after the member
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: data after the gzip data
+  connections opened: 1, open: 0
+== a truncated member
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: truncated
+  connections opened: 1, open: 0
+== a wrong CRC-32
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: a CRC-32 that does not match the data
+  connections opened: 1, open: 0
+== 100 000 bytes, read chunk by chunk
+  asked: GET, Accept-Encoding: gzip
+  200 [] 100000 bytes
+  connections opened: 1, open: 0
+== over the limit, then a request on the same host
+  asked: GET, Accept-Encoding: gzip
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body is larger than 50000 bytes, after 49152 bytes
+  200 [] "hello, world\n"
+  connections opened: 2, open: 0
+== Body.to_string's limit
+  asked: GET, Accept-Encoding: none
+  asked: GET, Accept-Encoding: none
+  200 [Content-Length: 10] "0123456789"
+  200 [Content-Length: 10], body: the response's body is larger than 9 bytes (on a reused connection)
+  connections opened: 1, open: 0
+== twice, on one connection (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\n"
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== off in the configuration (HTTP/2)
+  asked: GET, Accept-Encoding: none
+  200 [content-length: 33, content-encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== off for the request (HTTP/2)
+  asked: GET, Accept-Encoding: none
+  200 [content-length: 33, content-encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== on for the request (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== the caller's own Accept-Encoding (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [content-length: 33, content-encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== a range (HTTP/2)
+  asked: GET, Accept-Encoding: none
+  200 [content-length: 33, content-encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== HEAD (HTTP/2)
+  asked: HEAD, Accept-Encoding: none
+  200 [content-encoding: gzip, content-length: 33] ""
+  connections opened: 1, open: 0
+== 204 (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  204 [content-encoding: gzip] ""
+  connections opened: 1, open: 0
+== 304 (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  304 [content-encoding: gzip] ""
+  connections opened: 1, open: 0
+== an empty body (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [] ""
+  connections opened: 1, open: 0
+== x-gzip, in capitals (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== br, which was not asked for (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [content-length: 10, content-encoding: br] "not brotli"
+  connections opened: 1, open: 0
+== gzip twice (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [content-length: 33, content-encoding: gzip, gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== gzip twice, in two headers (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [content-length: 33, content-encoding: gzip, content-encoding: gzip] (the gzip data, as it came)
+  connections opened: 1, open: 0
+== two members (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\naaaaaaaaaaaaaaaaaaaaaaaa"
+  connections opened: 1, open: 0
+== not gzip (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: not gzip data
+  connections opened: 1, open: 0
+== garbage after the member (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: data after the gzip data
+  connections opened: 1, open: 0
+== a truncated member (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: truncated
+  connections opened: 1, open: 0
+== a wrong CRC-32 (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: a CRC-32 that does not match the data
+  connections opened: 1, open: 0
+== 100 000 bytes, read chunk by chunk (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  200 [] 100000 bytes
+  connections opened: 1, open: 0
+== over the limit, then a request on the same host (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body is larger than 50000 bytes, after 49152 bytes
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== Body.to_string's limit (HTTP/2)
+  asked: GET, Accept-Encoding: none
+  asked: GET, Accept-Encoding: none
+  200 [content-length: 10] "0123456789"
+  200 [content-length: 10], body: the response's body is larger than 9 bytes (on a reused connection)
+  connections opened: 1, open: 0
+== chunked, in pieces of a byte
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== until the connection closes, truncated
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body cannot be decompressed: truncated
+  connections opened: 1, open: 0
+== until the connection closes, whole
+  asked: GET, Accept-Encoding: gzip
+  200 [] "hello, world\n"
+  connections opened: 1, open: 0
+== a Content-Length that the connection does not reach
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: malformed response: unexpected eof
+  connections opened: 1, open: 0
+(the bomb: 487512 bytes, for 77400001)
+== the default limit
+  asked: GET, Accept-Encoding: gzip
+  200 [], body: the response's body is larger than 67108864 bytes, after 67108864 bytes
+  connections opened: 1, open: 0
+== cut in pieces, with a Content-Length: 56 runs, 0 wrong
+== cut in pieces, chunked: 56 runs, 0 wrong
+== cut in pieces, with a Content-Length (HTTP/2): 56 runs, 0 wrong

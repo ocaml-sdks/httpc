@@ -80,6 +80,10 @@ type request = {
   mutable pending_eof : (unit -> unit) option;
   mutable on_continue : ([ `Continue | `Final ] -> unit) option;
       (* the [on_eof] of a read in progress, called if the request fails *)
+  meth : string;
+  mutable expected : int64 option;
+      (* HTTP/2: the body's length, from Content-Length *)
+  mutable received : int64; (* HTTP/2: the bytes of the body read *)
   on_response : response -> unit;
   on_error : error -> unit;
 }
@@ -939,6 +943,9 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
       flushes = [];
       pending_eof = None;
       on_continue = None;
+      meth;
+      expected = None;
+      received = 0L;
       on_response;
       on_error;
     }
@@ -979,14 +986,16 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
       in
       let response_handler (resp : H.Response.t) body =
         continue_ r `Final;
-        if not r.ended then (
-          r.responded <- true;
-          r.reader <- Some (R1 body);
-          r.on_response
-            {
-              status = H.Status.to_code resp.status;
-              headers = H.Headers.to_list resp.headers;
-            })
+        let headers = H.Headers.to_list resp.headers in
+        if not r.ended then
+          match Syntax.bad_header headers with
+          | Some m ->
+              (* The framing of what follows cannot be trusted. *)
+              fail_malformed t m
+          | None ->
+              r.responded <- true;
+              r.reader <- Some (R1 body);
+              r.on_response { status = H.Status.to_code resp.status; headers }
       in
       r.writer <-
         W1
@@ -1029,14 +1038,33 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
               H2.Client_connection.cancel_request h.h2 w;
               wake_writer t
           | W1 _ | No_writer -> ())
-        else (
-          r.responded <- true;
-          r.reader <- Some (R2 body);
-          r.on_response
-            {
-              status = H2.Status.to_code resp.status;
-              headers = H2.Headers.to_list resp.headers;
-            })
+        else
+          let headers = H2.Headers.to_list resp.headers in
+          let status = H2.Status.to_code resp.status in
+          match Syntax.bad_header headers with
+          | Some m -> (
+              H2.Body.Reader.close body;
+              request_error r (`Malformed_response m);
+              r.body_closed <- true;
+              match r.writer with
+              | W2 w ->
+                  H2.Client_connection.cancel_request h.h2 w;
+                  wake_writer t
+              | W1 _ | No_writer -> ())
+          | None ->
+              (* A body shorter than its Content-Length is malformed (RFC
+                 9113, 8.1.1), but for HEAD, 204 and 304, which have
+                 none. *)
+              if not (r.meth = "HEAD" || status = 204 || status = 304) then
+                r.expected <-
+                  List.find_map
+                    (fun (n, v) ->
+                      if n = "content-length" then Int64.of_string_opt v
+                      else None)
+                    headers;
+              r.responded <- true;
+              r.reader <- Some (R2 body);
+              r.on_response { status; headers }
       in
       let w =
         H2.Client_connection.request h.h2 ~flush_headers_immediately:true req
@@ -1103,10 +1131,22 @@ let read_body_slice r ~on_chunk ~on_eof =
         else false
       in
       r.pending_eof <- Some (fun () -> if once () then on_eof ());
-      let on_read buf ~off ~len = if once () then on_chunk buf ~off ~len in
+      let on_read buf ~off ~len =
+        if once () then (
+          r.received <- Int64.add r.received (Int64.of_int len);
+          on_chunk buf ~off ~len)
+      in
       let on_eof () =
         if once () then (
-          if r.cut then request_error r (cut_short r) else finish r;
+          (match r.expected with
+          | _ when r.cut -> request_error r (cut_short r)
+          | Some n when r.received < n ->
+              request_error r
+                (`Malformed_response
+                   (Printf.sprintf
+                      "the body ended before its length (%Ld of %Ld bytes)"
+                      r.received n))
+          | _ -> finish r);
           on_eof ())
       in
       match reader with

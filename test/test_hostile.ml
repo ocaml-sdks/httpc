@@ -129,6 +129,30 @@ let check what ok =
     incr failed;
     print "  FAILED: %s" what)
 
+(* What the caller may get as a header, checked on every response: a name
+   made of a token's characters (or HTTP/2's [:status]), a value without
+   control characters but tabs. Written apart from the library's own
+   check. *)
+let well_formed (n, v) =
+  let tchar c =
+    (c >= 'a' && c <= 'z')
+    || (c >= 'A' && c <= 'Z')
+    || (c >= '0' && c <= '9')
+    || String.contains "!#$%&'*+-.^_`|~" c
+  in
+  (n = ":status" || (n <> "" && String.for_all tchar n))
+  && String.for_all
+       (fun c -> c = '\t' || (Char.code c >= 0x20 && Char.code c <> 0x7f))
+       v
+
+let check_headers headers =
+  List.iter
+    (fun (n, v) ->
+      check
+        (Printf.sprintf "a header delivered: %S: %S" n v)
+        (well_formed (n, v)))
+    headers
+
 (* Sends [requests] GETs one after the other, and prints what came. *)
 let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     ?(quiet = false) ?(config = Fun.id) ?(https = h2) ?(meth = "GET")
@@ -152,6 +176,7 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     match r with
     | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
     | Ok resp -> (
+        check_headers resp.headers;
         let* b = Client.Body.to_string resp.body in
         match b with
         | Ok b ->
@@ -270,6 +295,28 @@ let () =
     (fun s ~conn:_ ~stream:_ ~n:_ ->
       Server.send s
         "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\nok");
+  case "a Content-Length in hexadecimal" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s "HTTP/1.1 200 OK\r\nContent-Length: 0x2\r\n\r\nok");
+  case "a header value with a bare LF" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        "HTTP/1.1 200 OK\r\n\
+         X-a: b\n\
+         Set-Cookie: c=d\r\n\
+         Content-Length: 2\r\n\
+         \r\n\
+         ok");
+  case "a header value with a NUL" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        "HTTP/1.1 200 OK\r\nX-a: b\x00c\r\nContent-Length: 2\r\n\r\nok");
+  case "an empty header name" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s "HTTP/1.1 200 OK\r\n: b\r\nContent-Length: 2\r\n\r\nok");
+  case "a header name with a control character" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        "HTTP/1.1 200 OK\r\nX\x01a: b\r\nContent-Length: 2\r\n\r\nok");
+  case "a header value with bytes from 0x80, allowed"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        "HTTP/1.1 200 OK\r\nX-a: caf\xc3\xa9\r\nContent-Length: 2\r\n\r\nok");
   case "two Content-Lengths that differ" (fun s ~conn:_ ~stream:_ ~n:_ ->
       Server.send s
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nok");
@@ -313,6 +360,25 @@ let () =
      otherwise. *)
   case ~h2:true "a valid response, for reference" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s (ok2 ~stream));
+  case ~h2:true "a header value with CR and LF" (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream
+           (block 200 [ ("x-a", "b\r\nx-b: c"); ("content-length", "2") ])
+        ^ data ~stream "ok"));
+  case ~h2:true "a Content-Length in hexadecimal" (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [ ("content-length", "0x2") ])
+        ^ data ~stream "ok"));
+  case ~h2:true "a body shorter than its Content-Length"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 200 [ ("content-length", "5") ])
+        ^ data ~stream "ok"));
+  case ~h2:true ~meth:"HEAD" "HEAD: a Content-Length without a body, allowed"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~end_stream:true ~stream
+           (block 200 [ ("content-length", "5") ])));
   case ~h2:true "garbage instead of SETTINGS"
     ~greet:"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
     (fun _ ~conn:_ ~stream:_ ~n:_ -> ());
@@ -740,6 +806,40 @@ let () =
       if !failed > at_seed then print "  (seed %d, HTTP/2 %b)" seed h2
   done;
   print "== damaged responses: %d seeds, %d failed checks" seeds
+    (!failed - before)
+
+(* A header of random bytes, over both protocols: whatever comes, what the
+   caller gets is well formed (checked in [run_case]). *)
+let () =
+  let alphabet = "aZ09-_:;, \t\r\n\x00\x01\x7f\x80\xff\"(@" in
+  let random rng =
+    String.init (Random.State.int rng 6) (fun _ ->
+        alphabet.[Random.State.int rng (String.length alphabet)])
+  in
+  let seeds = 1000 in
+  let before = !failed in
+  for seed = 1 to seeds do
+    let rng = Random.State.make [| seed |] in
+    let h2 = Random.State.bool rng in
+    let name = "x" ^ random rng and value = random rng in
+    let at_seed = !failed in
+    let _ =
+      run_case ~quiet:true ~h2 ~timeout:2. (Printf.sprintf "header %d" seed)
+        (fun s ~conn:_ ~stream ~n:_ ->
+          Server.send s
+            (if h2 then
+               headers ~stream
+                 (block 200 [ (name, value); ("content-length", "2") ])
+               ^ data ~stream "ok"
+             else
+               Printf.sprintf
+                 "HTTP/1.1 200 OK\r\n%s: %s\r\nContent-Length: 2\r\n\r\nok" name
+                 value))
+    in
+    if !failed > at_seed then
+      print "  (seed %d, HTTP/2 %b, %S: %S)" seed h2 name value
+  done;
+  print "== random header bytes: %d seeds, %d failed checks" seeds
     (!failed - before)
 
 let () = print "== %d failed checks in all" !failed

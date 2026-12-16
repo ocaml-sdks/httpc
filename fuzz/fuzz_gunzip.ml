@@ -86,8 +86,13 @@ let check input =
         let result = decode ~buffer_size data pieces in
         let same =
           match (cap reference, cap result) with
-          | (o1, `Too_large), (o2, _) | (o1, _), (o2, `Too_large) ->
-              (* One stopped at the cap: the output so far agrees. *)
+          | (o1, `Too_large), (o2, _)
+          | (o1, _), (o2, `Too_large)
+          | (o1, `Error _), (o2, `Error _) ->
+              (* One stopped at the cap: the output so far agrees. After an
+                 error, the output decoded last may be lost with the
+                 decoder's buffer, whose size differs: one output is the
+                 start of the other. *)
               let l = min (String.length o1) (String.length o2) in
               String.sub o1 0 l = String.sub o2 0 l
           | r1, r2 -> r1 = r2

@@ -23,7 +23,9 @@ val next :
       say that there is no more with {!finish};
     - [`End]: the input ended after whole members;
     - [`Error m]: the input is not valid gzip data, or ended inside a
-      member.
+      member. Some of the output decoded just before the error may not
+      have been given: with invalid deflate data, the decoder's buffer is
+      lost.
 
     [`End] and [`Error] are given again by later calls. *)
 

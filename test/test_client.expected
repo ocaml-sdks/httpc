@@ -189,6 +189,11 @@ at 1s
 in progress: no answer to a PING within 5 s
 next: 200 conn 2 (at 6s)
 connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, unanswered pings: 1
+== HTTP/2: no answer to the PING, a whole response not read yet stands
+timed out: timeout (on a reused connection)
+at 11s
+whole, read now: 200 whole
+connections opened: 1, open: 0, failures: 1, requests: 2, reused: 1, unanswered pings: 1
 == HTTP/2: a timeout, then GOAWAY instead of the PING's answer
 timed out: timeout (on a reused connection)
 next: 200 conn 2 (at 2s)

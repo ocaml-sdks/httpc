@@ -938,6 +938,36 @@ let () =
       fetch ~label:"next: " client "https://example.test/next")
 
 let () =
+  test "HTTP/2: no answer to the PING, a whole response not read yet stands"
+    ~config:runner_tls (fun client ->
+      serve2 (fun server _conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/slow" ->
+              (* The server, or the network, is gone from now on. *)
+              server.silent <- true
+          | _ -> respond2 reqd `OK "whole");
+      let* r = get client "https://example.test/whole" in
+      let* () =
+        fetch ~label:"timed out: " ~timeout:1. client
+          "https://example.test/slow"
+      in
+      let* () = sleep 10. in
+      print "at %gs" (Vrun.now ());
+      match r with
+      | Error e ->
+          print "whole: %s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp -> (
+          let* body = Client.Body.to_string resp.body in
+          match body with
+          | Ok b ->
+              print "whole, read now: %d %s" resp.status b;
+              Vrun.return ()
+          | Error e ->
+              print "whole, read now: body: %s" (C.error_to_string e);
+              Vrun.return ()))
+
+let () =
   test "HTTP/2: a timeout, then GOAWAY instead of the PING's answer"
     ~config:runner_tls (fun client ->
       serve2 (fun server conn reqd ->

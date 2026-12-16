@@ -240,18 +240,21 @@ let request_error r reason =
     | None -> ());
     r.conn.on_change ())
 
+(* An HTTP/2 response that came in full: h2 holds the rest of its body,
+   which the caller reads to its end, whatever becomes of the connection. *)
+let whole_h2 r =
+  match r.reader with
+  | Some (R2 _) -> r.server_ended && not r.cut
+  | Some (R1 _) | None -> false
+
 (* The requests fail with the connection's first failure, not with what
    followed from it, such as reading a socket closed because of it. An
-   HTTP/2 response that came in full stands: h2 holds the rest of its body,
-   which the caller reads to its end. *)
+   HTTP/2 response that came in full stands. *)
 let fail t msg =
   if t.failure = None then t.failure <- Some msg;
   let msg = Option.value t.failure ~default:msg in
   List.iter
-    (fun r ->
-      match r.reader with
-      | Some (R2 _) when r.server_ended && not r.cut -> ()
-      | _ -> request_error r (`Failed msg))
+    (fun r -> if not (whole_h2 r) then request_error r (`Failed msg))
     t.active;
   t.on_change ()
 
@@ -268,7 +271,10 @@ let ping t k =
 let shutdown t =
   if not t.shut then (
     t.shut <- true;
-    List.iter (fun r -> request_error r `Aborted) t.active;
+    (* An HTTP/2 response that came in full stands, as in [fail]. *)
+    List.iter
+      (fun r -> if not (whole_h2 r) then request_error r `Aborted)
+      t.active;
     (match t.codec with
     | Some c -> c.codec_shutdown ()
     | None -> (

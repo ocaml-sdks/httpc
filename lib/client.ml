@@ -37,6 +37,7 @@ type config = {
   http2_idle_timeout : float;
   http2_idle_ping : float;
   http2_idle_ping_interval : float;
+  http2_busy_ping : float;
   connect_timeout : float;
   tls : tls;
   http2 : bool;
@@ -58,6 +59,7 @@ let default_config =
     http2_idle_timeout = 90.;
     http2_idle_ping = 20.;
     http2_idle_ping_interval = 30.;
+    http2_busy_ping = infinity;
     connect_timeout = 20.;
     tls = No_tls;
     http2 = true;
@@ -100,6 +102,7 @@ type stats = {
   sent_again : int;
   unanswered_pings : int;
   idle_pings : int;
+  busy_pings : int;
 }
 
 let no_stats =
@@ -114,6 +117,7 @@ let no_stats =
     sent_again = 0;
     unanswered_pings = 0;
     idle_pings = 0;
+    busy_pings = 0;
   }
 
 let error_to_string e =
@@ -208,6 +212,12 @@ module Make (R : RUNNER) = struct
     mutable served : int;
     mutable idle_timer : (unit -> unit) option; (* cancels it *)
     mutable idle_ping : unit -> unit; (* cancels the next idle PING *)
+    mutable busy_ping : (unit -> unit) option;
+        (* HTTP/2, while requests are in progress: cancels the timer that
+           checks for [http2_busy_ping] seconds without a byte *)
+    mutable last_heard : float;
+        (* when bytes last came from the server, or the connection last
+           became busy if later *)
     mutable shut : bool; (* closed by us *)
     mutable gone : bool; (* out of the pool *)
     mutable suspect : (unit -> unit) option;
@@ -272,6 +282,17 @@ module Make (R : RUNNER) = struct
 
   (* Connections *)
 
+  let cancel_busy_timer conn =
+    match conn.busy_ping with
+    | Some cancel ->
+        conn.busy_ping <- None;
+        cancel ()
+    | None -> ()
+
+  (* [http2_busy_ping], raised to its floor: grpc-go's clients send these
+     PINGs no more often than every 10 s. *)
+  let min_busy_ping = 10.
+
   let cancel_idle_timer conn =
     conn.idle_ping ();
     conn.idle_ping <- ignore;
@@ -285,6 +306,7 @@ module Make (R : RUNNER) = struct
      would keep it for up to its lifetime. *)
   let close_socket conn =
     cancel_idle_timer conn;
+    cancel_busy_timer conn;
     conn.lifetime_timer ();
     conn.lifetime_timer <- ignore;
     match conn.socket with
@@ -307,6 +329,7 @@ module Make (R : RUNNER) = struct
     if not conn.shut then (
       conn.shut <- true;
       cancel_idle_timer conn;
+      cancel_busy_timer conn;
       conn.lifetime_timer ();
       Connection.shutdown conn.c;
       maybe_close_socket conn)
@@ -494,10 +517,13 @@ module Make (R : RUNNER) = struct
      request from a connection whose server is gone, which takes every
      request until TCP gives up. Without an acknowledgement in time, the
      connection fails, and its requests with it. *)
-  and check_alive t h conn =
+  and check_alive ?(busy = false) t h conn =
     if
-      conn.suspect = None && (not conn.gone) && (not conn.shut) && not t.closing
+      conn.suspect = None
+      && (busy || ((not conn.gone) && not t.closing))
+      && not conn.shut
     then
+      let going_away = Connection.is_going_away conn.c in
       let answered acked =
         match conn.suspect with
         | Some cancel ->
@@ -510,11 +536,11 @@ module Make (R : RUNNER) = struct
         conn.suspect <-
           Some
             (R.timer t.scope t.config.ping_timeout (fun () ->
-                 (* A GOAWAY is an answer too: the connection finishes
-                    its requests. *)
+                 (* A GOAWAY that came since is an answer too: the
+                    connection finishes its requests. *)
                  if conn.suspect <> None then (
                    conn.suspect <- None;
-                   if not (Connection.is_going_away conn.c) then (
+                   if going_away || not (Connection.is_going_away conn.c) then (
                      count t (fun s ->
                          { s with unanswered_pings = s.unanswered_pings + 1 });
                      Connection.fail conn.c
@@ -525,6 +551,7 @@ module Make (R : RUNNER) = struct
                      close_socket conn))))
 
   and idle t h conn =
+    cancel_busy_timer conn;
     if t.closing then shutdown conn
     else if conn.idle_timer = None then (
       conn.last_used <- R.now ();
@@ -552,6 +579,41 @@ module Make (R : RUNNER) = struct
               count t (fun s -> { s with idle_pings = s.idle_pings + 1 });
               check_alive t h conn;
               idle_ping_later t h conn t.config.http2_idle_ping_interval))
+
+  (* An HTTP/2 connection with requests in progress, such as long streams,
+     gets a PING once nothing has come from the server for
+     [http2_busy_ping] seconds, as gRPC's keepalive does: a connection whose
+     server is gone then fails with its requests, rather than wait for TCP
+     to give up. A timer checks when the last bytes came, rather than one
+     set again at each read. The connection takes no new request until the
+     answer, as after a timeout. *)
+  and busy_ping_later t h conn d =
+    conn.busy_ping <-
+      Some
+        (R.timer t.scope d (fun () ->
+             conn.busy_ping <- None;
+             let interval = Float.max min_busy_ping t.config.http2_busy_ping in
+             let quiet = R.now () -. conn.last_heard in
+             if conn.socket_closed || Connection.active conn.c = 0 then ()
+             else if quiet < interval then
+               busy_ping_later t h conn (interval -. quiet)
+             else (
+               if conn.suspect = None then (
+                 check_alive ~busy:true t h conn;
+                 if conn.suspect <> None then
+                   count t (fun s -> { s with busy_pings = s.busy_pings + 1 }));
+               (* Counted from the PING: no byte comes while it waits. *)
+               busy_ping_later t h conn interval)))
+
+  and busy t h conn =
+    if
+      Float.is_finite t.config.http2_busy_ping
+      && conn.busy_ping = None
+      && Connection.protocol conn.c = Some `Http2
+    then (
+      conn.last_heard <- Float.max conn.last_heard (R.now ());
+      busy_ping_later t h conn
+        (Float.max min_busy_ping t.config.http2_busy_ping))
 
   (* Past its lifetime, a connection leaves the pool, as after a GOAWAY,
      so that busy connections follow the server's changes too (its
@@ -658,6 +720,8 @@ module Make (R : RUNNER) = struct
         served = 0;
         idle_timer = None;
         idle_ping = ignore;
+        busy_ping = None;
+        last_heard = R.now ();
         shut = false;
         gone = false;
         suspect = None;
@@ -732,6 +796,7 @@ module Make (R : RUNNER) = struct
                 (match e with Failure m -> m | e -> Printexc.to_string e);
               return (-1))
         in
+        if n > 0 then conn.last_heard <- R.now ();
         if n >= 0 then Connection.read_done conn.c n;
         read_loop conn
 
@@ -1117,6 +1182,7 @@ module Make (R : RUNNER) = struct
                    settle (Error e)))
           in
           let r = Lazy.force r in
+          busy t h conn;
           let b =
             {
               Body.conn;

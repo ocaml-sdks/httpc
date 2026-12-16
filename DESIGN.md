@@ -48,7 +48,7 @@ another host on its own.
 Two other users come later:
 
 - gcloud's gRPC client needs long-lived HTTP/2 streams with trailers,
-  and keepalive PINGs;
+  and keepalive PINGs, which httpc now gives;
 - the WebSocket transports of the OpenAI SDK need a connection handed
   over after `101 Switching Protocols`.
 
@@ -239,9 +239,26 @@ as an answer. Without one within `ping_timeout` (5 s), the connection
 fails with its requests, and the next requests go to a new one. A body
 whose read times out sends one too. A body given up sends none: that is
 routine, after a redirect for instance, and the next request's timeout
-catches a server that is gone. gcloud's `keepalive.ml` sends PINGs on a
-timer instead, which long gRPC streams need; requests with a timeout
-need them only after it.
+catches a server that is gone.
+
+Long streams, such as gRPC's, may have no timeout at all. For them,
+`http2_busy_ping` sends PINGs while a connection has requests in
+progress, as gcloud's `keepalive.ml` and gRPC's keepalive do: once
+nothing has come from the server for that many seconds, the connection
+gets a PING, and fails with its requests without an answer within
+`ping_timeout`. These go through the same code as the PINGs after a
+timeout, so a connection has one PING at a time waiting for its answer,
+and takes no new request until then. Unlike those, they are also sent to
+a connection that has left the pool, after a `GOAWAY` or past its
+lifetime, since its streams go on; a `GOAWAY` then counts as an answer
+only when it comes after the PING. One timer per busy connection checks
+when the last bytes came, rather than a timer set again at each read. It
+is off by default, where gcloud's is on: servers punish frequent PINGs
+(grpc-go's close a connection with `GOAWAY` `ENHANCE_YOUR_CALM`,
+"too_many_pings", when it keeps sending them more often than every 5
+minutes while the server sends nothing), and a request with a timeout,
+or cancelled, gets a PING after it anyway. Values under 10 seconds are
+taken as 10, as grpc-go's clients do; gcloud has no floor.
 
 **Trailers.** A response's trailers, the fields that come after its
 body, are given once the body has ended (`Body.trailers`), over HTTP/2
@@ -453,8 +470,9 @@ released.
    each phase (done), client certificates, decompression with
    `decompress` (done: gzip, with a limit on the decompressed size).
 5. **Hand-overs**: a connection given to a WebSocket after `101`, and
-   what gcloud's gRPC client needs to move onto httpc. The response's
-   trailers over HTTP/2 are done.
+   what gcloud's gRPC client needs to move onto httpc. Its first needs
+   are done: the response's trailers over HTTP/2, and PINGs while
+   streams are busy.
 
 httpc becomes a default only once it has earned it: h2spec, an
 HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the SDKs'

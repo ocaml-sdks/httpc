@@ -274,6 +274,7 @@ let run_seed seed =
       http2_idle_timeout = 0.;
       http2_idle_ping = 0.;
       http2_idle_ping_interval = 0.;
+      http2_busy_ping = infinity;
       connect_timeout = 0.5 +. Random.State.float rng 3.;
       tls = (if https then Runner_tls else No_tls);
       http2 = Random.State.int rng 4 > 0;

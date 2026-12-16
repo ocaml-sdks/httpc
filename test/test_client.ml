@@ -81,6 +81,7 @@ let stats (s : C.stats) =
          ("sent again", s.sent_again);
          ("unanswered pings", s.unanswered_pings);
          ("idle pings", s.idle_pings);
+         ("busy pings", s.busy_pings);
        ])
 
 let test name ?(config = C.default_config) f =
@@ -1391,3 +1392,82 @@ let () =
       in
       let* () = sleep 2. in
       fetch client "https://example.test/next")
+
+(* PINGs while busy (HTTP/2): a stream that the server feeds with pauses. *)
+
+let busy = { runner_tls with http2_busy_ping = 20.; read_timeout = infinity }
+
+let stream_get client label url =
+  let* r = get client url in
+  match r with
+  | Error e ->
+      print "%s%s" label (C.error_to_string e);
+      Vrun.return ()
+  | Ok resp -> read_chunks label resp
+
+let () =
+  test "HTTP/2, PINGs while busy: pauses of 15 s, no PING" ~config:busy
+    (fun client ->
+      serve2 (fun _ _ reqd ->
+          stream2 reqd (List.init 4 (fun i -> (15., string_of_int i))));
+      stream_get client "" "https://example.test/")
+
+let () =
+  test "HTTP/2, PINGs while busy: a pause of 50 s, PINGs at 20 and 40 s"
+    ~config:busy (fun client ->
+      serve2 (fun _ _ reqd -> stream2 reqd [ (0., "a"); (50., "b") ]);
+      stream_get client "" "https://example.test/")
+
+let () =
+  test "HTTP/2, PINGs while busy: 1 s is taken as 10 s"
+    ~config:{ busy with http2_busy_ping = 1. } (fun client ->
+      serve2 (fun _ _ reqd -> stream2 reqd [ (0., "a"); (25., "b") ]);
+      stream_get client "" "https://example.test/")
+
+let () =
+  test "HTTP/2, PINGs while busy: the server gone, the connection fails"
+    ~config:busy (fun client ->
+      serve2 (fun server conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/stream" ->
+              stream2 reqd [ (0., "a"); (1., "b"); (100., "c") ];
+              (* The server, or the network, is gone after "b". *)
+              Vrun.after 2. (fun () -> server.silent <- true)
+          | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      let* () = stream_get client "" "https://example.test/stream" in
+      fetch ~label:"next: " client "https://example.test/next")
+
+let () =
+  test "HTTP/2, PINGs while busy: one at a time, with a long ping_timeout"
+    ~config:{ busy with ping_timeout = 30. } (fun client ->
+      serve2 (fun server _ reqd ->
+          stream2 reqd [ (0., "a"); (100., "b") ];
+          Vrun.after 1. (fun () -> server.silent <- true));
+      stream_get client "" "https://example.test/")
+
+let () =
+  test "HTTP/2, PINGs while busy: a stream, then idle PINGs as before"
+    ~config:busy (fun client ->
+      serve2 (fun _ _ reqd -> stream2 reqd [ (0., "a"); (30., "b") ]);
+      let* () = stream_get client "" "https://example.test/" in
+      let* () = sleep 55. in
+      print "at %gs: %d open" (Vrun.now ()) (Client.connections client);
+      Vrun.return ())
+
+let () =
+  test "HTTP/2, PINGs while busy: a connection past its lifetime too"
+    ~config:{ busy with max_lifetime = 10. } (fun client ->
+      serve2 (fun server _ reqd ->
+          stream2 reqd [ (0., "a"); (100., "b") ];
+          Vrun.after 30. (fun () -> server.silent <- true));
+      stream_get client "" "https://example.test/")
+
+let () =
+  test "HTTP/2, PINGs while busy: after GOAWAY, the stream's server gone"
+    ~config:busy (fun client ->
+      serve2 (fun server _ reqd ->
+          stream2 reqd [ (0., "a"); (100., "b") ];
+          Vrun.after 1. (fun () ->
+              Server.inject server (Server.goaway ~last:1 ~code:0));
+          Vrun.after 30. (fun () -> server.silent <- true));
+      stream_get client "" "https://example.test/")

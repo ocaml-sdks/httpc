@@ -13,11 +13,10 @@ is not worth it.
 - **Client certificates** (milestone 4), with ocaml-tls and with OpenSSL.
 - **WebSockets** (milestone 5): a connection handed over after
   `101 Switching Protocols`, for the OpenAI SDK's WebSocket transports.
-- **gRPC** (milestone 5): what gcloud's gRPC client needs to move onto
-  httpc. httpc gives the response's trailers over HTTP/2
-  (`Body.trailers`); PINGs on a timer while long streams are busy, as
-  gcloud's `keepalive.ml` sends, are left: httpc sends them only on idle
-  connections and after a timeout.
+- **gRPC** (milestone 5): moving gcloud's gRPC client onto httpc. httpc
+  gives the response's trailers over HTTP/2 (`Body.trailers`), and sends
+  PINGs while streams are busy (`http2_busy_ping`); the move itself may
+  find more that the client needs.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
   It waits for the h2 and httpun fixes, for now in forks
   (`vendor/OCAML_H2_VERSION`, `vendor/HTTPUN_VERSION`), and for eio-ssl's

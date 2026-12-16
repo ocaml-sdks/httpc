@@ -132,6 +132,20 @@ type config = {
       (** The defaults, 20 and 30 seconds, send three PINGs in 90 seconds
           of idleness: gRPC's servers (grpc-go) close a connection that
           sends a fourth without a response in between. *)
+  http2_busy_ping : float;
+      (** Seconds without a byte from the server, while an HTTP/2
+          connection has requests in progress, after which it gets a PING,
+          as gRPC's keepalive sends: a connection whose server is gone
+          then fails, with its requests, when no answer comes within
+          [ping_timeout], rather than when TCP gives up, which may take
+          many minutes. Long streams that may stay quiet, such as gRPC's,
+          need it. The connection takes no new request until the answer.
+          Values under 10 seconds are taken as 10, as grpc-go's clients
+          do. [infinity] by default: none. Servers limit how often a
+          client may send PINGs: by default, grpc-go's servers close with
+          GOAWAY ([ENHANCE_YOUR_CALM], "too_many_pings") a connection that
+          keeps sending them more often than every 5 minutes while the
+          server sends nothing. *)
   connect_timeout : float;  (** Seconds for TCP and TLS. *)
   tls : tls;
   http2 : bool;
@@ -146,7 +160,9 @@ type config = {
           within [ping_timeout] seconds, the server is taken as gone: the
           connection fails, with its requests in progress, and the next
           requests go to a new one. The same for the PINGs sent to idle
-          connections ([http2_idle_ping]). *)
+          connections ([http2_idle_ping]), and to busy ones
+          ([http2_busy_ping]). A connection has one PING at a time waiting
+          for its answer. *)
   max_lifetime : float;
       (** Seconds a connection is used for, give or take 10%: then it
           takes no more requests, and closes once its requests are done.
@@ -221,7 +237,7 @@ val default_config : config
 (** 8 connections per host, idle for at most 30 seconds (90 over HTTP/2),
     20 seconds to
     connect, [No_tls] (the drivers give their TLS), HTTP/2 offered, no
-    decompression. *)
+    decompression, no PINGs while busy. *)
 
 (** {1 Errors} *)
 
@@ -295,9 +311,12 @@ type stats = {
           the response. *)
   unanswered_pings : int;
       (** HTTP/2 connections given up because a PING, sent after a
-          timeout, a cancellation or while idle, got no answer within
-          [ping_timeout]. *)
+          timeout, a cancellation, while idle or while busy, got no answer
+          within [ping_timeout]. *)
   idle_pings : int;  (** PINGs sent to idle HTTP/2 connections. *)
+  busy_pings : int;
+      (** PINGs sent to HTTP/2 connections with requests in progress
+          ([http2_busy_ping]). *)
 }
 
 (** {1 The client} *)

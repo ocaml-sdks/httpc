@@ -276,3 +276,44 @@ aborted, trailers: none
 then: aborted
 200 conn 1 (at 2s)
 connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2, PINGs while busy: pauses of 15 s, no PING
+"0" at 15s
+"1" at 30s
+"2" at 45s
+"3" at 60s
+end at 60s, trailers: none
+connections opened: 1, open: 1, requests: 1
+== HTTP/2, PINGs while busy: a pause of 50 s, PINGs at 20 and 40 s
+"a" at 0s
+"b" at 50s
+end at 50s, trailers: none
+connections opened: 1, open: 1, requests: 1, busy pings: 2
+== HTTP/2, PINGs while busy: 1 s is taken as 10 s
+"a" at 0s
+"b" at 25s
+end at 25s, trailers: none
+connections opened: 1, open: 1, requests: 1, busy pings: 2
+== HTTP/2, PINGs while busy: the server gone, the connection fails
+"a" at 0s
+"b" at 1s
+body: no answer to a PING within 5 s at 26s, trailers: none
+next: 200 conn 2 (at 26s)
+connections opened: 2, open: 1, failures: 1, requests: 2, unanswered pings: 1, busy pings: 1
+== HTTP/2, PINGs while busy: one at a time, with a long ping_timeout
+"a" at 0s
+body: no answer to a PING within 30 s at 50s, trailers: none
+connections opened: 1, open: 0, failures: 1, requests: 1, unanswered pings: 1, busy pings: 1
+== HTTP/2, PINGs while busy: a stream, then idle PINGs as before
+"a" at 0s
+"b" at 30s
+end at 30s, trailers: none
+at 85s: 1 open
+connections opened: 1, open: 1, requests: 1, idle pings: 2, busy pings: 1
+== HTTP/2, PINGs while busy: a connection past its lifetime too
+"a" at 0s
+body: no answer to a PING within 5 s at 45s, trailers: none
+connections opened: 1, open: 0, failures: 1, retired: 1, requests: 1, unanswered pings: 1, busy pings: 2
+== HTTP/2, PINGs while busy: after GOAWAY, the stream's server gone
+"a" at 0s
+body: no answer to a PING within 5 s at 46s, trailers: none
+connections opened: 1, open: 0, failures: 1, goaways: 1, requests: 1, unanswered pings: 1, busy pings: 2

@@ -270,6 +270,8 @@ let run_seed seed =
       C.max_connections = 1 + Random.State.int rng 4;
       idle_timeout = 1. +. Random.State.float rng 30.;
       http2_idle_timeout = 0.;
+      http2_idle_ping = 0.;
+      http2_idle_ping_interval = 0.;
       connect_timeout = 0.5 +. Random.State.float rng 3.;
       tls = (if https then Runner_tls else No_tls);
       http2 = Random.State.int rng 4 > 0;
@@ -288,9 +290,16 @@ let run_seed seed =
         (if Random.State.int rng 4 = 0 then Random.State.float rng 5. else 0.);
     }
   in
-  (* The same for both protocols, without a draw of its own, so that the
-     seeds keep their runs. *)
-  let config = { config with http2_idle_timeout = config.idle_timeout } in
+  (* The same idle timeout for both protocols, and PINGs within it, without
+     a draw of their own, so that the seeds keep their runs. *)
+  let config =
+    {
+      config with
+      http2_idle_timeout = config.idle_timeout;
+      http2_idle_ping = config.idle_timeout /. 3.;
+      http2_idle_ping_interval = config.idle_timeout /. 4.;
+    }
+  in
   trace "seed %d: %s, HTTP/2 %b, cap %d, idle %.2fs, lifetime %.2fs" seed
     (if https then "https" else "http")
     config.http2 config.max_connections config.idle_timeout config.max_lifetime;

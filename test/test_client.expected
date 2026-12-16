@@ -186,6 +186,20 @@ timed out: timeout (on a reused connection)
 next: 200 conn 2 (at 2s)
 first: 200 the first, answered (at 8s)
 connections opened: 2, open: 1, goaways: 1, requests: 3, reused: 1
+== HTTP/2: idle for 25 s, a PING at 20 s, the connection reused
+200 conn 1 (at 0s)
+200 conn 1 (at 25s)
+connections opened: 1, open: 1, requests: 2, reused: 1, idle pings: 1
+== HTTP/2: idle, PINGs at 20, 50 and 80 s, closed at 90 s
+200 conn 1 (at 0s)
+at 89s: 1 open
+at 91s: 0 open
+connections opened: 1, open: 0, requests: 1, idle pings: 3
+== HTTP/2: idle, the server gone: the PING finds it before a request
+200 conn 1 (at 0s)
+at 30s: 0 open
+200 conn 2 (at 30s)
+connections opened: 2, open: 1, failures: 1, requests: 2, unanswered pings: 1, idle pings: 1
 == HTTP/2: a request cancelled, then no answer to the PING
 cancelled
 slow: cancelled

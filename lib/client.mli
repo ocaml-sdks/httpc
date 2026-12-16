@@ -118,6 +118,18 @@ type config = {
           than [idle_timeout]: an HTTP/2 server that closes a connection
           says which requests it did not process (GOAWAY), and those are
           sent again. *)
+  http2_idle_ping : float;
+      (** Seconds after which an idle HTTP/2 connection gets a PING; then
+          every [http2_idle_ping_interval] seconds while it stays idle. A
+          connection that a NAT or a load balancer dropped without a word
+          fails when no answer comes within [ping_timeout], rather than
+          with the next request; and the PING keeps such a middlebox from
+          dropping it. A request waits for the answer of a PING in
+          progress. [infinity] sends none. *)
+  http2_idle_ping_interval : float;
+      (** The defaults, 20 and 30 seconds, send three PINGs in 90 seconds
+          of idleness: gRPC's servers (grpc-go) close a connection that
+          sends a fourth without a response in between. *)
   connect_timeout : float;  (** Seconds for TCP and TLS. *)
   tls : tls;
   http2 : bool;
@@ -131,7 +143,8 @@ type config = {
           seconds, before their own timeouts start. Without an answer
           within [ping_timeout] seconds, the server is taken as gone: the
           connection fails, with its requests in progress, and the next
-          requests go to a new one. *)
+          requests go to a new one. The same for the PINGs sent to idle
+          connections ([http2_idle_ping]). *)
   max_lifetime : float;
       (** Seconds a connection is used for, give or take 10%: then it
           takes no more requests, and closes once its requests are done.
@@ -232,8 +245,9 @@ type stats = {
           the response. *)
   unanswered_pings : int;
       (** HTTP/2 connections given up because a PING, sent after a
-          timeout or a cancellation, got no answer within
+          timeout, a cancellation or while idle, got no answer within
           [ping_timeout]. *)
+  idle_pings : int;  (** PINGs sent to idle HTTP/2 connections. *)
 }
 
 (** {1 The client} *)

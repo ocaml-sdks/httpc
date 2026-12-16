@@ -35,6 +35,8 @@ type config = {
   max_connections : int;
   idle_timeout : float;
   http2_idle_timeout : float;
+  http2_idle_ping : float;
+  http2_idle_ping_interval : float;
   connect_timeout : float;
   tls : tls;
   http2 : bool;
@@ -51,6 +53,8 @@ let default_config =
     max_connections = 8;
     idle_timeout = 30.;
     http2_idle_timeout = 90.;
+    http2_idle_ping = 20.;
+    http2_idle_ping_interval = 30.;
     connect_timeout = 20.;
     tls = No_tls;
     http2 = true;
@@ -87,6 +91,7 @@ type stats = {
   reused : int;
   sent_again : int;
   unanswered_pings : int;
+  idle_pings : int;
 }
 
 let no_stats =
@@ -100,6 +105,7 @@ let no_stats =
     reused = 0;
     sent_again = 0;
     unanswered_pings = 0;
+    idle_pings = 0;
   }
 
 let error_to_string e =
@@ -187,6 +193,7 @@ module Make (R : RUNNER) = struct
     mutable reserved : int; (* given to requests not started on it yet *)
     mutable served : int;
     mutable idle_timer : (unit -> unit) option; (* cancels it *)
+    mutable idle_ping : unit -> unit; (* cancels the next idle PING *)
     mutable shut : bool; (* closed by us *)
     mutable gone : bool; (* out of the pool *)
     mutable suspect : (unit -> unit) option;
@@ -252,6 +259,8 @@ module Make (R : RUNNER) = struct
   (* Connections *)
 
   let cancel_idle_timer conn =
+    conn.idle_ping ();
+    conn.idle_ping <- ignore;
     match conn.idle_timer with
     | Some cancel ->
         conn.idle_timer <- None;
@@ -486,19 +495,34 @@ module Make (R : RUNNER) = struct
                      (* Its writes may wait for a peer that is gone. *)
                      close_socket conn))))
 
-  and idle t conn =
+  and idle t h conn =
     if t.closing then shutdown conn
     else if conn.idle_timer = None then (
       conn.last_used <- R.now ();
+      let http2 = Connection.protocol conn.c = Some `Http2 in
       conn.idle_timer <-
         Some
           (R.timer t.scope
-             (match Connection.protocol conn.c with
-             | Some `Http2 -> t.config.http2_idle_timeout
-             | _ -> conn.idle_timeout)
+             (if http2 then t.config.http2_idle_timeout else conn.idle_timeout)
              (fun () ->
                conn.idle_timer <- None;
-               if unused conn then shutdown conn)))
+               if unused conn then shutdown conn));
+      if http2 then idle_ping_later t h conn t.config.http2_idle_ping)
+
+  (* An idle HTTP/2 connection is checked with a PING, after
+     [http2_idle_ping] seconds, then every [http2_idle_ping_interval]
+     seconds: a connection that a NAT or a load balancer dropped without a
+     word fails then, rather than with the request that comes next. The
+     PING also keeps such a middlebox from dropping it. *)
+  and idle_ping_later t h conn d =
+    if Float.is_finite d then
+      conn.idle_ping <-
+        R.timer t.scope d (fun () ->
+            conn.idle_ping <- ignore;
+            if conn.idle_timer <> None && unused conn then (
+              count t (fun s -> { s with idle_pings = s.idle_pings + 1 });
+              check_alive t h conn;
+              idle_ping_later t h conn t.config.http2_idle_ping_interval))
 
   (* Past its lifetime, a connection leaves the pool, as after a GOAWAY,
      so that busy connections follow the server's changes too (its
@@ -552,7 +576,7 @@ module Make (R : RUNNER) = struct
              (* Given to a request first: after [close], an idle connection
                 closes, and the request would open another, and so on. *)
              dispatch t h;
-             if unused conn then idle t conn));
+             if unused conn then idle t h conn));
     maybe_close_socket conn
 
   and open_connection t h =
@@ -604,6 +628,7 @@ module Make (R : RUNNER) = struct
         reserved = 0;
         served = 0;
         idle_timer = None;
+        idle_ping = ignore;
         shut = false;
         gone = false;
         suspect = None;

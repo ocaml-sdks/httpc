@@ -80,6 +80,7 @@ let stats (s : C.stats) =
          ("reused", s.reused);
          ("sent again", s.sent_again);
          ("unanswered pings", s.unanswered_pings);
+         ("idle pings", s.idle_pings);
        ])
 
 let test name ?(config = C.default_config) f =
@@ -908,6 +909,39 @@ let () =
       Vrun.wait (fun k ->
           Vrun.after 10. k;
           ignore))
+
+let () =
+  test "HTTP/2: idle for 25 s, a PING at 20 s, the connection reused"
+    ~config:runner_tls (fun client ->
+      serve2 (fun _ conn reqd ->
+          respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      let* () = fetch client "https://example.test/a" in
+      let* () = sleep 25. in
+      fetch client "https://example.test/b")
+
+let () =
+  test "HTTP/2: idle, PINGs at 20, 50 and 80 s, closed at 90 s"
+    ~config:runner_tls (fun client ->
+      serve2 (fun _ conn reqd ->
+          respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      let* () = fetch client "https://example.test/a" in
+      let* () = sleep 89. in
+      print "at %gs: %d open" (Vrun.now ()) (Client.connections client);
+      let* () = sleep 2. in
+      print "at %gs: %d open" (Vrun.now ()) (Client.connections client);
+      Vrun.return ())
+
+let () =
+  test "HTTP/2: idle, the server gone: the PING finds it before a request"
+    ~config:runner_tls (fun client ->
+      serve2 (fun server conn reqd ->
+          respond2 reqd `OK (Printf.sprintf "conn %d" conn);
+          (* The server, or the network, is gone after this response. *)
+          if conn = 1 then Vrun.after 1. (fun () -> server.silent <- true));
+      let* () = fetch client "https://example.test/a" in
+      let* () = sleep 30. in
+      print "at %gs: %d open" (Vrun.now ()) (Client.connections client);
+      fetch client "https://example.test/b")
 
 let () =
   test "HTTP/2: a request cancelled, then no answer to the PING"

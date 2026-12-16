@@ -6,6 +6,17 @@
  (modules fuzz_h1 fuzz_h2 fuzz_hpack)
  (libraries unix httpun h2 hpack angstrom faraday bigstringaf))
 
+; httpc's gzip decoder, private to the library: its source is copied
+; here.
+
+(copy_files#
+ (files ../lib/gunzip.{ml,mli}))
+
+(executable
+ (name fuzz_gunzip)
+ (modules gunzip fuzz_gunzip)
+ (libraries unix bigstringaf decompress.de checkseum))
+
 ; The whole client, over the tests' virtual runner.
 
 (copy_files# ../test/vrun.ml)
@@ -24,4 +35,5 @@
    (run %{exe:fuzz_h1.exe} corpus/h1)
    (run %{exe:fuzz_h2.exe} corpus/h2)
    (run %{exe:fuzz_hpack.exe} corpus/hpack)
-   (run %{exe:fuzz_client.exe} corpus/client))))
+   (run %{exe:fuzz_client.exe} corpus/client)
+   (run %{exe:fuzz_gunzip.exe} corpus/gunzip))))

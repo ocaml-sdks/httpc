@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [h1, h2, hpack, client]
+        target: [h1, h2, hpack, client, gunzip]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

@@ -120,6 +120,8 @@ and t = {
          is whole, before httpun sees it: the bytes looked at so far *)
   mutable interim : int; (* HTTP/1.1: interim responses (1xx) dropped *)
   mutable eof : bool; (* the input ended *)
+  mutable cut_at_eof : bool;
+      (* HTTP/1.1: bytes of a head were waiting when the input ended *)
   mutable reading_ended : bool;
   mutable failure : string option;
   mutable write_failure : string option;
@@ -468,6 +470,7 @@ let create ?tls ?https ?(protocol = `Http1) () =
       head = None;
       interim = 0;
       eof = false;
+      cut_at_eof = false;
       reading_ended = false;
       failure = None;
       write_failure = None;
@@ -638,12 +641,14 @@ let head_end t from =
   go from
 
 (* An interim response's head: a status from 100 to 199, but 101, which
-   hands the connection over. *)
+   hands the connection over. The status has three digits (RFC 9112 §4):
+   "HTTP/1.1 1000" is left to httpun, which fails it. *)
 let is_interim s =
-  String.length s >= 12
+  String.length s >= 13
   && String.sub s 0 7 = "HTTP/1."
   && s.[8] = ' '
   && s.[9] = '1'
+  && (s.[12] = ' ' || s.[12] = '\r')
   &&
   match (s.[10], s.[11]) with
   | ('0' .. '9' as a), ('0' .. '9' as b) -> not (a = '0' && b = '1')
@@ -667,7 +672,7 @@ let rec head_bytes t scanned =
       failed (Printf.sprintf "a head larger than %d KiB" (max_head / 1024))
   | Some i ->
       let start =
-        Bigstringaf.substring t.plain ~off:t.plain_off ~len:(min i 12)
+        Bigstringaf.substring t.plain ~off:t.plain_off ~len:(min i 13)
       in
       if is_interim start then (
         (if String.sub start 9 3 = "100" then
@@ -720,7 +725,9 @@ let feed t data =
 let read_eof t =
   if not t.eof then (
     t.eof <- true;
-    (* A head cut short: httpun takes its bytes, then says so. *)
+    (* A head cut short: httpun takes its bytes, then says so. It may take
+       none of a status line, as "HTTP/1.1 20". *)
+    t.cut_at_eof <- t.head <> None && t.plain_len > 0;
     if t.head <> None then (
       t.head <- None;
       pump t);
@@ -977,7 +984,9 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
         let reason =
           match e with
           | `Malformed_response "unexpected eof"
-            when (not r.responded) && t.codec_read = r.start_read -> (
+            when (not r.responded)
+                 && t.codec_read = r.start_read
+                 && not t.cut_at_eof -> (
               match t.write_failure with
               | Some m -> `Failed m
               | None -> `Closed_before_response)
@@ -999,6 +1008,12 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
           | Some m ->
               (* The framing of what follows cannot be trusted. *)
               fail_malformed t m
+          | None when H.Status.to_code resp.status = 101 ->
+              (* httpc asks for no upgrade (it refuses an Upgrade header),
+                 and a server must not switch unasked (RFC 9110 §7.8).
+                 httpun has handed the connection over: it carries no
+                 other request. *)
+              fail_malformed t "a 101 Switching Protocols, unasked"
           | None ->
               r.responded <- true;
               r.reader <- Some (R1 body);

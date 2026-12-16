@@ -148,7 +148,7 @@
 == bare LF line endings, then the connection closes
   RFC 9112 §2.2, as above
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: the connection closed before the response
+  1. GET /: error: malformed response: unexpected eof
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0
@@ -878,11 +878,11 @@
 == a status of 4 digits, starting with 1
   RFC 9112 §4: status-code = 3DIGIT
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Content-Length: "2"] "ok"
-  conn 1 <- GET /next HTTP/1.1
+  1. GET /: error: malformed response: : status-code too long: "1000"
+  conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
-  conn 1 open; opened 1, reused 1, sent again 0
-  DEVIATION: httpc's check for an interim response (is_interim, in connection.ml) reads three digits after "HTTP/1.x " and not what follows, so it drops this line as a 100 and gives the 200 after it, as curl does. The response should fail, as with "HTTP/1.1 2000"
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
+  conforms
 == 100 without the space after the code
   RFC 9112 §4: the SP after the status code is required, as in a final response
   conn 1 <- GET / HTTP/1.1
@@ -894,10 +894,11 @@
 == 101 Switching Protocols, without an Upgrade request
   RFC 9110 §7.8: a server MUST NOT switch to a protocol the client did not ask for
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 101 [Upgrade: "x"; Connection: "upgrade"] ""
-  2. GET /next: error: timeout (the request was not sent) (on a reused connection)
-  conn 1 closed by the client; opened 1, reused 1, sent again 0
-  DEVIATION: the caller gets the 101 with an empty body, and the connection stays in the pool, though httpun has handed it over (its request is Upgraded): the next request on it is never written, and fails at its timeout. Until httpc hands connections over, a 101 should fail the request and close the connection
+  1. GET /: error: malformed response: a 101 Switching Protocols, unasked
+  conn 2 <- GET /next HTTP/1.1
+  2. GET /next: 200 [Content-Length: "4"] "next"
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
+  conforms
 
 # Connection management
 
@@ -1033,22 +1034,21 @@
   conn 1 open; conn 2 open; opened 2, reused 0, sent again 0
   conforms
 == the server closes in the status line of a response on a reused connection
-  RFC 9112 §8: an incomplete response; RFC 9110 §9.2.2: the GET may be sent again
+  RFC 9112 §8: an incomplete response; DESIGN.md: a request is sent again only if no byte of its response came
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Content-Length: "2"] "ok"
   conn 1 <- GET /next HTTP/1.1
-  conn 2 <- GET /next HTTP/1.1
-  2. GET /next: 200 [Content-Length: "4"] "next"
-  conn 1 closed; conn 2 open; opened 2, reused 1, sent again 1
-  conforms, a choice: the connection reports a head that httpun did not take whole as closed before any byte of the response, so the GET is sent again, and the error, when there is one, says the connection closed before the response. Sending a GET again is allowed; the error's wording is not right
+  2. GET /next: error: malformed response: unexpected eof (on a reused connection)
+  conn 1 closed; opened 1, reused 1, sent again 0
+  conforms
 == the same, with a POST
   RFC 9112 §8: an incomplete response
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Content-Length: "2"] "ok"
   conn 1 <- POST / HTTP/1.1
-  2. POST /: error: the connection closed before the response (on a reused connection)
+  2. POST /: error: malformed response: unexpected eof (on a reused connection)
   conn 1 closed; opened 1, reused 1, sent again 0
-  DEVIATION: the error says "the connection closed before the response" (Closed_before_response), though the server sent part of it: connection.ml decides from the bytes httpun took (codec_read), and httpun takes none of a status line cut short. The caller, told nothing came back, may think the server never saw the request. It should be a malformed response
+  conforms
 == the server closes as the first GET comes
   DESIGN.md: a request is sent again only on a connection that had carried requests
   conn 1 <- GET / HTTP/1.1
@@ -1273,4 +1273,4 @@
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
   conforms
 
-163 cases, 17 deviations, 0 failed
+163 cases, 14 deviations, 0 failed

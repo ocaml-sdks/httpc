@@ -1091,15 +1091,8 @@ let () =
       resp ~rule:"RFC 9110 §15.2: a 1xx ends at its empty line, without content"
         "100 with a Content-Length and a body"
         ("HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nhello" ^ ok);
-      (* curl 8.20.0 does the same: it gives the 200. *)
+      (* curl 8.20.0 drops it as a 100 and gives the 200. *)
       resp ~rule:"RFC 9112 §4: status-code = 3DIGIT"
-        ~verdict:
-          (Deviation
-             "httpc's check for an interim response (is_interim, in \
-              connection.ml) reads three digits after \"HTTP/1.x \" and not \
-              what follows, so it drops this line as a 100 and gives the 200 \
-              after it, as curl does. The response should fail, as with \
-              \"HTTP/1.1 2000\"")
         "a status of 4 digits, starting with 1"
         ("HTTP/1.1 1000 X\r\n\r\n" ^ ok);
       (* curl 8.20.0 drops it too, and gives the 200. *)
@@ -1114,18 +1107,12 @@ let () =
         "100 without the space after the code"
         ("HTTP/1.1 100\r\n\r\n" ^ ok);
       (* curl 8.20.0 gives the 101, then waits for more until its timeout,
-         and opens a new connection for the next request. *)
+         and opens a new connection for the next request. httpc fails the
+         request and closes the connection: it asks for no upgrade. *)
       resp
         ~rule:
           "RFC 9110 §7.8: a server MUST NOT switch to a protocol the client \
            did not ask for"
-        ~verdict:
-          (Deviation
-             "the caller gets the 101 with an empty body, and the connection \
-              stays in the pool, though httpun has handed it over (its request \
-              is Upgraded): the next request on it is never written, and fails \
-              at its timeout. Until httpc hands connections over, a 101 should \
-              fail the request and close the connection")
         "101 Switching Protocols, without an Upgrade request"
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: x\r\n\
@@ -1249,27 +1236,12 @@ let () =
          9112 §8). *)
       case
         ~rule:
-          "RFC 9112 §8: an incomplete response; RFC 9110 §9.2.2: the GET may \
-           be sent again"
-        ~verdict:
-          (Choice
-             "the connection reports a head that httpun did not take whole as \
-              closed before any byte of the response, so the GET is sent \
-              again, and the error, when there is one, says the connection \
-              closed before the response. Sending a GET again is allowed; the \
-              error's wording is not right")
+          "RFC 9112 §8: an incomplete response; DESIGN.md: a request is sent \
+           again only if no byte of its response came"
         "the server closes in the status line of a response on a reused \
          connection"
         [ [ Send ok ]; [ Send "HTTP/1.1 20"; Close ] ];
       case ~next:(Some post) ~rule:"RFC 9112 §8: an incomplete response"
-        ~verdict:
-          (Deviation
-             "the error says \"the connection closed before the response\" \
-              (Closed_before_response), though the server sent part of it: \
-              connection.ml decides from the bytes httpun took (codec_read), \
-              and httpun takes none of a status line cut short. The caller, \
-              told nothing came back, may think the server never saw the \
-              request. It should be a malformed response")
         "the same, with a POST"
         [ [ Send ok ]; [ Send "HTTP/1.1 20"; Close ] ];
       case

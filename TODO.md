@@ -32,14 +32,10 @@ is not worth it.
   connection closes, not as chunks; the `close` option is matched
   exactly, on the last Connection line only, so `Close` or
   `keep-alive, close` leave the connection open; an HTTP/1.0 response
-  with Transfer-Encoding and keep-alive keeps the connection. In httpc: a
-  101 that no request asked for leaves a connection that takes the next
-  request and never writes it; `HTTP/1.1 1000` is dropped as an interim
-  response; requests without a body, GET included, carry
-  `Content-Length: 0`; a status line cut short by the server's close is
-  reported as `Closed_before_response`; a method in lowercase, such as
-  `get`, is taken as idempotent and sent again; CONNECT goes with the
-  origin-form `/` as its target.
+  with Transfer-Encoding and keep-alive keeps the connection. In httpc:
+  requests without a body, GET included, carry `Content-Length: 0`; a
+  method in lowercase, such as `get`, is taken as idempotent and sent
+  again; CONNECT goes with the origin-form `/` as its target.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
   It waits for the h2 and httpun fixes, for now in forks
   (`vendor/OCAML_H2_VERSION`, `vendor/HTTPUN_VERSION`), and for eio-ssl's

@@ -213,6 +213,21 @@ server sending a body that nobody reads: over HTTP/1.1, one read, as
 httpun stops asking for bytes; over HTTP/2, a stream's window, after
 which h2 resets the stream of a server that sends beyond it.
 
+`test/test_conformance.ml` is a corpus of HTTP/1.1 cases. Each one is a
+request, the exact bytes that a server sends back, and the rule of
+RFC 9112 (the syntax of messages) or RFC 9110 (their meaning) that it
+checks: the status line, header fields, the length of the body
+(Content-Length, Transfer-Encoding, the chunked coding), responses
+without a body, interim responses, the reuse of connections, and the
+bytes that httpc writes for each kind of request. A second request
+follows the first, to show whether the connection is reused and still
+works. The expected output says, for each case, whether httpc conforms,
+whether the RFC leaves the choice open, or where httpc departs from it;
+the comments say where curl behaves differently. Each case runs with the
+server's bytes at once, one byte at a time, and cut in two at each place
+(at sampled places for long responses), and all must give the same
+trace.
+
 A timeout closes an HTTP/1.1 connection, but over HTTP/2 it resets only
 the request's stream: the connection carries other requests. If its
 server is gone, though, the connection would take every request until

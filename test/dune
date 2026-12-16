@@ -1,8 +1,8 @@
 (executables
  (names test_connection test_h2 test_client test_random test_happy_eyeballs
-  test_hostile test_split)
+  test_hostile test_split test_conformance)
  (modules vrun test_connection test_h2 test_client test_random
-  test_happy_eyeballs test_hostile test_split)
+  test_happy_eyeballs test_hostile test_split test_conformance)
  (libraries
   httpc
   httpc_test_support
@@ -78,3 +78,12 @@
     test_split.output
     (run %{exe:test_split.exe}))
    (diff test_split.expected test_split.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_conformance.output
+    (run %{exe:test_conformance.exe}))
+   (diff test_conformance.expected test_conformance.output))))

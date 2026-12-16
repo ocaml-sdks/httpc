@@ -90,6 +90,15 @@
 == a PING on a stream, then the response, in one write (HTTP/2)
   error: PROTOCOL_ERROR (0x1): PING must be associated with stream id 0x0
   read 74 bytes, at 0s
+== a :status of one digit (HTTP/2)
+  error: malformed response: invalid :status
+  read 59 bytes, at 0s
+== a HEADER_TABLE_SIZE of 0xffffffff (HTTP/2)
+  200, 2 bytes "ok"
+  read 63 bytes, at 0s
+== a DATA frame after the response, in the same write (HTTP/2)
+  200, 2 bytes "ok"
+  read 70 bytes, at 0s
 == a Content-Length in hexadecimal (HTTP/2)
   error: malformed response: invalid body length
   read 59 bytes, at 0s

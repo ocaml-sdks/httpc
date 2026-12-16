@@ -391,6 +391,17 @@ let () =
   case ~h2:true "a PING on a stream, then the response, in one write"
     (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s (frame ~typ:6 ~flags:0 ~stream:1 "12345678" ^ ok2 ~stream));
+  case ~h2:true "a :status of one digit" (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s
+        (headers ~stream (block 2 [ ("content-length", "2") ])
+        ^ data ~stream "ok"));
+  case ~h2:true "a HEADER_TABLE_SIZE of 0xffffffff"
+    ~greet:
+      (frame ~typ:4 ~flags:0 ~stream:0 "\x00\x01\xff\xff\xff\xff" ^ settings_ack)
+    (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
+  case ~h2:true "a DATA frame after the response, in the same write"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s (ok2 ~stream ^ data ~stream "late"));
   case ~h2:true "a Content-Length in hexadecimal" (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s
         (headers ~stream (block 200 [ ("content-length", "0x2") ])

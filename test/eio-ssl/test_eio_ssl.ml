@@ -82,7 +82,13 @@ let () =
     listen ~sw ~net ~clock ~tls:(server_tls [ "h2"; "http/1.1" ]) ~h2 handler
   in
   let context = Httpc_eio_ssl.context ~ca_file () in
-  let config = { Httpc_eio_ssl.default_config with idle_timeout = 2. } in
+  let config =
+    {
+      Httpc_eio_ssl.default_config with
+      idle_timeout = 2.;
+      http2_idle_timeout = 2.;
+    }
+  in
   let client = Httpc_eio_ssl.create ~config ~context ~sw ~net ~clock () in
   let url (l : listener) host p =
     Printf.sprintf "https://%s:%d%s" host l.port p

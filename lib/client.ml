@@ -34,6 +34,7 @@ type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
 type config = {
   max_connections : int;
   idle_timeout : float;
+  http2_idle_timeout : float;
   connect_timeout : float;
   tls : tls;
   http2 : bool;
@@ -49,6 +50,7 @@ let default_config =
   {
     max_connections = 8;
     idle_timeout = 30.;
+    http2_idle_timeout = 90.;
     connect_timeout = 20.;
     tls = No_tls;
     http2 = true;
@@ -488,7 +490,11 @@ module Make (R : RUNNER) = struct
       conn.last_used <- R.now ();
       conn.idle_timer <-
         Some
-          (R.timer t.scope conn.idle_timeout (fun () ->
+          (R.timer t.scope
+             (match Connection.protocol conn.c with
+             | Some `Http2 -> t.config.http2_idle_timeout
+             | _ -> conn.idle_timeout)
+             (fun () ->
                conn.idle_timer <- None;
                if unused conn then shutdown conn)))
 

@@ -106,11 +106,18 @@ type config = {
           GOAWAY, or past its lifetime) does not count while its last
           requests end. *)
   idle_timeout : float;
-      (** Seconds an idle connection stays open: less than a load
-          balancer's, which may drop it without a word. An HTTP/1.1 server
-          that gives its own ([Keep-Alive: timeout=N]) gets a second less
-          than it, if that is shorter. A request goes to the connection
-          used last, so that the others close when not needed. *)
+      (** Seconds an idle HTTP/1.1 connection stays open: less than a load
+          balancer's, which may drop it without a word, and less than
+          servers commonly keep it, since a server that closes it just as a
+          request goes leaves the request's fate unknown. A server that
+          gives its own ([Keep-Alive: timeout=N]) gets a second less than
+          it, if that is shorter. A request goes to the connection used
+          last, so that the others close when not needed. *)
+  http2_idle_timeout : float;
+      (** Seconds an idle HTTP/2 connection stays open. It may be longer
+          than [idle_timeout]: an HTTP/2 server that closes a connection
+          says which requests it did not process (GOAWAY), and those are
+          sent again. *)
   connect_timeout : float;  (** Seconds for TCP and TLS. *)
   tls : tls;
   http2 : bool;
@@ -158,7 +165,8 @@ type config = {
 }
 
 val default_config : config
-(** 8 connections per host, idle for at most 30 seconds, 20 seconds to
+(** 8 connections per host, idle for at most 30 seconds (90 over HTTP/2),
+    20 seconds to
     connect, [No_tls] (the drivers give their TLS), HTTP/2 offered. *)
 
 (** {1 Errors} *)

@@ -77,7 +77,13 @@ let main ca_file =
   let* l1 = listen ~tls:(server_tls [ "http/1.1" ]) handler in
   let* l2 = listen ~tls:(server_tls [ "h2"; "http/1.1" ]) ~h2 handler in
   let context = Httpc_lwt_ssl.context ~ca_file () in
-  let config = { Httpc_lwt_ssl.default_config with idle_timeout = 2. } in
+  let config =
+    {
+      Httpc_lwt_ssl.default_config with
+      idle_timeout = 2.;
+      http2_idle_timeout = 2.;
+    }
+  in
   let client = Httpc_lwt_ssl.create ~config ~context () in
   let url (l : listener) host p =
     Printf.sprintf "https://%s:%d%s" host l.port p

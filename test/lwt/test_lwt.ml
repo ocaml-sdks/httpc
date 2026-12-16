@@ -27,7 +27,8 @@ let fetch ?timeout ?(label = "") client url =
           print "%sbody: %s" label (C.error_to_string e);
           Lwt.return ())
 
-let config = { C.default_config with idle_timeout = 2. }
+let config =
+  { C.default_config with idle_timeout = 2.; http2_idle_timeout = 2. }
 
 (* [counted l clients f]: [f ()], then the connections the clients opened
    and those the listener accepted. *)

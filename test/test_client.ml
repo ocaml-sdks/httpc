@@ -218,8 +218,13 @@ let () =
 
 let () =
   test "past its lifetime, a connection finishes its request, then closes"
-    ~config:{ C.default_config with idle_timeout = 1000.; max_lifetime = 100. }
-    (fun client ->
+    ~config:
+      {
+        C.default_config with
+        idle_timeout = 1000.;
+        http2_idle_timeout = 1000.;
+        max_lifetime = 100.;
+      } (fun client ->
       serve (fun _ conn reqd ->
           let d = if (H.Reqd.request reqd).target = "/long" then 30. else 0. in
           Vrun.after d (fun () ->

@@ -18,7 +18,8 @@ let fetch ?timeout ?(label = "") client url =
       | Ok body -> print "%s%d %s" label resp.status body
       | Error e -> print "%sbody: %s" label (C.error_to_string e))
 
-let config = { C.default_config with idle_timeout = 2. }
+let config =
+  { C.default_config with idle_timeout = 2.; http2_idle_timeout = 2. }
 
 let () =
   Eio_main.run @@ fun env ->

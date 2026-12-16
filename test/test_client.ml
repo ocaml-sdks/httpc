@@ -359,6 +359,39 @@ let () =
       post ~label:"POST" client "http://example.test/")
 
 let () =
+  test "a POST waiting for a new connection does not hold back a GET"
+    ~config:{ C.default_config with max_connections = 2 } (fun client ->
+      serve (fun _ conn reqd ->
+          respond reqd `OK (Printf.sprintf "conn %d" conn));
+      let server = !Vrun.hosts in
+      (* New connections take 5 s to open. *)
+      (Vrun.hosts :=
+         fun host ->
+           match server host with
+           | Serve make when !Vrun.connects >= 2 -> Slow (5., make)
+           | b -> b);
+      let* () = fetch client "http://example.test/" in
+      let* () = sleep 10. in
+      let done_ = ref 0 in
+      Vrun.spawn () (fun () ->
+          let* () = post ~label:"POST" client "http://example.test/" in
+          incr done_;
+          Vrun.return ());
+      Vrun.spawn () (fun () ->
+          let* () = tick () in
+          let* () =
+            fetch ~label:"GET behind it: " client "http://example.test/"
+          in
+          incr done_;
+          Vrun.return ());
+      Vrun.wait (fun k ->
+          let rec check () =
+            if !done_ = 2 then k () else Vrun.after 0.1 check
+          in
+          check ();
+          ignore))
+
+let () =
   test "past its lifetime, a connection finishes its request, then closes"
     ~config:
       {

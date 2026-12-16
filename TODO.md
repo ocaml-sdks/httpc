@@ -37,10 +37,6 @@ is not worth it.
 
 ## Limits the design admits
 
-- **A waiting POST holds back the queue.** The pool serves its waiting
-  requests in order, so a request that may not be sent twice, waiting for
-  a new connection, holds back the requests behind it, which an idle
-  connection could take.
 - **A stalled handshake with the runner's TLS.** A connection whose
   OpenSSL handshake stalls past `connect_timeout` fails its requests, but
   its socket stays open until the handshake ends: Eio closes it with the

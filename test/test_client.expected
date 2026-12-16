@@ -53,6 +53,11 @@ connections opened: 2, open: 2, requests: 4, reused: 2
 200 conn 1 (at 0s)
 POST: conn 2 (at 10s)
 connections opened: 2, open: 1, requests: 2
+== a POST waiting for a new connection does not hold back a GET
+200 conn 1 (at 0s)
+GET behind it: 200 conn 1 (at 10s)
+POST: conn 1 (at 10s)
+connections opened: 2, open: 2, requests: 3, reused: 2
 == past its lifetime, a connection finishes its request, then closes
 200 conn 1 (at 0s)
 200 conn 1 (at 110s)

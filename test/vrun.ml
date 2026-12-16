@@ -108,7 +108,11 @@ type socket = {
 let blocked : (socket * (unit -> bool)) list ref = ref []
 
 (* What a host does when the client connects. *)
-type behaviour = Serve of (unit -> Server.t) | Refuse | Hang
+type behaviour =
+  | Serve of (unit -> Server.t)
+  | Slow of float * (unit -> Server.t)  (** served after that many seconds *)
+  | Refuse
+  | Hang
 
 let hosts : (string * int -> behaviour) ref = ref (fun _ -> Refuse)
 let connects = ref 0
@@ -116,13 +120,21 @@ let connects = ref 0
 (* The sockets connected so far, the last first. *)
 let sockets : socket list ref = ref []
 
+let served make =
+  let s = { server = make (); closed = false } in
+  sockets := s :: !sockets;
+  return s
+
 let connect () ~host ~port =
   incr connects;
   match !hosts (host, port) with
-  | Serve make ->
-      let s = { server = make (); closed = false } in
-      sockets := s :: !sockets;
-      return s
+  | Serve make -> served make
+  | Slow (delay, make) ->
+      bind
+        (wait (fun k ->
+             after delay k;
+             ignore))
+        (fun () -> served make)
   | Refuse -> fail (Failure "connection refused")
   | Hang -> wait (fun _ -> ignore)
 

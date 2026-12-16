@@ -367,34 +367,49 @@ module Make (R : RUNNER) = struct
   let rec dispatch t h =
     match first_waiter h with
     | None -> ()
-    | Some w -> (
-        (* The connection used last: the others, if not needed, close once
-           idle for long enough. *)
+    | Some _ -> (
+        let available =
+          List.filter
+            (fun conn ->
+              conn.connected && conn.suspect = None
+              && Connection.capacity conn.c > conn.reserved)
+            h.conns
+        in
         (* A request that may not be sent twice goes on an HTTP/1.1
            connection used a moment ago, or a new one: the server may close
            one idle for longer just as the request goes. *)
-        let fresh_enough conn =
+        let fresh_enough w conn =
           Connection.protocol conn.c <> Some `Http1
           || ((not w.unused_only) || conn.served = 0)
              && (w.idempotent
                 || R.now () -. conn.last_used <= t.config.non_idempotent_reuse)
         in
-        match
+        (* The connection used last: the others, if not needed, close once
+           idle for long enough. *)
+        let best w =
           List.fold_left
             (fun best conn ->
-              if
-                conn.connected && conn.suspect = None
-                && Connection.capacity conn.c > conn.reserved
-                && fresh_enough conn
-              then
+              if fresh_enough w conn then
                 match best with
                 | Some b when b.last_used >= conn.last_used -> best
                 | _ -> Some conn
               else best)
-            None h.conns
-        with
-        | Some conn ->
-            ignore (Queue.pop h.waiters);
+            None available
+        in
+        (* The first waiter, in order, that a connection can take: one
+           waiting for a new connection does not hold back those behind it
+           that an open connection can take. *)
+        let taken =
+          if available = [] then None
+          else
+            Seq.find_map
+              (fun w ->
+                if w.done_ then None
+                else Option.map (fun conn -> (w, conn)) (best w))
+              (Queue.to_seq h.waiters)
+        in
+        match taken with
+        | Some (w, conn) ->
             w.done_ <- true;
             conn.reserved <- conn.reserved + 1;
             conn.last_used <- R.now ();

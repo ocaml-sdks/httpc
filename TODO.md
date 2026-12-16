@@ -6,9 +6,8 @@ is not worth it.
 
 ## From the design
 
-- **Async** (milestone 3): `httpc-async`'s backend in openapi-gen, and
-  its OpenSSL package, `httpc-async-ssl`, which waits for async_ssl to
-  build with OpenSSL 4.
+- **Async** (milestone 3): the OpenSSL package, `httpc-async-ssl`, which
+  waits for async_ssl to build with OpenSSL 4.
 - **Proxies** (milestone 4): `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`,
   as libcurl reads them, with `CONNECT` for https.
 - **Client certificates** (milestone 4), with ocaml-tls and with OpenSSL.
@@ -60,3 +59,10 @@ is not worth it.
   in ocaml-tls's decryption. `Body.next_slice` gives each chunk as a
   slice of the codec's bigstring, without the string that `Body.next`
   makes; the bench does not use it yet, so its gain is not measured.
+- **Decompression with zlib.** `lib/gunzip.ml` reads gzip's framing
+  itself and gives the deflate data to `decompress`, in OCaml, whose gzip
+  decoder had bugs (fixes prepared for upstream). camlzip or bytesrw's
+  `bytesrw.zlib`, both bindings to the C zlib, would be the reference
+  implementation, and probably faster, at the cost of a C dependency.
+  bytesrw also binds zstd, which some servers send. Measure before
+  choosing, and keep `fuzz_gunzip`'s checks for whichever is used.

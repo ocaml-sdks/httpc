@@ -16,6 +16,21 @@ connections opened: 3, open: 0, requests: 3
 200 ok (at 0s)
 open after the request: 1
 connections opened: 1, open: 0, requests: 1
+== requests that HTTP does not allow fail before a byte is written
+a method with a space: invalid request: a method "GET /x HTTP/1.1\r\nX:" (the request was not sent) (sent: false)
+a header value with CRLF: invalid request: a control character in the value of X-a (the request was not sent) (sent: false)
+a header value with a NUL: invalid request: a control character in the value of X-a (the request was not sent) (sent: false)
+a header name with a colon: invalid request: a header name "X-a:" (the request was not sent) (sent: false)
+a URL with a space: the URL's path or query has spaces or control characters: they go percent-encoded (the request was not sent) (sent: false)
+a URL with CRLF in the path: the URL's path or query has spaces or control characters: they go percent-encoded (the request was not sent) (sent: false)
+a URL with CRLF in the host: the URL's host has characters that a URL does not allow there: a host in another script goes in its ASCII form (punycode) (the request was not sent) (sent: false)
+a port in hexadecimal: bad port in the URL (the request was not sent) (sent: false)
+a header value with bytes from 0x80, allowed: 200
+requests the server saw: 1
+connections opened: 1, open: 1, requests: 1
+== random request strings: exactly the request, or nothing sent
+sent 328, refused 1672, 0 problems
+connections opened: 1, open: 1, requests: 328, reused: 327
 == Keep-Alive: timeout=5: the connection closes after 4 s idle
 200 conn 1 (at 0s)
 200 conn 1 (at 3s)

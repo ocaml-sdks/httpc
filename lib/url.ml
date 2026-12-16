@@ -43,6 +43,14 @@ let parse url =
       in
       match authority_host with
       | None -> Error "credentials in the URL are not supported"
+      | Some a when not (Syntax.is_authority a) ->
+          Error
+            "the URL's host has characters that a URL does not allow there: a \
+             host in another script goes in its ASCII form (punycode)"
+      | Some _ when not (Syntax.is_target target) ->
+          Error
+            "the URL's path or query has spaces or control characters: they go \
+             percent-encoded"
       | Some a -> (
           let host, port =
             if String.length a > 0 && a.[0] = '[' then
@@ -66,6 +74,7 @@ let parse url =
           let port =
             match port with
             | None | Some "" -> Some default
+            | Some p when not (Syntax.is_digits p) -> None
             | Some p -> (
                 match int_of_string_opt p with
                 | Some p when p > 0 && p < 65536 -> Some p

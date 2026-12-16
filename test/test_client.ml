@@ -141,6 +141,147 @@ let () =
           Vrun.after 31. k;
           ignore))
 
+let () =
+  test "requests that HTTP does not allow fail before a byte is written"
+    (fun client ->
+      let served = ref 0 in
+      serve (fun _ _ reqd ->
+          incr served;
+          respond reqd `OK "ok");
+      let send ~label ?(meth = "GET") ?(url = "http://example.test/")
+          ?(headers = []) () =
+        let* r =
+          Client.send client { meth; url; headers; body = Client.Empty }
+        in
+        (match r with
+        | Error e ->
+            print "%s: %s (sent: %b)" label (C.error_to_string e) e.sent
+        | Ok resp -> print "%s: %d" label resp.status);
+        match r with
+        | Ok resp ->
+            let* _ = Client.Body.to_string resp.body in
+            Vrun.return ()
+        | Error _ -> Vrun.return ()
+      in
+      let* () =
+        send ~label:"a method with a space" ~meth:"GET /x HTTP/1.1\r\nX:" ()
+      in
+      let* () =
+        send ~label:"a header value with CRLF"
+          ~headers:[ ("X-a", "b\r\nX-b: c") ]
+          ()
+      in
+      let* () =
+        send ~label:"a header value with a NUL" ~headers:[ ("X-a", "b\x00") ] ()
+      in
+      let* () =
+        send ~label:"a header name with a colon" ~headers:[ ("X-a:", "b") ] ()
+      in
+      let* () =
+        send ~label:"a URL with a space" ~url:"http://example.test/a b" ()
+      in
+      let* () =
+        send ~label:"a URL with CRLF in the path"
+          ~url:"http://example.test/a\r\nX-b: c" ()
+      in
+      let* () =
+        send ~label:"a URL with CRLF in the host"
+          ~url:"http://example.test\r\nX-b: c/" ()
+      in
+      let* () =
+        send ~label:"a port in hexadecimal" ~url:"http://example.test:0x50/" ()
+      in
+      let* () =
+        send ~label:"a header value with bytes from 0x80, allowed"
+          ~headers:[ ("X-a", "caf\xc3\xa9") ]
+          ()
+      in
+      print "requests the server saw: %d" !served;
+      Vrun.return ())
+
+(* Random strings for the method, a header and the URL's path: the server
+   sees exactly that request, or the request fails with nothing written. *)
+let () =
+  test "random request strings: exactly the request, or nothing sent"
+    (fun client ->
+      let seen = ref [] in
+      serve (fun _ _ reqd ->
+          seen := H.Reqd.request reqd :: !seen;
+          respond reqd `OK "ok");
+      (* Mostly bytes that HTTP allows, at times one it does not. *)
+      let good = "aZ09-_:/?#%;" and bad = " \t\r\n\x00\x01\x7f\x80\xff" in
+      (* A generator of its own (xorshift), since [Random] draws differently
+         on OCaml 4.14 and 5, and the counts printed must not change. *)
+      let int rng n =
+        let x = !rng in
+        let x = Int64.logxor x (Int64.shift_left x 13) in
+        let x = Int64.logxor x (Int64.shift_right_logical x 7) in
+        let x = Int64.logxor x (Int64.shift_left x 17) in
+        rng := x;
+        Int64.to_int (Int64.unsigned_rem x (Int64.of_int n))
+      in
+      let random rng =
+        String.init (int rng 5) (fun _ ->
+            let a = if int rng 12 = 0 then bad else good in
+            a.[int rng (String.length a)])
+      in
+      let trim = String.trim in
+      let problems = ref 0 and sent = ref 0 and refused = ref 0 in
+      let rec go seed =
+        if seed > 2000 then Vrun.return ()
+        else
+          let rng = ref (Int64.of_int ((seed * 2654435761) + 1)) in
+          let meth = "G" ^ random rng in
+          let name = "X" ^ random rng and value = random rng in
+          let path = "/" ^ random rng in
+          let before = List.length !seen in
+          let* r =
+            Client.send client
+              {
+                meth;
+                url = "http://example.test" ^ path;
+                headers = [ (name, value) ];
+                body = Client.Empty;
+              }
+          in
+          let after = List.length !seen in
+          let problem m =
+            incr problems;
+            print "seed %d (%S %S %S: %S): %s" seed meth path name value m
+          in
+          let* () =
+            match r with
+            | Error e ->
+                incr refused;
+                if e.sent || after <> before then problem "bytes were sent";
+                Vrun.return ()
+            | Ok resp ->
+                incr sent;
+                (match !seen with
+                | req :: _ when after = before + 1 ->
+                    let target =
+                      match String.index_opt path '#' with
+                      | Some i -> String.sub path 0 i
+                      | None -> path
+                    in
+                    let target = if target = "" then "/" else target in
+                    if H.Method.to_string req.meth <> meth then
+                      problem "another method";
+                    if req.target <> target then problem "another target";
+                    if
+                      H.Headers.get_multi req.headers name <> [ trim value ]
+                      && H.Headers.get_multi req.headers name <> [ value ]
+                    then problem "another header"
+                | _ -> problem "not exactly one request");
+                let* _ = Client.Body.to_string resp.body in
+                Vrun.return ()
+          in
+          go (seed + 1)
+      in
+      let* () = go 1 in
+      print "sent %d, refused %d, %d problems" !sent !refused !problems;
+      Vrun.return ())
+
 let sleep d =
   Vrun.wait (fun k ->
       Vrun.after d k;

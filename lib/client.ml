@@ -67,6 +67,7 @@ type error = {
   reused : bool;
   reason :
     [ `Url of string
+    | `Invalid_request of string
     | `Connect of string
     | `Timeout
     | `Closed_before_response
@@ -105,6 +106,7 @@ let error_to_string e =
   let reason =
     match e.reason with
     | `Url m -> m
+    | `Invalid_request m -> "invalid request: " ^ m
     | `Connect m -> "cannot connect: " ^ m
     | `Timeout -> "timeout"
     | `Closed_before_response -> "the connection closed before the response"
@@ -903,6 +905,20 @@ module Make (R : RUNNER) = struct
         && String.lowercase_ascii (String.trim v) = "100-continue")
       headers
 
+  (* A method or a header that would change the request's lines. *)
+  let invalid_request (req : request) =
+    if not (Syntax.is_token req.meth) then
+      Some (Printf.sprintf "a method %S" req.meth)
+    else
+      List.find_map
+        (fun (n, v) ->
+          if not (Syntax.is_token n) then
+            Some (Printf.sprintf "a header name %S" n)
+          else if not (Syntax.is_field_value v) then
+            Some (Printf.sprintf "a control character in the value of %s" n)
+          else None)
+        req.headers
+
   let perform t h conn ?timeout ~read_timeout (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
@@ -1135,6 +1151,14 @@ module Make (R : RUNNER) = struct
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
+    | Ok _ when invalid_request req <> None ->
+        return
+          (Error
+             {
+               sent = false;
+               reused = false;
+               reason = `Invalid_request (Option.get (invalid_request req));
+             })
     | Ok u when u.https && match t.config.tls with No_tls -> true | _ -> false
       ->
         return

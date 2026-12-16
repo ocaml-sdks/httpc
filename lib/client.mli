@@ -179,7 +179,14 @@ type error = {
           left. *)
   reused : bool;  (** The connection had carried a request before. *)
   reason :
-    [ `Url of string  (** The URL cannot be used. *)
+    [ `Url of string
+      (** The URL cannot be used: not http or https, or with characters
+          that a URL does not allow, such as spaces or line breaks, which
+          go percent-encoded. *)
+    | `Invalid_request of string
+      (** The method, or a header's name or value, has characters that
+          HTTP does not allow, such as line breaks: written as they are,
+          they would change the request. *)
     | `Connect of string  (** TCP or TLS failed. *)
     | `Timeout
     | `Closed_before_response

@@ -28,7 +28,7 @@ there is:
 The tests run the client on a virtual clock, against servers (httpun's
 and h2's) that have no I/O either, and the Eio, Lwt and Async runners on
 real sockets. They also replay the inputs found by fuzzing httpun's and
-h2's clients and HPACK (`fuzz/`), which a weekly workflow keeps fuzzing.
+h2's clients and HPACK (`fuzz/`), which a daily workflow keeps fuzzing.
 `bench/run.sh` compares ocaml-tls with OpenSSL against lighttpd.
 
 ## Building

@@ -29,4 +29,4 @@ AFL_SKIP_CPUFREQ=1 afl-fuzz -i fuzz/corpus/h2 -o out -m none -t 2000 \
 
 A crash's input replays with `_build/default/fuzz/fuzz_h2.exe FILE`,
 which prints the traces that differ. The Fuzz workflow runs each harness
-for 20 minutes every week, and can be started by hand.
+for an hour every day, and can be started by hand for as long as asked.

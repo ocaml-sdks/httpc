@@ -5,12 +5,12 @@ name: Fuzz
 # CI run replays the corpus (fuzz/dune); this looks for new inputs.
 on:
   schedule:
-    - cron: "17 3 * * 1"
+    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       minutes:
         description: "Minutes for each harness"
-        default: "20"
+        default: "60"
 
 jobs:
   fuzz:
@@ -40,7 +40,7 @@ jobs:
           opam exec -- dune build fuzz/fuzz_${{ matrix.target }}.exe
       - env:
           TARGET: ${{ matrix.target }}
-          MINUTES: ${{ inputs.minutes || '20' }}
+          MINUTES: ${{ inputs.minutes || '60' }}
           AFL_NO_UI: 1
           AFL_SKIP_CPUFREQ: 1
           AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: 1

@@ -1,0 +1,61 @@
+name: Fuzz
+
+# AFL on each harness of fuzz/, starting from its corpus. A run fails if
+# AFL finds a crash: the inputs are then in the run's artifacts. Every
+# CI run replays the corpus (fuzz/dune); this looks for new inputs.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Minutes for each harness"
+        default: "20"
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [h1, h2, hpack]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # httpun and the fork of h2, at the commits that development builds
+      # (vendor/dune).
+      - run: |
+          git init -q vendor/httpun
+          git -C vendor/httpun fetch -q --depth 1 https://github.com/ocaml-sdks/httpun.git "$(cat vendor/HTTPUN_VERSION)"
+          git -C vendor/httpun checkout -q FETCH_HEAD
+          git init -q vendor/ocaml-h2
+          git -C vendor/ocaml-h2 fetch -q --depth 1 https://github.com/ocaml-sdks/ocaml-h2.git "$(cat vendor/OCAML_H2_VERSION)"
+          git -C vendor/ocaml-h2 checkout -q FETCH_HEAD
+      # A compiler that instruments the code for AFL.
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: ocaml-variants.5.4.0+options,ocaml-option-afl
+      - run: sudo apt-get install -y afl++
+      - run: |
+          opam install --deps-only ./httpc.opam
+          opam exec -- dune build fuzz/fuzz_${{ matrix.target }}.exe
+      - env:
+          TARGET: ${{ matrix.target }}
+          MINUTES: ${{ inputs.minutes || '20' }}
+          AFL_NO_UI: 1
+          AFL_SKIP_CPUFREQ: 1
+          AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: 1
+        run: |
+          afl-fuzz -V $((MINUTES * 60)) -i fuzz/corpus/$TARGET -o out -m none -t 2000 \
+            -- _build/default/fuzz/fuzz_$TARGET.exe
+          tail -n +1 out/default/fuzzer_stats | grep -E "execs_done|corpus_count|saved_crashes|saved_hangs"
+          if ls out/default/crashes/id* > /dev/null 2>&1; then
+            echo "::error::AFL found crashes in fuzz_$TARGET"
+            exit 1
+          fi
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: crashes-${{ matrix.target }}
+          path: |
+            out/default/crashes
+            out/default/hangs

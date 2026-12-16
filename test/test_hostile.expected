@@ -102,6 +102,9 @@
 == a HEADERS frame after the response, in the same write (HTTP/2)
   200, 2 bytes "ok"
   read 67 bytes, at 0s
+== a whole response, then the end of the connection (HTTP/2)
+  200, 2 bytes "ok"
+  read 57 bytes, at 0s
 == a header name that is not a token (HTTP/2)
   error: malformed response: invalid response headers
   read 64 bytes, at 0s

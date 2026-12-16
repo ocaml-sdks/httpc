@@ -406,6 +406,10 @@ let () =
     (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s
         (ok2 ~stream ^ headers ~end_stream:true ~stream (block 200 [])));
+  case ~h2:true "a whole response, then the end of the connection"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      Server.send s (ok2 ~stream);
+      Server.close s);
   case ~h2:true "a header name that is not a token"
     (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s

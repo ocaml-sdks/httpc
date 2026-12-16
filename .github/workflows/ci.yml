@@ -18,7 +18,7 @@ jobs:
       # (vendor/dune).
       - run: |
           git init -q vendor/httpun
-          git -C vendor/httpun fetch -q --depth 1 https://github.com/anmonteiro/httpun.git "$(cat vendor/HTTPUN_VERSION)"
+          git -C vendor/httpun fetch -q --depth 1 https://github.com/ocaml-sdks/httpun.git "$(cat vendor/HTTPUN_VERSION)"
           git -C vendor/httpun checkout -q FETCH_HEAD
           git init -q vendor/ocaml-h2
           git -C vendor/ocaml-h2 fetch -q --depth 1 https://github.com/ocaml-sdks/ocaml-h2.git "$(cat vendor/OCAML_H2_VERSION)"

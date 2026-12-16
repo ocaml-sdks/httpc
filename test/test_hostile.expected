@@ -55,15 +55,18 @@
 == a chunk size too large for an integer
   200, body: malformed response: : hex
   read 74 bytes, at 0s
+== chunk extensions and a trailer section, allowed
+  200, 2 bytes "ok"
+  read 96 bytes, at 0s
 == a chunk extension that never ends
-  200, body: malformed response: eol: string
+  200, body: malformed response: : chunk extension too long
   read 1075 bytes, at 0s
 == trailers that never end
-  200, body: malformed response: eol: string
-  read 65 bytes, at 0s
+  200, body: malformed response: : too many trailer fields
+  read 865 bytes, at 1s
 == empty chunks, for ever
-  200, body: malformed response: eol: string
-  read 58 bytes, at 0s
+  200, body: malformed response: : char ':'
+  read 63 bytes, at 0.01s
 == more bytes than Content-Length, then a second request
   200, 2 bytes "c1"
   200, 2 bytes "c2"

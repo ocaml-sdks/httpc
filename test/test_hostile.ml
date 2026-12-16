@@ -327,6 +327,20 @@ let () =
          \r\n\
          fffffffffffffffffffffff\r\n\
          ok");
+  case "chunk extensions and a trailer section, allowed"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        "HTTP/1.1 200 OK\r\n\
+         Transfer-Encoding: chunked\r\n\
+         \r\n\
+         1;a=b\r\n\
+         o\r\n\
+         1 ; c=\"d e\"\r\n\
+         k\r\n\
+         0;f\r\n\
+         X-a: 1\r\n\
+         X-b: 2\r\n\
+         \r\n");
   case "a chunk extension that never ends" (fun s ~conn:_ ~stream:_ ~n:_ ->
       Server.send s "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;x=";
       endless s (String.make 1024 'a'));

@@ -30,13 +30,14 @@ sockets.
 
 ## Building
 
-httpun and h2 are built from checkouts: httpun at the commit in
-`vendor/HTTPUN_VERSION`, and h2 from
-[a fork](https://github.com/ocaml-sdks/ocaml-h2), whose changes are
-proposed upstream, at the commit in `vendor/OCAML_H2_VERSION`:
+httpun and h2 are built from checkouts of forks, whose changes are
+proposed upstream: [httpun's](https://github.com/ocaml-sdks/httpun) at the
+commit in `vendor/HTTPUN_VERSION`, and
+[h2's](https://github.com/ocaml-sdks/ocaml-h2) at the commit in
+`vendor/OCAML_H2_VERSION`:
 
 ```sh
-git clone https://github.com/anmonteiro/httpun.git ../httpun
+git clone https://github.com/ocaml-sdks/httpun.git ../httpun
 git -C ../httpun checkout $(cat vendor/HTTPUN_VERSION)
 ln -s ../../httpun vendor/httpun
 git clone https://github.com/ocaml-sdks/ocaml-h2.git ../ocaml-h2

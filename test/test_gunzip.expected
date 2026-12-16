@@ -1,0 +1,117 @@
+== nothing: 0 bytes, ""
+== an empty member: 20 bytes, ""
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+  damaged: 12 error: a CRC-32 that does not match the data
+  damaged: 12 error: a length that does not match the data
+  damaged: 1 error: compression method 136, not deflate
+  damaged: 1 error: compression method 247, not deflate
+  damaged: 1 error: compression method 9, not deflate
+  damaged: 4 error: invalid deflate data
+  damaged: 6 error: not gzip data
+  damaged: 2 error: reserved flags set
+  damaged: 1 error: truncated
+  damaged: 20 the same output
+== fixed Huffman codes: 33 bytes, "hello, world\n"
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+  damaged: 49 error: a CRC-32 that does not match the data
+  damaged: 12 error: a length that does not match the data
+  damaged: 1 error: compression method 136, not deflate
+  damaged: 1 error: compression method 247, not deflate
+  damaged: 1 error: compression method 9, not deflate
+  damaged: 5 error: invalid deflate data
+  damaged: 6 error: not gzip data
+  damaged: 2 error: reserved flags set
+  damaged: 2 error: truncated
+  damaged: 20 the same output
+== 24 a's, from gzip -n: 23 bytes, "aaaaaaaaaaaaaaaaaaaaaaaa"
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+  damaged: 19 error: a CRC-32 that does not match the data
+  damaged: 12 error: a length that does not match the data
+  damaged: 1 error: compression method 136, not deflate
+  damaged: 1 error: compression method 247, not deflate
+  damaged: 1 error: compression method 9, not deflate
+  damaged: 6 error: invalid deflate data
+  damaged: 6 error: not gzip data
+  damaged: 2 error: reserved flags set
+  damaged: 1 error: truncated
+  damaged: 20 the same output
+== stored blocks: 3000 bytes
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+== dynamic Huffman codes, 100 000 bytes: 100000 bytes
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+== exactly two output buffers: 2048 bytes
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+== random bytes: 5000 bytes
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+== FEXTRA, FNAME, FCOMMENT and FHCRC: 54 bytes, "hello, world\n"
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+  damaged: 49 error: a CRC-32 that does not match the data
+  damaged: 77 error: a header CRC that does not match the header
+  damaged: 12 error: a length that does not match the data
+  damaged: 1 error: compression method 136, not deflate
+  damaged: 1 error: compression method 247, not deflate
+  damaged: 1 error: compression method 9, not deflate
+  damaged: 5 error: invalid deflate data
+  damaged: 6 error: not gzip data
+  damaged: 2 error: reserved flags set
+  damaged: 7 error: truncated
+  damaged: 1 the same output
+== FNAME and FCOMMENT: 39 bytes, "{}"
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+  damaged: 17 error: a CRC-32 that does not match the data
+  damaged: 12 error: a length that does not match the data
+  damaged: 1 error: compression method 136, not deflate
+  damaged: 1 error: compression method 247, not deflate
+  damaged: 1 error: compression method 9, not deflate
+  damaged: 9 error: invalid deflate data
+  damaged: 6 error: not gzip data
+  damaged: 2 error: reserved flags set
+  damaged: 3 error: truncated
+  damaged: 65 the same output
+== two members: 56 bytes, 37 bytes
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+  damaged: 69 error: a CRC-32 that does not match the data
+  damaged: 24 error: a length that does not match the data
+  damaged: 2 error: compression method 136, not deflate
+  damaged: 2 error: compression method 247, not deflate
+  damaged: 2 error: compression method 9, not deflate
+  damaged: 6 error: data after the gzip data
+  damaged: 11 error: invalid deflate data
+  damaged: 6 error: not gzip data
+  damaged: 4 error: reserved flags set
+  damaged: 2 error: truncated
+  damaged: 40 the same output
+== three members, the first empty: 76 bytes, 37 bytes
+  a byte more: error: data after the gzip data
+  a byte less: error: truncated
+  damaged: 82 error: a CRC-32 that does not match the data
+  damaged: 36 error: a length that does not match the data
+  damaged: 3 error: compression method 136, not deflate
+  damaged: 3 error: compression method 247, not deflate
+  damaged: 3 error: compression method 9, not deflate
+  damaged: 12 error: data after the gzip data
+  damaged: 16 error: invalid deflate data
+  damaged: 6 error: not gzip data
+  damaged: 6 error: reserved flags set
+  damaged: 1 error: truncated
+  damaged: 60 the same output
+== not gzip: error: not gzip data
+== zeros after the member: error: data after the gzip data
+== a wrong CRC-32: error: a CRC-32 that does not match the data
+== a wrong length: error: a length that does not match the data
+== a wrong header CRC: error: a header CRC that does not match the header
+== FHCRC as decompress makes it: error: a header CRC that does not match the header
+== a reserved flag: error: reserved flags set
+== compression method 7: error: compression method 7, not deflate
+== the header only: error: truncated
+== a dynamic block's header, then zeros: error: invalid deflate data: index out of bounds

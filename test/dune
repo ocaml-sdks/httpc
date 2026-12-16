@@ -79,6 +79,16 @@
     (run %{exe:test_split.exe}))
    (diff test_split.expected test_split.output))))
 
+; Gunzip is private to the library: its source is copied here.
+
+(copy_files#
+ (files ../lib/gunzip.{ml,mli}))
+
+(executable
+ (name test_gunzip)
+ (modules gunzip test_gunzip)
+ (libraries bigstringaf decompress.de decompress.gz checkseum))
+
 (rule
  (alias runtest)
  (action
@@ -87,3 +97,12 @@
     test_conformance.output
     (run %{exe:test_conformance.exe}))
    (diff test_conformance.expected test_conformance.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_gunzip.output
+    (run %{exe:test_gunzip.exe}))
+   (diff test_gunzip.expected test_gunzip.output))))

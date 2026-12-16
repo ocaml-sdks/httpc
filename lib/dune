@@ -1,5 +1,15 @@
 (library
  (name httpc)
  (public_name httpc)
- (private_modules h2_tap)
- (libraries httpun h2 tls x509 domain-name ipaddr bigstringaf ptime))
+ (private_modules h2_tap gunzip)
+ (libraries
+  httpun
+  h2
+  tls
+  x509
+  domain-name
+  ipaddr
+  bigstringaf
+  ptime
+  decompress.de
+  checkseum))

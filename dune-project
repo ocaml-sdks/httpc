@@ -30,6 +30,10 @@
   domain-name
   ipaddr
   ptime
+  (decompress
+   (>= 1.6.0))
+  (checkseum
+   (>= 0.4.0))
   (mirage-crypto-rng :with-test)))
 
 (package

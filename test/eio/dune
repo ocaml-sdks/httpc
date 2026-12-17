@@ -2,14 +2,14 @@
  (name listener)
  (modules listener)
  (flags (:standard -open Httpc_vendored))
- (libraries httpc_test_support httpc_vendored tls eio cstruct))
+ (libraries httpc_test_support httpc_vendored tls eio cstruct str ipaddr))
 
 (executable
  (name test_eio)
  (modules test_eio)
  (flags (:standard -open Httpc_vendored))
  (libraries httpc httpc-eio httpc_test_support listener httpc_vendored tls x509
-  ptime ptime.clock.os eio eio_main cstruct str))
+  ptime ptime.clock.os eio eio_main cstruct str ipaddr))
 
 (rule
  (alias runtest)

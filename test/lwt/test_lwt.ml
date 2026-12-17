@@ -177,6 +177,35 @@ let main () =
   let* () = fetch pinging (u2 "/after") in
   print "connections opened: %d, open: %d" (Httpc_lwt.opened pinging)
     (Httpc_lwt.connections pinging);
+  print "== through a SOCKS5 proxy, http and https";
+  let* sr = socks_relay () in
+  let socks =
+    Httpc_lwt.create
+      ~config:
+        {
+          tls_config with
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "socks5://127.0.0.1:%d" sr.socks_port;
+                no_proxy = "";
+              };
+        }
+      ()
+  in
+  let* () = fetch socks (url "/socks") in
+  let* () = fetch socks (u2 "/socks") in
+  let* () =
+    fetch socks (Printf.sprintf "http://localhost:%d/resolved" l.port)
+  in
+  List.iter (print "the proxy got: %s") (List.rev sr.socks_requests);
+  print "== the runner's resolver, for socks5://";
+  let* a = Httpc_lwt.Runner.resolve { Httpc_lwt.Runner.tls = () } "127.0.0.1" in
+  print "127.0.0.1: %s" (String.concat ", " (List.map Ipaddr.to_string a));
+  let* a = Httpc_lwt.Runner.resolve { Httpc_lwt.Runner.tls = () } "localhost" in
+  print "localhost has 127.0.0.1: %b"
+    (List.mem (Ipaddr.of_string_exn "127.0.0.1") a);
+  Httpc_lwt.close socks;
   List.iter Httpc_lwt.close [ client; capped; secure; secure2; pinging ];
   Lwt.return ()
 

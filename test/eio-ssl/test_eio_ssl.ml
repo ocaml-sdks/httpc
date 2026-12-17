@@ -185,6 +185,68 @@ let () =
   print "== through a proxy's tunnel, a name that the certificate does not give";
   print "%s" (fetch proxied (url l1 "localhost" "/a"));
   Httpc_eio_ssl.close proxied;
+  print "== an https:// proxy: http in absolute form, https refused";
+  let no_ports s = Str.global_replace (Str.regexp ":[0-9]+") ":<port>" s in
+  let plain = listen ~sw ~net ~clock handler in
+  let proxy_tls =
+    Result.get_ok
+      (Tls.Config.server
+         ~certificates:(`Single ([ Certs.proxy_cert ], Certs.proxy_key))
+         ~alpn_protocols:[ "http/1.1" ] ())
+  in
+  let tr = tls_relay ~sw ~net proxy_tls in
+  let over_tls =
+    Httpc_eio_ssl.create
+      ~config:
+        {
+          config with
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "https://127.0.0.1:%d" tr.relay_port;
+                no_proxy = "";
+              };
+        }
+      ~context ~sw ~net ~clock ()
+  in
+  print "%s"
+    (fetch over_tls (Printf.sprintf "http://127.0.0.1:%d/plain" plain.port));
+  (match
+     Httpc_eio_ssl.send over_tls
+       {
+         meth = "GET";
+         url = url l1 "127.0.0.1" "/a";
+         headers = [];
+         body = Empty;
+       }
+   with
+  | Error e -> print "%s" (no_ports (C.error_to_string e))
+  | Ok resp -> print "%d" resp.status);
+  List.iter
+    (fun h -> print "the proxy got: %S" (no_ports h))
+    (List.rev tr.requests);
+  Httpc_eio_ssl.close over_tls;
+  print "== through a SOCKS5 proxy, HTTP/1.1 and HTTP/2";
+  let sr = socks_relay ~sw ~net () in
+  let socks =
+    Httpc_eio_ssl.create
+      ~config:
+        {
+          config with
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "socks5h://127.0.0.1:%d" sr.socks_port;
+                no_proxy = "";
+              };
+        }
+      ~context ~sw ~net ~clock ()
+  in
+  List.iter
+    (fun (l, p) -> print "%s" (fetch socks (url l "127.0.0.1" p)))
+    [ (l1, "/a"); (l2, "/1") ];
+  List.iter (print "the proxy got: %s") (List.rev sr.socks_requests);
+  Httpc_eio_ssl.close socks;
   print "== a server that never answers the handshake";
   (* The socket closes at the connect timeout, which the server sees. *)
   let silent =

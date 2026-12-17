@@ -112,3 +112,100 @@ let listen ?tls ?h2 handler =
   in
   Lwt.async accept;
   Lwt.return l
+
+(* A SOCKS5 proxy for the tests, on 127.0.0.1, without authentication: it
+   connects to the port that the client names on 127.0.0.1, whatever the
+   host, and relays the bytes. [socks_requests] are the addresses the
+   client gave, the last first. *)
+(* A loopback address, IPv4 or IPv6 (localhost may give either first),
+   is shown as such. *)
+let loopback a =
+  match Ipaddr.scope a with
+  | Ipaddr.Interface -> "a loopback address"
+  | _ -> Ipaddr.to_string a
+
+type socks = { socks_port : int; mutable socks_requests : string list }
+
+let socks_relay () =
+  let sock = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
+  let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
+  Lwt_unix.listen sock 16;
+  let port =
+    match Lwt_unix.getsockname sock with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> assert false
+  in
+  let s = { socks_port = port; socks_requests = [] } in
+  let rec read_exact fd n =
+    if n = 0 then Lwt.return ""
+    else
+      let b = Bytes.create n in
+      let* k = Lwt_unix.read fd b 0 n in
+      if k = 0 then Lwt.fail End_of_file
+      else
+        let* rest = read_exact fd (n - k) in
+        Lwt.return (Bytes.sub_string b 0 k ^ rest)
+  in
+  let rec write_all fd str off =
+    if off >= String.length str then Lwt.return ()
+    else
+      let* n = Lwt_unix.write_string fd str off (String.length str - off) in
+      write_all fd str (off + n)
+  in
+  let rec copy src dst =
+    let b = Bytes.create 4096 in
+    let* n =
+      Lwt.catch (fun () -> Lwt_unix.read src b 0 4096) (fun _ -> Lwt.return 0)
+    in
+    if n = 0 then (
+      (try Lwt_unix.shutdown dst Unix.SHUTDOWN_SEND
+       with Unix.Unix_error _ -> ());
+      Lwt.return ())
+    else
+      let* () = write_all dst (Bytes.sub_string b 0 n) 0 in
+      copy src dst
+  in
+  let serve fd =
+    let byte () = Lwt.map (fun s -> Char.code s.[0]) (read_exact fd 1) in
+    let* _version = byte () in
+    let* n = byte () in
+    let* _methods = read_exact fd n in
+    let* () = write_all fd "\005\000" 0 in
+    let* head = read_exact fd 4 in
+    let* address =
+      match head.[3] with
+      | '\001' ->
+          Lwt.map
+            (fun a -> loopback (Ipaddr.V4 (Ipaddr.V4.of_octets_exn a)))
+            (read_exact fd 4)
+      | '\004' ->
+          Lwt.map
+            (fun a -> loopback (Ipaddr.V6 (Ipaddr.V6.of_octets_exn a)))
+            (read_exact fd 16)
+      | _ ->
+          let* n = byte () in
+          Lwt.map (fun a -> "name " ^ a) (read_exact fd n)
+    in
+    let* p = read_exact fd 2 in
+    let port = (Char.code p.[0] lsl 8) lor Char.code p.[1] in
+    s.socks_requests <- address :: s.socks_requests;
+    let up = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    let* () =
+      Lwt_unix.connect up (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+    in
+    let* () = write_all fd "\005\000\000\001\127\000\000\001\000\000" 0 in
+    let* () = Lwt.join [ copy fd up; copy up fd ] in
+    let* () =
+      Lwt.catch (fun () -> Lwt_unix.close up) (fun _ -> Lwt.return ())
+    in
+    Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ())
+  in
+  let rec accept () =
+    let* fd, _ = Lwt_unix.accept sock in
+    Lwt.async (fun () ->
+        Lwt.catch (fun () -> serve fd) (fun _ -> Lwt.return ()));
+    accept ()
+  in
+  Lwt.async accept;
+  Lwt.return s

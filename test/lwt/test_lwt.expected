@@ -36,3 +36,13 @@ cannot connect: 192.0.2.1: not a local address (192.0.2.1): refused in cleartext
 timeout (on a reused connection)
 200 HTTP/2, you asked for /after
 connections opened: 2, open: 1
+== through a SOCKS5 proxy, http and https
+200 you asked for /socks
+200 HTTP/2, you asked for /socks
+200 you asked for /resolved
+the proxy got: a loopback address
+the proxy got: a loopback address
+the proxy got: a loopback address
+== the runner's resolver, for socks5://
+127.0.0.1: 127.0.0.1
+localhost has 127.0.0.1: true

@@ -44,6 +44,15 @@ open after 2.5 s: 0
 tunnels: 2, connections opened: 2
 == through a proxy's tunnel, a name that the certificate does not give
 connect failed: TLS:...
+== an https:// proxy: http in absolute form, https refused
+200 HTTP/1.1, you asked for /plain
+cannot connect: proxy 127.0.0.1:<port>: an https:// proxy and an https URL need ocaml-tls (Ocaml_tls): the runner's TLS cannot run inside TLS (the request was not sent)
+the proxy got: "GET http://127.0.0.1:<port>/plain HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\n\r\n"
+== through a SOCKS5 proxy, HTTP/1.1 and HTTP/2
+200 HTTP/1.1, you asked for /a
+200 HTTP/2, you asked for /1
+the proxy got: a loopback address
+the proxy got: a loopback address
 == a server that never answers the handshake
 connect failed: time...
 the server saw the connection close: true

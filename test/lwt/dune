@@ -2,14 +2,14 @@
  (name lwt_listener)
  (modules lwt_listener)
  (flags (:standard -open Httpc_vendored))
- (libraries httpc_test_support httpc_vendored tls lwt lwt.unix unix))
+ (libraries httpc_test_support httpc_vendored tls lwt lwt.unix unix ipaddr))
 
 (executable
  (name test_lwt)
  (modules test_lwt)
  (flags (:standard -open Httpc_vendored))
  (libraries httpc httpc-lwt httpc_test_support lwt_listener httpc_vendored tls
-  x509 ptime ptime.clock.os lwt lwt.unix))
+  x509 ptime ptime.clock.os lwt lwt.unix ipaddr))
 
 (rule
  (alias runtest)

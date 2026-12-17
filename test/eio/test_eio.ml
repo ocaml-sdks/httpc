@@ -271,6 +271,80 @@ let () =
            (C.error_to_string e))
   | Ok resp -> print "%d" resp.status);
   Httpc_eio.close denied;
+  let no_ports s = Str.global_replace (Str.regexp ":[0-9]+") ":<port>" s in
+  let fetch_no_ports client url =
+    match
+      Httpc_eio.send client { meth = "GET"; url; headers = []; body = Empty }
+    with
+    | Error e -> print "%s" (no_ports (C.error_to_string e))
+    | Ok resp -> print "%d" resp.status
+  in
+  let proxied_by url =
+    Httpc_eio.create
+      ~config:
+        {
+          config with
+          tls = Ocaml_tls authenticator;
+          proxy = Proxy { url; no_proxy = "" };
+        }
+      ~sw ~net ~clock ()
+  in
+  print "== an https:// proxy: TLS inside TLS, and http in absolute form";
+  let proxy_tls =
+    Result.get_ok
+      (Tls.Config.server
+         ~certificates:(`Single ([ Certs.proxy_cert ], Certs.proxy_key))
+         ~alpn_protocols:[ "h2"; "http/1.1" ] ())
+  in
+  let tr = tls_relay ~sw ~net proxy_tls in
+  let over_tls =
+    proxied_by (Printf.sprintf "https://user:pw@127.0.0.1:%d" tr.relay_port)
+  in
+  fetch over_tls (Printf.sprintf "https://127.0.0.1:%d/a" ls.port);
+  fetch over_tls (Printf.sprintf "https://127.0.0.1:%d/b" ls.port);
+  fetch over_tls (Printf.sprintf "https://127.0.0.1:%d/c" l2.port);
+  fetch over_tls (Printf.sprintf "http://127.0.0.1:%d/d" l.port);
+  List.iter
+    (fun h -> print "the proxy got: %S" (no_ports h))
+    (List.rev tr.requests);
+  print "connections opened: %d" (Httpc_eio.opened over_tls);
+  Httpc_eio.close over_tls;
+  print "== a SOCKS5 proxy, with a user and a password";
+  let sr = socks_relay ~auth:("user", "pw") ~sw ~net () in
+  let socks =
+    proxied_by (Printf.sprintf "socks5h://user:pw@127.0.0.1:%d" sr.socks_port)
+  in
+  fetch socks (Printf.sprintf "https://127.0.0.1:%d/a" ls.port);
+  fetch socks (Printf.sprintf "https://127.0.0.1:%d/b" l2.port);
+  fetch socks (Printf.sprintf "http://localhost:%d/c" l.port);
+  sr.refuse <- 5;
+  fetch_no_ports socks (Printf.sprintf "https://localhost:%d/refused" l2.port);
+  List.iter (print "the proxy got: %s") (List.rev sr.socks_requests);
+  print "connections opened: %d" (Httpc_eio.opened socks);
+  Httpc_eio.close socks;
+  print "== a SOCKS5 proxy, the wrong password";
+  let wrong =
+    proxied_by (Printf.sprintf "socks5://user:nope@127.0.0.1:%d" sr.socks_port)
+  in
+  fetch_no_ports wrong (Printf.sprintf "https://127.0.0.1:%d/" ls.port);
+  Httpc_eio.close wrong;
+  print "== socks5://: the client resolves the host's name";
+  let sr5 = socks_relay ~sw ~net () in
+  let socks5 =
+    proxied_by (Printf.sprintf "socks5://127.0.0.1:%d" sr5.socks_port)
+  in
+  fetch socks5 (Printf.sprintf "http://localhost:%d/resolved" l.port);
+  List.iter (print "the proxy got: %s") (List.rev sr5.socks_requests);
+  Httpc_eio.close socks5;
+  print "== the runner's resolver, for socks5://";
+  let scope = runner_scope ~sw ~net ~clock in
+  print "127.0.0.1: %s"
+    (String.concat ", "
+       (List.map Ipaddr.to_string (Httpc_eio.Runner.resolve scope "127.0.0.1")));
+  print "localhost has 127.0.0.1: %b"
+    (List.mem
+       (Ipaddr.of_string_exn "127.0.0.1")
+       (Httpc_eio.Runner.resolve scope "localhost"));
   print "== client certificates";
   (* Servers that want a certificate signed by the clients' CA. *)
   let h2_ok ~wake ~silence:_ reqd =

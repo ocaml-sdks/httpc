@@ -45,9 +45,13 @@ is not worth it.
   error bodies they keep at 64 KiB as they read them.
 - **Revocation.** Neither TLS library checks whether a server's
   certificate was revoked (`checks/badssl`: revoked.badssl.com is
-  accepted). Browsers rely on lists their vendors push; for httpc, OCSP
-  stapling would be the place to start.
-
+  accepted), and neither do most HTTP libraries; browsers rely on lists
+  their vendors push. OCSP stapling would check none of the SDKs' API
+  servers today: none of them staples, and most certificates no longer
+  name an OCSP server (Let's Encrypt dropped OCSP in 2025). CRLs work with
+  x509, as `chain_of_trust ~crls`, but a client would have to fetch them
+  over http:// after the handshake, cache them, and choose what a failed
+  fetch means. Worth doing as an option if someone asks.
 - **A monotonic clock.** The drivers' `now` is the system's clock
   (`Unix.gettimeofday`), from which httpc computes its deadlines and a
   connection's idle and busy times: when the clock is set back, timeouts

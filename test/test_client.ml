@@ -916,7 +916,12 @@ let () =
 let () =
   test "bad URLs" (fun client ->
       let* () = fetch client "ftp://example.test/" in
+      let* () = fetch client "example.test/?token=secret" in
       let* () = fetch client "http://example.test:99999/" in
+      let* () = fetch client "http://a:b:80/" in
+      let* () = fetch client "http://[::1/" in
+      let* () = fetch client "http://[::1]x/" in
+      let* () = fetch client "http://[]/" in
       fetch client "http://user:pw@example.test/")
 
 (* HTTP/2 *)

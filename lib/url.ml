@@ -52,44 +52,69 @@ let parse url =
             "the URL's path or query has spaces or control characters: they go \
              percent-encoded"
       | Some a -> (
-          let host, port =
+          (* An IPv6 address in brackets, then the port, if any; or a name
+             or an IPv4 address, without a colon or a bracket. [None] for
+             anything else. *)
+          let host_port =
             if String.length a > 0 && a.[0] = '[' then
               match String.index_opt a ']' with
-              | None -> (a, None)
+              | None -> None
               | Some j ->
                   let host = String.sub a 1 (j - 1) in
                   let rest = String.sub a (j + 1) (String.length a - j - 1) in
-                  if rest = "" then (host, None)
+                  if host = "" || String.contains host '[' then None
+                  else if rest = "" then Some (host, None)
                   else if rest.[0] = ':' then
-                    (host, Some (String.sub rest 1 (String.length rest - 1)))
-                  else (a, None)
+                    Some
+                      (host, Some (String.sub rest 1 (String.length rest - 1)))
+                  else None
             else
-              match String.rindex_opt a ':' with
-              | Some j ->
-                  ( String.sub a 0 j,
-                    Some (String.sub a (j + 1) (String.length a - j - 1)) )
-              | None -> (a, None)
+              let host, port =
+                match String.rindex_opt a ':' with
+                | Some j ->
+                    ( String.sub a 0 j,
+                      Some (String.sub a (j + 1) (String.length a - j - 1)) )
+                | None -> (a, None)
+              in
+              if String.exists (fun c -> c = ':' || c = '[' || c = ']') host
+              then None
+              else Some (host, port)
           in
-          let default = if https then 443 else 80 in
-          let port =
-            match port with
-            | None | Some "" -> Some default
-            | Some p when not (Syntax.is_digits p) -> None
-            | Some p -> (
-                match int_of_string_opt p with
-                | Some p when p > 0 && p < 65536 -> Some p
-                | _ -> None)
-          in
-          match port with
-          | _ when host = "" -> Error "no host in the URL"
-          | None -> Error "bad port in the URL"
-          | Some port ->
-              Ok
-                {
-                  https;
-                  host = String.lowercase_ascii host;
-                  port;
-                  target;
-                  authority = a;
-                }))
-  | _ -> Error ("not an http or https URL: " ^ url)
+          match host_port with
+          | None -> Error "bad host in the URL"
+          | Some (host, port) -> (
+              let default = if https then 443 else 80 in
+              let port =
+                match port with
+                | None | Some "" -> Some default
+                | Some p when not (Syntax.is_digits p) -> None
+                | Some p -> (
+                    match int_of_string_opt p with
+                    | Some p when p > 0 && p < 65536 -> Some p
+                    | _ -> None)
+              in
+              match port with
+              | _ when host = "" -> Error "no host in the URL"
+              | None -> Error "bad port in the URL"
+              | Some port ->
+                  Ok
+                    {
+                      https;
+                      host = String.lowercase_ascii host;
+                      port;
+                      target;
+                      authority = a;
+                    })))
+  (* Not the URL, whose query may hold a secret: its scheme, if it looks
+     like one. *)
+  | _ ->
+      let is_scheme =
+        scheme <> ""
+        && String.for_all
+             (function
+               | 'a' .. 'z' | '0' .. '9' | '+' | '-' | '.' -> true | _ -> false)
+             scheme
+      in
+      Error
+        (if is_scheme then "not an http or https URL: " ^ scheme ^ "://"
+         else "not an http or https URL")

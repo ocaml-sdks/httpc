@@ -1,7 +1,7 @@
 (library
  (name httpc)
  (public_name httpc)
- (private_modules h2_tap gunzip)
+ (private_modules h2_tap gunzip syntax)
  (flags (:standard -open Httpc_vendored))
  (libraries
   httpc_vendored

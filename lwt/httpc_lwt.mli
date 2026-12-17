@@ -21,6 +21,11 @@ type flow = {
 }
 (** A secured connection, as a TLS of the runner's own gives it. *)
 
+(**/**)
+
+(* The runner, for the OpenSSL drivers and the tests: not for programs, and
+   it may change in any version. *)
+
 (** A TLS for the runner: what [Runner_tls] uses ({!Httpc.Client.type-tls}). *)
 module type TLS = sig
   type config
@@ -50,6 +55,8 @@ module No_tls : TLS with type config = unit
 
 module Runner : module type of Make_runner (No_tls)
 (** Without a TLS of its own: [Runner_tls] fails. *)
+
+(**/**)
 
 include Httpc.Client.S with type 'a io = 'a Lwt.t and type scope = Runner.scope
 

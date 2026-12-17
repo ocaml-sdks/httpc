@@ -33,8 +33,16 @@ val configure : ?ca_file:string -> Ssl.context -> unit
     the system's CA certificates. It leaves the context's certificate
     alone: for a context with an encrypted key, for instance. *)
 
+(**/**)
+
+(* The runner, for the OpenSSL drivers and the tests: not for programs, and
+   it may change in any version. *)
+
 module Openssl : Httpc_lwt.TLS
 module Runner : module type of Httpc_lwt.Make_runner (Openssl)
+
+(**/**)
+
 include Httpc.Client.S with type 'a io = 'a Lwt.t and type scope = Runner.scope
 
 val create :

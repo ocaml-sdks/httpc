@@ -20,7 +20,7 @@ Each package gives a client for one concurrency library, with
 The drivers share the client, written once over a runner, and its
 configuration:
 
-{!modules:Httpc.Client Httpc.Proxy Httpc.Url Httpc.Happy_eyeballs Httpc.Connection}
+{!modules:Httpc.Client Httpc.Happy_eyeballs}
 
 The README and DESIGN.md, on
 {{:https://github.com/ocaml-sdks/httpc}GitHub}, say more about how httpc

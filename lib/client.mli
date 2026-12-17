@@ -51,6 +51,10 @@ exception Handshake_refused of string
     about the handshake ({!Connection.handshake_alert}) before any data,
     over TLS 1.3; the request then fails with [`Connect], not sent. *)
 
+(** What a driver gives the client: its concurrency, its clock, its sockets
+    and, optionally, its TLS. The drivers implement it; a runner of one's
+    own is possible, but this signature may gain functions in any 0.x
+    version. *)
 module type RUNNER = sig
   type 'a io
 

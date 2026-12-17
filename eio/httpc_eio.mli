@@ -23,6 +23,11 @@
     sends the TLS close_notify. A switch that ends at once lets it do so,
     waiting at most a second. *)
 
+(**/**)
+
+(* The runner, for the OpenSSL drivers and the tests: not for programs, and
+   it may change in any version. *)
+
 (** The runner, over a network whose sockets have the type [tag], with a
     TLS of its own: what [Runner_tls] uses ({!Httpc.Client.type-tls}). *)
 module type TLS = sig
@@ -60,6 +65,8 @@ module No_tls : TLS with type tag = [ `Generic ] and type config = unit
 
 module Runner : module type of Make_runner (No_tls)
 (** Without a TLS of its own: [Runner_tls] fails. *)
+
+(**/**)
 
 include Httpc.Client.S with type 'a io = 'a and type scope = Runner.scope
 

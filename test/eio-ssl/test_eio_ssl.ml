@@ -2,7 +2,9 @@
    behind ocaml-tls. HTTP/1.1 and HTTP/2, chosen by ALPN; the server's
    certificate checked: an unknown CA, and a name that the certificate
    does not give; and what closes a connection: a cancelled fibre, a
-   timeout, the server in the middle of a response, an idle connection. *)
+   timeout, the server in the middle of a response, an idle connection.
+   Then servers that https must refuse (test/support/refusals.ml), served
+   by OpenSSL, with both TLS libraries as the client's. *)
 
 open Httpc_test_support
 open Listener
@@ -318,16 +320,33 @@ let () =
      closes its side, and reads until the client closes: closing at once,
      with the request unread, may make TCP reset the connection, and the
      client may then read the reset rather than the alert. *)
-  let openssl_server ?(max = Ssl.TLSv1_3) trust =
+  (* With [trust], it wants a client certificate. [chain] and [key] are
+     its own, [Certs.cert] by default. With [old], it speaks TLS 1.0 and
+     1.1 only. It refuses nothing that OpenSSL can do (security level 0):
+     the client is the one to refuse. *)
+  let openssl_server ?(max = Ssl.TLSv1_3) ?(old = false)
+      ?(chain = [ Certs.cert ]) ?(key = Certs.key) trust =
     let ctx =
       Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Server_context
     in
-    Ssl.set_max_protocol_version ctx max;
+    Ssl.set_cipher_list ctx "ALL:@SECLEVEL=0";
+    if old then (
+      Ssl.set_min_protocol_version ctx (Ssl.TLSv1 [@alert "-deprecated"]);
+      Ssl.set_max_protocol_version ctx (Ssl.TLSv1_1 [@alert "-deprecated"]))
+    else Ssl.set_max_protocol_version ctx max;
     Ssl.use_certificate_from_string ctx
-      (X509.Certificate.encode_pem Certs.cert)
-      (X509.Private_key.encode_pem Certs.key);
-    Ssl.add_cert_to_store ctx (X509.Certificate.encode_pem trust);
-    Ssl.set_verify ctx [ Ssl.Verify_peer; Ssl.Verify_fail_if_no_peer_cert ] None;
+      (X509.Certificate.encode_pem (List.hd chain))
+      (X509.Private_key.encode_pem key);
+    List.iter
+      (fun c -> Ssl.add_extra_chain_cert ctx (X509.Certificate.encode_pem c))
+      (List.tl chain);
+    Option.iter
+      (fun trust ->
+        Ssl.add_cert_to_store ctx (X509.Certificate.encode_pem trust);
+        Ssl.set_verify ctx
+          [ Ssl.Verify_peer; Ssl.Verify_fail_if_no_peer_cert ]
+          None)
+      trust;
     let socket =
       Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
         (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
@@ -437,7 +456,7 @@ let () =
   let chained =
     Some { C.chain = Certs.client_chain; key = Certs.client_chain_key }
   in
-  let tls13 = try_both (openssl_server Certs.client_ca) in
+  let tls13 = try_both (openssl_server (Some Certs.client_ca)) in
   print "TLS 1.3, HTTP/1.1:";
   tls13 "the right one" (Some right);
   tls13 "none" None;
@@ -446,12 +465,14 @@ let () =
   tls13 "another CA's" (Some wrong);
   tls13 "a stranger's"
     (Some { C.chain = [ Certs.stranger_cert ]; key = Certs.stranger_key });
-  let tls12 = try_both (openssl_server ~max:Ssl.TLSv1_2 Certs.client_ca) in
+  let tls12 =
+    try_both (openssl_server ~max:Ssl.TLSv1_2 (Some Certs.client_ca))
+  in
   print "TLS 1.2, HTTP/1.1:";
   tls12 "the right one" (Some right);
   tls12 "none" None;
   tls12 "another CA's" (Some wrong);
-  let rooted = try_both (openssl_server Certs.chain_root) in
+  let rooted = try_both (openssl_server (Some Certs.chain_root)) in
   print "from an intermediate CA, TLS 1.3:";
   rooted "with its chain" chained;
   print "in the configuration, and a context:";
@@ -463,6 +484,49 @@ let () =
    with
   | _ -> print "a client?"
   | exception Invalid_argument m -> print "%s" m);
+  print "== servers that https must refuse";
+  (* With each TLS: ocaml-tls, through httpc-eio, and OpenSSL. *)
+  let ocaml_tls =
+    Httpc_eio.create
+      ~config:
+        {
+          config with
+          tls =
+            Ocaml_tls
+              (X509.Authenticator.chain_of_trust
+                 ~time:(fun () -> Some (Ptime_clock.now ()))
+                 [ Certs.ca ]);
+        }
+      ~sw ~net ~clock ()
+  in
+  let with_ocaml_tls url =
+    Result.map
+      (fun (resp : Httpc_eio.response) ->
+        Httpc_eio.Body.abort resp.body;
+        resp.status)
+      (Httpc_eio.send ocaml_tls
+         { meth = "GET"; url; headers = []; body = Empty })
+  and with_openssl url =
+    Result.map
+      (fun (resp : Httpc_eio_ssl.response) ->
+        Httpc_eio_ssl.Body.abort resp.body;
+        resp.status)
+      (Httpc_eio_ssl.send client
+         { meth = "GET"; url; headers = []; body = Empty })
+  in
+  List.iter
+    (fun (c : Refusals.case) ->
+      let port =
+        match c.server with
+        | Plain -> (listen ~sw ~net ~clock handler).port
+        | Tls { chain; key; old } -> openssl_server ~old ~chain ~key None
+      in
+      let url = Printf.sprintf "https://%s:%d/" c.host port in
+      print "%s: ocaml-tls %s, OpenSSL %s" c.label
+        (Refusals.outcome (with_ocaml_tls url))
+        (Refusals.outcome (with_openssl url)))
+    (Refusals.cases ());
+  Httpc_eio.close ocaml_tls;
   Httpc_eio_ssl.close client;
   Httpc_eio_ssl.close stranger;
   (* The servers' connections would keep the switch open. *)

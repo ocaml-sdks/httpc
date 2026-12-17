@@ -56,7 +56,9 @@ let certificates name =
   let cert, key = leaf name signer in
   (ca, cert, key)
 
-let ca, cert, key = certificates "example.test"
+let ca_signer = make_ca "Test CA"
+let ca = fst ca_signer
+let cert, key = leaf "example.test" ca_signer
 
 (* For client certificates: a CA for clients, a certificate that it signs,
    and one that another CA signs. *)

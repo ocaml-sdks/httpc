@@ -96,3 +96,18 @@ from an intermediate CA, TLS 1.3:
 with its chain: OpenSSL: 200 OpenSSL; ocaml-tls: 200 OpenSSL
 in the configuration, and a context:
 Httpc_eio_ssl.create: a client certificate in the configuration, and a context: give the certificate to the context ([context ~certificate])
+== servers that https must refuse
+an expired certificate: ocaml-tls refused, OpenSSL refused
+a certificate not valid yet: ocaml-tls refused, OpenSSL refused
+a self-signed certificate: ocaml-tls refused, OpenSSL refused
+a CA that the client does not know: ocaml-tls refused, OpenSSL refused
+a name that the certificate does not give: ocaml-tls refused, OpenSSL refused
+an address that the certificate does not give: ocaml-tls refused, OpenSSL refused
+issued by a certificate that is not a CA: ocaml-tls refused, OpenSSL refused
+a certificate for clients only (extended key usage): ocaml-tls refused, OpenSSL refused
+signed with SHA-1: ocaml-tls refused, OpenSSL refused
+a 1024-bit RSA key: ocaml-tls 200, OpenSSL refused
+TLS 1.0 and 1.1 only: ocaml-tls refused, OpenSSL refused
+no TLS: the server answers in cleartext: ocaml-tls refused, OpenSSL refused
+(control) a valid certificate: ocaml-tls 200, OpenSSL 200
+(control) a valid chain, through an intermediate CA: ocaml-tls 200, OpenSSL 200

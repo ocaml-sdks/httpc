@@ -1,4 +1,5 @@
 ; What the tests share: a server without I/O, and certificates.
 (library
  (name httpc_test_support)
- (libraries httpun h2 tls x509 ipaddr ptime ptime.clock.os mirage-crypto-rng.unix))
+ (libraries httpc httpun h2 tls x509 ipaddr ptime ptime.clock.os
+  mirage-crypto-rng.unix))

@@ -45,10 +45,10 @@ What stays in the runners: redirects, retries, rate limits and pacing.
 httpc follows no redirect, so it never sends a request's credentials to
 another host on its own.
 
-Two other users come later:
+Two other users need more, which httpc also gives:
 
 - gcloud's gRPC client needs long-lived HTTP/2 streams with trailers,
-  and keepalive PINGs, which httpc now gives;
+  and keepalive PINGs;
 - the WebSocket transports of the OpenAI SDK need a connection handed
   over after `101 Switching Protocols`.
 
@@ -161,7 +161,7 @@ its limit:
   waits for the body's next chunk.
 
 A language model may think for longer before it answers, and a stream
-of events may stay quiet for longer, so `send` may give its own limits,
+of events may stay quiet for longer, so a request may give its own limits,
 as well as a total one (`timeout`). openapi-gen's runners time requests
 themselves, and turn the last two off. An error says what happened, and
 whether the request left:
@@ -189,6 +189,41 @@ For each of a thousand seeds, it checks that every request ends, gets
 its own response, is never said not sent when the server saw it, and is
 never processed twice if it is a POST; that the cap holds; and that once
 idle, the client has no connection or timer left.
+
+**Freeing the connection.** A response's body holds its connection,
+or its HTTP/2 stream, until it has been read to its end or aborted.
+`with_response` gives the response to a function, and frees the
+connection when the function returns, raises or is cancelled. What has
+already arrived of the body, up to 64 KiB, is dropped without waiting:
+a body that ends there, such as that of a 204 or a HEAD, keeps its
+connection, and any other is aborted, which closes an HTTP/1.1
+connection or resets an HTTP/2 stream. `send` returns the response
+itself, and leaves its body to the caller. Requests that race, with
+`Lwt.pick` or `Eio.Fiber.first`, need `with_response`: a response that
+arrives as its request is cancelled may still be returned, and the race
+drops it, with a body that nobody will read. `test/lwt` reproduces that
+with two HTTP/2 responses that come in the same read.
+
+**What is sent.** A request goes out as the caller gives it, so that it
+can be signed beforehand, as AWS's SigV4 signs the path, the query and
+chosen headers. httpc sends the path and the query unchanged, without
+normalizing `./`, `../` or percent-escapes, and drops only the fragment.
+It keeps the headers' order, their case and their repetitions. It adds
+only `Host` when the request has none, the body's length
+(`Content-Length`, or `Transfer-Encoding: chunked` over HTTP/1.1 for a
+stream of unknown length), and `Accept-Encoding: gzip` with
+decompression. Over HTTP/2, names go in lowercase and the headers that
+HTTP/2 forbids are left out. `test/test_wire.ml` checks the bytes and
+the HTTP/2 headers that servers receive.
+
+**Credentials over HTTP/2.** HPACK sends a header that it has sent
+before as a reference to its table. An attacker who can add text to the
+requests and see their size could then guess a secret a byte at a time,
+as CRIME did with TLS compression. A header whose lowercase name
+contains one of the strings of `sensitive_headers` (by default
+authorization, cookie, key, token, secret, password and session, which
+catch `X-Api-Key` or `X-Shopify-Access-Token`) is sent in full, as never
+indexed, so that intermediaries do not index it either.
 
 A server may also send what no request should wait on. Over HTTP/1.1,
 the connection holds a response's head back from httpun until its empty
@@ -673,15 +708,16 @@ Async v0.16, and with v0.17 on OCaml 5; Async's scheduler handles
 backend already uses.
 
 Async cannot cancel a deferred, where Lwt cancels a promise and Eio a
-fibre. `Httpc_async.with_interrupt` takes the place of cancellation: it
+fiber. `Httpc_async.with_interrupt` takes the place of cancellation: it
 runs a function with an interrupt, a deferred, in its execution context,
-and the runner's waits started there, those of `send` and of a body's
-reads, register with it. Once the interrupt is determined, the wait in
-progress is undone, as a cancelled one is with Lwt, and the result is
-`` `Interrupted ``. Background tasks and timers run outside that context,
-since they serve other requests too. Async's sockets are IPv4 only
-(`Socket.Type.tcp`), so the runner makes its own, over `Fd`, for both
-families; Async resolves names with `getaddrinfo` in a thread.
+and the runner's waits started there, those of `with_response`, `send`
+and a body's reads among them, register with it. Once the interrupt is
+determined, the wait in progress is undone, as a cancelled one is with
+Lwt, and the result is `` `Interrupted ``. Background tasks and timers
+run outside that context, since they serve other requests too. Async's
+sockets are IPv4 only (`Socket.Type.tcp`), so the runner makes its own,
+over `Fd`, for both families; Async resolves names with `getaddrinfo` in
+a thread.
 
 The drivers resolve a host and connect to its addresses as RFC 8305 asks
 ("happy eyeballs"), with `Happy_eyeballs` in httpc, written once over
@@ -731,49 +767,11 @@ package openapi-lwt-httpc implements openapi-lwt's backend
 has one multi handle; a request that httpc did not send raises
 `Openapi_http.Not_sent`, so that the runner sends it again whatever its
 method. These are on openapi-gen's `httpc` branch, until httpc is
-released.
+released. Async's backend is not written yet.
 
-## Milestones
-
-1. **HTTP/1.1 and the pool, with Eio.** The connection with TLS and
-   httpun; the pool; the client; the Eio driver; tests on the virtual
-   runner. Done when openapi-gen's Eio runner, on httpc, gives the same
-   outcomes as on libcurl in its fault-injection checks, and keeps its
-   connections. This is done, on openapi-gen's `httpc` branch.
-2. **HTTP/2**, from the fork of h2, and ALPN's choice between the two
-   protocols. gcloud's HTTP/2 connection is the model, without gRPC's
-   framing. This is done: the tests cover streams at once, the server's
-   limit, resets from either side, `GOAWAY`, flow control both ways, and
-   ALPN's three outcomes, on the virtual runner, and HTTP/2 over
-   ocaml-tls on real sockets. openapi-gen's retry loop sends a request
-   that httpc did not send (`sent = false`) again, whatever its method:
-   HTTP/2 servers refuse streams as they recycle connections. A
-   request's timeout resets only its stream, so a PING then tells a slow
-   request from a server that is gone (see the client, above).
-3. **Lwt and Async drivers**, and their backends in openapi-gen. Lwt is
-   done: `httpc-lwt` and `httpc-lwt-ssl`, tested on real sockets as the
-   Eio driver is, and openapi-lwt on httpc gives the same outcomes as on
-   libcurl in openapi-gen's fault-injection checks. Async is done too:
-   `httpc-async`, tested on real sockets as the Lwt driver is. Its
-   backend in openapi-gen is left, and its OpenSSL waits for async_ssl to
-   build with OpenSSL 4.
-4. **What libcurl gives**: proxies (done: http://, https:// and SOCKS5
-   proxies, from the environment as libcurl reads it, with CONNECT for
-   https, and TLS inside TLS through an https:// proxy with ocaml-tls),
-   happy
-   eyeballs (done), a timeout for each phase (done), client
-   certificates (done, with ocaml-tls and with OpenSSL, for each client),
-   decompression (done: gzip, with zlib, with a limit on the
-   decompressed size).
-5. **Hand-overs**: a connection given to a WebSocket after `101` (done:
-   `Client.upgrade`, over HTTP/1.1, on a connection that leaves the pool
-   once switched), and what gcloud's gRPC client needs to move onto
-   httpc. Its first needs are done: the response's trailers, and PINGs
-   while streams are busy.
-
-httpc becomes a default only once it has earned it: h2spec, an
-HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the SDKs'
-checks next to libcurl.
+httpc becomes the runners' default only once it has earned it: h2spec,
+an HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the
+SDKs' checks next to libcurl.
 
 ## Prior art
 

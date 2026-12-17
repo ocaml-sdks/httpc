@@ -22,6 +22,9 @@ The first version.
   - Bodies streamed both ways, gzip decompression when asked (camlzip),
     with a limit on the decompressed size, and HTTP/1.1 and HTTP/2
     trailers.
+  - Requests sent as given, so that they can be signed beforehand: the
+    path and query unchanged, the headers in their order and case, and
+    only `Host`, the body's length and `Accept-Encoding: gzip` added.
   - Errors that say whether the request was sent, and counters of what
     happened (`stats`).
   - TLS through ocaml-tls, or the driver's own, chosen when the client
@@ -52,9 +55,10 @@ The first version.
 - `httpc-lwt`, `Httpc_lwt`: the driver for Lwt, with ocaml-tls.
 - `httpc-async`, `Httpc_async`: the driver for Async, with ocaml-tls.
 - `httpc-lwt-ssl`, `Httpc_lwt_ssl`: `Httpc_lwt` with OpenSSL, through
-  ocaml-ssl and lwt_ssl. A context of one's own is used as it is, but every
-  connection checks that OpenSSL verified the server's certificate and
-  name; `configure` gives such a context httpc's settings.
+  ocaml-ssl and lwt_ssl. A context that the caller makes is used as it
+  is, but every connection checks that OpenSSL verified the server's
+  certificate and name; `configure` gives such a context httpc's
+  settings.
 - `httpc-eio-ssl`, `Httpc_eio_ssl`: `Httpc_eio` with OpenSSL, through
   ocaml-ssl and eio-ssl. Not on opam until eio-ssl is released for
   Eio 1.4.

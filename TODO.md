@@ -50,8 +50,8 @@ is not worth it.
 
 - **Limits on what the server sends**: response heads are capped (see
   DESIGN.md), and so are decompressed bodies (`max_decompressed`).
-  `Body.to_string ~max` caps any body, but openapi-gen's runners do not
-  pass it yet, for the error bodies they keep.
+  `Body.to_string ~max` caps any body; openapi-gen's runners cap the
+  error bodies they keep at 64 KiB as they read them.
 - **Plain http:// by default.** httpc sends requests over cleartext TCP
   to any host, as libcurl does, so a base URL written `http://` by mistake
   sends an API key in the clear, with nothing to show for it. httpc
@@ -70,8 +70,9 @@ is not worth it.
 ## Performance
 
 - **Session resumption with OpenSSL, upstream.** The drivers resume
-  sessions with functions from a branch of ocaml-ssl (see the README),
-  proposed upstream as savonet/ocaml-ssl#190.
+  sessions with functions from a branch of ocaml-ssl (see the README).
+  They are merged upstream (savonet/ocaml-ssl#190), not released yet;
+  the pin can then go.
 - **Read-ahead with OpenSSL.** OpenSSL reads each record in two
   system calls, its header then the rest. With `SSL_CTX_set_read_ahead`,
   a small request takes two reads instead of three, and a large HTTP/1.1
@@ -86,6 +87,13 @@ is not worth it.
   in ocaml-tls's decryption. `Body.next_slice` gives each chunk as a
   slice of the codec's bigstring, without the string that `Body.next`
   makes; the bench does not use it yet, so its gain is not measured.
+- **Received HTTP/2 data without a copy.** h2's body reader lets the
+  application read when it likes (`schedule_read`), so h2 copies each
+  DATA frame's payload out of its read buffer. A reader that hands out a
+  view of that buffer, valid only during the callback, as haha does, would
+  avoid the copy, but it changes h2's API: a proposal for upstream, after
+  the copies that need no API change are gone (upstream #270 removes an
+  intermediate one).
 - **Decompression with zlib.** `lib/gunzip.ml` reads gzip's framing
   itself and gives the deflate data to `decompress`, in OCaml, whose gzip
   decoder had bugs (fixes prepared for upstream). camlzip or bytesrw's

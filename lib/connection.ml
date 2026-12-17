@@ -1389,9 +1389,17 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
                   wake_writer t
               | W1 _ | W_pass | No_writer -> ())
       in
+      (* A request without a body ends with its HEADERS frame, not with an
+         empty DATA frame, which some servers, such as lighttpd, take for a
+         body that a GET must not have. *)
+      let end_stream =
+        match length with
+        | `None | `Fixed 0L -> true
+        | `Fixed _ | `Chunked -> false
+      in
       let w =
         H2.Client_connection.request h.h2 ~flush_headers_immediately:true
-          ~trailers_handler req ~error_handler ~response_handler
+          ~end_stream ~trailers_handler req ~error_handler ~response_handler
       in
       if not r.ended then r.writer <- W2 w);
   wake_writer t;

@@ -49,6 +49,10 @@ let ok2 ~stream =
 (* The requests seen in what the client sent, HTTP/1.1 heads or HTTP/2
    HEADERS frames with their stream, the payloads of the PINGs, and how
    many bytes were looked at: the rest is incomplete. *)
+(* When set, the client's HTTP/2 frames on streams other than 0, as
+   "type/flags", flag 1 being END_STREAM. *)
+let frame_log = ref None
+
 let requests_in ~h2 input =
   if not h2 then
     let rec heads i acc =
@@ -78,6 +82,16 @@ let requests_in ~h2 input =
           let stream =
             Int32.to_int (String.get_int32_be input (off + 5)) land 0x7FFFFFFF
           in
+          (match !frame_log with
+          | Some log when stream <> 0 ->
+              let kind =
+                if typ = 0 then "DATA"
+                else if typ = 1 then "HEADERS"
+                else string_of_int typ
+              in
+              Buffer.add_string log
+                (Printf.sprintf " %s/%d" kind (Char.code input.[off + 4]))
+          | _ -> ());
           let acc = if typ = 1 then stream :: acc else acc in
           frames (off + 9 + len) acc pings
     in
@@ -943,6 +957,19 @@ let () =
         "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
   expect "no answer for 2 s" (fun s ~conn:_ ~stream:_ ~n:_ ->
       Vrun.after 2. (fun () -> Server.send s ok1))
+
+(* The frames of a request over HTTP/2: one without a body ends its stream
+   with its HEADERS frame, one with a body with its last DATA frame. *)
+let () =
+  List.iter
+    (fun (meth, body) ->
+      let log = Buffer.create 64 in
+      frame_log := Some log;
+      case ~h2:true ~meth ?body (meth ^ ": the frames sent")
+        (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
+      frame_log := None;
+      print "  sent:%s" (Buffer.contents log))
+    [ ("GET", None); ("POST", Some (Client.String "hello")) ]
 
 (* TLS with ocaml-tls, against a server that never answers the client's
    hello, or answers with garbage. *)

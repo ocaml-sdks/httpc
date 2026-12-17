@@ -33,9 +33,6 @@ ssl.engine = "enable"
 ssl.pemfile = "$dir/server.pem"
 ssl.privkey = "$dir/server.key"
 server.max-keep-alive-requests = 65535
-# Over HTTP/2, httpc's GET ends its stream with an empty DATA frame, not
-# with its HEADERS, which lighttpd 1.4.85 takes for a body and refuses.
-server.http-parseopts = ("method-get-body" => "enable")
 # The same for both clients: TLS 1.3, AES-128-GCM, X25519.
 ssl.openssl.ssl-conf-cmd = ("MinProtocol" => "TLSv1.3",
   "Ciphersuites" => "TLS_AES_128_GCM_SHA256", "Groups" => "X25519")

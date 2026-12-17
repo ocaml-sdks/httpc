@@ -278,6 +278,14 @@
 == Expect: 100-continue, no answer for 2 s
   200 "ok", at 2s
   the body was sent
+== GET: the frames sent (HTTP/2)
+  200, 2 bytes "ok"
+  read 57 bytes, at 0s
+  sent: HEADERS/5
+== POST: the frames sent (HTTP/2)
+  200, 2 bytes "ok"
+  read 57 bytes, at 0s
+  sent: HEADERS/4 DATA/0 DATA/1
 == a TLS handshake that never ends
   error: cannot connect: timeout (the request was not sent)
   read 0 bytes, at 2s

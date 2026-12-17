@@ -1,4 +1,4 @@
-(** The pool and the client, written once over a {!RUNNER}.
+(** The pool and the client, written once over a {!Httpc.Client.RUNNER}.
 
     {b The pool.} Connections are kept by scheme, host and port, and by
     proxy, and the proxy's kind ({!config}'s [proxy]): an http request
@@ -20,7 +20,7 @@
     keeps the connection until the body's end. The wait for a connection
     is not counted in the request's timeouts, but in [queue_timeout]; the
     wait for the response's head counts in [response_timeout], and the
-    wait for the body's bytes in [read_timeout] ({!config}). A request that is cancelled
+    wait for the body's bytes in [read_timeout] ({!Httpc.Client.config}). A request that is cancelled
     (Lwt's [Lwt.cancel], Eio's cancellation of its fiber, Async's
     [Httpc_async.with_interrupt]) gives back its
     place in the queue, or ends the request if it was in progress, which
@@ -92,9 +92,9 @@ module type RUNNER = sig
   val connect : scope -> host:string -> port:int -> local_only:bool -> socket io
   (** A TCP connection; fails with [Failure] and a message. With
       [local_only], only to the host's local addresses
-      ({!Happy_eyeballs.is_local}): it fails with
-      {!Happy_eyeballs.refused_message} if the host has no other. The
-      drivers resolve and connect with {!Happy_eyeballs.Make.connect_host}. *)
+      ({!Httpc.Happy_eyeballs.is_local}): it fails with
+      {!Httpc.Happy_eyeballs.refused_message} if the host has no other. The
+      drivers resolve and connect with {!Httpc.Happy_eyeballs.Make.connect_host}. *)
 
   val resolve : scope -> string -> Ipaddr.t list io
   (** [resolve scope name]: the addresses of a host's name, IPv6 ones
@@ -123,7 +123,7 @@ module type RUNNER = sig
 
   val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
   (** At most [len] bytes; [0] at the end of the input. Fails with
-      [Failure] and a message, or with {!Handshake_refused} for a socket
+      [Failure] and a message, or with {!Httpc.Client.Handshake_refused} for a socket
       secured by {!start_tls}, when the server refused the TLS 1.3
       handshake that [start_tls] had seen end. *)
 
@@ -134,7 +134,7 @@ module type RUNNER = sig
       close_notify, after an HTTP/2 GOAWAY frame if any. A runner that
       cancels its background tasks when their scope ends, as Eio does,
       lets this write finish, within a short time, so that the server sees
-      the connection end properly. Others write as {!write} does. *)
+      the connection end properly. Others write as {!val-write} does. *)
 
   val close : socket -> unit
 end
@@ -187,7 +187,7 @@ type cleartext =
   | Cleartext_local
       (** http URLs reach only this machine and those on its link: the
           host's addresses must be loopback or link-local ones
-          ({!Happy_eyeballs.is_local}), the others are left out. Through a
+          ({!Httpc.Happy_eyeballs.is_local}), the others are left out. Through a
           proxy, the proxy must be local too, but an https:// one, to which
           the bytes go encrypted; and the host must be [localhost] or such
           an address, written as one ({!Happy_eyeballs.is_local_name}),
@@ -272,7 +272,7 @@ type config = {
           the client's side of the handshake ends before the server checks
           the certificate, and a request may go: the server's refusal then
           comes as an alert in place of the response, which fails the
-          request in the same way ({!Handshake_refused}). A certificate
+          request in the same way ({!Httpc.Client.Handshake_refused}). A certificate
           that ocaml-tls does not take (see {!certificate_of_pem}) fails
           the requests with [`Connect], before any connection. *)
   http2 : bool;
@@ -607,10 +607,10 @@ module type S = sig
       its method is GET, HEAD, PUT, DELETE, OPTIONS or TRACE. A request that
       may not goes on an HTTP/1.1 connection only if it was used in the
       last [non_idempotent_reuse] seconds, or else on a new one
-      ({!config}).
+      ({!Httpc.Client.config}).
 
       [decompress] replaces the configuration's for this request: whether
-      it asks for gzip, and decompresses the body ({!config}). *)
+      it asks for gzip, and decompresses the body ({!Httpc.Client.config}). *)
 
   (** A connection handed over after [101 Switching Protocols]: the bytes
       of the new protocol, both ways, as they are. The connection is the
@@ -632,7 +632,7 @@ module type S = sig
         was waiting for go to the next read. *)
 
     val read_slice : t -> (Body.slice option, error) result io
-    (** As {!read}, without a copy, as {!Body.next_slice}. *)
+    (** As {!val-read}, without a copy, as {!Body.next_slice}. *)
 
     val write : t -> string -> (unit, error) result io
     (** Sends bytes, and returns once they are handed to the socket. Writes

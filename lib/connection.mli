@@ -122,7 +122,7 @@ val is_going_away : t -> bool
     but those in progress go on. *)
 
 val capacity : t -> int
-(** How many more requests {!request} may start now: over HTTP/1.1, 1 if
+(** How many more requests {!val-request} may start now: over HTTP/1.1, 1 if
     {!is_ready} and no request is in progress; over HTTP/2, what the
     server's SETTINGS_MAX_CONCURRENT_STREAMS leaves (100 until it says), if
     {!is_ready} and not {!is_going_away}. A request in progress has its

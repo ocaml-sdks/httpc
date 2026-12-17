@@ -1,0 +1,27 @@
+{0 httpc}
+
+An HTTP client for OCaml, with HTTP/1.1 and HTTP/2, a pool of
+connections, and drivers for Eio, Lwt and Async. TLS goes through
+ocaml-tls, or OpenSSL with the [-ssl] packages.
+
+{1 The drivers}
+
+Each package gives a client for one concurrency library, with
+[create], [send] and the body's functions:
+
+- {{:../httpc-eio/Httpc_eio/index.html}[httpc-eio]}, with Eio, and
+  {{:../httpc-eio-ssl/Httpc_eio_ssl/index.html}[httpc-eio-ssl]}, the same with OpenSSL;
+- {{:../httpc-lwt/Httpc_lwt/index.html}[httpc-lwt]}, with Lwt, and
+  {{:../httpc-lwt-ssl/Httpc_lwt_ssl/index.html}[httpc-lwt-ssl]}, the same with OpenSSL;
+- {{:../httpc-async/Httpc_async/index.html}[httpc-async]}, with Async.
+
+{1 The library}
+
+The drivers share the client, written once over a runner, and its
+configuration:
+
+{!modules:Httpc.Client Httpc.Proxy Httpc.Url Httpc.Happy_eyeballs Httpc.Connection}
+
+The README and DESIGN.md, on
+{{:https://github.com/ocaml-sdks/httpc}GitHub}, say more about how httpc
+is built.

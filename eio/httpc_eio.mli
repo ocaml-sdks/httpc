@@ -24,7 +24,7 @@
     waiting at most a second. *)
 
 (** The runner, over a network whose sockets have the type [tag], with a
-    TLS of its own: what [Runner_tls] uses ({!Httpc.Client.tls}). *)
+    TLS of its own: what [Runner_tls] uses ({!Httpc.Client.type-tls}). *)
 module type TLS = sig
   type tag = private [> `Generic ]
 

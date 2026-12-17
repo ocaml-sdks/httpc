@@ -43,3 +43,48 @@ jobs:
           opam install --deps-only --with-test ./httpc.opam ./httpc-eio.opam ./httpc-eio-ssl.opam ./httpc-lwt.opam ./httpc-lwt-ssl.opam ./httpc-async.opam
           opam exec -- dune build @install
           opam exec -- dune runtest
+      # The API documentation, with no odoc warning outside vendor/: the
+      # copies of httpun and h2 are not edited by hand.
+      - if: matrix.ocaml != '4.14'
+        run: |
+          opam install odoc
+          opam exec -- dune build @doc 2> doc.log || { cat doc.log; exit 1; }
+          cat doc.log
+          { grep -A1 '^File' doc.log | grep -v '^--$' | paste - - \
+            | grep -v '^File "vendor/' || true; } > own.log
+          ! grep -q -i warning own.log
+      # The site: the API documentation, whose top page leads to httpc's
+      # page, which lists the drivers' packages.
+      - if: matrix.ocaml != '4.14'
+        run: |
+          cp -r _build/default/_doc/_html site
+          chmod -R u+w site
+          cat > site/index.html <<'HTML'
+          <!DOCTYPE html>
+          <meta charset="utf-8">
+          <title>httpc</title>
+          <meta http-equiv="refresh" content="0; url=httpc/index.html">
+          <p><a href="httpc/index.html">httpc</a></p>
+          HTML
+          test -f site/httpc/index.html
+      # Published on GitHub Pages by the pages job (pushes to main).
+      - if: matrix.ocaml != '4.14' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  # The API documentation (built by the test job) on GitHub Pages, once
+  # the tests have passed on main.
+  pages:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test]
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

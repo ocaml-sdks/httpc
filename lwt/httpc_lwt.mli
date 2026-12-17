@@ -21,7 +21,7 @@ type flow = {
 }
 (** A secured connection, as a TLS of the runner's own gives it. *)
 
-(** A TLS for the runner: what [Runner_tls] uses ({!Httpc.Client.tls}). *)
+(** A TLS for the runner: what [Runner_tls] uses ({!Httpc.Client.type-tls}). *)
 module type TLS = sig
   type config
   (** What the TLS needs from each client, such as a context. *)

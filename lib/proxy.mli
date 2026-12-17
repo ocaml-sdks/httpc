@@ -1,6 +1,6 @@
 (** Proxies: which one a request goes through, as libcurl reads them from
     the environment, the bytes of a CONNECT exchange, and those of SOCKS5.
-    The client ({!Client}) uses them; they do no I/O.
+    The client ({!Httpc.Client}) uses them; they do no I/O.
 
     The client speaks to http:// proxies in clear, to https:// ones over
     TLS, and to SOCKS5 ones (socks5:// and socks5h://) in clear. *)

@@ -932,6 +932,14 @@ let read_done t n =
           match t.tls with Handshaking _ -> true | _ -> false
         in
         match Tls.Engine.handle_tls st bytes with
+        | exception e ->
+            (* ocaml-tls returns its failures, but what it calls may raise.
+               The connection fails, without an alert, as the state is
+               lost. *)
+            t.tls <- Tls_closed;
+            fail t ("TLS: " ^ Printexc.to_string e);
+            Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+            wake_writer t
         | Error (failure, `Response alert) -> tls_failure t failure alert
         | Ok (st, eof, `Response resp, `Data data) ->
             Option.iter (fun r -> Queue.push r t.out) resp;

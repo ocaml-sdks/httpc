@@ -188,6 +188,13 @@ let report_error =
         Writer.wakeup t.writer)
     | StreamError (stream_id, error) ->
       (match Scheduler.find t.streams stream_id with
+      | Some { state = Closed _; _ } ->
+        (* The stream is closed, but still tracked: the error is handled as
+         * for a closed stream that is no longer tracked (below), and the
+         * request, which already ended, gets no other outcome. Whether the
+         * stream is still tracked depends on how many reads ago it was
+         * closed, and the outcome must not. *)
+        ()
       | Some respd ->
         Respd.report_error respd (`Protocol_error (error, "")) error
       | None ->
@@ -2046,7 +2053,28 @@ let unexpected_eof t =
   then report_connection_error t ~reason:"unexpected eof" ProtocolError
 
 let read_eof t bs ~off ~len =
-  let bytes_read = Reader.read_with_more t.reader bs ~off ~len Complete in
+  (* The bytes are read as by [read], each read followed by
+   * [next_read_operation] as a runtime does, as long as the reader takes some:
+   * an error that they hold is reported as it would be had they come before
+   * the end of the input, rather than hidden by the error of the end. What is
+   * left, a frame cut short, is then read as the end of the input. *)
+  let rec read_before_eof off len consumed =
+    let n = read t bs ~off ~len in
+    match next_read_operation t with
+    | `Read when n > 0 && n < len ->
+      read_before_eof (off + n) (len - n) (consumed + n)
+    | _ -> consumed + n
+  in
+  let consumed = read_before_eof off len 0 in
+  let bytes_read =
+    consumed
+    + Reader.read_with_more
+        t.reader
+        bs
+        ~off:(off + consumed)
+        ~len:(len - consumed)
+        Complete
+  in
   unexpected_eof t;
   bytes_read
 

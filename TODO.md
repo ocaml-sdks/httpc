@@ -52,6 +52,20 @@ is not worth it.
   DESIGN.md), and so are decompressed bodies (`max_decompressed`).
   `Body.to_string ~max` caps any body, but openapi-gen's runners do not
   pass it yet, for the error bodies they keep.
+- **Plain http:// by default.** httpc sends requests over cleartext TCP
+  to any host, as libcurl does, so a base URL written `http://` by mistake
+  sends an API key in the clear, with nothing to show for it. httpc
+  follows no redirect, so an https:// request is never downgraded. Mobile
+  platforms refuse cleartext unless the application allows it (Android
+  since API level 28, iOS's App Transport Security); libraries leave it
+  to an option (reqwest's `https_only`). Refusing it everywhere would
+  break legitimate uses: gcloud's metadata server
+  (`http://metadata.google.internal`, at 169.254.169.254), local servers
+  such as `wrangler dev`, test servers, and h2c. A middle way is a
+  setting, cleartext allowed always, only to loopback and link-local
+  addresses (checked on the resolved address, so that a name cannot get
+  around it), or never, with "local only" as the default. The proxy
+  itself, reached over http://, would stay allowed. To decide.
 
 ## Performance
 
@@ -79,3 +93,7 @@ is not worth it.
   implementation, and probably faster, at the cost of a C dependency.
   bytesrw also binds zstd, which some servers send. Measure before
   choosing, and keep `fuzz_gunzip`'s checks for whichever is used.
+  If decompress stays: once its `src_rem` is exact at the end of the
+  stream (branch `fix-inf-src-rem`, for upstream), `lib/gunzip.ml` no
+  longer has to call `De.Inf.decode` until `src_rem` stops changing, nor
+  to keep the last bytes of the previous input (`recent`).

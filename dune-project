@@ -18,7 +18,7 @@
  (synopsis "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections")
  (license ISC BSD-3-Clause)
  (description
-  "The connections, the pool and the client, without I/O of their own: httpc-eio runs them with Eio. TLS through ocaml-tls; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN.")
+  "The connections, the pool and the client, without I/O of their own: httpc-eio, httpc-lwt and httpc-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with httpc-eio-ssl and httpc-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, both vendored.")
  (depends
   (ocaml
    (>= 4.14))
@@ -48,11 +48,18 @@
    (and
     :with-test
     (>= 0.4.0)))
-  (mirage-crypto-rng :with-test)))
+  (mirage-crypto-rng
+   (and
+    :with-test
+    (>= 1.2.0)))
+  (mirage-crypto-ec :with-test)
+  (fmt :with-test)))
 
 (package
  (name httpc-eio)
- (synopsis "httpc with Eio")
+ (synopsis "Eio runner for httpc")
+ (description
+  "httpc's runner for Eio: the client, its pool and its timeouts on Eio's sockets and clock, with TLS through ocaml-tls.")
  (depends
   (mtime
    (>= 2.0.0))
@@ -66,12 +73,15 @@
   cstruct
   fmt
   ca-certs
-  mirage-crypto-rng
+  (mirage-crypto-rng
+   (>= 1.2.0))
   (eio_main :with-test)))
 
 (package
  (name httpc-lwt)
- (synopsis "httpc with Lwt")
+ (synopsis "Lwt runner for httpc")
+ (description
+  "httpc's runner for Lwt: the client, its pool and its timeouts on Lwt_unix's sockets and clock, with TLS through ocaml-tls.")
  (depends
   (mtime
    (>= 2.0.0))
@@ -84,11 +94,14 @@
   ipaddr
   bigstringaf
   ca-certs
-  mirage-crypto-rng))
+  (mirage-crypto-rng
+   (>= 1.2.0))))
 
 (package
  (name httpc-async)
- (synopsis "httpc with Async")
+ (synopsis "Async runner for httpc")
+ (description
+  "httpc's runner for Async: the client, its pool and its timeouts on Async's sockets and clock, with TLS through ocaml-tls.")
  (depends
   (mtime
    (>= 2.0.0))
@@ -107,11 +120,12 @@
   ipaddr
   bigstringaf
   ca-certs
-  mirage-crypto-rng))
+  (mirage-crypto-rng
+   (>= 1.2.0))))
 
 (package
  (name httpc-eio-ssl)
- (synopsis "httpc with Eio and OpenSSL")
+ (synopsis "Eio runner for httpc, with OpenSSL")
  (description
   "httpc-eio's runner with OpenSSL as its TLS, through ocaml-ssl and eio-ssl.")
  (depends
@@ -132,7 +146,7 @@
 
 (package
  (name httpc-lwt-ssl)
- (synopsis "httpc with Lwt and OpenSSL")
+ (synopsis "Lwt runner for httpc, with OpenSSL")
  (description
   "httpc-lwt's runner with OpenSSL as its TLS, through ocaml-ssl and lwt_ssl.")
  (depends

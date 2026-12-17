@@ -77,7 +77,13 @@ is not worth it.
   (`bench/run.sh` prints it). With ocaml-tls it allocates 7.6, mostly
   in ocaml-tls's decryption. `Body.next_slice` gives each chunk as a
   slice of the codec's bigstring, without the string that `Body.next`
-  makes; the bench does not use it yet, so its gain is not measured.
+  makes. In the bench, which drops the body
+  (`BENCH_READ=next_slice bench/run.sh`), a download with OpenSSL then
+  allocates 0.3 bytes for each byte, and takes 1.8 user instructions a
+  byte instead of 4.3 over HTTP/1.1, 3.8 instead of 8.9 over HTTP/2:
+  about half the CPU. With ocaml-tls, it allocates 6.7 bytes a byte, and
+  takes 11% fewer instructions. A 1 KiB response allocates 1.1 KB less,
+  for the same instructions.
 - **Received HTTP/2 data without a copy.** h2's body reader lets the
   application read when it likes (`schedule_read`), so h2 copies each
   DATA frame's payload out of its read buffer. A reader that hands out a

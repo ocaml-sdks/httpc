@@ -483,7 +483,8 @@ module type S = sig
 
     val next : t -> (string option, error) result io
     (** The next chunk, or [None] at its end. The connection waits while
-        no chunk is asked for. *)
+        no chunk is asked for. Each chunk is a new string: {!next_slice}
+        avoids that copy, which counts for a large body. *)
 
     type slice = { buf : Bigstringaf.t; off : int; len : int }
     (** [len] bytes of [buf], from [off]. *)

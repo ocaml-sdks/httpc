@@ -8,10 +8,10 @@
 
 (executables
  (names test_connection test_h2 test_client test_random test_happy_eyeballs
-  test_hostile test_split test_conformance test_decompress test_proxy)
+  test_hostile test_split test_conformance test_decompress test_proxy test_client_cert)
  (modules vrun test_connection test_h2 test_client test_random
   test_happy_eyeballs test_hostile test_split test_conformance
-  test_decompress test_proxy)
+  test_decompress test_proxy test_client_cert)
  (libraries
   httpc
   httpc_test_support
@@ -135,3 +135,12 @@
     test_proxy.output
     (run %{exe:test_proxy.exe}))
    (diff test_proxy.expected test_proxy.output))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (with-stdout-to
+    test_client_cert.output
+    (run %{exe:test_client_cert.exe}))
+   (diff test_client_cert.expected test_client_cert.output))))

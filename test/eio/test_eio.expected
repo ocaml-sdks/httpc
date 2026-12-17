@@ -43,3 +43,34 @@ the proxy got: "CONNECT 127.0.0.1:<port> HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\nP
 connections opened: 2
 == a proxy that wants other credentials
 cannot connect: proxy 127.0.0.1:<port>: it answered CONNECT with 407 (Proxy Authentication Required) (the request was not sent)
+== client certificates
+HTTP/1.1, TLS 1.3, the right one:
+200 HTTP/1.1
+200 HTTP/1.1
+HTTP/1.1, TLS 1.3, none:
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+HTTP/1.1, TLS 1.3, another CA's:
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+HTTP/2, TLS 1.3, the right one:
+200 HTTP/2
+200 HTTP/2
+HTTP/2, TLS 1.3, none:
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+HTTP/2, TLS 1.3, another CA's:
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+HTTP/1.1, TLS 1.2, the right one:
+200 HTTP/1.1
+200 HTTP/1.1
+HTTP/1.1, TLS 1.2, none:
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+HTTP/1.1, TLS 1.2, another CA's:
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+through a proxy's tunnel, the right one:
+200 HTTP/1.1
+200 HTTP/2

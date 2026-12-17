@@ -60,6 +60,20 @@ val read_done : t -> int -> unit
 val read_failed : t -> string -> unit
 (** The socket failed while reading. *)
 
+val handshake_refused_by_runner : t -> string -> unit
+(** Over TLS by the driver: the socket failed while reading, because the
+    server refused the TLS 1.3 handshake once the driver had seen it end
+    ({!handshake_refused}). Taken as such if no byte came before; as
+    {!read_failed} otherwise. *)
+
+val handshake_alert : int -> bool
+(** Whether a TLS alert, by its number, is one of those of RFC 8446 §6.2
+    by which a server refuses a handshake, its client's certificate in
+    particular: handshake_failure, bad_certificate,
+    unsupported_certificate, certificate_revoked, certificate_expired,
+    certificate_unknown, unknown_ca, access_denied, decrypt_error,
+    certificate_required. *)
+
 val on_readable : t -> (unit -> unit) -> unit
 (** After [`Yield] from {!next_read}: the function is called once reading
     should go on. *)
@@ -113,6 +127,15 @@ val is_closed : t -> bool
 val failure : t -> string option
 (** Why the connection failed: TLS, the socket, a protocol error. *)
 
+val handshake_refused : t -> bool
+(** The connection failed with a TLS 1.3 alert about the handshake, such
+    as [bad_certificate] or [certificate_required] ({!handshake_alert}),
+    before any data from the server: the server refused the handshake
+    once the client's side of it had ended, which {!is_ready} had then
+    taken as done. A server that refuses the client's certificate does
+    so. With ocaml-tls, the connection sees the alert itself; with the
+    driver's TLS, the driver says ({!handshake_refused_by_runner}). *)
+
 val set_on_change : t -> (unit -> unit) -> unit
 (** The function is called when the connection becomes ready, when a
     request ends, when the server's settings change what it takes, when it
@@ -152,6 +175,12 @@ type error = {
     | `Refused
       (** HTTP/2: the server did not process the request (REFUSED_STREAM,
           or GOAWAY before its stream). *)
+    | `Handshake_refused of string
+      (** TLS 1.3: the server refused the handshake after
+          the client's side of it had ended, as a server does when it
+          refuses the client's certificate, or wants one and got none
+          ({!handshake_refused}). The server did not process the request:
+          [sent] is [false]. *)
     | `Aborted  (** {!abort} *) ];
 }
 

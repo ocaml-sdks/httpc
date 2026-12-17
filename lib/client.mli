@@ -40,6 +40,16 @@
 
 (** {1 Runners} *)
 
+exception Handshake_refused of string
+(** With TLS 1.3, the client's side of the handshake ends before the
+    server has checked the client's certificate, which it may refuse, or
+    want and not get. Its alert then comes in place of the first bytes
+    that the client reads, and a request may have been written: the
+    server did not process it. A runner's TLS ({!RUNNER.start_tls}) fails
+    that read with this exception, and a message, when it is an alert
+    about the handshake ({!Connection.handshake_alert}) before any data,
+    over TLS 1.3; the request then fails with [`Connect], not sent. *)
+
 module type RUNNER = sig
   type 'a io
 
@@ -89,7 +99,10 @@ module type RUNNER = sig
       its own TLS fails. *)
 
   val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
-  (** At most [len] bytes; [0] at the end of the input. *)
+  (** At most [len] bytes; [0] at the end of the input. Fails with
+      [Failure] and a message, or with {!Handshake_refused} for a socket
+      secured by {!start_tls}, when the server refused the TLS 1.3
+      handshake that [start_tls] had seen end. *)
 
   val write : socket -> string list -> unit io
   val close : socket -> unit
@@ -107,6 +120,32 @@ type tls =
   | Runner_tls
       (** The runner's own TLS ({!RUNNER.start_tls}), such as OpenSSL. *)
   | No_tls  (** https URLs fail. *)
+
+type certificate = {
+  chain : X509.Certificate.t list;
+      (** The client's certificate first, then the intermediate
+          certificates, if any, each signed by the next. *)
+  key : X509.Private_key.t;  (** The private key of the first. *)
+}
+(** A client certificate, for TLS client authentication ("mutual TLS"):
+    what the client shows to a server that asks for one. *)
+
+val certificate_of_pem :
+  chain:string -> key:string -> (certificate, [ `Msg of string ]) result
+(** [certificate_of_pem ~chain ~key] reads a certificate chain and its
+    private key in PEM, and checks them as ocaml-tls does: that the key is
+    the certificate's, that an RSA key has at least 1024 bits, and that
+    each certificate of the chain is signed by the next. The key is an
+    unencrypted [PRIVATE KEY] (PKCS #8), [RSA PRIVATE KEY] or
+    [EC PRIVATE KEY]: x509 does not read encrypted PEM keys. A PKCS #12
+    file, which has a password, can be read with x509 ([X509.PKCS12]) to
+    make the record. Error messages do not quote the key. *)
+
+val certificate_of_files :
+  chain:string -> key:string -> (certificate, [ `Msg of string ]) result
+(** The same from files, as libcurl's [CURLOPT_SSLCERT] and
+    [CURLOPT_SSLKEY] take them. Both may name one file holding the
+    certificates and the key. *)
 
 (** Where the proxies come from: see {!Proxy.config}. *)
 type proxy = Proxy.config =
@@ -170,6 +209,24 @@ type config = {
           server sends nothing. *)
   connect_timeout : float;  (** Seconds for TCP, a proxy's tunnel, and TLS. *)
   tls : tls;
+  certificate : certificate option;
+      (** The client certificate that a server may ask for, [None] by
+          default: then a server that asks gets none. It goes to every
+          https host of the client that asks, so a certificate meant for
+          one service needs a client of its own; a client's connections,
+          its pool and its TLS sessions all have the same one. With
+          [Runner_tls], the OpenSSL drivers load it into the context they
+          make ([Httpc_eio_ssl.create], [Httpc_lwt_ssl.create]); a context
+          of one's own has its own certificate, if any.
+
+          A server that refuses the certificate, or wants one and gets
+          none, fails the request with [`Connect], not sent. With TLS 1.3,
+          the client's side of the handshake ends before the server checks
+          the certificate, and a request may go: the server's refusal then
+          comes as an alert in place of the response, which fails the
+          request in the same way ({!Handshake_refused}). A certificate
+          that ocaml-tls does not take (see {!certificate_of_pem}) fails
+          the requests with [`Connect], before any connection. *)
   http2 : bool;
       (** Whether https connections offer HTTP/2, through ALPN. The server
           chooses: HTTP/2 or HTTP/1.1. http URLs use HTTP/1.1. *)

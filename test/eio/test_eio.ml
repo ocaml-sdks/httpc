@@ -246,4 +246,85 @@ let () =
            (C.error_to_string e))
   | Ok resp -> print "%d" resp.status);
   Httpc_eio.close denied;
+  print "== client certificates";
+  (* Servers that want a certificate signed by the clients' CA. *)
+  let h2_ok ~wake ~silence:_ reqd =
+    H2.Reqd.respond_with_string reqd
+      (H2.Response.create
+         ~headers:(H2.Headers.of_list [ ("content-length", "6") ])
+         `OK)
+      "HTTP/2";
+    wake ()
+  in
+  let ok ~clock:_ ~wake:_ ~close:_ reqd = respond reqd `OK "HTTP/1.1" in
+  let asking1 = listen ~sw ~net ~clock ~tls:(Certs.asking [ "http/1.1" ]) ok in
+  let asking2 =
+    listen ~sw ~net ~clock ~tls:(Certs.asking [ "h2"; "http/1.1" ]) ~h2:h2_ok ok
+  in
+  let asking12 =
+    listen ~sw ~net ~clock
+      ~tls:(Certs.asking ~version:(`TLS_1_2, `TLS_1_2) [ "http/1.1" ])
+      ok
+  in
+  let with_certificate certificate =
+    Httpc_eio.create
+      ~config:{ config with tls = Ocaml_tls authenticator; certificate }
+      ~sw ~net ~clock ()
+  in
+  let right = Some { C.chain = [ Certs.client_cert ]; key = Certs.client_key }
+  and wrong =
+    Some { C.chain = [ Certs.other_client_cert ]; key = Certs.other_client_key }
+  in
+  let show client url =
+    match
+      Httpc_eio.send client { meth = "GET"; url; headers = []; body = Empty }
+    with
+    | Error e ->
+        let m = C.error_to_string e in
+        print "%s (sent: %b)"
+          (match String.index_opt m '\n' with
+          | Some i -> String.sub m 0 i
+          | None -> m)
+          e.sent
+    | Ok resp -> (
+        match Httpc_eio.Body.to_string resp.body with
+        | Ok body -> print "%d %s" resp.status body
+        | Error e -> print "body: %s" (C.error_to_string e))
+  in
+  List.iter
+    (fun (label, (l : listener)) ->
+      List.iter
+        (fun (which, certificate) ->
+          print "%s, %s:" label which;
+          let c = with_certificate certificate in
+          show c (Printf.sprintf "https://127.0.0.1:%d/" l.port);
+          show c (Printf.sprintf "https://127.0.0.1:%d/" l.port);
+          Httpc_eio.close c)
+        [ ("the right one", right); ("none", None); ("another CA's", wrong) ])
+    [
+      ("HTTP/1.1, TLS 1.3", asking1);
+      ("HTTP/2, TLS 1.3", asking2);
+      ("HTTP/1.1, TLS 1.2", asking12);
+    ];
+  print "through a proxy's tunnel, the right one:";
+  r.deny <- false;
+  let tunnelled =
+    Httpc_eio.create
+      ~config:
+        {
+          config with
+          tls = Ocaml_tls authenticator;
+          certificate = right;
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "http://127.0.0.1:%d" r.relay_port;
+                no_proxy = "";
+              };
+        }
+      ~sw ~net ~clock ()
+  in
+  show tunnelled (Printf.sprintf "https://127.0.0.1:%d/" asking1.port);
+  show tunnelled (Printf.sprintf "https://127.0.0.1:%d/" asking2.port);
+  Httpc_eio.close tunnelled;
   exit 0

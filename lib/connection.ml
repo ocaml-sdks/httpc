@@ -27,6 +27,7 @@ type error = {
     | `Malformed_response of string
     | `Failed of string
     | `Refused
+    | `Handshake_refused of string
     | `Aborted ];
 }
 
@@ -38,7 +39,7 @@ let error_to_string e =
         match reason with
         | `Closed_before_response -> "the connection closed before the response"
         | `Malformed_response m -> "malformed response: " ^ m
-        | `Failed m -> m
+        | `Failed m | `Handshake_refused m -> m
         | `Aborted -> "aborted"
         | `Refused -> assert false
       in
@@ -125,6 +126,10 @@ and t = {
       (* HTTP/1.1: bytes of a head were waiting when the input ended *)
   mutable reading_ended : bool;
   mutable failure : string option;
+  mutable handshake_refused : bool;
+      (* TLS 1.3: the server refused the handshake once the client's side
+         had ended, before sending any data (see [tls_failure]) *)
+  mutable heard : bool; (* data came from the server, after TLS's handshake *)
   mutable write_failure : string option;
       (* The socket failed while writing: the reading goes on, since the
          server may have answered (an early error, typically). *)
@@ -149,6 +154,7 @@ let max_interim = 16
 (* Until the server says how many streams it takes. *)
 let default_max_concurrent = 100
 let failure t = t.failure
+let handshake_refused t = t.handshake_refused
 let is_closed t = t.reading_ended
 let set_on_change t f = t.on_change <- f
 
@@ -228,7 +234,9 @@ let continue_ r v =
 let request_error r reason =
   continue_ r `Final;
   if not r.ended then (
-    if reason = `Refused then r.refused <- true;
+    (match reason with
+    | `Refused | `Handshake_refused _ -> r.refused <- true
+    | _ -> ());
     r.ended <- true;
     remove r;
     call_flushes r;
@@ -253,9 +261,10 @@ let whole_h2 r =
 let fail t msg =
   if t.failure = None then t.failure <- Some msg;
   let msg = Option.value t.failure ~default:msg in
-  List.iter
-    (fun r -> if not (whole_h2 r) then request_error r (`Failed msg))
-    t.active;
+  let reason =
+    if t.handshake_refused then `Handshake_refused msg else `Failed msg
+  in
+  List.iter (fun r -> if not (whole_h2 r) then request_error r reason) t.active;
   t.on_change ()
 
 (* Over HTTP/2, a PING: [k true] once acknowledged, [k false] if the
@@ -481,6 +490,8 @@ let create ?tls ?https ?(protocol = `Http1) () =
       cut_at_eof = false;
       reading_ended = false;
       failure = None;
+      handshake_refused = false;
+      heard = false;
       write_failure = None;
       active = [];
       writer_waiter = None;
@@ -776,10 +787,46 @@ let rec next_read t =
 let on_readable t k =
   match t.codec with Some c -> c.yield_reader k | None -> k ()
 
+(* With TLS 1.3, the client's side of the handshake ends with its Finished,
+   which the server checks with the client's certificate, if it asked for
+   one: a server that refuses the certificate, or wants one and got none,
+   sends its alert after the client saw the handshake end, and may have
+   been sent a request. It processed none: it takes no data before the
+   client's Finished. So an alert about the handshake, before any data
+   from the server, fails the requests as the handshake would have. The
+   alerts are those of RFC 8446 §6.2 about certificates and the
+   handshake. *)
+let handshake_alert a = List.mem a [ 40; 42; 43; 44; 45; 46; 48; 49; 51; 116 ]
+
+let refuses_handshake = function
+  | `Alert a -> handshake_alert (Tls.Packet.alert_type_to_int a)
+  | _ -> false
+
+(* ocaml-tls names some alerts "unknown" with their number: among them
+   those of a server that refuses a client's certificate. *)
+let failure_to_string = function
+  | `Alert (Tls.Packet.UNKNOWN n) as f -> (
+      match n with
+      | 43 -> "alert unsupported certificate"
+      | 44 -> "alert certificate revoked"
+      | 48 -> "alert unknown ca"
+      | 49 -> "alert access denied"
+      | 51 -> "alert decrypt error"
+      | 116 -> "alert certificate required"
+      | _ -> Tls.Engine.string_of_failure f)
+  | f -> Tls.Engine.string_of_failure f
+
 let tls_failure t failure alert =
+  (match t.tls with
+  | Established st when (not t.heard) && t.failure = None -> (
+      match Tls.Engine.epoch st with
+      | Ok { protocol_version = `TLS_1_3; _ } when refuses_handshake failure ->
+          t.handshake_refused <- true
+      | _ -> ())
+  | _ -> ());
   Queue.push alert t.out;
   t.tls <- Tls_closed;
-  fail t ("TLS: " ^ Tls.Engine.string_of_failure failure);
+  fail t ("TLS: " ^ failure_to_string failure);
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
   wake_writer t
 
@@ -787,7 +834,9 @@ let read_done t n =
   if n <= 0 then read_eof t
   else
     match t.tls with
-    | No_tls -> feed t (Big (t.raw, n))
+    | No_tls ->
+        t.heard <- true;
+        feed t (Big (t.raw, n))
     | Tls_closed -> ()
     | Handshaking st | Established st -> (
         let bytes = Bigstringaf.substring t.raw ~off:0 ~len:n in
@@ -807,12 +856,21 @@ let read_done t n =
                   | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
                   | _ -> `Http1);
                 t.on_change ()));
-            Option.iter (fun d -> feed t (Str d)) data;
+            Option.iter
+              (fun d ->
+                t.heard <- true;
+                feed t (Str d))
+              data;
             wake_writer t;
             if eof <> None then read_eof t)
 
 let read_failed t msg =
   fail t ("read: " ^ msg);
+  read_eof t
+
+let handshake_refused_by_runner t msg =
+  if (not t.heard) && t.failure = None then t.handshake_refused <- true;
+  fail t msg;
   read_eof t
 
 (* Writing *)

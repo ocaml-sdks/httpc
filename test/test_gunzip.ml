@@ -48,8 +48,8 @@ let empty_member =
 let hello =
   "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\xd7\x51\x28\xcf\x2f\xca\x49\xe1\x02\x00\x53\x74\x24\xf4\x0d\x00\x00\x00"
 
-(* [gzip -n] of 24 a's. De.Inf reads one byte of the trailer as part of
-   the deflate data, and gives it back only when asked again. *)
+(* [gzip -n] of 24 a's. decompress's De.Inf read one byte of the trailer
+   as part of the deflate data, and gave it back only when asked again. *)
 let a24 =
   "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x4b\x4c\xc4\x0e\x00\x84\x7a\x02\xe6\x18\x00\x00\x00"
 
@@ -199,7 +199,7 @@ let outcome ?(full = true) rng s =
     (cuttings ~full rng s);
   whole
 
-(* The kind of an error, without the details that decompress gives. *)
+(* The kind of an error, without the details that zlib gives. *)
 let kind = function
   | Ok _ -> "the same output"
   | Error m -> (

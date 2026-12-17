@@ -7,10 +7,9 @@
   damaged: 1 error: compression method 136, not deflate
   damaged: 1 error: compression method 247, not deflate
   damaged: 1 error: compression method 9, not deflate
-  damaged: 4 error: invalid deflate data
+  damaged: 5 error: invalid deflate data
   damaged: 6 error: not gzip data
   damaged: 2 error: reserved flags set
-  damaged: 1 error: truncated
   damaged: 20 the same output
 == fixed Huffman codes: 33 bytes, "hello, world\n"
   a byte more: error: data after the gzip data
@@ -114,4 +113,4 @@
 == a reserved flag: error: reserved flags set
 == compression method 7: error: compression method 7, not deflate
 == the header only: error: truncated
-== a dynamic block's header, then zeros: error: invalid deflate data: index out of bounds
+== a dynamic block's header, then zeros: error: invalid deflate data: too many length or distance symbols

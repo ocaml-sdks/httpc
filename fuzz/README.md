@@ -13,11 +13,12 @@ code, for ocaml-tls and x509, and for the client as a whole:
   and POSTs, over HTTP/1.1 or HTTP/2, against servers that answer each
   request with the bytes the input gives. The comment at the top of
   `fuzz_client.ml` says how the input reads.
-- `fuzz_gunzip`: httpc's gzip decoder (`lib/gunzip.ml`), and with it the
-  deflate decoder of `decompress` that it drives. The output must be the
-  same, and end the same way, whether the input comes at once, in two
-  pieces or one byte at a time, and whatever the size of the output
-  buffer.
+- `fuzz_gunzip`: httpc's gzip decoder (`lib/gunzip.ml`), and with it
+  zlib's deflate decoder, through camlzip. AFL sees the branches of the
+  OCaml code only, not those of zlib, which is not instrumented. The
+  output must be the same, and end the same way, whether the input comes
+  at once, in two pieces or one byte at a time, and whatever the size of
+  the output buffer.
 - `fuzz_proxy`: httpc's proxy code (`lib/proxy.ml`), chosen by the
   input's first byte. The reader of the proxy's answer to CONNECT decides
   the same whether the answer comes at once, in two pieces or one byte at

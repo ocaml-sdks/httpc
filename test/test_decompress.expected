@@ -205,7 +205,7 @@
 (the bomb: 487512 bytes, for 77400001)
 == the default limit
   asked: GET, Accept-Encoding: gzip
-  200 [], body: the response's body is larger than 67108864 bytes, after 67108864 bytes
+  200 [], body: the response's body is larger than 67108864 bytes, after 67100123 bytes
   connections opened: 1, open: 0
 == cut in pieces, with a Content-Length: 56 runs, 0 wrong
 == cut in pieces, chunked: 56 runs, 0 wrong

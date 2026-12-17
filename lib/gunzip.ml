@@ -1,5 +1,3 @@
-module Crc = Checkseum.Crc32
-
 (* The header's flags. *)
 let fhcrc = 2
 let fextra = 4
@@ -14,7 +12,7 @@ type state =
   | Name
   | Comment
   | Header_crc of int * int (* bytes read of CRC16, and its value *)
-  | Deflate of De.Inf.decoder
+  | Deflate of Zlib.stream
   | Trailer of int (* bytes read of CRC32 and ISIZE *)
   | Ended
   | Failed of string
@@ -23,119 +21,101 @@ type t = {
   mutable state : state;
   mutable members : int; (* complete so far *)
   mutable flags : int;
-  mutable header_crc : Crc.t; (* of the header's bytes, for FHCRC *)
+  mutable header_crc : int32; (* of the header's bytes, for FHCRC *)
   trailer : Bytes.t;
-  out : De.bigstring;
-  window : De.window;
-  mutable crc : Crc.t; (* of the member's output *)
+  out : Bigstringaf.t; (* the output that [next] gives *)
+  zout : Bytes.t; (* where zlib writes its output, copied to [out] *)
+  zin : Bytes.t;
+      (* zlib reads bytes, not bigstrings: the input's bytes are copied
+         here. From [zpos] to [zstop], they are those of [input] just
+         before [pos]. *)
+  mutable zpos : int;
+  mutable zstop : int;
+  mutable pending : bool;
+      (* zlib filled [zout]: it may hold more output, without more input *)
+  mutable crc : int32; (* of the member's output *)
   mutable size : int32; (* of the member's output, modulo 2^32 *)
-  mutable handed_out : bool; (* [out] holds output given by [next] *)
-  (* The input: [carry] first, then [input] from [pos] to [stop]. *)
+  (* The input: [input] from [pos] to [stop]. *)
   mutable input : Bigstringaf.t;
   mutable pos : int;
   mutable stop : int;
   mutable eof : bool;
-  mutable carry : string;
-      (* bytes that [De.Inf] read past the end of the deflate data, and that
-         came before [input]: the trailer's first bytes *)
-  mutable given : bool; (* [input] from [pos] was given to [De.Inf] *)
-  mutable recent : string;
-      (* the last bytes given to [De.Inf] before [input], at most
-         [recent_max] *)
 }
-
-(* [De.Inf] may read bytes past the end of the deflate data: one in the
-   tests; from decompress 1.6.1's code, at most 3, as it holds at most 30
-   bits. 8 leaves a margin, and fits in a trailer. *)
-let recent_max = 8
 
 let create ?(buffer_size = 16384) () =
   {
     state = Member;
     members = 0;
     flags = 0;
-    header_crc = Crc.default;
+    header_crc = 0l;
     trailer = Bytes.create 8;
-    out = De.bigstring_create buffer_size;
-    window = De.make_window ~bits:15;
-    crc = Crc.default;
+    out = Bigstringaf.create buffer_size;
+    zout = Bytes.create buffer_size;
+    zin = Bytes.create 16384;
+    zpos = 0;
+    zstop = 0;
+    pending = false;
+    crc = 0l;
     size = 0l;
-    handed_out = false;
     input = Bigstringaf.empty;
     pos = 0;
     stop = 0;
     eof = false;
-    carry = "";
-    given = false;
-    recent = "";
   }
 
 let input t buf ~off ~len =
   if len > 0 then (
     t.input <- buf;
     t.pos <- off;
-    t.stop <- off + len;
-    t.given <- false)
+    t.stop <- off + len)
 
 let finish t = t.eof <- true
 
+(* zlib's memory is freed now rather than by the GC. *)
+let end_deflate t =
+  match t.state with Deflate z -> Zlib.inflate_end z | _ -> ()
+
 let fail t m =
+  end_deflate t;
   t.state <- Failed m;
   `Error m
 
-let available t = String.length t.carry + (t.stop - t.pos)
-
 (* One byte of the input, which must have one. *)
 let byte t =
-  if t.carry <> "" then (
-    let c = t.carry.[0] in
-    t.carry <- String.sub t.carry 1 (String.length t.carry - 1);
-    Char.code c)
-  else
-    let c = Bigstringaf.get t.input t.pos in
-    t.pos <- t.pos + 1;
-    Char.code c
+  let c = Bigstringaf.get t.input t.pos in
+  t.pos <- t.pos + 1;
+  Char.code c
 
-(* One byte of a header, counted in its CRC. [carry] is empty in a header:
-   it holds less than a trailer. *)
+(* One byte of a header, counted in its CRC. *)
 let header_byte t =
   let c = byte t in
   t.header_crc <-
-    Crc.digest_string (String.make 1 (Char.chr c)) 0 1 t.header_crc;
+    Zlib.update_crc_string t.header_crc (String.make 1 (Char.chr c)) 0 1;
   c
 
 (* [n] bytes of a header, from [input]. *)
 let header_bytes t n =
-  t.header_crc <- Crc.digest_bigstring t.input t.pos n t.header_crc;
+  t.header_crc <-
+    Zlib.update_crc_string t.header_crc
+      (Bigstringaf.substring t.input ~off:t.pos ~len:n)
+      0 n;
   t.pos <- t.pos + n
 
-(* The last [n] bytes of [s]. *)
-let last n s = String.sub s (String.length s - n) n
-
-let output t n =
-  t.crc <- Crc.digest_bigstring t.out 0 n t.crc;
-  t.size <- Int32.add t.size (Int32.of_int n);
-  t.handed_out <- true;
-  `Output (t.out, 0, n)
-
 let rec next t =
-  if t.handed_out then (
-    t.handed_out <- false;
-    match t.state with Deflate d -> De.Inf.flush d | _ -> ());
   match t.state with
   | Failed m -> `Error m
   | Ended -> `End
-  | Deflate d -> inflate t d
+  | Deflate z -> inflate t z
   | Member ->
-      if available t > 0 then (
-        t.header_crc <- Crc.default;
+      if t.pos < t.stop then (
+        t.header_crc <- 0l;
         t.state <- Fixed 0;
         next t)
       else if t.eof then (
         t.state <- Ended;
         `End)
       else `Await
-  | _ when available t = 0 -> if t.eof then fail t "truncated" else `Await
+  | _ when t.pos = t.stop -> if t.eof then fail t "truncated" else `Await
   | Fixed n -> (
       let c = header_byte t in
       let not_gzip () =
@@ -183,7 +163,7 @@ let rec next t =
       if n = 0 then (
         t.state <- Header_crc (1, v);
         next t)
-      else if v <> Int32.to_int (Crc.to_int32 t.header_crc) land 0xffff then
+      else if v <> Int32.to_int t.header_crc land 0xffff then
         fail t "a header CRC that does not match the header"
       else (
         field t `Deflate;
@@ -193,7 +173,7 @@ let rec next t =
       if n < 7 then (
         t.state <- Trailer (n + 1);
         next t)
-      else if Bytes.get_int32_le t.trailer 0 <> Crc.to_int32 t.crc then
+      else if Bytes.get_int32_le t.trailer 0 <> t.crc then
         fail t "a CRC-32 that does not match the data"
       else if Bytes.get_int32_le t.trailer 4 <> t.size then
         fail t "a length that does not match the data"
@@ -214,62 +194,45 @@ and field t f =
   | `Comment -> field t `Header_crc
   | `Header_crc when has fhcrc -> t.state <- Header_crc (0, 0)
   | `Header_crc | `Deflate ->
-      t.crc <- Crc.default;
+      t.crc <- 0l;
       t.size <- 0l;
-      t.recent <- "";
-      t.given <- false;
-      t.state <- Deflate (De.Inf.decoder `Manual ~o:t.out ~w:t.window)
+      t.zpos <- 0;
+      t.zstop <- 0;
+      t.pending <- false;
+      (* Raw deflate data, without zlib's header. *)
+      t.state <- Deflate (Zlib.inflate_init false)
 
-(* decompress 1.6.1 raises [Invalid_argument] on some invalid data, such
-   as the header of a dynamic block followed by zeros. *)
-and decode d =
-  match De.Inf.decode d with
-  | r -> r
-  | exception Invalid_argument m -> `Malformed m
-
-and inflate t d =
-  if (not t.given) && t.pos < t.stop then (
-    De.Inf.src d t.input t.pos (t.stop - t.pos);
-    t.given <- true);
-  match decode d with
-  | `Await ->
-      (* The input given is used. *)
-      if t.given then (
-        let n = min (t.stop - t.pos) recent_max in
-        let s =
-          t.recent ^ Bigstringaf.substring t.input ~off:(t.stop - n) ~len:n
-        in
-        t.recent <- last (min recent_max (String.length s)) s;
-        t.pos <- t.stop;
-        t.given <- false);
-      if t.eof then fail t "truncated" else `Await
-  | `Flush ->
-      let n = Bigstringaf.length t.out - De.Inf.dst_rem d in
-      if n > 0 then output t n
-      else (
-        De.Inf.flush d;
-        next t)
-  | `Malformed m -> fail t ("invalid deflate data: " ^ m)
-  | `End ->
-      (* [De.Inf] may have read bytes past the end of the deflate data: it
-         gives them back one at a time, at each call that follows. Some may
-         have come before [input]. *)
-      let rec settle u k =
-        if k = 0 then u
-        else
-          match decode d with
-          | `End when De.Inf.src_rem d <> u -> settle (De.Inf.src_rem d) (k - 1)
-          | _ -> u
-      in
-      let u = settle (De.Inf.src_rem d) recent_max in
-      let given = if t.given then t.stop - t.pos else 0 in
-      if u < 0 || u > given + String.length t.recent then
-        fail t "invalid deflate data: its end cannot be located"
-      else (
-        if u <= given then t.pos <- t.stop - u
-        else t.carry <- last (u - given) t.recent;
-        t.given <- false;
-        t.recent <- "";
-        t.state <- Trailer 0;
-        let n = Bigstringaf.length t.out - De.Inf.dst_rem d in
-        if n > 0 then output t n else next t)
+and inflate t z =
+  if t.zpos = t.zstop && t.pos < t.stop then (
+    let n = min (t.stop - t.pos) (Bytes.length t.zin) in
+    Bigstringaf.blit_to_bytes t.input ~src_off:t.pos t.zin ~dst_off:0 ~len:n;
+    t.pos <- t.pos + n;
+    t.zpos <- 0;
+    t.zstop <- n);
+  if t.zpos = t.zstop && not t.pending then
+    if t.eof then fail t "truncated" else `Await
+  else
+    match
+      Zlib.inflate z t.zin t.zpos (t.zstop - t.zpos) t.zout 0
+        (Bytes.length t.zout) Zlib.Z_NO_FLUSH
+    with
+    | exception Zlib.Error (_, m) -> fail t ("invalid deflate data: " ^ m)
+    | finished, used_in, used_out ->
+        t.zpos <- t.zpos + used_in;
+        t.pending <- (not finished) && used_out = Bytes.length t.zout;
+        if finished then (
+          (* zlib reads no byte past the end of the deflate data: those it
+             did not use go back to the input, for the trailer. *)
+          t.pos <- t.pos - (t.zstop - t.zpos);
+          t.zpos <- 0;
+          t.zstop <- 0;
+          end_deflate t;
+          t.state <- Trailer 0);
+        if used_out > 0 then (
+          t.crc <- Zlib.update_crc t.crc t.zout 0 used_out;
+          t.size <- Int32.add t.size (Int32.of_int used_out);
+          Bigstringaf.blit_from_bytes t.zout ~src_off:0 t.out ~dst_off:0
+            ~len:used_out;
+          `Output (t.out, 0, used_out))
+        else if finished || used_in > 0 || t.zpos = t.zstop then next t
+        else fail t "invalid deflate data: no progress"

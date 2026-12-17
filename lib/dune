@@ -12,5 +12,4 @@
   ipaddr
   bigstringaf
   ptime
-  decompress.de
-  checkseum))
+  camlzip))

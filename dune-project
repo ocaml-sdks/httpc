@@ -31,10 +31,16 @@
   domain-name
   ipaddr
   ptime
+  (camlzip
+   (>= 1.13))
   (decompress
-   (>= 1.6.0))
+   (and
+    :with-test
+    (>= 1.6.0)))
   (checkseum
-   (>= 0.4.0))
+   (and
+    :with-test
+    (>= 0.4.0)))
   (mirage-crypto-rng :with-test)))
 
 (package

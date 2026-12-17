@@ -1,7 +1,7 @@
 (* A gzip decoder (RFC 1952) without I/O, which takes its input in pieces
    of any size: a body's chunks as they arrive. The deflate data goes to
-   [De.Inf], from decompress; the members' headers and trailers are read
-   here, since [Gz.Inf] loses a header cut between two pieces.
+   zlib, through camlzip; the members' headers and trailers are read here,
+   as camlzip gives no access to zlib's own gzip decoder.
 
    The input is a series of gzip members, one or more, or nothing at all,
    which gives nothing. Anything else after a member is an error, as is

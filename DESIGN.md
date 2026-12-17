@@ -312,15 +312,16 @@ megabyte of gzip can make a gigabyte. `Body.to_string ~max` puts the same
 kind of limit on any body, such as an error's body that a runner keeps.
 
 The decoder takes the body's chunks as they come, with an output buffer
-of 16 KiB and a window of 32 KiB. decompress's `Gz.Inf` loses a gzip
-header cut between two chunks, so httpc reads the headers and trailers
-of members itself, and gives the deflate data to `De.Inf`. At the end of
-the deflate data, `De.Inf` may have read a few bytes of the trailer, which
-it gives back one at a time, as it is asked again; those bytes may come
-from an earlier chunk, so the decoder keeps the last few bytes it gave.
-decompress 1.6.1 raises `Invalid_argument` on some invalid deflate data,
-such as the header of a dynamic block followed by zeros: the decoder
-takes it as invalid data.
+of 16 KiB and a window of 32 KiB. It reads the headers and trailers of
+members itself, and gives the deflate data to zlib, through camlzip,
+whose `Zlib.inflate` takes raw deflate data but not gzip's framing. zlib
+reads no byte past the end of the deflate data, and says how many it
+used, so the trailer starts where it stopped. camlzip reads and writes
+`bytes`, not bigstrings: each chunk is copied in, 16 KiB at a time, and
+each output is copied out, which costs little next to inflating. When
+zlib fills the output buffer, it may hold more output back: the decoder
+asks for it before asking for more input. httpc used `decompress`, in
+OCaml, before; zlib decodes JSON in a fifth of its instructions.
 `test/test_gunzip.ml` checks that the decoder's output does not depend on
 how its input is cut.
 
@@ -662,7 +663,7 @@ released.
    environment as libcurl reads it, with CONNECT for https), happy
    eyeballs (done), a timeout for each phase (done), client
    certificates (done, with ocaml-tls and with OpenSSL, for each client),
-   decompression with `decompress` (done: gzip, with a limit on the
+   decompression (done: gzip, with zlib, with a limit on the
    decompressed size).
 5. **Hand-overs**: a connection given to a WebSocket after `101` (done:
    `Client.upgrade`, over HTTP/1.1, on a connection that leaves the pool

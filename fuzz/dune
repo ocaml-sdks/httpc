@@ -16,7 +16,7 @@
 (executable
  (name fuzz_gunzip)
  (modules gunzip fuzz_gunzip)
- (libraries unix bigstringaf decompress.de checkseum))
+ (libraries unix bigstringaf camlzip))
 
 ; The whole client, over the tests' virtual runner.
 

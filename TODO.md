@@ -81,14 +81,3 @@ is not worth it.
   avoid the copy, but it changes h2's API: a proposal for upstream, after
   the copies that need no API change are gone (upstream #270 removes an
   intermediate one).
-- **Decompression with zlib.** `lib/gunzip.ml` reads gzip's framing
-  itself and gives the deflate data to `decompress`, in OCaml, whose gzip
-  decoder had bugs (fixes prepared for upstream). camlzip or bytesrw's
-  `bytesrw.zlib`, both bindings to the C zlib, would be the reference
-  implementation, and probably faster, at the cost of a C dependency.
-  bytesrw also binds zstd, which some servers send. Measure before
-  choosing, and keep `fuzz_gunzip`'s checks for whichever is used.
-  If decompress stays: once its `src_rem` is exact at the end of the
-  stream (branch `fix-inf-src-rem`, for upstream), `lib/gunzip.ml` no
-  longer has to call `De.Inf.decode` until `src_rem` stops changing, nor
-  to keep the last bytes of the previous input (`recent`).

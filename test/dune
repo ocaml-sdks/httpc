@@ -109,7 +109,7 @@
 (executable
  (name test_gunzip)
  (modules gunzip test_gunzip)
- (libraries bigstringaf decompress.de decompress.gz checkseum))
+ (libraries bigstringaf camlzip decompress.de decompress.gz checkseum))
 
 (rule
  (alias runtest)

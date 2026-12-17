@@ -424,6 +424,7 @@ module Make (R : RUNNER) = struct
   }
 
   type deadlines = {
+    duration : float; (* its key in the table *)
     queue : deadline Queue.t;
     mutable cancelled : int; (* in the queue *)
     mutable armed : bool; (* the timer is set *)
@@ -461,7 +462,13 @@ module Make (R : RUNNER) = struct
   let rec arm t q =
     drop_cancelled q;
     match Queue.peek_opt q.queue with
-    | None -> q.armed <- false
+    | None -> (
+        (* Empty: out of the table, which keeps a few durations only, so
+           that durations used once do not take their places. *)
+        q.armed <- false;
+        match Hashtbl.find_opt t.deadlines q.duration with
+        | Some q' when q' == q -> Hashtbl.remove t.deadlines q.duration
+        | _ -> ())
     | Some d ->
         q.armed <- true;
         ignore
@@ -497,7 +504,12 @@ module Make (R : RUNNER) = struct
           | Some q -> q
           | None ->
               let q =
-                { queue = Queue.create (); cancelled = 0; armed = false }
+                {
+                  duration;
+                  queue = Queue.create ();
+                  cancelled = 0;
+                  armed = false;
+                }
               in
               Hashtbl.replace t.deadlines duration q;
               q

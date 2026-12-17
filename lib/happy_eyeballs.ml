@@ -169,9 +169,9 @@ struct
           if not !finished then
             match !pending with
             | [] ->
-                (* Nothing left to try: a query still in progress is not
-                   waited for once an attempt failed. *)
-                if !running = 0 && ((not (resolving ())) || !errors <> []) then
+                (* Nothing left to try: the race ends once no query is in
+                   progress, as the other family may still come. *)
+                if !running = 0 && not (resolving ()) then
                   finish (Error (failure ()))
             | addr :: rest ->
                 pending := rest;

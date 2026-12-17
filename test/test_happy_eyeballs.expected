@@ -123,7 +123,13 @@ example.test false
 0.01s: IPv4 answer
 0.06s: try 4a
 0.07s: connected to 4a
-== the IPv6 query hangs, IPv4 fails: no wait for IPv6
+== IPv6 fails at once, before the IPv4 answer, which then connects
+0.01s: IPv6 answer
+0.01s: try 6a
+0.03s: IPv4 answer
+0.03s: try 4a
+0.04s: connected to 4a
+== the IPv6 query hangs, IPv4 fails: the wait ends with the caller's
 0.01s: IPv4 answer
 0.06s: try 4a
-0.16s: failed: 4a refused
+5.00s: cancelled

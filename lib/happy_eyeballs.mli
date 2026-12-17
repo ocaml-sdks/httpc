@@ -92,8 +92,8 @@ end) : sig
       The addresses go alternately of each family, IPv6 first; those of an
       answer that comes later go before the addresses not tried yet. The
       attempts then go as with {!connect}. A query that fails counts as an
-      empty answer. Once every address given has been tried and an attempt
-      failed, a query still in progress is not waited for. The order between
+      empty answer. A query still in progress is waited for, even once every
+      address given has failed: the caller's timeout bounds the wait. The order between
       the families is IPv6 first, whatever the system's preference
       ([gai.conf]); within a family, the resolver's.
 

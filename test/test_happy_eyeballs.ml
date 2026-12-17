@@ -217,6 +217,11 @@ let () =
   test_host "the IPv6 query hangs: IPv4 after 50 ms" ~v6:Never
     ~v4:(Answer (0.01, [ ("4a", Connect 0.01) ]))
     ();
-  test_host "the IPv6 query hangs, IPv4 fails: no wait for IPv6" ~v6:Never
+  test_host "IPv6 fails at once, before the IPv4 answer, which then connects"
+    ~v6:(Answer (0.01, [ ("6a", Fail 0.001) ]))
+    ~v4:(Answer (0.03, [ ("4a", Connect 0.01) ]))
+    ();
+  test_host "the IPv6 query hangs, IPv4 fails: the wait ends with the caller's"
+    ~cancel_after:5. ~v6:Never
     ~v4:(Answer (0.01, [ ("4a", Fail 0.1) ]))
     ()

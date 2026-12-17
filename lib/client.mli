@@ -176,6 +176,9 @@ type meth =
 
 val meth_to_string : meth -> string
 
+val meth_of_string : string -> meth
+(** A constructor for the eight methods, in uppercase, or [`Other]. *)
+
 (** {1 Configuration} *)
 
 (** How https connections are secured. *)

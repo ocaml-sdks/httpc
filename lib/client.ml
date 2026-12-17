@@ -64,6 +64,17 @@ let meth_to_string : meth -> string = function
   | `TRACE -> "TRACE"
   | `Other s -> s
 
+let meth_of_string : string -> meth = function
+  | "GET" -> `GET
+  | "HEAD" -> `HEAD
+  | "POST" -> `POST
+  | "PUT" -> `PUT
+  | "DELETE" -> `DELETE
+  | "PATCH" -> `PATCH
+  | "OPTIONS" -> `OPTIONS
+  | "TRACE" -> `TRACE
+  | s -> `Other s
+
 type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
 
 (* Whether [s] contains [sub]. *)

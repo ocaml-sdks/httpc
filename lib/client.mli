@@ -503,6 +503,8 @@ type error = {
           {!S.Body.to_string}. *)
     ];
 }
+(** Why a request failed. [reason] may gain cases in later versions: a
+    match on it keeps a case for the others. *)
 
 val error_to_string : error -> string
 
@@ -550,7 +552,9 @@ module type S = sig
   type scope
 
   type t
-  (** A pool and its configuration, shared by any number of requests. *)
+  (** A pool and its configuration, shared by any number of requests. A
+      client is not safe to use from several domains: each domain makes its
+      own. *)
 
   val create :
     tls:tls -> ?certificate:certificate -> ?config:config -> scope -> t
@@ -594,7 +598,9 @@ module type S = sig
         {!to_string}). A decompressed body gives slices of at most 16 KiB. *)
 
     val abort : t -> unit
-    (** Stops at once, and closes the connection. *)
+    (** Stops at once: over HTTP/1.1, that closes the connection; over
+        HTTP/2, it resets the request's stream, and the connection goes
+        on. Nothing happens to a body already read to its end. *)
 
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
@@ -752,7 +758,10 @@ module type S = sig
   (** What happened so far, all hosts together. *)
 
   val close : t -> unit
-  (** Closes the idle connections, and those that become idle. *)
+  (** Closes the idle connections, and those that become idle. It returns
+      at once: requests in progress go on, and their connections close
+      when they end. Nothing waits for them; with Eio, the switch's end
+      closes them all. *)
 end
 
 module Make (R : RUNNER) : S with type 'a io = 'a R.io and type scope = R.scope

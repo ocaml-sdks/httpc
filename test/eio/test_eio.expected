@@ -1,3 +1,6 @@
+== a timer cancelled after it went off
+fired
+cancelled: no effect
 == three requests, one after the other
 200 you asked for /a
 200 you asked for /b

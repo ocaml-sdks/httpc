@@ -57,6 +57,9 @@ module Make_runner (T : TLS) = struct
         f ();
         `Stop_daemon)
 
+  (* [context] is the timer's while it sleeps only: Eio refuses to cancel a
+     context that has finished, and [f] runs outside it, so that cancelling
+     the timer from [f] does not cancel [f]. *)
   let timer { sw; clock; _ } d f =
     let cancelled = ref false in
     let context = ref None in
@@ -64,10 +67,11 @@ module Make_runner (T : TLS) = struct
         (try
            Eio.Cancel.sub (fun c ->
                context := Some c;
-               if not !cancelled then (
-                 Eio.Time.sleep clock d;
-                 if not !cancelled then f ()))
+               Fun.protect
+                 ~finally:(fun () -> context := None)
+                 (fun () -> if not !cancelled then Eio.Time.sleep clock d))
          with Eio.Cancel.Cancelled _ when !cancelled -> ());
+        if not !cancelled then f ();
         `Stop_daemon);
     fun () ->
       if not !cancelled then (
@@ -108,13 +112,15 @@ module Make_runner (T : TLS) = struct
                match
                  Eio.Cancel.sub (fun c ->
                      context := Some c;
-                     if !stopped then failwith "cancelled";
-                     Eio.Net.connect ~sw net addr)
+                     Fun.protect
+                       ~finally:(fun () -> context := None)
+                       (fun () ->
+                         if !stopped then failwith "cancelled";
+                         Eio.Net.connect ~sw net addr))
                with
                | exception Eio.Cancel.Cancelled _ when !stopped ->
                    Eio.Promise.resolve set_ready (Error (Failure "cancelled"))
                | flow ->
-                   context := None;
                    (* Requests are written whole: Nagle's algorithm would
                       only hold back the next one, or an HTTP/2 frame,
                       until the server acknowledges the last. *)

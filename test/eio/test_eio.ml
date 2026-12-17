@@ -21,6 +21,15 @@ let fetch ?timeout ?(label = "") client url =
 let config =
   { C.default_config with idle_timeout = 2.; http2_idle_timeout = 2. }
 
+(* The runner's scope, as [Httpc_eio.create] makes it. *)
+let runner_scope ~sw ~(net : _ Eio.Net.t) ~(clock : _ Eio.Time.clock) =
+  {
+    Httpc_eio.Runner.sw;
+    net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
+    clock :> float Eio.Time.clock_ty Eio.Resource.t;
+    tls = ();
+  }
+
 let () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env and clock = Eio.Stdenv.clock env in
@@ -64,6 +73,13 @@ let () =
       (l.accepted - accepted_before)
       note
   in
+  print "== a timer cancelled after it went off";
+  (let scope = runner_scope ~sw ~net ~clock in
+   let cancel = Httpc_eio.Runner.timer scope 0.01 (fun () -> print "fired") in
+   Eio.Time.sleep clock 0.05;
+   match cancel () with
+   | () -> print "cancelled: no effect"
+   | exception e -> print "cancel raised %s" (Printexc.to_string e));
   print "== three requests, one after the other";
   counted l [ client ] (fun () ->
       List.iter (fun p -> fetch client (url p)) [ "/a"; "/b"; "/c" ]);

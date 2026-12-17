@@ -59,8 +59,15 @@ type codec = {
   codec_shutdown : unit -> unit;
 }
 
-type writer = W1 of H.Body.Writer.t | W2 of H2.Body.Writer.t | No_writer
-type reader = R1 of H.Body.Reader.t | R2 of H2.Body.Reader.t
+(* [W_pass] and [R_pass]: after [101 Switching Protocols], the bytes both
+   ways, past httpun ([pass]). *)
+type writer =
+  | W1 of H.Body.Writer.t
+  | W2 of H2.Body.Writer.t
+  | W_pass
+  | No_writer
+
+type reader = R1 of H.Body.Reader.t | R2 of H2.Body.Reader.t | R_pass
 
 type request = {
   conn : t;
@@ -86,6 +93,7 @@ type request = {
       (* HTTP/2: the body's length, from Content-Length *)
   mutable received : int64; (* HTTP/2: the bytes of the body read *)
   mutable trailers : (string * string) list; (* HTTP/2: the response's *)
+  upgrade : bool; (* HTTP/1.1: asks to switch protocols *)
   on_response : response -> unit;
   on_error : error -> unit;
 }
@@ -102,6 +110,32 @@ and h2 = {
 }
 
 and proto = Pending | P1 of H.Client_connection.t | P2 of h2
+
+(* The connection handed over after [101 Switching Protocols]: a codec that
+   passes the bytes on as they are. *)
+and pass = {
+  mutable on_read :
+    ((Bigstringaf.t -> off:int -> len:int -> unit) * (unit -> unit)) option;
+      (* a read waiting for bytes *)
+  mutable reader_waiting : (unit -> unit) option; (* [yield_reader]'s *)
+  mutable held : string; (* bytes that came with the end of the input *)
+  mutable ready : (unit -> unit) option;
+      (* a read's callback, called once [plain] has moved past its bytes *)
+  mutable input_ended : bool;
+  mutable live : bool;
+      (* httpun's read of the 101's head has returned: [plain] holds the new
+         protocol's bytes only *)
+  queue : string Queue.t; (* written, and not taken yet *)
+  mutable queued : int; (* the bytes written so far *)
+  mutable done_ : int; (* those handed to the socket *)
+  mutable skip : int;
+      (* httpun's bytes in the write in flight at the switch, not the new
+         protocol's *)
+  mutable marks : (int * (unit -> unit)) list;
+      (* flushes, waiting for [done_] to reach their count *)
+  mutable writer_waiting : (unit -> unit) option; (* [yield_writer]'s *)
+  mutable closed : bool;
+}
 
 and t = {
   https : bool;
@@ -138,6 +172,7 @@ and t = {
   mutable codec_writer_waiting : bool;
   mutable on_change : unit -> unit;
   mutable shut : bool;
+  mutable pass : pass option;
 }
 
 (* Each stream may hold this many bytes of a response body not read yet;
@@ -253,7 +288,7 @@ let request_error r reason =
 let whole_h2 r =
   match r.reader with
   | Some (R2 _) -> r.server_ended && not r.cut
-  | Some (R1 _) | None -> false
+  | Some (R1 _ | R_pass) | None -> false
 
 (* The requests fail with the connection's first failure, not with what
    followed from it, such as reading a socket closed because of it. An
@@ -313,7 +348,7 @@ let finish r =
               H2.Client_connection.cancel_request h.h2
                 ~error_code:H2.Error_code.NoError w
           | _ -> ())
-      | W1 _ | No_writer ->
+      | W1 _ | W_pass | No_writer ->
           remove r;
           shutdown r.conn);
     release r)
@@ -498,6 +533,7 @@ let create ?tls ?https ?(protocol = `Http1) () =
       codec_writer_waiting = false;
       on_change = ignore;
       shut = false;
+      pass = None;
     }
   in
   (match (tls, protocol) with
@@ -568,7 +604,7 @@ let codec_raised t e =
     match r.reader with
     | Some (R1 reader) -> H.Body.Reader.is_closed reader
     | Some (R2 _) -> r.server_ended && not r.cut
-    | None -> false
+    | Some R_pass | None -> false
   in
   List.iter
     (fun r -> if not (whole r) then request_error r (`Malformed_response m))
@@ -577,6 +613,28 @@ let codec_raised t e =
   wake_writer t;
   t.on_change ()
 
+(* After a switch of protocols: the read that got bytes is told. *)
+let fire_pass t =
+  match t.pass with
+  | Some ({ ready = Some k; _ } as p) ->
+      p.ready <- None;
+      k ()
+  | _ -> ()
+
+(* The codec takes what it can of the first [len] bytes of [plain]. *)
+let codec_take t c len =
+  match c.read t.plain ~off:t.plain_off ~len with
+  | used ->
+      t.plain_off <- t.plain_off + used;
+      t.plain_len <- t.plain_len - used;
+      t.codec_read <- t.codec_read + used;
+      fire_pass t;
+      used
+  | exception (Out_of_memory as e) -> raise e
+  | exception e ->
+      codec_raised t e;
+      0
+
 let rec pump t =
   match t.codec with
   | None -> ()
@@ -584,15 +642,7 @@ let rec pump t =
   | Some c -> (
       if t.plain_len > 0 then
         match c.next_read_operation () with
-        | `Read -> (
-            match c.read t.plain ~off:t.plain_off ~len:t.plain_len with
-            | used ->
-                t.plain_off <- t.plain_off + used;
-                t.plain_len <- t.plain_len - used;
-                t.codec_read <- t.codec_read + used;
-                if used > 0 then pump t
-            | exception (Out_of_memory as e) -> raise e
-            | exception e -> codec_raised t e)
+        | `Read -> if codec_take t c t.plain_len > 0 then pump t
         | `Yield | `Close -> ())
 
 (* What h2 does not report, after h2 has read the frames: a response is
@@ -706,6 +756,13 @@ let rec head_bytes t scanned =
           head_bytes t 0))
       else (
         t.head <- None;
+        (* A request that asks to switch protocols: httpun takes the head
+           only, since what follows a 101 is the new protocol's. *)
+        (match (t.active, t.codec) with
+        | r :: _, Some c when r.upgrade ->
+            ignore (codec_take t c i);
+            Option.iter (fun p -> p.live <- true) t.pass
+        | _ -> ());
         pump t)
 
 let feed t data =
@@ -759,6 +816,7 @@ let read_eof t =
         | exception e -> codec_raised t e)
     | None -> ());
     t.plain_len <- 0;
+    fire_pass t;
     end_reading t;
     wake_writer t)
 
@@ -1004,9 +1062,113 @@ let parse_error = function
        status line"
   | m -> m
 
-let request t ~meth ~target ~headers ~length ~on_response ~on_error =
+(* After [101 Switching Protocols]. Reading: [plain]'s bytes go to the
+   read waiting, copied, since [plain] is reused; none waiting, they stay.
+   Writing: what [write] was given, in order. *)
+let wake = function Some k -> k () | None -> ()
+
+let pass_flushed p =
+  let ready, waiting = List.partition (fun (n, _) -> n <= p.done_) p.marks in
+  p.marks <- waiting;
+  List.iter (fun (_, k) -> k ()) (List.rev ready)
+
+let pass_codec p =
+  let deliver bs ~off ~len =
+    match p.on_read with
+    | Some (on_read, _) when len > 0 ->
+        p.on_read <- None;
+        let chunk = Bigstringaf.copy bs ~off ~len in
+        p.ready <- Some (fun () -> on_read chunk ~off:0 ~len);
+        len
+    | _ -> 0
+  in
+  {
+    next_read_operation =
+      (fun () ->
+        if p.closed || p.input_ended then `Close
+        else if p.on_read <> None && p.live then `Read
+        else `Yield);
+    read = deliver;
+    read_eof =
+      (fun bs ~off ~len ->
+        let used = deliver bs ~off ~len in
+        p.held <- Bigstringaf.substring bs ~off:(off + used) ~len:(len - used);
+        p.input_ended <- true;
+        (match p.on_read with
+        | Some (_, on_eof) ->
+            p.on_read <- None;
+            p.ready <- Some on_eof
+        | None -> ());
+        len);
+    yield_reader = (fun k -> p.reader_waiting <- Some k);
+    next_write_operation =
+      (fun () ->
+        if not (Queue.is_empty p.queue) then (
+          let data = List.of_seq (Queue.to_seq p.queue) in
+          Queue.clear p.queue;
+          `Write data)
+        else if p.closed then `Close
+        else `Yield);
+    report_write_result =
+      (function
+      | `Ok n ->
+          let theirs = min n p.skip in
+          p.skip <- p.skip - theirs;
+          p.done_ <- p.done_ + n - theirs;
+          pass_flushed p
+      | `Closed ->
+          p.closed <- true;
+          Queue.clear p.queue;
+          p.done_ <- p.queued;
+          pass_flushed p);
+    yield_writer = (fun k -> p.writer_waiting <- Some k);
+    codec_shutdown =
+      (fun () ->
+        p.closed <- true;
+        let r = p.reader_waiting and w = p.writer_waiting in
+        p.reader_waiting <- None;
+        p.writer_waiting <- None;
+        wake r;
+        wake w);
+  }
+
+(* The server switched protocols, as the request asked: httpun, which read
+   the 101's head and no more, is left. *)
+let switch t r =
+  let p =
+    {
+      on_read = None;
+      reader_waiting = None;
+      held = "";
+      ready = None;
+      input_ended = false;
+      live = false;
+      queue = Queue.create ();
+      queued = 0;
+      done_ = 0;
+      skip = Option.value t.writing ~default:0;
+      marks = [];
+      writer_waiting = None;
+      closed = false;
+    }
+  in
+  t.pass <- Some p;
+  t.codec <- Some (pass_codec p);
+  t.codec_writer_waiting <- false;
+  r.responded <- true;
+  r.reader <- Some R_pass;
+  r.writer <- W_pass;
+  r.body_closed <- false;
+  wake_writer t
+
+let write_failure t = t.write_failure
+
+let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
+    ~on_error =
   if not (can_take t) then
     invalid_arg "Httpc.Connection.request: the connection cannot take it";
+  if upgrade && protocol t <> Some `Http1 then
+    invalid_arg "Httpc.Connection.request: an upgrade needs HTTP/1.1";
   let id =
     match t.proto with
     | P2 h ->
@@ -1036,6 +1198,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
       expected = None;
       received = 0L;
       trailers = [];
+      upgrade;
       on_response;
       on_error;
     }
@@ -1087,11 +1250,13 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
           | Some m ->
               (* The framing of what follows cannot be trusted. *)
               fail_malformed t m
+          | None when H.Status.to_code resp.status = 101 && r.upgrade ->
+              switch t r;
+              r.on_response { status = 101; headers }
           | None when H.Status.to_code resp.status = 101 ->
-              (* httpc asks for no upgrade (it refuses an Upgrade header),
-                 and a server must not switch unasked (RFC 9110 §7.8).
-                 httpun has handed the connection over: it carries no
-                 other request. *)
+              (* A server must not switch unasked (RFC 9110 §7.8). httpun
+                 has handed the connection over: it carries no other
+                 request. *)
               fail_malformed t "a 101 Switching Protocols, unasked"
           | None ->
               r.responded <- true;
@@ -1138,7 +1303,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
           | W2 w ->
               H2.Client_connection.cancel_request h.h2 w;
               wake_writer t
-          | W1 _ | No_writer -> ())
+          | W1 _ | W_pass | No_writer -> ())
         else
           let headers = H2.Headers.to_list resp.headers in
           let status = H2.Status.to_code resp.status in
@@ -1151,7 +1316,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
               | W2 w ->
                   H2.Client_connection.cancel_request h.h2 w;
                   wake_writer t
-              | W1 _ | No_writer -> ())
+              | W1 _ | W_pass | No_writer -> ())
           | None ->
               (* A body shorter than its Content-Length is malformed (RFC
                  9113, 8.1.1), but for HEAD, 204 and 304, which have
@@ -1199,7 +1364,7 @@ let request t ~meth ~target ~headers ~length ~on_response ~on_error =
               | W2 w ->
                   H2.Client_connection.cancel_request h.h2 w;
                   wake_writer t
-              | W1 _ | No_writer -> ())
+              | W1 _ | W_pass | No_writer -> ())
       in
       let w =
         H2.Client_connection.request h.h2 ~flush_headers_immediately:true
@@ -1214,6 +1379,16 @@ let write r s =
     match r.writer with
     | W1 w -> H.Body.Writer.write_string w s
     | W2 w -> H2.Body.Writer.write_string w s
+    | W_pass -> (
+        match r.conn.pass with
+        | Some p when (not p.closed) && s <> "" ->
+            Queue.push s p.queue;
+            p.queued <- p.queued + String.length s;
+            let w = p.writer_waiting in
+            p.writer_waiting <- None;
+            wake w;
+            wake_writer r.conn
+        | _ -> ())
     | No_writer -> ()
 
 let flush r k =
@@ -1228,6 +1403,11 @@ let flush r k =
     (match r.writer with
     | W1 w -> H.Body.Writer.flush w (fun _ -> once ())
     | W2 w -> H2.Body.Writer.flush w (fun _ -> once ())
+    | W_pass -> (
+        match r.conn.pass with
+        | Some p when p.done_ < p.queued ->
+            p.marks <- (p.queued, once) :: p.marks
+        | _ -> once ())
     | No_writer -> once ());
     wake_writer r.conn
 
@@ -1244,7 +1424,7 @@ let close_body r =
     (match r.writer with
     | W1 w -> H.Body.Writer.close w
     | W2 w -> H2.Body.Writer.close w
-    | No_writer -> ());
+    | W_pass | No_writer -> ());
     wake_writer r.conn;
     release r)
 
@@ -1288,7 +1468,24 @@ let read_body_slice r ~on_chunk ~on_eof =
       | R1 reader -> H.Body.Reader.schedule_read reader ~on_eof ~on_read
       | R2 reader ->
           H2.Body.Reader.schedule_read reader ~on_eof ~on_read;
-          wake_writer r.conn)
+          wake_writer r.conn
+      | R_pass -> (
+          match r.conn.pass with
+          | None -> on_eof ()
+          | Some p ->
+              if p.held <> "" then (
+                let s = p.held in
+                p.held <- "";
+                on_read
+                  (Bigstringaf.of_string s ~off:0 ~len:(String.length s))
+                  ~off:0 ~len:(String.length s))
+              else if p.input_ended || p.closed then on_eof ()
+              else (
+                p.on_read <- Some (on_read, on_eof);
+                pump r.conn;
+                let k = p.reader_waiting in
+                p.reader_waiting <- None;
+                wake k)))
 
 let read_body r ~on_chunk ~on_eof =
   read_body_slice r

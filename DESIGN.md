@@ -629,10 +629,11 @@ released.
    certificates (done, with ocaml-tls and with OpenSSL, for each client),
    decompression with `decompress` (done: gzip, with a limit on the
    decompressed size).
-5. **Hand-overs**: a connection given to a WebSocket after `101`, and
-   what gcloud's gRPC client needs to move onto httpc. Its first needs
-   are done: the response's trailers over HTTP/2, and PINGs while
-   streams are busy.
+5. **Hand-overs**: a connection given to a WebSocket after `101` (done:
+   `Client.upgrade`, over HTTP/1.1, on a connection that leaves the pool
+   once switched), and what gcloud's gRPC client needs to move onto
+   httpc. Its first needs are done: the response's trailers over HTTP/2,
+   and PINGs while streams are busy.
 
 httpc becomes a default only once it has earned it: h2spec, an
 HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the SDKs'

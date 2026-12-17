@@ -74,3 +74,7 @@ cannot connect: TLS: alert bad certificate (the request was not sent) (sent: fal
 through a proxy's tunnel, the right one:
 200 HTTP/1.1
 200 HTTP/2
+== a connection handed over after a 101, on a real socket
+read: hiONETWOTHREE
+out of the pool: true
+the server saw the end

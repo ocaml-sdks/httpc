@@ -189,6 +189,7 @@ val error_to_string : error -> string
 type response = { status : int; headers : (string * string) list }
 
 val request :
+  ?upgrade:bool ->
   t ->
   meth:string ->
   target:string ->
@@ -204,10 +205,23 @@ val request :
     are known; [on_error] if the request fails, before or after. At most
     one of the two is called, unless the response's body fails after
     [on_response], which calls [on_error]. Raises [Invalid_argument] if
-    not {!can_take}. *)
+    not {!can_take}.
+
+    With [upgrade], over HTTP/1.1 only, the request asks to switch
+    protocols: [headers] says to which, with [Connection: upgrade] and
+    [Upgrade]. A response other than 101 is read as any other. After a
+    101, the connection is the new protocol's: {!write} sends bytes as
+    they are, {!flush} waits for them to be written, and {!read_body}
+    gives the server's, from the first after the 101's head, until the
+    server closes the connection ([on_eof]). {!abort} closes it.
+    Raises [Invalid_argument] over HTTP/2. *)
 
 val write : request -> string -> unit
 (** Adds to the request's body. *)
+
+val write_failure : t -> string option
+(** Why writing to the socket failed, if it did: reading goes on, since the
+    server may have answered. *)
 
 val flush : request -> (unit -> unit) -> unit
 (** The function is called once what was given to {!write} so far is

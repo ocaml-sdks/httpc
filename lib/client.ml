@@ -251,6 +251,25 @@ module type S = sig
     request ->
     (response, error) result io
 
+  module Upgraded : sig
+    type t
+
+    val headers : t -> (string * string) list
+    val read : t -> (string option, error) result io
+    val read_slice : t -> (Body.slice option, error) result io
+    val write : t -> string -> (unit, error) result io
+    val close : t -> unit
+  end
+
+  val upgrade :
+    t ->
+    ?timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    protocol:string ->
+    request ->
+    ([ `Upgraded of Upgraded.t | `Response of response ], error) result io
+
   val connections : t -> int
   val opened : t -> int
   val stats : t -> stats
@@ -311,6 +330,8 @@ module Make (R : RUNNER) = struct
 
   type host = {
     https : bool;
+    http1_only : bool;
+        (* for requests that ask to switch protocols, over HTTP/1.1 only *)
     name : string;
     port : int;
     route : route;
@@ -759,9 +780,8 @@ module Make (R : RUNNER) = struct
     maybe_close_socket conn
 
   and open_connection t h =
-    let alpn =
-      if t.config.http2 then [ "h2"; "http/1.1" ] else [ "http/1.1" ]
-    in
+    let http2 = t.config.http2 && not h.http1_only in
+    let alpn = if http2 then [ "h2"; "http/1.1" ] else [ "http/1.1" ] in
     let tls =
       if not h.https then None
       else
@@ -887,8 +907,7 @@ module Make (R : RUNNER) = struct
                 if conn.socket_closed then R.close secured
                 else conn.socket <- Some secured;
                 Connection.choose c
-                  (if chosen = Some "h2" && t.config.http2 then `Http2
-                   else `Http1);
+                  (if chosen = Some "h2" && http2 then `Http2 else `Http1);
                 return ())
               else return ()
             in
@@ -998,7 +1017,7 @@ module Make (R : RUNNER) = struct
 
   (* A host's connections, by the route too: a proxy's connections carry
      the http requests of every host, and a tunnel is to one host. *)
-  let host t (u : Url.t) route =
+  let host ?(http1_only = false) t (u : Url.t) route =
     let key =
       match route with
       | Direct -> Printf.sprintf "%b/%s/%d" u.https u.host u.port
@@ -1006,6 +1025,7 @@ module Make (R : RUNNER) = struct
       | Tunnel p ->
           Printf.sprintf "%b/%s/%d/tunnel/%s" u.https u.host u.port p.key
     in
+    let key = if http1_only then key ^ "/http1" else key in
     match Hashtbl.find_opt t.hosts key with
     | Some h -> h
     | None ->
@@ -1017,6 +1037,7 @@ module Make (R : RUNNER) = struct
         let h =
           {
             https = u.https;
+            http1_only;
             name;
             port;
             route;
@@ -1026,7 +1047,7 @@ module Make (R : RUNNER) = struct
             tickets = [];
             protocol =
               (if
-                 u.https && t.config.http2
+                 u.https && t.config.http2 && (not http1_only)
                  && match t.config.tls with No_tls -> false | _ -> true
                then `Unknown
                else `Http1);
@@ -1311,7 +1332,7 @@ module Make (R : RUNNER) = struct
               | _ -> false)
             req.headers)
 
-  let perform t h conn ?timeout ~response_timeout ~read_timeout ~gzip
+  let perform t h conn ?timeout ~response_timeout ~read_timeout ~gzip ~upgrade
       (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     conn.served <- conn.served + 1;
@@ -1329,6 +1350,13 @@ module Make (R : RUNNER) = struct
     in
     let headers =
       if gzip then headers @ [ ("Accept-Encoding", "gzip") ] else headers
+    in
+    let headers =
+      match upgrade with
+      | Some p ->
+          strip [ "connection"; "upgrade" ] headers
+          @ [ ("Connection", "Upgrade"); ("Upgrade", p) ]
+      | None -> headers
     in
     (* Through a proxy, an http request goes in absolute form (RFC 9112
        §3.2.2), with the proxy's credentials. *)
@@ -1366,7 +1394,8 @@ module Make (R : RUNNER) = struct
           in
           let r =
             lazy
-              (Connection.request conn.c ~meth:req.meth ~target ~headers ~length
+              (Connection.request conn.c ~upgrade:(upgrade <> None)
+                 ~meth:req.meth ~target ~headers ~length
                  ~on_response:(fun (resp : Connection.response) ->
                    keep_alive t conn resp.headers;
                    settle (Ok resp))
@@ -1546,6 +1575,38 @@ module Make (R : RUNNER) = struct
             if before_response then check_alive t h conn)
     in
     match (result, !body_ref) with
+    | Ok { status = 101; headers }, Some body -> (
+        (* The server switched: the connection is the caller's, out of the
+           pool. Its [Upgrade] says to what (RFC 9110 §7.8). *)
+        leave t h conn;
+        conn.lifetime_timer ();
+        conn.lifetime_timer <- ignore;
+        let asked = Option.get upgrade in
+        let names =
+          List.concat_map
+            (fun (n, v) ->
+              if String.lowercase_ascii n = "upgrade" then
+                List.map String.trim (String.split_on_char ',' v)
+              else [])
+            headers
+        in
+        match names with
+        | [ p ] when String.lowercase_ascii p = String.lowercase_ascii asked ->
+            return (Ok { status = 101; headers; body })
+        | _ ->
+            Body.abort body;
+            return
+              (Error
+                 {
+                   sent = true;
+                   reused;
+                   reason =
+                     `Malformed_response
+                       (Printf.sprintf "a 101 to %s, when %s was asked for"
+                          (if names = [] then "no protocol named"
+                           else String.concat ", " names)
+                          asked);
+                 }))
     | Ok (resp : Connection.response), Some body ->
         (* A body that the server compressed with gzip, as asked, is
            decompressed, and its headers no longer describe it: they go.
@@ -1585,7 +1646,7 @@ module Make (R : RUNNER) = struct
     | `Closed_before_response -> e.reused && (idempotent || not e.sent)
     | _ -> false
 
-  let rec send t ?timeout ?response_timeout ?read_timeout ?idempotent
+  let rec send_ ~upgrade t ?timeout ?response_timeout ?read_timeout ?idempotent
       ?decompress (req : request) =
     let idempotent =
       match idempotent with Some i -> i | None -> idempotent_method req.meth
@@ -1597,22 +1658,23 @@ module Make (R : RUNNER) = struct
       Option.value read_timeout ~default:t.config.read_timeout
     in
     let gzip =
-      asks_gzip
-        ~decompress:(Option.value decompress ~default:t.config.decompress)
-        req
+      upgrade = None
+      && asks_gzip
+           ~decompress:(Option.value decompress ~default:t.config.decompress)
+           req
     in
     (* One wait for a place for both attempts. *)
     let queued_until = R.now () +. t.config.queue_timeout in
     let* r =
-      attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~queued_until
-        ~idempotent ~unused_only:false req
+      attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~upgrade
+        ~queued_until ~idempotent ~unused_only:false req
     in
     match r with
     | Error e when send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
-          attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~queued_until
-            ~idempotent ~unused_only:true req
+          attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~upgrade
+            ~queued_until ~idempotent ~unused_only:true req
         in
         match r with
         | Error e' ->
@@ -1621,8 +1683,8 @@ module Make (R : RUNNER) = struct
         | Ok _ -> return r)
     | r -> return r
 
-  and attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~queued_until
-      ~idempotent ~unused_only (req : request) =
+  and attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~upgrade
+      ~queued_until ~idempotent ~unused_only (req : request) =
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -1648,12 +1710,16 @@ module Make (R : RUNNER) = struct
         | Error m ->
             return (Error { sent = false; reused = false; reason = `Connect m })
         | Ok proxy -> (
+            (* A request that asks to switch protocols goes through a
+               tunnel, in clear too: a proxy that forwards requests would
+               not pass the switch on (RFC 6455 §4.1). *)
             let route =
               match proxy with
               | None -> Direct
-              | Some p -> if u.https then Tunnel p else Forward p
+              | Some p ->
+                  if u.https || upgrade <> None then Tunnel p else Forward p
             in
-            let h = host t u route in
+            let h = host ~http1_only:(upgrade <> None) t u route in
             match h.down with
             | Some (until, msg) when R.now () < until ->
                 return
@@ -1699,10 +1765,151 @@ module Make (R : RUNNER) = struct
                     conn.reserved <- conn.reserved - 1;
                     if Connection.can_take conn.c then
                       perform t h conn ?timeout ~response_timeout ~read_timeout
-                        ~gzip u req
+                        ~gzip ~upgrade u req
                     else (
                       (* It went away, or closed, since it was given. *)
                       changed t h conn;
                       attempt t ?timeout ~response_timeout ~read_timeout ~gzip
-                        ~queued_until ~idempotent ~unused_only req))))
+                        ~upgrade ~queued_until ~idempotent ~unused_only req))))
+
+  let send t = send_ ~upgrade:None t
+
+  module Upgraded = struct
+    type t = {
+      headers : (string * string) list;
+      body : Body.t;
+      mutable stash : Body.slice option;
+          (* bytes that came for a read cancelled meanwhile *)
+      mutable final : (Body.slice option, error) result option;
+          (* the server closed the connection, or it failed *)
+      mutable reading : bool; (* a read of the connection's is waiting *)
+      mutable waiter : ((Body.slice option, error) result -> unit) option;
+    }
+
+    let headers u = u.headers
+    let close u = Body.abort u.body
+
+    (* No timeout, unlike a body's: a session may be quiet for long. A read
+       cancelled leaves the connection's read waiting, and its bytes go to
+       the next read. The connection's chunks are its own copies, valid
+       until then. *)
+    let read_slice u =
+      match (u.stash, u.final) with
+      | Some s, _ ->
+          u.stash <- None;
+          return (Ok (Some s))
+      | None, Some v -> return v
+      | None, None ->
+          R.wait (fun k ->
+              u.waiter <- Some k;
+              let give v =
+                match u.waiter with
+                | Some k ->
+                    u.waiter <- None;
+                    k v
+                | None -> (
+                    match v with Ok (Some s) -> u.stash <- Some s | _ -> ())
+              in
+              if not u.reading then (
+                u.reading <- true;
+                Connection.read_body_slice u.body.r
+                  ~on_chunk:(fun buf ~off ~len ->
+                    u.reading <- false;
+                    give (Ok (Some { Body.buf; off; len })))
+                  ~on_eof:(fun () ->
+                    u.reading <- false;
+                    let v =
+                      match u.body.error with
+                      | Some e -> Error e
+                      | None ->
+                          u.body.ended <- true;
+                          Ok None
+                    in
+                    u.final <- Some v;
+                    give v));
+              fun () -> u.waiter <- None)
+
+    let read u =
+      let* r = read_slice u in
+      return
+        (match r with
+        | Ok (Some { buf; off; len }) ->
+            Ok (Some (Bigstringaf.substring buf ~off ~len))
+        | (Ok None | Error _) as r -> r)
+
+    (* Returns once the bytes are handed to the socket. *)
+    let write u data =
+      let b = u.body in
+      let closed () =
+        Error
+          {
+            sent = true;
+            reused = b.reused;
+            reason = `Failed "the connection is closed";
+          }
+      in
+      match b.error with
+      | Some e -> return (Error e)
+      | None when b.ended -> return (closed ())
+      | None -> (
+          Connection.write b.r data;
+          let* () =
+            R.wait (fun k ->
+                Connection.flush b.r k;
+                ignore)
+          in
+          match (b.error, Connection.write_failure b.conn.c) with
+          | Some e, _ -> return (Error e)
+          | None, Some m ->
+              return
+                (Error { sent = true; reused = b.reused; reason = `Failed m })
+          | None, None -> if b.ended then return (closed ()) else return (Ok ())
+          )
+  end
+
+  (* ws and wss are http and https, for the request that switches. *)
+  let http_url url =
+    let lower = String.lowercase_ascii url in
+    let starts p =
+      String.length lower >= String.length p
+      && String.sub lower 0 (String.length p) = p
+    in
+    if starts "ws://" then "http://" ^ String.sub url 5 (String.length url - 5)
+    else if starts "wss://" then
+      "https://" ^ String.sub url 6 (String.length url - 6)
+    else url
+
+  let upgrade t ?timeout ?response_timeout ?read_timeout ~protocol
+      (req : request) =
+    let invalid m =
+      return
+        (Error { sent = false; reused = false; reason = `Invalid_request m })
+    in
+    if not (Syntax.is_token protocol) then
+      invalid (Printf.sprintf "a protocol %S" protocol)
+    else
+      match req.body with
+      | String _ | Stream _ ->
+          invalid "a body, in a request that asks to switch protocols"
+      | Empty -> (
+          let* r =
+            send_ ~upgrade:(Some protocol) t ?timeout ?response_timeout
+              ?read_timeout ~decompress:false
+              { req with url = http_url req.url }
+          in
+          match r with
+          | Ok { status = 101; headers; body } ->
+              return
+                (Ok
+                   (`Upgraded
+                      {
+                        Upgraded.headers;
+                        body;
+                        stash = None;
+                        final = None;
+                        reading = false;
+                        waiter = None;
+                      }))
+          | Ok resp -> return (Ok (`Response resp))
+          | Error e -> return (Error e))
 end

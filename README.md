@@ -23,6 +23,9 @@ there is:
 - proxies, from the environment as libcurl reads it, or from the
   configuration: http:// proxies, with CONNECT tunnels for https;
 - client certificates, with ocaml-tls and with OpenSSL;
+- connections handed over after `101 Switching Protocols`, for a
+  WebSocket for instance: the bytes both ways, over the connection's
+  TLS, whichever it is, and through a proxy's tunnel;
 - `httpc-eio`, the runner for Eio, and `httpc-eio-ssl`, which gives it
   OpenSSL as its TLS;
 - `httpc-lwt` and `httpc-lwt-ssl`, the same for Lwt;

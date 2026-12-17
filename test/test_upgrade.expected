@@ -1,0 +1,135 @@
+== ws: the bytes both ways, the first ones with the 101
+switched: Upgrade: websocket, Connection: Upgrade
+first: hi
+sent hello, got HELLO
+sent again, got AGAIN
+pool: 0 connection(s)
+write after close: aborted
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== the caller's Connection and Upgrade headers are replaced
+switched: Upgrade: websocket, Connection: Upgrade
+  the server got:
+    GET / HTTP/1.1
+    Host: example.test
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== a session goes on, and requests to the host open their own
+switched: Upgrade: websocket, Connection: Upgrade
+a plain request: 200 plain
+sent still here, got STILL HERE
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  the server got:
+    GET /plain HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+  sockets closed: true, timers left: 0, opened: 2
+== the server refuses: an ordinary response
+no switch: 401 who are
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== a 101 to another protocol
+upgrade: malformed response: a 101 to h2c, when websocket was asked for
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== a 101 that names no protocol
+upgrade: malformed response: a 101 to no protocol named, when websocket was asked for
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== the server closes: the end, then writes fail
+switched: Upgrade: websocket, Connection: Upgrade
+read: the end
+write: the connection is closed
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== a protocol that is not a token
+upgrade: invalid request: a protocol "web socket" (the request was not sent)
+  sockets closed: true, timers left: 0, opened: 0
+== wss with ocaml-tls
+switched: Upgrade: websocket, Connection: Upgrade
+first: hi
+sent secret, got SECRET
+close_notify: true
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== wss with the runner's TLS, HTTP/2 not offered
+switched: Upgrade: websocket, Connection: Upgrade
+the server's protocol: HTTP/1.1
+sent runner, got RUNNER
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== a quiet session: no read timeout
+switched: Upgrade: websocket, Connection: Upgrade
+read at 5s: late
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== a read cancelled: the session goes on, and the next read gets the bytes
+switched: Upgrade: websocket, Connection: Upgrade
+first read: cancelled
+next read at 3s: kept
+sent alive, got ALIVE
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== wss with ocaml-tls, to a server that asks for a certificate: the right one
+sent with a certificate, got WITH A CERTIFICATE
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== wss with ocaml-tls, to a server that asks for a certificate: none
+upgrade: cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+  sockets closed: true, timers left: 0, opened: 1

@@ -530,6 +530,67 @@ module type S = sig
       [decompress] replaces the configuration's for this request: whether
       it asks for gzip, and decompresses the body ({!config}). *)
 
+  (** A connection handed over after [101 Switching Protocols]: the bytes
+      of the new protocol, both ways, as they are. The connection is the
+      caller's, out of the pool, until {!close}. *)
+  module Upgraded : sig
+    type t
+
+    val headers : t -> (string * string) list
+    (** The headers of the 101. A WebSocket client checks
+        [Sec-WebSocket-Accept] here. *)
+
+    val read : t -> (string option, error) result io
+    (** The next bytes from the server, starting with those that came
+        right after the 101, or [None] once it has closed the connection.
+        The connection waits while no read is asked for. There is no
+        timeout, not even [read_timeout]: a session may be quiet for long,
+        and the protocol's own PINGs, if it has any, tell a server gone
+        silent. A read cancelled leaves the connection open: the bytes it
+        was waiting for go to the next read. *)
+
+    val read_slice : t -> (Body.slice option, error) result io
+    (** As {!read}, without a copy, as {!Body.next_slice}. *)
+
+    val write : t -> string -> (unit, error) result io
+    (** Sends bytes, and returns once they are handed to the socket. Writes
+        go in the order they are made, from any number of fibers, and
+        alongside a read in progress. *)
+
+    val close : t -> unit
+    (** Closes the connection at once: what was written and not sent yet is
+        sent first. Over TLS, a [close_notify] goes last. *)
+  end
+
+  val upgrade :
+    t ->
+    ?timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    protocol:string ->
+    request ->
+    ([ `Upgraded of Upgraded.t | `Response of response ], error) result io
+  (** [upgrade t ~protocol r] asks the server to switch the connection to
+      [protocol] ([Upgrade], RFC 9110 §7.8), for a WebSocket for instance:
+      [protocol] is ["websocket"], and [r] carries the
+      [Sec-WebSocket-Key] and [Sec-WebSocket-Version] headers. The
+      [Connection] and [Upgrade] headers are httpc's. [r]'s URL may be ws
+      or wss, which are http and https here, and [r] has no body.
+
+      The request goes over HTTP/1.1, on the connections kept for such
+      requests, apart from the others. One that switches leaves the pool:
+      a long session takes no place from requests, nor from other
+      upgrades. Through a proxy, it goes through a tunnel
+      (CONNECT), in clear too, as RFC 6455 §4.1 says: a proxy that
+      forwards requests would not pass the switch on. Timeouts are those
+      of {!send}, up to the 101.
+
+      [`Upgraded] when the server switched to [protocol]; a 101 that
+      names another protocol, or none, fails with [`Malformed_response].
+      [`Response] when it answered otherwise, such as 401: an ordinary
+      response, whose body is read as {!send}'s, and [read_timeout] is
+      for that body only. *)
+
   val connections : t -> int
   (** Connections open or opening, all hosts together. *)
 

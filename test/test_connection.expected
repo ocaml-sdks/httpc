@@ -59,3 +59,21 @@ body: secret
 can take: true
 == TLS, the wrong name
 ready: false, failure: TLS: authentication failure: leaf certificate X.509 certificate ...
+== switching protocols, cut anywhere
+101, Upgrade: test, Connection: Upgrade; flushed; read "HTTP/1.1 200 OK\r\n\r\nhello", then the end; wrote "ping" after the request
+== an upgrade refused
+status 401
+body: no test
+can take: true
+== switching protocols over TLS
+status 101
+read: helloPING
+error: aborted
+the end
+closed: true, close_notify on the server: true
+== switching protocols, with the request's write in flight
+the head, in flight
+status 101
+the head written
+then ping
+flushed

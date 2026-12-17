@@ -420,3 +420,195 @@ let () =
     (match String.index_opt failure '\n' with
     | Some i -> String.sub failure 0 i ^ " ..."
     | None -> failure)
+
+(* Switching protocols *)
+
+let upgrade_request c ~on_response ~on_error =
+  C.request ~upgrade:true c ~meth:"GET" ~target:"/chat"
+    ~headers:
+      [
+        ("Host", "example.test"); ("Connection", "Upgrade"); ("Upgrade", "test");
+      ]
+    ~length:`None ~on_response ~on_error
+
+let after_head s =
+  let rec go i =
+    if i + 4 > String.length s then s
+    else if String.sub s i 4 = "\r\n\r\n" then
+      String.sub s (i + 4) (String.length s - i - 4)
+    else go (i + 1)
+  in
+  go 0
+
+(* The client asks to switch, gets the server's bytes in [pieces], then the
+   end of the input; once switched, it writes "ping", and reads to the
+   end. What it read, and what it wrote after its request. *)
+let switched pieces =
+  let c = C.create () in
+  let log = Buffer.create 100 in
+  let got = Buffer.create 100 in
+  let r = ref None in
+  let rec read_on () =
+    C.read_body (Option.get !r)
+      ~on_chunk:(fun s ->
+        Buffer.add_string got s;
+        read_on ())
+      ~on_eof:(fun () ->
+        Printf.bprintf log "read %S, then the end; " (Buffer.contents got))
+  in
+  r :=
+    Some
+      (upgrade_request c
+         ~on_error:(fun e ->
+           Printf.bprintf log "error: %s; " (C.error_to_string e))
+         ~on_response:(fun resp ->
+           Printf.bprintf log "%d, %s; " resp.C.status
+             (String.concat ", "
+                (List.map (fun (n, v) -> n ^ ": " ^ v) resp.C.headers));
+           C.write (Option.get !r) "ping";
+           C.flush (Option.get !r) (fun () -> Buffer.add_string log "flushed; ");
+           read_on ()));
+  C.close_body (Option.get !r);
+  let out = Buffer.create 100 in
+  let rec drain () =
+    match C.next_write c with
+    | `Write l ->
+        List.iter (Buffer.add_string out) l;
+        C.write_done c;
+        drain ()
+    | `Yield | `Close -> ()
+  in
+  let give p =
+    (match C.next_read c with
+    | `Read (buf, off, _) ->
+        Bigstringaf.blit_from_string p ~src_off:0 buf ~dst_off:off
+          ~len:(String.length p);
+        C.read_done c (String.length p)
+    | `Yield -> Buffer.add_string log "(not reading) "
+    | `Close -> Buffer.add_string log "(closed) ");
+    drain ()
+  in
+  drain ();
+  List.iter give (List.filter (fun p -> p <> "") pieces);
+  give "";
+  Printf.bprintf log "wrote %S after the request"
+    (after_head (Buffer.contents out));
+  Buffer.contents log
+
+let switch_response =
+  "HTTP/1.1 101 Switching Protocols\r\n\
+   Upgrade: test\r\n\
+   Connection: Upgrade\r\n\
+   \r\n"
+
+(* What follows the 101 in the same read is the new protocol's, however the
+   bytes are cut. *)
+let () =
+  print "== switching protocols, cut anywhere";
+  let s = switch_response ^ "HTTP/1.1 200 OK\r\n\r\nhello" in
+  let n = String.length s in
+  let results = Hashtbl.create 4 in
+  let note r = Hashtbl.replace results r () in
+  for k = 0 to n do
+    note (switched [ String.sub s 0 k; String.sub s k (n - k) ])
+  done;
+  note (switched (List.init n (fun i -> String.make 1 s.[i])));
+  Hashtbl.iter (fun r () -> print "%s" r) results
+
+let () =
+  print "== an upgrade refused";
+  let s =
+    Server.create (fun reqd ->
+        let req = H.Reqd.request reqd in
+        respond reqd `Unauthorized
+          (Printf.sprintf "no %s"
+             (Option.get (H.Headers.get req.headers "upgrade"))))
+  in
+  let c = C.create () in
+  run c s;
+  let r = ref None in
+  r :=
+    Some
+      (upgrade_request c ~on_error:report_error ~on_response:(fun resp ->
+           print "status %d" resp.C.status;
+           read_all (Option.get !r) (fun body -> print "body: %s" body)));
+  C.close_body (Option.get !r);
+  run c s;
+  print "can take: %b" (C.can_take c)
+
+(* Over ocaml-tls: the bytes go through the connection's TLS both ways, and
+   closing sends close_notify. *)
+let () =
+  print "== switching protocols over TLS";
+  let received = Buffer.create 100 in
+  let switched = ref false in
+  let s = ref None in
+  s :=
+    Some
+      (Server.raw ~tls:server_tls (fun data ->
+           Buffer.add_string received data;
+           let srv = Option.get !s in
+           if not !switched then (
+             if
+               after_head (Buffer.contents received) <> Buffer.contents received
+             then (
+               switched := true;
+               Buffer.clear received;
+               Server.send srv (switch_response ^ "hello")))
+           else Server.send srv (String.uppercase_ascii data)));
+  let s = Option.get !s in
+  let c = C.create ~tls:(client_tls "example.test") () in
+  run c s;
+  let r = ref None in
+  let got = Buffer.create 100 in
+  let rec read_on () =
+    C.read_body (Option.get !r)
+      ~on_chunk:(fun d ->
+        Buffer.add_string got d;
+        read_on ())
+      ~on_eof:(fun () -> print "the end")
+  in
+  r :=
+    Some
+      (upgrade_request c ~on_error:report_error ~on_response:(fun resp ->
+           print "status %d" resp.C.status;
+           C.write (Option.get !r) "ping";
+           read_on ()));
+  C.close_body (Option.get !r);
+  run c s;
+  print "read: %s" (Buffer.contents got);
+  C.abort (Option.get !r);
+  run c s;
+  print "closed: %b, close_notify on the server: %b" (C.is_closed c)
+    s.Server.close_notify
+
+(* The 101 comes before the driver says that the request's head was
+   written: those bytes are httpun's, and a flush of the new protocol's
+   waits for its own. *)
+let () =
+  print "== switching protocols, with the request's write in flight";
+  let c = C.create () in
+  let r = ref None in
+  r :=
+    Some
+      (upgrade_request c ~on_error:report_error ~on_response:(fun resp ->
+           print "status %d" resp.C.status;
+           C.write (Option.get !r) "ping";
+           C.flush (Option.get !r) (fun () -> print "flushed")));
+  C.close_body (Option.get !r);
+  (match C.next_write c with
+  | `Write _ -> print "the head, in flight"
+  | `Yield | `Close -> print "nothing to write?");
+  (match C.next_read c with
+  | `Read (buf, off, _) ->
+      Bigstringaf.blit_from_string switch_response ~src_off:0 buf ~dst_off:off
+        ~len:(String.length switch_response);
+      C.read_done c (String.length switch_response)
+  | `Yield | `Close -> print "not reading?");
+  print "the head written";
+  C.write_done c;
+  match C.next_write c with
+  | `Write l ->
+      print "then %s" (String.concat "" l);
+      C.write_done c
+  | `Yield | `Close -> print "nothing more to write?"

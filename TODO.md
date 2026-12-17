@@ -33,9 +33,9 @@ is not worth it.
   PINGs while streams are busy (`http2_busy_ping`); the move itself may
   find more that the client needs.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
-  It waits for the h2 and httpun fixes, for now in forks
-  (`vendor/OCAML_H2_VERSION`, `vendor/HTTPUN_VERSION`), and for eio-ssl's
-  next release.
+  httpc carries its copies of httpun and h2 (`vendor/README.md`). The
+  OpenSSL drivers wait for ocaml-ssl's next release (session resumption)
+  and eio-ssl's (Eio 1.4 and later).
 
 ## Robustness
 

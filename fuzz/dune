@@ -5,7 +5,8 @@
 (executables
  (names fuzz_h1 fuzz_h2 fuzz_hpack)
  (modules fuzz_h1 fuzz_h2 fuzz_hpack)
- (libraries unix httpun h2 hpack angstrom faraday bigstringaf))
+ (flags (:standard -open Httpc_vendored))
+ (libraries unix httpc_vendored angstrom faraday bigstringaf))
 
 ; httpc's gzip decoder, private to the library: its source is copied
 ; here.

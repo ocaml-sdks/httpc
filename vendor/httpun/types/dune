@@ -1,0 +1,4 @@
+(library
+ (name httpc_httpun_types)
+ (package httpc)
+ (libraries faraday))

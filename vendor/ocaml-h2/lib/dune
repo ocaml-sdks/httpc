@@ -1,0 +1,11 @@
+(library
+ (name httpc_h2)
+ (package httpc)
+ (libraries
+  angstrom
+  base64
+  faraday
+  bigstringaf
+  psq
+  httpc_httpun_types
+  httpc_hpack))

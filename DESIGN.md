@@ -76,9 +76,12 @@ connection adds what the pool needs to know: whether it can take one
 more request, whether a request's bytes were written, and whether the
 server has closed it.
 
-h2 is used from the fork [ocaml-sdks/ocaml-h2](https://github.com/ocaml-sdks/ocaml-h2),
-whose fixes are on their way upstream, at the commit in
-`vendor/OCAML_H2_VERSION`.
+httpun and h2 come from forks,
+[ocaml-sdks/httpun](https://github.com/ocaml-sdks/httpun) and
+[ocaml-sdks/ocaml-h2](https://github.com/ocaml-sdks/ocaml-h2), whose fixes
+are on their way upstream. httpc carries copies of them, under other names
+and private to the package, so that a program can use httpc together with
+the released httpun and h2 (`vendor/README.md`).
 
 ### The pool and the client, over a runner
 

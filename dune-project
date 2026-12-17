@@ -16,16 +16,23 @@
 (package
  (name httpc)
  (synopsis "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections")
+ (license ISC BSD-3-Clause)
  (description
   "The connections, the pool and the client, without I/O of their own: httpc-eio runs them with Eio. TLS through ocaml-tls; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN.")
  (depends
   (ocaml
    (>= 4.14))
-  httpun
-  h2
+  (angstrom
+   (>= 0.15.0))
+  (faraday
+   (>= 0.8.0))
+  (bigstringaf
+   (>= 0.9.0))
+  (base64
+   (>= 3.0.0))
+  psq
   (tls
    (>= 2.0))
-  bigstringaf
   x509
   mirage-crypto-pk
   domain-name

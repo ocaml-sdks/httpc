@@ -3,8 +3,9 @@
 # messages (a gRPC-like load) and downloads, against Go's net/http:
 #   bench/run_h2.sh H2_CHECKOUT [DIR]
 # H2_CHECKOUT is a checkout of h2 (the fork, or any commit with the same
-# API): vendor/ocaml-h2 points to it during the run, and back to where it
-# pointed at the end. The client is built with the release profile. DIR
+# API): its working tree is copied into vendor/ocaml-h2 for the run
+# (vendor/update.sh --h2-tree), and the copy is restored from git at the
+# end. The client is built with the release profile. DIR
 # receives the Go program, the server's CA, the results and the profiles
 # (~/.cache/httpc-bench-h2 by default). It needs go, without any module:
 # the server and the reference client use the standard library only.
@@ -36,14 +37,14 @@ repeat=${REPEAT:-1}
 only=${ONLY:-.}
 cd "$root"
 
-old=$(readlink vendor/ocaml-h2 || true)
 server=
 cleanup() {
   [ -n "$server" ] && kill "$server" 2>/dev/null || true
-  if [ -n "$old" ]; then ln -sfn "$old" vendor/ocaml-h2; fi
+  git checkout -q -- vendor/ocaml-h2
+  git clean -fq vendor/ocaml-h2
 }
 trap cleanup EXIT INT TERM
-ln -sfn "$h2" vendor/ocaml-h2
+vendor/update.sh --h2-tree "$h2"
 
 echo "h2: $h2 at $(git -C "$h2" rev-parse --short HEAD) ($(git -C "$h2" describe --all --always 2>/dev/null))"
 echo "httpc: $(git rev-parse --short HEAD); $(ocamlfind ocamlopt -version 2>/dev/null || ocamlopt -version)"

@@ -2,9 +2,9 @@
  (name httpc)
  (public_name httpc)
  (private_modules h2_tap gunzip)
+ (flags (:standard -open Httpc_vendored))
  (libraries
-  httpun
-  h2
+  httpc_vendored
   tls
   x509
   mirage-crypto-pk

@@ -1,6 +1,7 @@
 (executable
  (name test_lwt_ssl)
- (libraries httpc httpc-lwt-ssl httpc_test_support lwt_listener httpun h2 tls
+ (flags (:standard -open Httpc_vendored))
+ (libraries httpc httpc-lwt-ssl httpc_test_support lwt_listener httpc_vendored tls
   x509 lwt lwt.unix str))
 
 (rule

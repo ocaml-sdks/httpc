@@ -1,12 +1,14 @@
 (library
  (name lwt_listener)
  (modules lwt_listener)
- (libraries httpc_test_support httpun h2 tls lwt lwt.unix unix))
+ (flags (:standard -open Httpc_vendored))
+ (libraries httpc_test_support httpc_vendored tls lwt lwt.unix unix))
 
 (executable
  (name test_lwt)
  (modules test_lwt)
- (libraries httpc httpc-lwt httpc_test_support lwt_listener httpun h2 tls
+ (flags (:standard -open Httpc_vendored))
+ (libraries httpc httpc-lwt httpc_test_support lwt_listener httpc_vendored tls
   x509 ptime ptime.clock.os lwt lwt.unix))
 
 (rule

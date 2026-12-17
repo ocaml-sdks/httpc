@@ -1,5 +1,6 @@
 ; What the tests share: a server without I/O, and certificates.
 (library
  (name httpc_test_support)
- (libraries httpc httpun h2 tls x509 ipaddr ptime ptime.clock.os
+ (flags (:standard -open Httpc_vendored))
+ (libraries httpc httpc_vendored tls x509 ipaddr ptime ptime.clock.os
   mirage-crypto-rng.unix))

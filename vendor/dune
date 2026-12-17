@@ -1,16 +1,13 @@
-; The checkouts of httpun (vendor/HTTPUN_VERSION) and of the fork of h2
-; (vendor/OCAML_H2_VERSION), linked here for development: their libraries
-; only, not their drivers.
+; httpun and h2, copied from the commits of the forks in
+; vendor/HTTPUN_VERSION and vendor/OCAML_H2_VERSION by vendor/update.sh,
+; under other names, private to the httpc package (see vendor/README.md).
+
 (vendored_dirs httpun ocaml-h2)
 
-(subdir
- httpun
- (dirs lib types))
+; H2, Httpun and Hpack, the names httpc's code uses.
 
-(subdir
- ocaml-h2
- (dirs lib hpack))
-
-(subdir
- ocaml-h2/hpack
- (dirs src util))
+(library
+ (name httpc_vendored)
+ (package httpc)
+ (modules httpc_vendored)
+ (libraries httpc_httpun httpc_hpack httpc_h2))

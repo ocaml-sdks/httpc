@@ -1,5 +1,2 @@
 _build/
 *.install
-# The checkouts of the libraries in vendor/*_VERSION, linked for development
-/vendor/httpun
-/vendor/ocaml-h2

@@ -14,15 +14,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      # httpun and the fork of h2, at the commits that development builds
-      # (vendor/dune).
+      # The copies of httpun and h2 are those of the forks' commits in
+      # vendor/*_VERSION, as vendor/update.sh makes them.
       - run: |
-          git init -q vendor/httpun
-          git -C vendor/httpun fetch -q --depth 1 https://github.com/ocaml-sdks/httpun.git "$(cat vendor/HTTPUN_VERSION)"
-          git -C vendor/httpun checkout -q FETCH_HEAD
-          git init -q vendor/ocaml-h2
-          git -C vendor/ocaml-h2 fetch -q --depth 1 https://github.com/ocaml-sdks/ocaml-h2.git "$(cat vendor/OCAML_H2_VERSION)"
-          git -C vendor/ocaml-h2 checkout -q FETCH_HEAD
+          git init -q "$RUNNER_TEMP/httpun"
+          git -C "$RUNNER_TEMP/httpun" fetch -q --depth 1 https://github.com/ocaml-sdks/httpun.git "$(cat vendor/HTTPUN_VERSION)"
+          git init -q "$RUNNER_TEMP/ocaml-h2"
+          git -C "$RUNNER_TEMP/ocaml-h2" fetch -q --depth 1 https://github.com/ocaml-sdks/ocaml-h2.git "$(cat vendor/OCAML_H2_VERSION)"
+          vendor/update.sh "$RUNNER_TEMP/httpun" "$RUNNER_TEMP/ocaml-h2"
+          git status --porcelain vendor
+          git diff --exit-code vendor
+          test -z "$(git status --porcelain vendor)"
       - uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: ${{ matrix.ocaml }}

@@ -13,12 +13,12 @@
  (modules vrun test_connection test_h2 test_client test_random
   test_happy_eyeballs test_hostile test_split test_conformance
   test_decompress test_proxy test_client_cert test_upgrade)
+ (flags (:standard -open Httpc_vendored))
  (libraries
   httpc
   httpc_test_support
   ipaddr
-  httpun
-  h2
+  httpc_vendored
   tls
   x509
   domain-name

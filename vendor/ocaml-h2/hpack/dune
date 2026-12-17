@@ -1,0 +1,4 @@
+(library
+ (name httpc_hpack)
+ (package httpc)
+ (libraries angstrom faraday))

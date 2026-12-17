@@ -21,15 +21,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      # httpun and the fork of h2, at the commits that development builds
-      # (vendor/dune).
-      - run: |
-          git init -q vendor/httpun
-          git -C vendor/httpun fetch -q --depth 1 https://github.com/ocaml-sdks/httpun.git "$(cat vendor/HTTPUN_VERSION)"
-          git -C vendor/httpun checkout -q FETCH_HEAD
-          git init -q vendor/ocaml-h2
-          git -C vendor/ocaml-h2 fetch -q --depth 1 https://github.com/ocaml-sdks/ocaml-h2.git "$(cat vendor/OCAML_H2_VERSION)"
-          git -C vendor/ocaml-h2 checkout -q FETCH_HEAD
       # A compiler that instruments the code for AFL.
       - uses: ocaml/setup-ocaml@v3
         with:

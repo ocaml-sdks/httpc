@@ -1,12 +1,14 @@
 (library
  (name listener)
  (modules listener)
- (libraries httpc_test_support httpun h2 tls eio cstruct))
+ (flags (:standard -open Httpc_vendored))
+ (libraries httpc_test_support httpc_vendored tls eio cstruct))
 
 (executable
  (name test_eio)
  (modules test_eio)
- (libraries httpc httpc-eio httpc_test_support listener httpun h2 tls x509
+ (flags (:standard -open Httpc_vendored))
+ (libraries httpc httpc-eio httpc_test_support listener httpc_vendored tls x509
   ptime ptime.clock.os eio eio_main cstruct str))
 
 (rule

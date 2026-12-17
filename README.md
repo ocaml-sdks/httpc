@@ -51,19 +51,10 @@ of h2.
 
 ## Building
 
-httpun and h2 are built from checkouts of forks, whose changes are
-proposed upstream: [httpun's](https://github.com/ocaml-sdks/httpun) at the
-commit in `vendor/HTTPUN_VERSION`, and
-[h2's](https://github.com/ocaml-sdks/ocaml-h2) at the commit in
-`vendor/OCAML_H2_VERSION`:
+httpc carries its own copies of httpun and h2, from forks whose fixes are
+proposed upstream (see `vendor/README.md`), so they need no setup:
 
 ```sh
-git clone https://github.com/ocaml-sdks/httpun.git ../httpun
-git -C ../httpun checkout $(cat vendor/HTTPUN_VERSION)
-ln -s ../../httpun vendor/httpun
-git clone https://github.com/ocaml-sdks/ocaml-h2.git ../ocaml-h2
-git -C ../ocaml-h2 checkout $(cat vendor/OCAML_H2_VERSION)
-ln -s ../../ocaml-h2 vendor/ocaml-h2
 opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
 opam pin add -n ssl "git+https://github.com/vouillon/ocaml-ssl.git#$(cat vendor/OCAML_SSL_VERSION)"
 opam install --deps-only --with-test ./*.opam

@@ -1,0 +1,5 @@
+(library
+ (name httpc_httpun)
+ (package httpc)
+ (libraries angstrom faraday bigstringaf httpc_httpun_types)
+ (flags :standard -open Httpc_httpun_types))

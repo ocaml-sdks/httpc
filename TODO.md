@@ -48,6 +48,12 @@ is not worth it.
   accepted). Browsers rely on lists their vendors push; for httpc, OCSP
   stapling would be the place to start.
 
+- **A monotonic clock.** The drivers' `now` is the system's clock
+  (`Unix.gettimeofday`), from which httpc computes its deadlines and a
+  connection's idle and busy times: when the clock is set back, timeouts
+  come late, and when it is set forward, early. Eio has a monotonic
+  clock; Lwt and Async would need `mtime`.
+
 ## Performance
 
 - **Session resumption with OpenSSL, upstream.** The drivers resume

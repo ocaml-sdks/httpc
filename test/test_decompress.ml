@@ -385,6 +385,106 @@ let () =
       let* o = fetch ~h2:false client in
       Vrun.return [ o ])
 
+(* A caller that takes its time with each chunk while the server sends
+   more: each slice is still as it came when the caller reads again, and
+   the body as sent, decompressed or not. Over HTTP/2, a chunk that comes
+   while the caller waits is a slice of the bytes read (h2 reads in place),
+   which the connection must leave as it is. The pieces come in pairs, a
+   millisecond apart, every 10 ms; the caller holds each chunk for 2 ms. *)
+let () =
+  (* Words drawn at random: a piece of the gzip data makes several
+     chunks. *)
+  let random = Random.State.make [| 7 |] in
+  let words =
+    [| "the "; "body "; "of "; "a "; "response, "; "{\"id\": 42}\n" |]
+  in
+  let body =
+    let b = Buffer.create 300_000 in
+    while Buffer.length b < 300_000 do
+      Buffer.add_string b words.(Random.State.int random (Array.length words))
+    done;
+    Buffer.sub b 0 300_000
+  in
+  let pieces s =
+    List.init
+      ((String.length s + 8191) / 8192)
+      (fun i ->
+        String.sub s (i * 8192) (min 8192 (String.length s - (i * 8192))))
+  in
+  let serve_pairs headers pieces =
+    Vrun.hosts :=
+      fun _ ->
+        Vrun.Serve
+          (fun () ->
+            Server.create
+              ~h2:(fun reqd ->
+                let w =
+                  H2.Reqd.respond_with_streaming reqd
+                    (H2.Response.create
+                       ~headers:(H2.Headers.of_list headers)
+                       `OK)
+                in
+                let rec go i = function
+                  | [] -> H2.Body.Writer.close w
+                  | p :: rest ->
+                      H2.Body.Writer.write_string w p;
+                      H2.Body.Writer.flush w ignore;
+                      Vrun.after
+                        (if i mod 2 = 0 then 0.001 else 0.01)
+                        (fun () -> go (i + 1) rest)
+                in
+                go 0 pieces)
+              (fun _ -> assert false))
+  in
+  List.iter
+    (fun (name, headers, data) ->
+      test ~h2:true name (fun client ->
+          serve_pairs headers (pieces data);
+          let* r =
+            Client.send client
+              {
+                meth = "GET";
+                url = url ~h2:true;
+                headers = [];
+                body = Client.Empty;
+              }
+          in
+          match r with
+          | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ]
+          | Ok resp ->
+              let b = Buffer.create 100 and kept = ref true in
+              let rec go () =
+                let* c = Client.Body.next_slice resp.body in
+                match c with
+                | Ok (Some { buf; off; len }) ->
+                    let s = Bigstringaf.substring buf ~off ~len in
+                    Buffer.add_string b s;
+                    let* () =
+                      Vrun.wait (fun k ->
+                          Vrun.after 0.002 k;
+                          ignore)
+                    in
+                    if Bigstringaf.substring buf ~off ~len <> s then
+                      kept := false;
+                    go ()
+                | Ok None ->
+                    Vrun.return
+                      (Printf.sprintf "%d bytes, %s; slices kept: %b"
+                         (Buffer.length b)
+                         (if Buffer.contents b = body then "as sent"
+                          else "changed")
+                         !kept)
+                | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
+              in
+              let* o = go () in
+              Vrun.return [ o ]))
+    [
+      ("a large body, read slowly", [], body);
+      ( "a large gzip body, read slowly",
+        [ ("content-encoding", "gzip") ],
+        gzip body );
+    ]
+
 (* A gzip member whose deflate data copies the byte before 258 times,
    again and again: [copies] times, in 13 bits each. Its trailer is left
    out, as the limit comes first. *)

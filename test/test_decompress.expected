@@ -202,6 +202,12 @@
   asked: GET, Accept-Encoding: gzip
   200 [], body: malformed response: unexpected eof
   connections opened: 1, open: 0
+== a large body, read slowly (HTTP/2)
+  300000 bytes, as sent; slices kept: true
+  connections opened: 1, open: 0
+== a large gzip body, read slowly (HTTP/2)
+  300000 bytes, as sent; slices kept: true
+  connections opened: 1, open: 0
 (the bomb: 487512 bytes, for 77400001)
 == the default limit
   asked: GET, Accept-Encoding: gzip

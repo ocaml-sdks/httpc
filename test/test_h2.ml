@@ -255,6 +255,66 @@ let () =
   run c server;
   state c
 
+(* h2 reads a body in place: a chunk that comes while a read waits is a
+   slice of the bytes read, which must stay as they are while the caller
+   holds it, whatever comes meanwhile, on its stream or another. *)
+let () =
+  print "== a chunk kept while more comes, on two streams";
+  let writers = Hashtbl.create 2 in
+  let s =
+    h2_server (fun reqd ->
+        Hashtbl.replace writers (H2.Reqd.request reqd).target
+          (H2.Reqd.respond_with_streaming reqd (H2.Response.create `OK)))
+  in
+  let c = C.create ~protocol:`Http2 () in
+  run c s;
+  let send target data =
+    let w = Hashtbl.find writers target in
+    H2.Body.Writer.write_string w data;
+    H2.Body.Writer.flush w ignore
+  in
+  let kept = ref None in
+  let a =
+    request c ~target:"/a" (fun r _ ->
+        C.read_body_slice r
+          ~on_chunk:(fun buf ~off ~len -> kept := Some (buf, off, len))
+          ~on_eof:(fun () -> print "no chunk"))
+  in
+  let b = request c ~target:"/b" (fun _ _ -> ()) in
+  C.close_body a;
+  C.close_body b;
+  run c s;
+  let first = String.make 1000 'a' in
+  send "/a" first;
+  run c s;
+  let rest_a =
+    String.concat "" (List.init 8 (fun i -> String.make 10000 "bcdefghi".[i]))
+  and rest_b = String.make 80000 'z' in
+  String.iteri
+    (fun i _ ->
+      if i mod 10000 = 0 then (
+        send "/a" (String.sub rest_a i 10000);
+        send "/b" (String.sub rest_b i 10000)))
+    rest_a;
+  H2.Body.Writer.close (Hashtbl.find writers "/a");
+  H2.Body.Writer.close (Hashtbl.find writers "/b");
+  run c s;
+  (match !kept with
+  | Some (buf, off, len) ->
+      print "the chunk kept: %s"
+        (if Bigstringaf.substring buf ~off ~len = first then "as sent"
+         else "changed")
+  | None -> print "no chunk kept");
+  let check name r expected =
+    read_all r (fun body ->
+        print "the rest of %s: %d bytes, %s" name (String.length body)
+          (if body = expected then "as sent" else "changed"))
+  in
+  check "/a" a rest_a;
+  check "/b" b rest_b;
+  run c s;
+  state c
+
 let () =
   print "== the server closes the connection";
   let s = h2_server (fun _ -> ()) in

@@ -2202,8 +2202,7 @@ module Make (R : RUNNER) = struct
 
     (* No timeout, unlike a body's: a session may be quiet for long. A read
        cancelled leaves the connection's read waiting, and its bytes go to
-       the next read. The connection's chunks are its own copies, valid
-       until then. *)
+       the next read. The connection's chunks stay valid until then. *)
     let read_slice u =
       match (u.stash, u.final) with
       | Some s, _ ->

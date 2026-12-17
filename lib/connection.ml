@@ -102,6 +102,9 @@ type request = {
   mutable expected : int64 option;
       (* HTTP/2: the body's length, from Content-Length *)
   mutable received : int64; (* HTTP/2: the bytes of the body read *)
+  mutable pin : Bigstringaf.t option;
+      (* HTTP/2: the [plain] that the chunk given last is a slice of, until
+         the next read (see [read_body_slice]) *)
   mutable trailers : (string * string) list; (* the response's *)
   upgrade : bool; (* HTTP/1.1: asks to switch protocols *)
   on_response : response -> unit;
@@ -157,6 +160,9 @@ and t = {
   mutable plain : Bigstringaf.t; (* decrypted bytes the codec has not taken *)
   mutable plain_off : int;
   mutable plain_len : int;
+  mutable pins : int;
+      (* chunks given that are slices of [plain], which must stay as they
+         are: [plain] is then not compacted (see [read_body_slice]) *)
   mutable writing : int option; (* the codec's bytes in the write in flight *)
   mutable taken : int; (* the codec's bytes taken for writing *)
   mutable written : int; (* the codec's bytes handed to the socket *)
@@ -539,6 +545,7 @@ let create ?tls ?https ?(protocol = `Http1) () =
       plain = Bigstringaf.create 0x4000;
       plain_off = 0;
       plain_len = 0;
+      pins = 0;
       writing = None;
       taken = 0;
       written = 0;
@@ -568,8 +575,20 @@ let create ?tls ?https ?(protocol = `Http1) () =
 
 (* Reading *)
 
-let compact t =
-  if t.plain_off > 0 then (
+(* The bytes waiting move to the start of [plain], to make room for [room]
+   bytes more after them. While a caller holds a slice of [plain], they go
+   to a new buffer instead, and the old one is left to the caller. *)
+let compact ?(room = 0) t =
+  if t.pins > 0 then (
+    let fresh =
+      Bigstringaf.create (max (Bigstringaf.length t.plain) (t.plain_len + room))
+    in
+    Bigstringaf.blit t.plain ~src_off:t.plain_off fresh ~dst_off:0
+      ~len:t.plain_len;
+    t.plain <- fresh;
+    t.plain_off <- 0;
+    t.pins <- 0)
+  else if t.plain_off > 0 then (
     Bigstringaf.blit t.plain ~src_off:t.plain_off t.plain ~dst_off:0
       ~len:t.plain_len;
     t.plain_off <- 0)
@@ -584,20 +603,23 @@ let input_length = function Str s -> String.length s | Big (_, n) -> n
 let append_plain t data =
   let n = input_length data in
   if n > 0 then (
-    compact t;
-    if t.plain_len + n > Bigstringaf.length t.plain then (
+    (* With a slice of [plain] held, the bytes go after those waiting if
+       they fit. *)
+    if t.pins = 0 || t.plain_off + t.plain_len + n > Bigstringaf.length t.plain
+    then compact ~room:n t;
+    if t.plain_off + t.plain_len + n > Bigstringaf.length t.plain then (
       let bigger =
         Bigstringaf.create
           (max (2 * Bigstringaf.length t.plain) (t.plain_len + n))
       in
-      Bigstringaf.blit t.plain ~src_off:0 bigger ~dst_off:0 ~len:t.plain_len;
-      t.plain <- bigger);
+      Bigstringaf.blit t.plain ~src_off:t.plain_off bigger ~dst_off:0
+        ~len:t.plain_len;
+      t.plain <- bigger;
+      t.plain_off <- 0);
+    let dst_off = t.plain_off + t.plain_len in
     (match data with
-    | Str s ->
-        Bigstringaf.blit_from_string s ~src_off:0 t.plain ~dst_off:t.plain_len
-          ~len:n
-    | Big (b, _) ->
-        Bigstringaf.blit b ~src_off:0 t.plain ~dst_off:t.plain_len ~len:n);
+    | Str s -> Bigstringaf.blit_from_string s ~src_off:0 t.plain ~dst_off ~len:n
+    | Big (b, _) -> Bigstringaf.blit b ~src_off:0 t.plain ~dst_off ~len:n);
     t.plain_len <- t.plain_len + n)
 
 (* Gives the codec what it takes of [plain]. *)
@@ -1313,6 +1335,7 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
       meth;
       expected = None;
       received = 0L;
+      pin = None;
       trailers = [];
       upgrade;
       on_response;
@@ -1534,10 +1557,21 @@ let close_body r =
     wake_writer r.conn;
     release r)
 
-(* httpun and h2 copy each chunk of a body out of the bytes read, into a
-   bigstring of its own (Angstrom's [take_bigstring]), that they hand over
-   and then forget: a slice of it stays valid. *)
+(* A slice of the chunk given last stays valid until the next read. httpun
+   copies each chunk of a body out of the bytes read, into a bigstring of
+   its own (Angstrom's [take_bigstring]), that it hands over and then
+   forgets. h2 reads in place: a chunk that comes while a read waits is a
+   slice of [plain], whose bytes then stay where they are until the next
+   read ([pin]); one that comes before is h2's copy. *)
+let unpin r =
+  match r.pin with
+  | Some b ->
+      r.pin <- None;
+      if b == r.conn.plain then r.conn.pins <- r.conn.pins - 1
+  | None -> ()
+
 let read_body_slice r ~on_chunk ~on_eof =
+  unpin r;
   match r.reader with
   | None -> invalid_arg "Httpc.Connection.read_body: no response yet"
   | Some _ when r.ended -> on_eof ()
@@ -1554,6 +1588,9 @@ let read_body_slice r ~on_chunk ~on_eof =
       r.pending_eof <- Some (fun () -> if once () then on_eof ());
       let on_read buf ~off ~len =
         if once () then (
+          if buf == r.conn.plain then (
+            r.pin <- Some buf;
+            r.conn.pins <- r.conn.pins + 1);
           r.received <- Int64.add r.received (Int64.of_int len);
           on_chunk buf ~off ~len)
       in
@@ -1582,7 +1619,7 @@ let read_body_slice r ~on_chunk ~on_eof =
       match reader with
       | R1 reader -> H.Body.Reader.schedule_read reader ~on_eof ~on_read
       | R2 reader ->
-          H2.Body.Reader.schedule_read reader ~on_eof ~on_read;
+          H2.Body.Reader.schedule_read_in_place reader ~on_eof ~on_read;
           wake_writer r.conn
       | R_pass -> (
           match r.conn.pass with
@@ -1605,12 +1642,15 @@ let read_body_slice r ~on_chunk ~on_eof =
 let read_body r ~on_chunk ~on_eof =
   read_body_slice r
     ~on_chunk:(fun buf ~off ~len ->
-      on_chunk (Bigstringaf.substring buf ~off ~len))
+      let s = Bigstringaf.substring buf ~off ~len in
+      unpin r;
+      on_chunk s)
     ~on_eof
 
 (* Over HTTP/2, the stream is reset, and the connection goes on; over
    HTTP/1.1, the connection closes. *)
 let abort r =
+  unpin r;
   if not r.ended then
     match (r.writer, r.conn.proto) with
     | W2 w, P2 h ->

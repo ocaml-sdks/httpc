@@ -386,11 +386,32 @@ module Make (R : RUNNER) = struct
            resume its sessions *)
   }
 
+  (* A request's timeouts are deadlines in a queue, one for each
+     duration, which a single timer of the runner watches: a request sets
+     and cancels its deadlines without a timer of its own, which in Eio is
+     a fibre. In a queue, the deadlines come in the order they were set,
+     and the timer goes off at the first one. A cancelled deadline leaves
+     the queue once it is at the front, or when the queue holds more
+     cancelled deadlines than others; it lets go of its function at once,
+     so that the GC does not keep a request's state for it. *)
+  type deadline = {
+    at : float;
+    mutable on_expiry : unit -> unit; (* [ignore] once cancelled *)
+    mutable live : bool;
+  }
+
+  type deadlines = {
+    queue : deadline Queue.t;
+    mutable cancelled : int; (* in the queue *)
+    mutable armed : bool; (* the timer is set *)
+  }
+
   type t = {
     config : config;
     proxy : https:bool -> host:string -> (Proxy.t option, string) result;
     scope : R.scope;
     hosts : (string, host) Hashtbl.t;
+    deadlines : (float, deadlines) Hashtbl.t; (* by duration *)
     mutable stats : stats;
     mutable closing : bool;
   }
@@ -401,9 +422,79 @@ module Make (R : RUNNER) = struct
       proxy = Proxy.resolve config.proxy;
       scope;
       hosts = Hashtbl.create 8;
+      deadlines = Hashtbl.create 4;
       stats = no_stats;
       closing = false;
     }
+
+  let rec drop_cancelled q =
+    match Queue.peek_opt q.queue with
+    | Some d when not d.live ->
+        ignore (Queue.pop q.queue : deadline);
+        q.cancelled <- q.cancelled - 1;
+        drop_cancelled q
+    | _ -> ()
+
+  let rec arm t q =
+    drop_cancelled q;
+    match Queue.peek_opt q.queue with
+    | None -> q.armed <- false
+    | Some d ->
+        q.armed <- true;
+        ignore
+          (R.timer t.scope
+             (Float.max 0. (d.at -. R.now ()))
+             (fun () -> expire t q)
+            : unit -> unit)
+
+  and expire t q =
+    let now = R.now () in
+    let rec due acc =
+      drop_cancelled q;
+      match Queue.peek_opt q.queue with
+      | Some d when d.at <= now ->
+          ignore (Queue.pop q.queue : deadline);
+          d.live <- false;
+          due (d :: acc)
+      | _ -> List.rev acc
+    in
+    let due = due [] in
+    arm t q;
+    List.iter (fun d -> d.on_expiry ()) due
+
+  (* As [R.timer t.scope]. Durations of all sorts, which a caller may give,
+     would make as many queues: past a few, they get a timer each. *)
+  let deadline t duration on_expiry =
+    match Hashtbl.find_opt t.deadlines duration with
+    | None when Hashtbl.length t.deadlines >= 8 ->
+        R.timer t.scope duration on_expiry
+    | found ->
+        let q =
+          match found with
+          | Some q -> q
+          | None ->
+              let q =
+                { queue = Queue.create (); cancelled = 0; armed = false }
+              in
+              Hashtbl.replace t.deadlines duration q;
+              q
+        in
+        let d = { at = R.now () +. duration; on_expiry; live = true } in
+        Queue.push d q.queue;
+        if not q.armed then arm t q;
+        fun () ->
+          if d.live then (
+            d.live <- false;
+            d.on_expiry <- ignore;
+            q.cancelled <- q.cancelled + 1;
+            drop_cancelled q;
+            let n = Queue.length q.queue in
+            if q.cancelled > 64 && 2 * q.cancelled > n then (
+              let live = Queue.create () in
+              Queue.iter (fun d -> if d.live then Queue.push d live) q.queue;
+              Queue.clear q.queue;
+              Queue.transfer live q.queue;
+              q.cancelled <- 0))
 
   let connections t =
     Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
@@ -1465,7 +1556,7 @@ module Make (R : RUNNER) = struct
               complete = false;
               reused;
               read_timeout;
-              timer = R.timer t.scope;
+              timer = deadline t;
               stalled = (fun () -> check_alive t h conn);
               gunzip = None;
               max_decompressed = t.config.max_decompressed;
@@ -1485,7 +1576,7 @@ module Make (R : RUNNER) = struct
             if (not !settled) && Float.is_finite response_timeout then (
               !cancel_progress_timer ();
               cancel_progress_timer :=
-                R.timer t.scope response_timeout (fun () ->
+                deadline t response_timeout (fun () ->
                     if not !settled then (
                       fail_with
                         { sent = Connection.sent r; reused; reason = `Timeout };
@@ -1495,7 +1586,7 @@ module Make (R : RUNNER) = struct
           (match timeout with
           | Some d ->
               cancel_timer :=
-                R.timer t.scope d (fun () ->
+                deadline t d (fun () ->
                     if not !settled then (
                       fail_with
                         { sent = Connection.sent r; reused; reason = `Timeout };

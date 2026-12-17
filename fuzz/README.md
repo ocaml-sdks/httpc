@@ -1,7 +1,7 @@
 # Fuzzing
 
 Harnesses for the codecs under httpc, for its gzip decoder and its proxy
-code, and for the client as a whole:
+code, for ocaml-tls and x509, and for the client as a whole:
 
 - `fuzz_h1`: httpun's client reads the server's bytes for a GET.
 - `fuzz_h2`: h2's client reads the server's bytes, after its SETTINGS
@@ -25,6 +25,31 @@ code, and for the client as a whole:
   no stray CR or LF; one that does not gives an error that does not quote
   its user or password. A NO_PROXY list gives the same answer whatever the
   case of the list or of the host.
+- `fuzz_x509`: x509 decodes the input as a certificate, in DER and in
+  PEM, as DER certificates one after the other, and as a revocation list,
+  a signing request and a key. What decodes is printed, encoded again,
+  and validated as of a fixed time, against the CA of `tls_fixed.ml` and
+  against itself. A mutation breaks the signatures: what x509 does once a
+  signature verifies, it does on the seeds only.
+- `fuzz_tls_client`: ocaml-tls's client (`Tls.Engine`), with its default
+  suites and versions, for example.test, offering h2 and http/1.1, and
+  trusting the CA of `tls_fixed.ml`. Its random bytes come from a fixed seed, so it sends the
+  same hello on every run, and the input is what the server answers. The
+  seeds are what ocaml-tls's server answered, in memory: TLS 1.2 and 1.3,
+  RSA, ECDSA and Ed25519 certificates, an intermediate CA, finite-field
+  and elliptic-curve Diffie-Hellman, a HelloRetryRequest, a request for a
+  client certificate, a key update, a renegotiation. The client follows
+  each to the end, an established session or the failure it should give.
+  In TLS 1.2, the certificates and the key exchange come in the clear, so
+  mutations reach x509's decoder and the checks of the Diffie-Hellman
+  parameters made before their signature, but not what comes after it. In
+  TLS 1.3, all that follows ServerHello is encrypted, and a mutation
+  there fails the record's authentication: past ServerHello, the harness
+  gets no further than its seeds.
+- `fuzz_tls_reader`: ocaml-tls's parsers (`Tls.Reader`), given records,
+  one handshake message, or the payload of a message, as the input's
+  first byte chooses. It reaches the messages of TLS 1.3 that
+  `fuzz_tls_client` cannot, from seeds that `Tls.Writer` wrote.
 
 Each checks that no exception escapes. `fuzz_client` also checks that
 the run does not hang, that every request ends, that no connection or
@@ -33,11 +58,27 @@ formed, and that no POST is written twice over HTTP/1.1. The clients'
 harnesses check that the trace is the same whether the bytes come at
 once, in two pieces (cut where the input's first byte says), or one byte
 at a time; `fuzz_h2` also checks that every header the client gives is
-well formed (httpc checks HTTP/1.1's itself). A failure aborts the process, which AFL counts as a
-crash.
+well formed (httpc checks HTTP/1.1's itself). `fuzz_tls_client` checks
+that a session, once established, is with a server whose chain verifies
+up to the CA for example.test, with a version, a suite and a protocol
+that the client offered. It checks too that the client ends the same way
+whether the bytes come at once, in two pieces (cut where the input's
+first byte says) or in pieces of the size the second byte says, but not
+which failure it gives: the engine reads the headers of all the records
+it is given before it handles any. `fuzz_x509` checks that what decodes
+encodes to bytes that decode again. A failure aborts the process, which
+AFL counts as a crash.
+
+For now, `fuzz_x509` and `fuzz_tls_client` let `Not_found` pass, a bug
+reported upstream and not fixed yet (`known_bug` in `tls_fixed.ml`), so
+that AFL looks for other bugs.
 
 `corpus/` holds the inputs AFL found, minimized with `afl-cmin`, and the
-inputs of every bug found so far. `dune runtest` replays them all.
+inputs of every bug found so far. The seeds of the harnesses of ocaml-tls
+and x509 come from `tls_seeds.ml`, which writes the same ones on every
+run with the same versions of the libraries (`dune exec
+fuzz/tls_seeds.exe -- fuzz/corpus`), and from four
+public root certificates (`root-*`). `dune runtest` replays them all.
 
 To fuzz, with a compiler that instruments the code for AFL (the
 `ocaml-option-afl` option) and AFL++:

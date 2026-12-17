@@ -1,5 +1,6 @@
-; Fuzzing the codecs that httpc uses (httpun's and h2's clients, HPACK)
-; and the client itself. See README.md here. The tests replay the corpus.
+; Fuzzing the codecs that httpc uses (httpun's and h2's clients, HPACK),
+; ocaml-tls and x509, and the client itself. See README.md here. The
+; tests replay the corpus.
 
 (executables
  (names fuzz_h1 fuzz_h2 fuzz_hpack)
@@ -33,6 +34,16 @@
  (modules fuzz_proxy)
  (libraries unix httpc))
 
+; ocaml-tls's client and parsers, and x509, sharing a CA and a client
+; whose random bytes are the same on every run (tls_fixed.ml), and the
+; program that writes their seeds into corpus/ (see README.md here).
+
+(executables
+ (names fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
+ (modules tls_fixed fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
+ (libraries unix tls x509 mirage-crypto-rng mirage-crypto-ec ptime
+  domain-name ipaddr fmt))
+
 (rule
  (alias runtest)
  (deps
@@ -44,4 +55,7 @@
    (run %{exe:fuzz_hpack.exe} corpus/hpack)
    (run %{exe:fuzz_client.exe} corpus/client)
    (run %{exe:fuzz_gunzip.exe} corpus/gunzip)
-   (run %{exe:fuzz_proxy.exe} corpus/proxy))))
+   (run %{exe:fuzz_proxy.exe} corpus/proxy)
+   (run %{exe:fuzz_x509.exe} corpus/x509)
+   (run %{exe:fuzz_tls_client.exe} corpus/tls_client)
+   (run %{exe:fuzz_tls_reader.exe} corpus/tls_reader))))

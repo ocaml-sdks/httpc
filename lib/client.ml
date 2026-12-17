@@ -16,7 +16,14 @@ module type RUNNER = sig
 
   type socket
 
-  val connect : scope -> host:string -> port:int -> local_only:bool -> socket io
+  val connect :
+    scope ->
+    host:string ->
+    port:int ->
+    local_only:bool ->
+    on_cancel:((unit -> unit) -> unit) ->
+    socket io
+
   val resolve : scope -> string -> Ipaddr.t list io
 
   val start_tls :
@@ -1081,11 +1088,15 @@ module Make (R : RUNNER) = struct
             msg
       | _ -> msg
     in
+    (* At the timeout, the attempt to connect stops too: its sockets would
+       stay until the system gives up. *)
+    let stop_connect = ref ignore in
     let cancel_connect_timer =
       R.timer t.scope t.config.connect_timeout (fun () ->
           if not conn.ready_once then (
             connect_failed t h conn (failure "timeout");
-            shutdown conn))
+            shutdown conn;
+            !stop_connect ()))
     in
     (* The connect timeout, or [close], ended the connection meanwhile: its
        socket, if any, is closed. *)
@@ -1145,7 +1156,9 @@ module Make (R : RUNNER) = struct
             in
             let* socket =
               R.connect t.scope ~host:dial_host ~port:dial_port ~local_only
+                ~on_cancel:(fun stop -> stop_connect := stop)
             in
+            stop_connect := ignore;
             conn.socket <- Some socket;
             let* () =
               if stopped () then return ()

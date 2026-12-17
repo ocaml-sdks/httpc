@@ -322,9 +322,20 @@ module Make_runner (T : TLS) = struct
     | Ok fd -> return fd
     | Error m -> failwith m
 
-  let connect scope ~host ~port ~local_only =
-    Deferred.map (connect_raw scope ~host ~port ~local_only) ~f:(fun fd ->
-        { fd; flow = plain fd; plain = true; closed = false })
+  (* Stopped by the client: an interrupt, which ends the attempts. A
+     connection that comes all the same is closed. *)
+  let connect scope ~host ~port ~local_only ~on_cancel =
+    let stop = Ivar.create () and attempt = ref None in
+    on_cancel (fun () -> Ivar.fill_if_empty stop ());
+    with_interrupt ~interrupt:(Ivar.read stop) (fun () ->
+        let d = connect_raw scope ~host ~port ~local_only in
+        attempt := Some d;
+        d)
+    >>= function
+    | `Ok fd -> return { fd; flow = plain fd; plain = true; closed = false }
+    | `Interrupted ->
+        Option.iter (fun d -> Deferred.upon d close_fd) !attempt;
+        failwith "the connection attempt was stopped"
 
   (* For SOCKS5: IPv6 addresses first, then IPv4 ones. *)
   let resolve _ host =

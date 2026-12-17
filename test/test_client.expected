@@ -74,6 +74,7 @@ cannot connect: connection refused (the request was not sent)
 connections opened: 1, open: 0, connect failures: 1
 == a host that does not answer: connect timeout
 cannot connect: timeout (the request was not sent)
+connection attempts stopped: 1
 connections opened: 1, open: 0, connect failures: 1
 == a host that does not answer, with fail_fast: the next requests fail at once
 cannot connect: timeout (the request was not sent)

@@ -196,8 +196,26 @@ module Make_runner (T : TLS) = struct
     | Ok s -> s
     | Error m -> failwith m
 
-  let connect scope ~host ~port ~local_only =
-    let stream, release = connect_raw scope ~host ~port ~local_only in
+  (* Stopped by the client: the fibre's own context is cancelled, which
+     ends the attempts. A connection that comes all the same is given. *)
+  let connect scope ~host ~port ~local_only ~on_cancel =
+    let stopped = ref false and finished = ref false in
+    let stream, release =
+      try
+        Eio.Cancel.sub (fun ctx ->
+            on_cancel (fun () ->
+                if not (!finished || !stopped) then (
+                  stopped := true;
+                  Eio.Cancel.cancel ctx Exit));
+            Fun.protect
+              ~finally:(fun () -> finished := true)
+              (fun () -> connect_raw scope ~host ~port ~local_only))
+      with Eio.Cancel.Cancelled _ as e when !stopped ->
+        (* Cancelled from outside too: that cancellation goes on. *)
+        Eio.Fiber.check ();
+        ignore e;
+        failwith "the connection attempt was stopped"
+    in
     let flow = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
     { clock = scope.clock; flow; tcp = flow; stream; release; closed = false }
 

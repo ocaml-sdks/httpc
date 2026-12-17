@@ -142,7 +142,10 @@ let remote : (string -> Ipaddr.t list) ref = ref (fun _ -> [])
 let addresses : (string -> Ipaddr.t list option) ref = ref (fun _ -> None)
 let resolved = ref 0
 
-let connect () ~host ~port ~local_only =
+(* Connections that hang, stopped by the client. *)
+let connects_stopped = ref 0
+
+let connect () ~host ~port ~local_only ~on_cancel =
   incr connects;
   match !remote host with
   | _ :: _ as addresses when local_only ->
@@ -157,7 +160,13 @@ let connect () ~host ~port ~local_only =
                  ignore))
             (fun () -> served make)
       | Refuse -> fail (Failure "connection refused")
-      | Hang -> wait (fun _ -> ignore))
+      | Hang ->
+          let p = { st = Pending []; cancel = ignore } in
+          on_cancel (fun () ->
+              if match p.st with Pending _ -> true | Done _ -> false then (
+                incr connects_stopped;
+                resolve p (Error (Failure "stopped"))));
+          p)
 
 (* The runner's own TLS, for [Runner_tls]: here, the bytes go in clear. The
    server is the one at the end of a proxy's tunnel, if any. *)
@@ -290,6 +299,7 @@ let reset () =
   stall_writes := false;
   stalled := [];
   connects := 0;
+  connects_stopped := 0;
   sockets := [];
   clock := 0.
 

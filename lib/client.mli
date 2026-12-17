@@ -91,12 +91,24 @@ module type RUNNER = sig
 
   type socket
 
-  val connect : scope -> host:string -> port:int -> local_only:bool -> socket io
+  val connect :
+    scope ->
+    host:string ->
+    port:int ->
+    local_only:bool ->
+    on_cancel:((unit -> unit) -> unit) ->
+    socket io
   (** A TCP connection; fails with [Failure] and a message. With
       [local_only], only to the host's local addresses
       ({!Httpc.Happy_eyeballs.is_local}): it fails with
       {!Httpc.Happy_eyeballs.refused_message} if the host has no other. The
-      drivers resolve and connect with {!Httpc.Happy_eyeballs.Make.connect_host}. *)
+      drivers resolve and connect with
+      {!Httpc.Happy_eyeballs.Make.connect_host}.
+
+      It calls [on_cancel] with a function that stops it, which the client
+      calls at the connect timeout: the attempts end, their sockets close,
+      and [connect] fails with [Failure]. A socket connected all the same
+      may still be given, and the client closes it. *)
 
   val resolve : scope -> string -> Ipaddr.t list io
   (** [resolve scope name]: the addresses of a host's name, IPv6 ones

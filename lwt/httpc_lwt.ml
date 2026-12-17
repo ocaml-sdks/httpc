@@ -150,10 +150,19 @@ module Make_runner (T : TLS) = struct
          ~attempt ~close:close_fd ~message host)
       (function Ok fd -> Lwt.return fd | Error m -> Lwt.fail (Failure m))
 
-  let connect scope ~host ~port ~local_only =
+  (* Stopped by the client: the attempts are cancelled. A connection that
+     comes all the same is given. *)
+  let connect scope ~host ~port ~local_only ~on_cancel =
+    let p = connect_raw scope ~host ~port ~local_only in
+    on_cancel (fun () -> Lwt.cancel p);
     Lwt.map
       (fun fd -> { fd; flow = plain fd; closed = false })
-      (connect_raw scope ~host ~port ~local_only)
+      (Lwt.catch
+         (fun () -> p)
+         (function
+           | Lwt.Canceled ->
+               Lwt.fail (Failure "the connection attempt was stopped")
+           | e -> Lwt.fail e))
 
   (* For SOCKS5: IPv6 addresses first, then IPv4 ones. *)
   let resolve _ host =

@@ -438,7 +438,9 @@ let () =
 let () =
   test "a host that does not answer: connect timeout" (fun client ->
       (Vrun.hosts := fun _ -> Vrun.Hang);
-      fetch client "http://example.test/")
+      let* () = fetch client "http://example.test/" in
+      print "connection attempts stopped: %d" !Vrun.connects_stopped;
+      Vrun.return ())
 
 let () =
   test

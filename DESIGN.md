@@ -387,9 +387,10 @@ which do not resume, varied by up to a third from one run to the next,
 two runs gave 2.0 and 3.8 times as many connections a second as without
 resumption over HTTP/1.1, and 1.4 and 1.6 times over HTTP/2.
 
-With OpenSSL, the drivers resume sessions too, with functions merged in
-ocaml-ssl but not released yet (`Ssl.set_session_callback`,
-`Ssl.set_session`; see the README). Each connection gives its new sessions as they come: with
+With OpenSSL, the drivers do not resume sessions yet: the functions
+that it takes (`Ssl.set_session_callback`, `Ssl.set_session`) are merged
+in ocaml-ssl but not released. The branch `openssl-unreleased` has the
+code, which worked as follows. Each connection gives its new sessions as they come: with
 TLS 1.3, one for each ticket the server sends, and a server may send
 several. A new connection to the same host and port offers the newest
 one that OpenSSL still deems resumable (it no longer does once its

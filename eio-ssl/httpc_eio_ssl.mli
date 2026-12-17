@@ -24,9 +24,7 @@ val context :
   Ssl.context
 (** An OpenSSL context for clients: TLS 1.2 or later, at security level 2
     (RSA keys of 2048 bits at least, no SHA-1) whatever the system's
-    configuration, without finite-field Diffie-Hellman before TLS 1.3,
-    with read-ahead (OpenSSL reads as many bytes as the socket has, rather
-    than each record in two reads), and server certificates checked against
+    configuration, without finite-field Diffie-Hellman before TLS 1.3, and server certificates checked against
     [ca_file] (PEM), or else the system's CA certificates.
     The server's name is checked for each connection. With [certificate],
     the client shows that certificate to the servers that ask for one; it
@@ -57,8 +55,7 @@ val create :
     once a connection needs it, or at once with the configuration's
     certificate ([Httpc.Client.config]), if any. A [context] of one's own
     has its certificate, if any: with a certificate in the configuration
-    too, and [Runner_tls], this raises [Invalid_argument]. A new connection resumes the TLS session of
-    an earlier one to the same host and port, when the server allows it. With [Ocaml_tls] in [config], it seeds
+    too, and [Runner_tls], this raises [Invalid_argument]. With [Ocaml_tls] in [config], it seeds
     ocaml-tls's generator as {!Httpc_eio.create} does. Eio's network is that of [Eio_main]
     ([Eio.Stdenv.net]), whose sockets have a Unix file descriptor, which
     OpenSSL needs. *)

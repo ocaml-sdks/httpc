@@ -138,9 +138,9 @@ let () =
   print "== the server closes in the middle of a response";
   print "%s" (fetch client (url l1 "127.0.0.1" "/cut"));
   print "%s" (fetch client (url l1 "127.0.0.1" "/after"));
-  (* ocaml-tls gives no new ticket on a resumed connection, and a TLS 1.3
-     session is offered once: every other connection is resumed. *)
-  print "== sessions resumed, a connection for each request";
+  (* No session is resumed: the functions that resumption needs are not in
+     a release of ocaml-ssl yet. *)
+  print "== sessions not resumed, a connection for each request";
   let tickets = Tickets.server () in
   let l3 =
     listen ~sw ~net ~clock ~tls:tickets.config

@@ -25,12 +25,12 @@ timeout (on a reused connection)
 == the server closes in the middle of a response
 body: malformed response: unexpected eof
 200 HTTP/1.1, you asked for /after
-== sessions resumed, a connection for each request
+== sessions not resumed, a connection for each request
 200 once
 200 once
 200 once
 200 once
-connections: 4, resumed: 2
+connections: 4, resumed: 0
 == idle connections close
 200 HTTP/1.1, you asked for /a
 200 HTTP/2, you asked for /1

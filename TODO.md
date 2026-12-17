@@ -36,9 +36,8 @@ is not worth it.
   PINGs while streams are busy (`http2_busy_ping`); the move itself may
   find more that the client needs.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
-  httpc carries its copies of httpun and h2 (`vendor/README.md`). The
-  OpenSSL drivers wait for ocaml-ssl's next release (session resumption)
-  and eio-ssl's (Eio 1.4 and later).
+  httpc carries its copies of httpun and h2 (`vendor/README.md`).
+  `httpc-eio-ssl` waits for eio-ssl's next release (Eio 1.4 and later).
 
 ## Robustness
 
@@ -58,11 +57,12 @@ is not worth it.
 
 ## Performance
 
-- **ocaml-ssl's release.** The OpenSSL drivers resume sessions and turn
-  on read-ahead (`Ssl.set_read_ahead`; a large HTTP/1.1 download takes
-  about 11% less CPU) with functions merged in ocaml-ssl
-  (savonet/ocaml-ssl#190, #199) but not released: httpc pins the commit
-  in `vendor/OCAML_SSL_VERSION` until the release.
+- **ocaml-ssl's release.** Session resumption and read-ahead
+  (`Ssl.set_read_ahead`; a large HTTP/1.1 download takes about 11% less
+  CPU) with OpenSSL need functions merged in ocaml-ssl
+  (savonet/ocaml-ssl#190, #199) but not released. The drivers had them,
+  with ocaml-ssl pinned: the branch `openssl-unreleased` keeps that code,
+  to merge back once ocaml-ssl is released.
 - **One copy fewer when reading.** With OpenSSL or plain TCP, the bytes
   a socket gives now go straight to httpun's or h2's buffer, and a
   download allocates 1.3 bytes for each byte of body, down from 2.3

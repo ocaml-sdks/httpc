@@ -22,6 +22,7 @@ there is:
   whether a request was sent, and counters of what happened;
 - proxies, from the environment as libcurl reads it, or from the
   configuration: http:// proxies, with CONNECT tunnels for https;
+- client certificates, with ocaml-tls and with OpenSSL;
 - `httpc-eio`, the runner for Eio, and `httpc-eio-ssl`, which gives it
   OpenSSL as its TLS;
 - `httpc-lwt` and `httpc-lwt-ssl`, the same for Lwt;

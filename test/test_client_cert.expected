@@ -1,0 +1,75 @@
+== HTTP/1.1, TLS 1.3, the right certificate
+200 HTTP/1.1
+200 HTTP/1.1
+connections opened: 1, connect failures: 0, failures: 0
+== HTTP/1.1, TLS 1.3, no certificate
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== HTTP/1.1, TLS 1.3, a certificate of another CA
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== HTTP/1.1, TLS 1.2, the right certificate
+200 HTTP/1.1
+200 HTTP/1.1
+connections opened: 1, connect failures: 0, failures: 0
+== HTTP/1.1, TLS 1.2, no certificate
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== HTTP/1.1, TLS 1.2, a certificate of another CA
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== HTTP/2, TLS 1.3, the right certificate
+200 HTTP/2
+200 HTTP/2
+connections opened: 1, connect failures: 0, failures: 0
+== HTTP/2, TLS 1.3, no certificate
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== HTTP/2, TLS 1.3, a certificate of another CA
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== HTTP/2, TLS 1.2, the right certificate
+200 HTTP/2
+200 HTTP/2
+connections opened: 1, connect failures: 0, failures: 0
+== HTTP/2, TLS 1.2, no certificate
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== HTTP/2, TLS 1.2, a certificate of another CA
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== a certificate from an intermediate CA, with its chain
+200 HTTP/1.1
+200 HTTP/1.1
+connections opened: 1, connect failures: 0, failures: 0
+== a certificate from an intermediate CA, without its chain
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+== HTTP/1.1, TLS 1.3, the refusal comes after the request
+cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
+bytes the server got after its refusal: true
+== a key that is not the certificate's
+cannot connect: TLS: the client certificate: public / private key combination (the request was not sent) (sent: false)
+cannot connect: TLS: the client certificate: public / private key combination (the request was not sent) (sent: false)
+connections opened: 2, connect failures: 2, failures: 0
+connects: 0
+== certificates that cannot be read
+the right key: ok
+another key: the client certificate: public / private key combination
+no certificate: the client certificate: no certificate
+a key cut short: the client certificate's key is not a PEM private key that x509 reads (PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY, unencrypted)
+a garbled key: the client certificate's key is not a PEM private key that x509 reads (PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY, unencrypted)
+an encrypted key: the client certificate's key is encrypted: decrypt it first (ocaml-tls takes unencrypted keys only)
+one file with both: ok
+a chain of two: ok
+a chain in the wrong order: the client certificate: public / private key combination
+a file that is not there: /nonexistent/client.pem: No such file or directory

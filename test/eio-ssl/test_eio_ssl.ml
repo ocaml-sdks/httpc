@@ -214,6 +214,255 @@ let () =
     (fetch stalled (Printf.sprintf "https://127.0.0.1:%d/" silent_port));
   Eio.Time.sleep clock 0.5;
   print "the server saw the connection close: %b" !seen_close;
+  print "== client certificates";
+  let h2_ok ~wake ~silence:_ reqd =
+    H2.Reqd.respond_with_string reqd
+      (H2.Response.create
+         ~headers:(H2.Headers.of_list [ ("content-length", "6") ])
+         `OK)
+      "HTTP/2";
+    wake ()
+  in
+  let ok ~clock:_ ~wake:_ ~close:_ reqd = respond reqd `OK "HTTP/1.1" in
+  let asking1 = listen ~sw ~net ~clock ~tls:(Certs.asking [ "http/1.1" ]) ok in
+  let asking2 =
+    listen ~sw ~net ~clock ~tls:(Certs.asking [ "h2"; "http/1.1" ]) ~h2:h2_ok ok
+  in
+  let asking12 =
+    listen ~sw ~net ~clock
+      ~tls:(Certs.asking ~version:(`TLS_1_2, `TLS_1_2) [ "http/1.1" ])
+      ok
+  in
+  let right = { C.chain = [ Certs.client_cert ]; key = Certs.client_key }
+  and wrong =
+    { C.chain = [ Certs.other_client_cert ]; key = Certs.other_client_key }
+  in
+  let show client url =
+    match
+      Httpc_eio_ssl.send client
+        { meth = "GET"; url; headers = []; body = Empty }
+    with
+    | Error ({ reason = `Connect m; _ } as e) ->
+        (* OpenSSL's messages change between versions: the start, and
+           whether they name the alert. *)
+        print "connect failed: %s... (sent: %b, bad certificate: %b)"
+          (String.sub m 0 (min 4 (String.length m)))
+          e.sent
+          (Str.string_match (Str.regexp ".*bad certificate") m 0)
+    | Error e -> print "%s (sent: %b)" (C.error_to_string e) e.sent
+    | Ok resp -> (
+        match Httpc_eio_ssl.Body.to_string resp.body with
+        | Ok body -> print "%d %s" resp.status body
+        | Error e -> print "body: %s" (C.error_to_string e))
+  in
+  List.iter
+    (fun (label, (l : listener)) ->
+      List.iter
+        (fun (which, certificate) ->
+          print "%s, %s:" label which;
+          let context = Httpc_eio_ssl.context ~ca_file ?certificate () in
+          let c = Httpc_eio_ssl.create ~config ~context ~sw ~net ~clock () in
+          show c (url l "127.0.0.1" "/");
+          show c (url l "127.0.0.1" "/");
+          Httpc_eio_ssl.close c)
+        [
+          ("the right one", Some right);
+          ("none", None);
+          ("another CA's", Some wrong);
+        ])
+    [
+      ("HTTP/1.1, TLS 1.3", asking1);
+      ("HTTP/2, TLS 1.3", asking2);
+      ("HTTP/1.1, TLS 1.2", asking12);
+    ];
+  print "from PEM files, with Ssl.use_certificate:";
+  let cert_file = Filename.temp_file "httpc" ".pem"
+  and key_file = Filename.temp_file "httpc" ".pem" in
+  Out_channel.with_open_bin cert_file (fun oc ->
+      output_string oc (X509.Certificate.encode_pem Certs.client_cert));
+  Out_channel.with_open_bin key_file (fun oc ->
+      output_string oc (X509.Private_key.encode_pem Certs.client_key));
+  let context = Httpc_eio_ssl.context ~ca_file () in
+  Ssl.use_certificate context cert_file key_file;
+  Sys.remove cert_file;
+  Sys.remove key_file;
+  let c = Httpc_eio_ssl.create ~config ~context ~sw ~net ~clock () in
+  show c (url asking1 "127.0.0.1" "/");
+  Httpc_eio_ssl.close c;
+  print "a key that is not the certificate's:";
+  (match
+     Httpc_eio_ssl.context ~ca_file
+       ~certificate:{ right with key = Certs.other_client_key }
+       ()
+   with
+  | _ -> print "a context?"
+  | exception Failure m ->
+      (* Then OpenSSL's message. *)
+      let start = "httpc-eio-ssl: the client certificate: " in
+      print "%s..."
+        (String.sub m 0 (min (String.length start) (String.length m))));
+  print "in the configuration, with the default context:";
+  (* The system's CA certificates, as OpenSSL finds them: the test CA. *)
+  Unix.putenv "SSL_CERT_FILE" ca_file;
+  let c =
+    Httpc_eio_ssl.create
+      ~config:{ config with certificate = Some right }
+      ~sw ~net ~clock ()
+  in
+  show c (url asking1 "127.0.0.1" "/");
+  show c (url asking2 "127.0.0.1" "/");
+  Httpc_eio_ssl.close c;
+  print "== client certificates, against OpenSSL's server";
+  (* A server behind OpenSSL, which wants a certificate signed by [trust],
+     and answers each request with "OpenSSL". After a failed handshake, it
+     closes its side, and reads until the client closes: closing at once,
+     with the request unread, may make TCP reset the connection, and the
+     client may then read the reset rather than the alert. *)
+  let openssl_server ?(max = Ssl.TLSv1_3) trust =
+    let ctx =
+      Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Server_context
+    in
+    Ssl.set_max_protocol_version ctx max;
+    Ssl.use_certificate_from_string ctx
+      (X509.Certificate.encode_pem Certs.cert)
+      (X509.Private_key.encode_pem Certs.key);
+    Ssl.add_cert_to_store ctx (X509.Certificate.encode_pem trust);
+    Ssl.set_verify ctx [ Ssl.Verify_peer; Ssl.Verify_fail_if_no_peer_cert ] None;
+    let socket =
+      Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
+        (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+    in
+    Eio.Fiber.fork_daemon ~sw (fun () ->
+        let rec accept () =
+          Eio.Net.accept_fork ~sw socket ~on_error:ignore (fun flow _ ->
+              let tcp =
+                (flow :> Eio_unix.Net.stream_socket_ty Eio.Resource.t)
+              in
+              match Eio_ssl.accept (Eio_ssl.Context.create ~ctx tcp) with
+              | tls ->
+                  let buf = Cstruct.create 4096 in
+                  let rec serve seen =
+                    match Eio.Flow.single_read tls buf with
+                    | n ->
+                        let seen = seen ^ Cstruct.to_string ~len:n buf in
+                        let rec answer seen =
+                          match
+                            Str.search_forward (Str.regexp "\r\n\r\n") seen 0
+                          with
+                          | i ->
+                              Eio.Flow.copy_string
+                                "HTTP/1.1 200 OK\r\n\
+                                 Content-Length: 7\r\n\
+                                 \r\n\
+                                 OpenSSL"
+                                tls;
+                              answer
+                                (String.sub seen (i + 4)
+                                   (String.length seen - i - 4))
+                          | exception Not_found -> seen
+                        in
+                        serve (answer seen)
+                    | exception _ -> ()
+                  in
+                  serve ""
+              | exception _ ->
+                  (try Eio.Flow.shutdown tcp `Send with _ -> ());
+                  let buf = Cstruct.create 4096 in
+                  let rec drain () =
+                    match Eio.Flow.single_read tcp buf with
+                    | _ -> drain ()
+                    | exception _ -> ()
+                  in
+                  drain ());
+          accept ()
+        in
+        accept ());
+    match Eio.Net.listening_addr socket with
+    | `Tcp (_, port) -> port
+    | _ -> assert false
+  in
+  (* The alert, as both name it, whatever OpenSSL's version. *)
+  let alert m =
+    let names a =
+      match Str.search_forward (Str.regexp_string a) m 0 with
+      | _ -> true
+      | exception Not_found -> false
+    in
+    Option.value ~default:"another alert"
+      (List.find_opt names
+         [
+           "certificate required";
+           "unknown ca";
+           "bad certificate";
+           "decrypt error";
+           "handshake failure";
+         ])
+  in
+  let authenticator =
+    X509.Authenticator.chain_of_trust
+      ~time:(fun () -> Some (Ptime_clock.now ()))
+      [ Certs.ca ]
+  in
+  let try_both port =
+    let u = Printf.sprintf "https://127.0.0.1:%d/" port in
+    let result r =
+      match r with
+      | Error ({ C.reason = `Connect m; _ } as e) ->
+          Printf.sprintf "cannot connect, %s (sent: %b)" (alert m) e.sent
+      | Error e -> Printf.sprintf "%s (sent: %b)" (C.error_to_string e) e.sent
+      | Ok (resp : Httpc_eio_ssl.response) -> (
+          match Httpc_eio_ssl.Body.to_string resp.body with
+          | Ok body -> Printf.sprintf "%d %s" resp.status body
+          | Error e -> "body: " ^ C.error_to_string e)
+    in
+    fun label certificate ->
+      let openssl =
+        Httpc_eio_ssl.create ~config
+          ~context:(Httpc_eio_ssl.context ~ca_file ?certificate ())
+          ~sw ~net ~clock ()
+      and ocaml_tls =
+        Httpc_eio_ssl.create
+          ~config:{ config with tls = Ocaml_tls authenticator; certificate }
+          ~sw ~net ~clock ()
+      in
+      let get c =
+        result
+          (Httpc_eio_ssl.send c
+             { meth = "GET"; url = u; headers = []; body = Empty })
+      in
+      print "%s: OpenSSL: %s; ocaml-tls: %s" label (get openssl) (get ocaml_tls);
+      Httpc_eio_ssl.close openssl;
+      Httpc_eio_ssl.close ocaml_tls
+  in
+  let chained =
+    Some { C.chain = Certs.client_chain; key = Certs.client_chain_key }
+  in
+  let tls13 = try_both (openssl_server Certs.client_ca) in
+  print "TLS 1.3, HTTP/1.1:";
+  tls13 "the right one" (Some right);
+  tls13 "none" None;
+  (* Its CA has the name of the one the server knows: OpenSSL takes it for
+     its issuer, whose signature does not match. *)
+  tls13 "another CA's" (Some wrong);
+  tls13 "a stranger's"
+    (Some { C.chain = [ Certs.stranger_cert ]; key = Certs.stranger_key });
+  let tls12 = try_both (openssl_server ~max:Ssl.TLSv1_2 Certs.client_ca) in
+  print "TLS 1.2, HTTP/1.1:";
+  tls12 "the right one" (Some right);
+  tls12 "none" None;
+  tls12 "another CA's" (Some wrong);
+  let rooted = try_both (openssl_server Certs.chain_root) in
+  print "from an intermediate CA, TLS 1.3:";
+  rooted "with its chain" chained;
+  print "in the configuration, and a context:";
+  (match
+     Httpc_eio_ssl.create
+       ~config:{ config with certificate = Some right }
+       ~context:(Httpc_eio_ssl.context ~ca_file ())
+       ~sw ~net ~clock ()
+   with
+  | _ -> print "a client?"
+  | exception Invalid_argument m -> print "%s" m);
   Httpc_eio_ssl.close client;
   Httpc_eio_ssl.close stranger;
   (* The servers' connections would keep the switch open. *)

@@ -3,7 +3,30 @@
 
 let init = lazy (Ssl.init ())
 
-let context ?ca_file () =
+(* The client certificate: the first of the chain, its key, and the
+   intermediates, which OpenSSL sends after it. OpenSSL's messages do not
+   quote the key. *)
+let use_certificate ctx (c : Httpc.Client.certificate) =
+  let fail m = failwith ("httpc-eio-ssl: the client certificate: " ^ m) in
+  match c.chain with
+  | [] -> fail "no certificate"
+  | first :: intermediates -> (
+      match
+        Ssl.use_certificate_from_string ctx
+          (X509.Certificate.encode_pem first)
+          (X509.Private_key.encode_pem c.key);
+        List.iter
+          (fun i ->
+            Ssl.add_extra_chain_cert ctx (X509.Certificate.encode_pem i))
+          intermediates
+      with
+      | () -> ()
+      | exception Ssl.Certificate_error m -> fail m
+      | exception Ssl.Private_key_error m -> fail m
+      | exception Ssl.Unmatching_keys -> fail "the key is not the certificate's"
+      )
+
+let context ?ca_file ?certificate () =
   Lazy.force init;
   let ctx =
     Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
@@ -15,6 +38,7 @@ let context ?ca_file () =
       if not (Ssl.set_default_verify_paths ctx) then
         failwith "httpc-eio-ssl: the system's CA certificates");
   Ssl.set_verify ctx [ Ssl.Verify_peer ] None;
+  Option.iter (use_certificate ctx) certificate;
   ctx
 
 let message = function
@@ -70,6 +94,56 @@ module Sessions = struct
       Option.iter (add t k) offered
 end
 
+(* With TLS 1.3, a server that refuses the client's certificate, or wants
+   one and gets none, sends its alert after OpenSSL saw the handshake end:
+   it comes in place of the first bytes read. OpenSSL's reason for an
+   alert received is its number plus 1000 (SSL_AD_REASON_OFFSET), in its
+   library SSL (20). *)
+let refusal ssl ~heard (e : Ssl.Error.t) =
+  if
+    (not heard)
+    && Ssl.version ssl = Ssl.TLSv1_3
+    && e.library_number = 20 && e.reason_code > 1000
+    && Httpc.Connection.handshake_alert (e.reason_code - 1000)
+  then
+    Some
+      (Httpc.Client.Handshake_refused
+         ("TLS: "
+         ^ Option.value e.reason
+             ~default:("alert " ^ string_of_int (e.reason_code - 1000))))
+  else None
+
+(* The secured flow, whose reads raise [Handshake_refused] for such an
+   alert. *)
+module Checked = struct
+  type t = {
+    flow : Eio.Flow.two_way_ty Eio.Resource.t;
+    ssl : Ssl.socket;
+    mutable heard : bool;
+  }
+
+  let read_methods = []
+
+  let single_read t buf =
+    match Eio.Flow.single_read t.flow buf with
+    | n ->
+        t.heard <- true;
+        n
+    | exception (Eio_ssl.Exn.Ssl_exception e as exn) -> (
+        match refusal t.ssl ~heard:t.heard e with
+        | Some refused -> raise refused
+        | None -> raise exn)
+
+  let single_write t bufs = Eio.Flow.single_write t.flow bufs
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  let shutdown t cmd = Eio.Flow.shutdown t.flow cmd
+end
+
+let checked =
+  let handler = Eio.Flow.Pi.two_way (module Checked) in
+  fun flow ssl : Eio.Flow.two_way_ty Eio.Resource.t ->
+    Eio.Resource.T ({ Checked.flow; ssl; heard = false }, handler)
+
 module Openssl = struct
   type tag = [ `Generic | `Unix ]
   type config = { ctx : Ssl.context Lazy.t; sessions : Sessions.t }
@@ -88,7 +162,7 @@ module Openssl = struct
     match Eio_ssl.connect c with
     | flow ->
         Sessions.resumed sessions k ssl offered;
-        ( (flow :> Eio.Flow.two_way_ty Eio.Resource.t),
+        ( checked (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl,
           Ssl.get_negotiated_alpn_protocol ssl )
     | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> failwith ("TLS: " ^ message e)
@@ -99,6 +173,21 @@ include Httpc.Client.Make (Runner)
 
 let default_config = { Httpc.Client.default_config with tls = Runner_tls }
 
+(* The context: the caller's, or one made once a connection needs it, or
+   at once with the configuration's certificate, so that a certificate
+   that OpenSSL does not take fails here. *)
+let make_context (config : Httpc.Client.config) ctx =
+  match (ctx, config.certificate, config.tls) with
+  | Some _, Some _, Runner_tls ->
+      invalid_arg
+        "Httpc_eio_ssl.create: a client certificate in the configuration, and \
+         a context: give the certificate to the context ([context \
+         ~certificate])"
+  | Some c, _, _ -> Lazy.from_val c
+  | None, Some certificate, Runner_tls ->
+      Lazy.from_val (context ~certificate ())
+  | None, _, _ -> lazy (context ())
+
 let create ?(config = default_config) ?context:ctx ~sw ~net ~clock () =
   (match config.tls with Ocaml_tls _ -> Httpc_eio.seed_rng () | _ -> ());
   create ~config
@@ -106,12 +195,5 @@ let create ?(config = default_config) ?context:ctx ~sw ~net ~clock () =
       Runner.sw;
       net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
       clock :> float Eio.Time.clock_ty Eio.Resource.t;
-      tls =
-        {
-          ctx =
-            (match ctx with
-            | Some c -> Lazy.from_val c
-            | None -> lazy (context ()));
-          sessions = Sessions.create ();
-        };
+      tls = { ctx = make_context config ctx; sessions = Sessions.create () };
     }

@@ -294,6 +294,7 @@ let run_seed seed =
       fail_fast =
         (if Random.State.int rng 4 = 0 then Random.State.float rng 5. else 0.);
       proxy = No_proxy;
+      certificate = None;
     }
   in
   (* The same idle timeout for both protocols, and PINGs within it, without

@@ -473,6 +473,79 @@ The client also holds the socket during the runner's handshake, and
 closes it at the connect timeout: a handshake that stalls no longer
 keeps its socket open, as it did with Eio and Lwt.
 
+### Client certificates
+
+A server may ask the client for a certificate: TLS client
+authentication, or mutual TLS. The configuration gives one
+(`certificate`), a chain and its private key, as libcurl's
+`CURLOPT_SSLCERT` and `CURLOPT_SSLKEY` do. `certificate_of_files` reads
+them from PEM files, and `certificate_of_pem` from strings; both check,
+as ocaml-tls does, that the key is the certificate's, so that a wrong
+pair fails when the client is configured, not at its first request.
+Their messages never quote the key. With ocaml-tls, the connection gives
+the certificate to `Tls.Config.client`, which checks it again: one that
+it refuses, in a record made by hand, fails the requests (`` `Connect ``,
+not sent) before any connection. Until then, a TLS configuration that
+ocaml-tls refused, which a certificate makes possible, gave a connection
+in clear.
+
+With OpenSSL, the certificate goes into the driver's context: the
+OpenSSL drivers' `context` takes one, and `create` makes its context at
+once with the configuration's, so that OpenSSL's refusal comes from
+`create`. A context of one's own can hold what httpc's record cannot,
+such as an encrypted key, with `Ssl.set_password_callback` and
+`Ssl.use_certificate` (libcurl's `CURLOPT_KEYPASSWD`). Since httpc cannot
+see that context's certificate, `create` refuses a context of one's own
+together with a certificate in the configuration. Async's driver has no
+OpenSSL yet; with ocaml-tls, all drivers take the certificate.
+
+The certificate belongs to the client, not to a host or a request. The
+pool belongs to the client too, as do the TLS sessions it resumes
+(ocaml-tls's tickets, OpenSSL's sessions), so a connection, or a session,
+made with one certificate never serves a request meant for another, or
+for none. A certificate goes to every server that asks for one, and
+tells it who the client is: a certificate meant for one service thus
+needs a client of its own, as with reqwest, whose builder takes one
+identity for each client. libcurl sets a certificate on each handle, and
+its pool compares the TLS settings of a connection, the certificate
+included, before it reuses it (`match_ssl_primary_config` in
+`lib/vtls/vtls.c`).
+
+A server refuses a certificate, or the lack of one, with an alert. With
+TLS 1.2, the client's handshake ends with the server's Finished, which
+comes after the server has checked the certificate: the alert fails the
+handshake, and the request fails as with any failure to connect. With
+TLS 1.3, the client's side ends first, with its certificate and its
+Finished, and the server checks them after the client has seen the
+handshake end. Over HTTP/2, the connection waits for the server's
+SETTINGS before it takes a request, and the alert comes first. Over
+HTTP/1.1, the request goes at once, and the alert comes in place of the
+response. The server did not process it, since a TLS 1.3 server takes no
+data before the client's Finished. So a fatal alert about the handshake
+(RFC 8446 §6.2: `bad_certificate`, `unknown_ca`, `certificate_required`
+and the like), before any data from the server, fails the requests as a
+failure to connect: `` `Connect ``, not sent, counted among
+`connect_failures`. With ocaml-tls, the connection sees the alert, and
+names those that ocaml-tls 2.1.5 calls unknown, such as `unknown_ca`
+and `certificate_required`. With OpenSSL, the driver's reads raise
+`Handshake_refused`, from OpenSSL's reason for the error (the alert's
+number plus 1000) and the protocol's version. A server that closes the
+connection at once, without reading the request, makes TCP reset it,
+and the client may read the reset rather than the alert: the request
+then fails with `` `Failed ``, sent, which is true of its bytes, but says
+less. Against an OpenSSL server that did so on loopback, OpenSSL's
+client read the reset each time, and ocaml-tls's the alert.
+
+`test/test_client_cert.ml` runs these cases on the virtual runner, with
+a server that wants a certificate from its own CA and gets the right
+one, none or another CA's, over HTTP/1.1 and HTTP/2, TLS 1.3 and 1.2,
+and with the alert held until the request has come, and a chain with an
+intermediate CA; then certificates that cannot be used, and checks that
+no message quotes the key. The Eio tests run them on real sockets with
+ocaml-tls and with OpenSSL, against a server behind ocaml-tls, and both
+against a server behind OpenSSL, whose alerts differ; the Lwt tests with
+OpenSSL against ocaml-tls.
+
 ### Drivers
 
 `httpc-eio`, `httpc-lwt` and `httpc-async` each give a runner: sockets,
@@ -553,8 +626,9 @@ released.
 4. **What libcurl gives**: proxies (done: http:// proxies, from the
    environment as libcurl reads it, with CONNECT for https), happy
    eyeballs (done), a timeout for each phase (done), client
-   certificates, decompression with `decompress` (done: gzip, with a
-   limit on the decompressed size).
+   certificates (done, with ocaml-tls and with OpenSSL, for each client),
+   decompression with `decompress` (done: gzip, with a limit on the
+   decompressed size).
 5. **Hand-overs**: a connection given to a WebSocket after `101`, and
    what gcloud's gRPC client needs to move onto httpc. Its first needs
    are done: the response's trailers over HTTP/2, and PINGs while

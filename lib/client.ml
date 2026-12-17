@@ -30,7 +30,60 @@ module type RUNNER = sig
   val close : socket -> unit
 end
 
+exception Handshake_refused of string
+
 type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
+type certificate = { chain : X509.Certificate.t list; key : X509.Private_key.t }
+
+(* What Tls.Config.client checks of a client's certificate: that the key
+   is that of the first certificate, that an RSA key is long enough, and
+   that the chain is signed in order. Its messages name no key material. *)
+let check_certificate c =
+  match
+    Tls.Config.client
+      ~authenticator:(fun ?ip:_ ~host:_ _ -> Ok None)
+      ~certificates:(`Single (c.chain, c.key))
+      ()
+  with
+  | Ok _ -> Ok c
+  | Error (`Msg m) -> Error (`Msg ("the client certificate: " ^ m))
+
+(* x509's messages on a key that it cannot read are not shown: a parser's
+   message might quote the bytes it read. *)
+let certificate_of_pem ~chain ~key =
+  match X509.Certificate.decode_pem_multiple chain with
+  | Error (`Msg m) -> Error (`Msg ("the client certificate: " ^ m))
+  | Ok [] -> Error (`Msg "the client certificate: no certificate")
+  | Ok chain -> (
+      match X509.Private_key.decode_pem key with
+      | Ok key -> check_certificate { chain; key }
+      | Error _ ->
+          let contains s sub =
+            let n = String.length sub in
+            let rec go i =
+              i + n <= String.length s && (String.sub s i n = sub || go (i + 1))
+            in
+            go 0
+          in
+          Error
+            (`Msg
+               (if contains key "ENCRYPTED" then
+                  "the client certificate's key is encrypted: decrypt it first \
+                   (ocaml-tls takes unencrypted keys only)"
+                else
+                  "the client certificate's key is not a PEM private key that \
+                   x509 reads (PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY, \
+                   unencrypted)")))
+
+let certificate_of_files ~chain ~key =
+  let read file =
+    match In_channel.with_open_bin file In_channel.input_all with
+    | s -> Ok s
+    | exception Sys_error m -> Error (`Msg m)
+  in
+  match (read chain, read key) with
+  | Error e, _ | _, Error e -> Error e
+  | Ok chain, Ok key -> certificate_of_pem ~chain ~key
 
 type proxy = Proxy.config =
   | From_env
@@ -46,6 +99,7 @@ type config = {
   http2_busy_ping : float;
   connect_timeout : float;
   tls : tls;
+  certificate : certificate option;
   http2 : bool;
   ping_timeout : float;
   max_lifetime : float;
@@ -69,6 +123,7 @@ let default_config =
     http2_busy_ping = infinity;
     connect_timeout = 20.;
     tls = No_tls;
+    certificate = None;
     http2 = true;
     ping_timeout = 5.;
     max_lifetime = 600.;
@@ -654,7 +709,15 @@ module Make (R : RUNNER) = struct
       && Connection.failure c <> None
     then (
       conn.failure_counted <- true;
-      count t (fun s -> { s with failures = s.failures + 1 }));
+      if Connection.handshake_refused c then (
+        (* TLS 1.3: a failure to connect, seen once a request went. *)
+        count t (fun s -> { s with connect_failures = s.connect_failures + 1 });
+        if t.config.fail_fast > 0. then
+          h.down <-
+            Some
+              ( R.now () +. t.config.fail_fast,
+                Option.value (Connection.failure c) ~default:"" ))
+      else count t (fun s -> { s with failures = s.failures + 1 }));
     (if conn.gone then (
        if
          (* Going away: closed once its requests are done. *)
@@ -716,22 +779,35 @@ module Make (R : RUNNER) = struct
                       | Error _ -> (None, None))
                   | Error _ -> (None, None))
             in
+            let certificates =
+              Option.map
+                (fun { chain; key } -> `Single (chain, key))
+                t.config.certificate
+            in
             match
-              Tls.Config.client ~authenticator ?peer_name ?ip
+              Tls.Config.client ~authenticator ?peer_name ?ip ?certificates
                 ?cached_ticket:(take_ticket h) ~ticket_cache:(ticket_cache h)
                 ~alpn_protocols:alpn ()
             with
-            | Ok c -> Some c
-            | Error _ -> None)
+            | Ok c -> Some (Ok c)
+            | Error (`Msg m) ->
+                Some
+                  (Error
+                     (if certificates = None then "TLS: " ^ m
+                      else "TLS: the client certificate: " ^ m)))
     in
     let runner_tls =
       h.https && match t.config.tls with Runner_tls -> true | _ -> false
     in
-    let c =
-      if runner_tls then
-        Connection.create ~https:true ~protocol:`Chosen_later ()
-      else if tls <> None then Connection.create ?tls ()
-      else Connection.create ()
+    (* An https connection whose TLS cannot be configured fails before it
+       connects: it never goes in clear. *)
+    let c, tls_error =
+      match tls with
+      | _ when runner_tls ->
+          (Connection.create ~https:true ~protocol:`Chosen_later (), None)
+      | Some (Ok tls) -> (Connection.create ~tls (), None)
+      | Some (Error m) -> (Connection.create ~https:true (), Some m)
+      | None -> (Connection.create (), None)
     in
     let conn =
       {
@@ -787,6 +863,13 @@ module Make (R : RUNNER) = struct
     R.spawn t.scope (fun () ->
         R.catch
           (fun () ->
+            let* () =
+              match tls_error with
+              | Some m ->
+                  at_proxy := false;
+                  R.fail (Failure m)
+              | None -> return ()
+            in
             let* socket = R.connect t.scope ~host:dial_host ~port:dial_port in
             conn.socket <- Some socket;
             let* () =
@@ -874,8 +957,11 @@ module Make (R : RUNNER) = struct
           R.catch
             (fun () -> R.read socket buf ~off ~len)
             (fun e ->
-              Connection.read_failed conn.c
-                (match e with Failure m -> m | e -> Printexc.to_string e);
+              (match e with
+              | Handshake_refused m ->
+                  Connection.handshake_refused_by_runner conn.c m
+              | Failure m -> Connection.read_failed conn.c m
+              | e -> Connection.read_failed conn.c (Printexc.to_string e));
               return (-1))
         in
         if n > 0 then conn.last_heard <- R.now ();
@@ -980,6 +1066,7 @@ module Make (R : RUNNER) = struct
         | `Malformed_response m -> `Malformed_response m
         | `Failed m -> `Failed m
         | `Refused -> `Refused
+        | `Handshake_refused m -> `Connect m
         | `Aborted -> `Failed "aborted");
     }
 

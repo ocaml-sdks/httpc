@@ -193,6 +193,7 @@ module Make_runner (T : TLS) = struct
       | exception End_of_file -> 0
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception _ when s.closed -> 0
+      | exception (Httpc.Client.Handshake_refused _ as e) -> raise e
       | exception e -> failwith (message e)
 
   (* Small writes go as one: a TLS of the runner's own, such as eio-ssl,

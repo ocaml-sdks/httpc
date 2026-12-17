@@ -16,9 +16,9 @@ depends: [
   "eio" {>= "1.4"}
   "eio-ssl"
   "ssl" {>= "0.7.0"}
+  "x509"
   "eio_main" {with-test}
   "tls" {with-test}
-  "x509" {with-test}
   "odoc" {with-doc}
 ]
 build: [

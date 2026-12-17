@@ -103,9 +103,9 @@
   eio-ssl
   (ssl
    (>= 0.7.0))
+  x509
   (eio_main :with-test)
-  (tls :with-test)
-  (x509 :with-test)))
+  (tls :with-test)))
 
 (package
  (name httpc-lwt-ssl)
@@ -125,5 +125,5 @@
    (>= 1.2.0))
   (ssl
    (>= 0.7.0))
-  (tls :with-test)
-  (x509 :with-test)))
+  x509
+  (tls :with-test)))

@@ -16,6 +16,10 @@ cannot connect: 192.0.2.1: not a local address (192.0.2.1): refused in cleartext
 200 you asked for /3
 200 you asked for /4
 connections opened: 2, accepted: 2
+== a request cancelled just as a connection frees up
+first: 200 you asked for /first
+second: cancelled
+third: 200 you asked for /third
 == a request cancelled with its fibre
 cancelled
 200 you asked for /after

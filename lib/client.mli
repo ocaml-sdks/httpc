@@ -62,8 +62,10 @@ module type RUNNER = sig
   val wait : (('a -> unit) -> unit -> unit) -> 'a io
   (** [wait register]: [register k] arranges for [k v] to be called once,
       from the runner's own thread of control, and returns a function that
-      undoes that; [v] is the result. If the waiting is cancelled, the
-      function returned is called. *)
+      undoes that; [v] is the result. If the waiting is cancelled before
+      [k] is called, the function returned is called. Once [k] has been
+      called, [wait] must return [v], even if it was cancelled meanwhile:
+      [v] may be a place on a connection, which would otherwise be lost. *)
 
   val now : unit -> float
   (** Seconds, for timeouts, from a monotonic clock: only differences

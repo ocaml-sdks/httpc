@@ -39,9 +39,16 @@ module Make_runner (T : TLS) = struct
     in
     match Eio.Promise.await p with
     | v -> v
-    | exception (Eio.Cancel.Cancelled _ as e) ->
-        undo ();
-        raise e
+    | exception (Eio.Cancel.Cancelled _ as e) -> (
+        (* The value may have come between the cancellation and this
+           fibre's turn: it is taken, as Lwt and Async would, and the
+           cancellation comes at the next wait. Dropped, it would be lost:
+           a place in the pool, or a chunk of a body. *)
+        match Eio.Promise.peek p with
+        | Some v -> v
+        | None ->
+            undo ();
+            raise e)
 
   type scope = {
     sw : Eio.Switch.t;

@@ -104,6 +104,38 @@ let () =
         (fun p -> fetch capped (url p))
         [ "/1"; "/2"; "/3"; "/4" ]);
 
+  (* The waiting request is cancelled, then the place frees before its
+     fibre runs again: the place must not be lost. *)
+  print "== a request cancelled just as a connection frees up";
+  let one =
+    Httpc_eio.create
+      ~config:{ config with max_connections = 1; queue_timeout = 3. }
+      ~sw ~net ~clock ()
+  in
+  (match
+     Httpc_eio.send one
+       { meth = "GET"; url = url "/first"; headers = []; body = Empty }
+   with
+  | Error e -> print "first: %s" (C.error_to_string e)
+  | Ok first ->
+      Eio.Time.sleep clock 0.05;
+      let waiting = ref None in
+      Eio.Fiber.both
+        (fun () ->
+          try
+            Eio.Cancel.sub (fun c ->
+                waiting := Some c;
+                fetch ~label:"second: " one (url "/second"))
+          with Eio.Cancel.Cancelled _ -> print "second: cancelled")
+        (fun () ->
+          Eio.Fiber.yield ();
+          Eio.Cancel.cancel (Option.get !waiting) Exit;
+          match Httpc_eio.Body.to_string first.body with
+          | Ok body -> print "first: %d %s" first.status body
+          | Error e -> print "first: body: %s" (C.error_to_string e));
+      fetch ~label:"third: " one (url "/third"));
+  Httpc_eio.close one;
+
   print "== a request cancelled with its fibre";
   counted ~note:" (the cancelled one closed)" l [ client ] (fun () ->
       Eio.Fiber.first

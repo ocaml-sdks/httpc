@@ -8,11 +8,14 @@ is not worth it.
 
 - **Async** (milestone 3): the OpenSSL package, `httpc-async-ssl`, which
   waits for async_ssl to build with OpenSSL 4.
-- **Proxies beyond http://** (milestone 4): https:// proxies, with TLS to
-  the proxy and, for https URLs, TLS inside it; SOCKS 4 and 5; and proxy
-  authentication other than Basic (Digest, NTLM, Negotiate), which
-  libcurl has when asked. httpc fails the requests that would go through
-  such a proxy.
+- **Proxies** (milestone 4): proxy authentication other than Basic
+  (Digest, NTLM, Negotiate), which libcurl has when asked, and SOCKS 4.
+  httpc fails the requests that would go through a SOCKS 4 proxy. With
+  OpenSSL (`Runner_tls`), https URLs through an https:// proxy fail too:
+  ocaml-ssl has no BIO of memory to run TLS inside TLS; a socket pair
+  and a task that copies would do it. TLS options of the proxy's own
+  (a client certificate, other CAs), as libcurl's `CURLOPT_PROXY_SSL*`,
+  and resuming the proxy's TLS sessions.
 - **Client certificates beyond the PEM record** (milestone 4): with
   ocaml-tls, encrypted PEM keys, which x509 does not read (PKCS #12 it
   does, with its password); a certificate for each host or each request,

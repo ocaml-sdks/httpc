@@ -25,7 +25,14 @@ code, for ocaml-tls and x509, and for the client as a whole:
   a time. A proxy URL that parses gives CONNECT requests whose lines hold
   no stray CR or LF; one that does not gives an error that does not quote
   its user or password. A NO_PROXY list gives the same answer whatever the
-  case of the list or of the host.
+  case of the list or of the host. An input whose first byte is 192 or
+  more is a SOCKS5 proxy's answers, to a client with a user and a
+  password or without, for a name or an address: one byte at a time,
+  the exchange decides within the longest answers' length and never sees
+  bytes after an answer; at once and in two pieces, it decides the same,
+  or sees bytes after an answer, which the client had not asked for yet.
+  What the client sends is one of its messages, and its failures do not
+  quote the password.
 - `fuzz_x509`: x509 decodes the input as a certificate, in DER and in
   PEM, as DER certificates one after the other, and as a revocation list,
   a signing request and a key. What decodes is printed, encoded again,

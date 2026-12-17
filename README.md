@@ -21,7 +21,9 @@ there is:
   when asked, with a limit on the decompressed size, errors that say
   whether a request was sent, and counters of what happened;
 - proxies, from the environment as libcurl reads it, or from the
-  configuration: http:// proxies, with CONNECT tunnels for https;
+  configuration: http:// and https:// proxies, with CONNECT tunnels for
+  https (TLS inside TLS through an https:// proxy, with ocaml-tls), and
+  SOCKS5 (socks5:// and socks5h://);
 - http URLs only to this machine and those on its link by default
   (loopback and link-local addresses), so that a URL written `http://`
   by mistake does not send credentials across the network in the clear;

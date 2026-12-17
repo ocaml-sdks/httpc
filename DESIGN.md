@@ -438,13 +438,17 @@ The rules are those of libcurl 8.20.0, as its sources give them:
   since curl 7.86); `/0` stands for the address alone. Names never match
   addresses, nor addresses names. Entries have no port. A blank followed
   by anything but a comma ends the list;
-- the proxy's URL is `[http://][user[:password]@]host[:port]`, with 1080
-  as the port by default; the user and the password are percent-decoded.
+- the proxy's URL is `[scheme://][user[:password]@]host[:port]`, where
+  the scheme is http (when there is none), https, socks5 or socks5h, with
+  1080 as the port by default, 443 for https
+  (`CURL_DEFAULT_HTTPS_PROXY_PORT`); the user and the password are
+  percent-decoded.
 
 httpc departs from libcurl here:
 
-- it supports http:// proxies only: libcurl also speaks TLS to https://
-  proxies, and SOCKS. httpc fails the requests that would go through
+- it supports http://, https://, socks5:// and socks5h:// proxies:
+  libcurl also speaks SOCKS 4 (socks4://, socks4a://, and socks://, which
+  is SOCKS 4 for libcurl). httpc fails the requests that would go through
   one, as libcurl fails the schemes it does not know;
 - a proxy's URL without a scheme is an http:// one. libcurl guesses the
   scheme from the name, such as ftp:// for a name that starts with
@@ -453,7 +457,12 @@ httpc departs from libcurl here:
   unless `CURLOPT_NOPROXY` is set;
 - the credentials go as `Proxy-Authorization: Basic`, without waiting
   for a 407; libcurl has other schemes when asked
-  (`CURLOPT_PROXYAUTH`);
+  (`CURLOPT_PROXYAUTH`), and GSSAPI for SOCKS5;
+- a SOCKS5 proxy that chooses user and password authentication when the
+  URL gives none fails the request; libcurl sends an empty user and
+  password. A SOCKS5 user or password longer than 255 bytes, which RFC
+  1929 cannot carry, is an error when the URL is read, and a password
+  without a user too;
 - libcurl adds `Proxy-Connection: Keep-Alive` to its CONNECT request,
   and its `User-Agent` when it has one; httpc sends `Host` and the
   credentials only.
@@ -491,6 +500,70 @@ TCP connection too. Happy eyeballs applies to the proxy's addresses.
 The client also holds the socket during the runner's handshake, and
 closes it at the connect timeout: a handshake that stalls no longer
 keeps its socket open, as it did with Eio and Lwt.
+
+**https:// proxies.** The client speaks TLS to the proxy first, then as
+to an http:// proxy inside it: http requests in absolute form, and
+CONNECT for https, whose TLS with the host runs inside the proxy's. The
+proxy's certificate is checked as a server's, with the same
+authenticator or CA certificates, for the proxy's name. ALPN offers
+`http/1.1` only: CONNECT over HTTP/2 (RFC 9113 §8.5) would carry tunnels
+as streams of one connection, which h2 does not do for a client. The
+client's certificate does not go to the proxy, which is not the host it
+was meant for; nor do the host's TLS tickets, and the proxy's sessions are
+not resumed. libcurl has options of their own for the proxy's TLS
+(`CURLOPT_PROXY_SSLCERT` and the like); httpc has none.
+
+With ocaml-tls, the client runs the proxy's handshake, and the CONNECT
+exchange over it, with `Tls.Engine` on the socket, before the loops
+start, as for CONNECT in clear. It then hands the TLS state to the
+connection (`Connection.set_proxy_tls`), which puts it under everything
+it writes and reads: its own TLS's records to the host, or HTTP in clear.
+The connection's single writer thus sends the records of both TLS states
+in the order they were made, those that answer the proxy's (a key
+update, say) included, without a lock; the proxy's close_notify follows
+the connection's own, after its shutdown, through the runner's
+`write_last`. A layer around the socket, in the client, would have
+needed a lock around its writes, as the reading loop may have to answer
+the proxy. A failure of the proxy's TLS once the loops run fails the
+connection, with a message that starts with "TLS to the proxy".
+
+With OpenSSL (`Runner_tls`), the runner's `start_tls` runs the proxy's
+TLS, on the proxy's name, and then http requests and tunnels in clear (a
+WebSocket's) work as with an http:// proxy. TLS with the host inside it
+would need OpenSSL to run over the first SSL object instead of a socket,
+with a BIO of memory or of its own, which ocaml-ssl does not expose:
+eio-ssl and lwt_ssl embed a file descriptor (`Ssl.embed_socket`). So an
+https URL through an https:// proxy fails with `Runner_tls`
+(`` `Connect ``, not sent, before any connection), and says to use
+ocaml-tls. A socket pair, with a task that moves the bytes between its
+far end and the proxy's TLS, would work around it, at the cost of a
+copy and a task for each connection.
+
+**SOCKS5 proxies** (RFC 1928). Every request, http or https, goes
+through a tunnel to its host, keyed by the host and by proxy as CONNECT's
+tunnels are; then TLS with the host for https, as for a direct
+connection, with either TLS. The exchange is a state machine in
+`Proxy`, without I/O, that the client drives before the loops start, as
+CONNECT: the client offers no authentication, and also a user and a
+password (RFC 1929) when the URL gives them, and takes the proxy's
+choice; another choice fails. With socks5h://, the host goes to the
+proxy as a name, or as an address if it is one; with socks5://, the
+client resolves the name with the runner's `resolve`, and gives the
+proxy the first address, IPv6 before IPv4, as libcurl does; there is no
+racing of addresses through a proxy. A reply other than success fails the
+request, with the reply's code and its meaning in RFC 1928; so do an
+answer that is not SOCKS5, an address of unknown type, and bytes after an
+answer, which the proxy may not send before the client's next message.
+Each answer is decided from its first bytes when they show a failure,
+and once whole otherwise, so that the outcome does not depend on how the
+bytes come (the tests cut each answer at every byte, and
+`fuzz/fuzz_proxy.ml` fuzzes it). A name longer than 255 bytes, which
+SOCKS5 cannot carry, fails before any connection.
+
+The pool keys the proxy by its kind too (`Proxy.t`'s `key`: the scheme,
+the host, the port and the credentials), so that connections through two
+proxies at the same address, or through a proxy and directly, are never
+shared.
 
 ### Client certificates
 
@@ -619,7 +692,12 @@ test servers stay reachable. The driver checks the addresses it
 resolved, so that a name cannot get around it, and leaves the others
 out. Through a proxy, the proxy must be local too, and the host, which
 the proxy resolves, local by its name: `localhost`, or a local address;
-https requests go through any proxy, in a tunnel. libcurl, Go and
+https requests go through any proxy, in a tunnel. SOCKS5 follows the same
+rule, but for socks5://, whose host the client resolves: the address it
+gives the proxy must be local, as a direct connection's. An https://
+proxy need not be local, since the bytes go to it encrypted; the host
+still must be, by its name, as the proxy sends the request on in the
+clear. libcurl, Go and
 reqwest allow cleartext anywhere by default (reqwest has an
 `https_only` option); Android and iOS refuse it unless the application
 allows it. `Cleartext_anywhere` gives libcurl's behaviour, and
@@ -662,8 +740,10 @@ released.
    `httpc-async`, tested on real sockets as the Lwt driver is. Its
    backend in openapi-gen is left, and its OpenSSL waits for async_ssl to
    build with OpenSSL 4.
-4. **What libcurl gives**: proxies (done: http:// proxies, from the
-   environment as libcurl reads it, with CONNECT for https), happy
+4. **What libcurl gives**: proxies (done: http://, https:// and SOCKS5
+   proxies, from the environment as libcurl reads it, with CONNECT for
+   https, and TLS inside TLS through an https:// proxy with ocaml-tls),
+   happy
    eyeballs (done), a timeout for each phase (done), client
    certificates (done, with ocaml-tls and with OpenSSL, for each client),
    decompression (done: gzip, with zlib, with a limit on the

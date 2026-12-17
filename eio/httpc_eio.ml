@@ -193,6 +193,14 @@ module Make_runner (T : TLS) = struct
     let flow = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
     { clock = scope.clock; flow; tcp = flow; stream; release; closed = false }
 
+  (* For SOCKS5: IPv6 addresses first, then IPv4 ones. *)
+  let resolve _ host =
+    let ips family = List.filter_map ip (resolve ~host ~port:0 family) in
+    List.fold_left
+      (fun l a -> if List.mem a l then l else l @ [ a ])
+      []
+      (ips `V6 @ ips `V4)
+
   let read s buf ~off ~len =
     if s.closed then 0
     else

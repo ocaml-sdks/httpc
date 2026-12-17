@@ -1,6 +1,11 @@
 (** httpc with Lwt and OpenSSL: {!Httpc_lwt}'s runner, whose TLS is
     OpenSSL's, through lwt_ssl ([Runner_tls]). ocaml-tls stays available
-    with [Ocaml_tls] in the configuration. *)
+    with [Ocaml_tls] in the configuration.
+
+    Through an https:// proxy, OpenSSL secures the connection to the
+    proxy, whose certificate it checks, but cannot run the host's TLS
+    inside it: https URLs through such a proxy fail ([`Connect], not
+    sent), and need [Ocaml_tls]; http and ws URLs go through. *)
 
 val context :
   ?ca_file:string ->

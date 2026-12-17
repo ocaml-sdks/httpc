@@ -1,7 +1,7 @@
 (* Fuzzing httpc's proxy code, which does no I/O: the reader of a proxy's
-   answer to CONNECT, the proxy URL's parser, and the NO_PROXY matcher. The
-   first byte of an input chooses which, and where to cut it; the rest is
-   the data. See README.md here. *)
+   answer to CONNECT, the proxy URL's parser, the NO_PROXY matcher, and
+   SOCKS5's exchange. The first byte of an input chooses which, and where
+   to cut it; the rest is the data. See README.md here. *)
 
 module Proxy = Httpc.Proxy
 
@@ -157,14 +157,103 @@ let check_no_proxy data =
       ("an uppercase list", String.uppercase_ascii list, host);
     ]
 
+(* SOCKS5: the proxy's answers, one after the other, to a client with a
+   user and a password or without, as [variant] says. One byte at a time,
+   the exchange decides within the longest answers' bytes, and never finds
+   bytes after an answer; at once, or in two pieces, it decides the same,
+   or finds bytes after an answer, since the client's next message had not
+   gone. What the client sends is one of its messages; its failures do not
+   quote the password. *)
+let password = "Zq9secret"
+
+let check_socks variant cut data =
+  let url =
+    if variant land 1 = 1 then "socks5h://user:" ^ password ^ "@proxy.test"
+    else "socks5h://proxy.test"
+  in
+  let p = Result.get_ok (Proxy.of_url url) in
+  let host = if variant land 2 = 2 then "2001:db8::1" else "example.test" in
+  let request = ref "" and greeting = ref "" in
+  let start () =
+    match Proxy.socks_start p ~host ~port:443 () with
+    | Ok (s, g) ->
+        greeting := g;
+        s
+    | Error m -> abort "socks_start: %s" m
+  in
+  let auth = "\001\004user\009" ^ password in
+  let n = String.length data in
+  let run pieces =
+    let s = start () in
+    let rec go given = function
+      | [] -> (`More, given)
+      | (off, len) :: rest -> (
+          match
+            guard "socks_feed" (fun () ->
+                Proxy.socks_feed s (String.sub data off len))
+          with
+          | `More -> go (given + len) rest
+          | `Send b ->
+              if b <> auth then
+                if !request = "" then request := b
+                else if b <> !request then abort "sent %S" b;
+              go (given + len) rest
+          | (`Established | `Failed _) as o -> (o, given + len))
+    in
+    go 0 pieces
+  in
+  let show = function
+    | `More -> "more"
+    | `Established -> "established"
+    | `Failed m -> "failed: " ^ m
+  in
+  let bytes_after = function
+    | `Failed m ->
+        let k = String.length "bytes after" in
+        let rec at i =
+          i + k <= String.length m
+          && (String.sub m i k = "bytes after" || at (i + 1))
+        in
+        at 0
+    | _ -> false
+  in
+  let reference, given = run (List.init n (fun i -> (i, 1))) in
+  if Sys.getenv_opt "SHOW" <> None then print_endline (show reference);
+  if !greeting = "" then abort "no greeting";
+  (match reference with
+  | `Failed m
+    when String.length m >= String.length password
+         &&
+         let k = String.length password in
+         let rec at i =
+           i + k <= String.length m
+           && (String.sub m i k = password || at (i + 1))
+         in
+         at 0 ->
+      abort "a failure quotes the password: %s" m
+  | o when bytes_after o -> abort "byte by byte: %s" (show o)
+  | `More when given > 2 + 2 + 262 -> abort "%d bytes, still more" given
+  | _ -> ());
+  let cut = if n = 0 then 0 else cut mod (n + 1) in
+  List.iter
+    (fun (name, pieces) ->
+      let o, _ = run pieces in
+      if o <> reference && not (bytes_after o) then
+        abort "%s: %s; byte by byte: %s" name (show o) (show reference))
+    [ ("at once", [ (0, n) ]); ("in two pieces", [ (0, cut); (cut, n - cut) ]) ]
+
 let check input =
   if input <> "" then
     let c = Char.code input.[0] in
     let data = String.sub input 1 (String.length input - 1) in
-    match c mod 3 with
-    | 0 -> check_answer (c / 3 * 257) data
-    | 1 -> check_url data
-    | _ -> check_no_proxy data
+    if c >= 192 then
+      let cut = if String.length data > 0 then Char.code data.[0] else 0 in
+      check_socks (c - 192) (cut * 7) data
+    else
+      match c mod 3 with
+      | 0 -> check_answer (c / 3 * 257) data
+      | 1 -> check_url data
+      | _ -> check_no_proxy data
 
 let () =
   match List.tl (Array.to_list Sys.argv) with

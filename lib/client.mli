@@ -1,8 +1,9 @@
 (** The pool and the client, written once over a {!RUNNER}.
 
     {b The pool.} Connections are kept by scheme, host and port, and by
-    proxy ({!config}'s [proxy]): an http request through a proxy takes a
-    connection to the proxy, whatever its host. A request
+    proxy, and the proxy's kind ({!config}'s [proxy]): an http request
+    through an http:// or https:// proxy takes a connection to the proxy,
+    whatever its host. A request
     takes a connection that can take it, or waits for one in its host's
     queue, first come first served. An HTTP/1.1 connection carries one
     request at a time; an HTTP/2 connection, as many as the server allows.
@@ -87,6 +88,13 @@ module type RUNNER = sig
       {!Happy_eyeballs.refused_message} if the host has no other. The
       drivers resolve and connect with {!Happy_eyeballs.Make.connect_host}. *)
 
+  val resolve : scope -> string -> Ipaddr.t list io
+  (** [resolve scope name]: the addresses of a host's name, IPv6 ones
+      first, then IPv4 ones, each family in the resolver's order; [[]] if
+      it has none, or fails with [Failure] and a message. The client asks
+      for them for a SOCKS5 proxy ([socks5://]), which it gives the first
+      address. *)
+
   val start_tls :
     scope ->
     socket ->
@@ -96,7 +104,9 @@ module type RUNNER = sig
     (socket * string option) io
   (** [start_tls scope socket ~host ~port ~alpn]: TLS by the runner itself,
       such as OpenSSL, for [Runner_tls], on a socket from {!connect}, to
-      [host] and [port], directly or through a proxy's tunnel. The socket
+      [host] and [port], directly or through a proxy's tunnel; or to an
+      https:// proxy, [host] and [port] being the proxy's, with ALPN
+      [http/1.1]. The socket
       of the result reads and writes plain bytes; closing it closes
       [socket] too. The result also gives the protocol that ALPN chose, if
       any. The server's certificate is checked against [host]. On failure,
@@ -170,9 +180,12 @@ type cleartext =
       (** http URLs reach only this machine and those on its link: the
           host's addresses must be loopback or link-local ones
           ({!Happy_eyeballs.is_local}), the others are left out. Through a
-          proxy, the proxy must be local too, and the host, which the proxy
-          resolves, must be [localhost] or such an address, written as one
-          ({!Happy_eyeballs.is_local_name}). The default. *)
+          proxy, the proxy must be local too, but an https:// one, to which
+          the bytes go encrypted; and the host must be [localhost] or such
+          an address, written as one ({!Happy_eyeballs.is_local_name}),
+          since the proxy resolves its name; through a socks5:// proxy, the
+          client resolves it, and the address it gives the proxy must be
+          local. The default. *)
   | No_cleartext  (** http URLs fail. *)
 
 type proxy = Proxy.config =
@@ -339,22 +352,44 @@ type config = {
           endless file name: the caller's timeout or cancellation does. *)
   proxy : proxy;
       (** The proxy that requests go through, if any. [From_env] by
-          default, as libcurl. Only http:// proxies are supported: an
-          https:// or SOCKS proxy fails the requests that would go through
-          it ([`Connect], not sent).
+          default, as libcurl. httpc supports http://, https://, socks5://
+          and socks5h:// proxies ({!Proxy.of_url}); another kind, such as
+          socks4://, fails the requests that would go through it
+          ([`Connect], not sent).
 
-          An http request goes to the proxy, in absolute form ([GET
-          http://host/path]); the connections to a proxy carry the requests
-          of every host, and [max_connections] is the proxy's. An https
-          request goes through a tunnel that the proxy opens (CONNECT),
-          then TLS with the host, and ALPN's choice of HTTP/1.1 or HTTP/2:
-          the tunnels are the host's connections. A proxy that refuses the
-          tunnel, with a status other than 2xx, fails the request
-          ([`Connect], not sent), with the status but not the body. The
-          proxy's URL may give a user and a password: they go to the proxy
-          as [Proxy-Authorization: Basic], with each http request or with
-          the CONNECT request, never to the host; error messages do not
-          give them. The connect timeout covers the tunnel too. *)
+          Through an http:// or https:// proxy, an http request goes to
+          the proxy, in absolute form ([GET http://host/path]); the
+          connections to a proxy carry the requests of every host, and
+          [max_connections] is the proxy's. An https request goes through
+          a tunnel that the proxy opens (CONNECT), then TLS with the host,
+          and ALPN's choice of HTTP/1.1 or HTTP/2: the tunnels are the
+          host's connections. A proxy that refuses the tunnel, with a
+          status other than 2xx, fails the request ([`Connect], not sent),
+          with the status but not the body. The proxy's URL may give a user
+          and a password: they go to the proxy as [Proxy-Authorization:
+          Basic], with each http request or with the CONNECT request, never
+          to the host; error messages do not give them.
+
+          To an https:// proxy, the client speaks TLS first, and checks the
+          proxy's certificate as a server's, with [tls], for the proxy's
+          name; ALPN offers [http/1.1] only, and the client's [certificate]
+          is not sent (with OpenSSL, the driver's context serves the proxy
+          too, a certificate in it included). An https request then runs
+          TLS with the host inside that TLS, which needs [Ocaml_tls]: with
+          [Runner_tls], such a request fails ([`Connect], not sent), while
+          http and ws requests go through. [No_tls] fails every request
+          through an https:// proxy.
+
+          Through a SOCKS5 proxy (RFC 1928), every request, http or https,
+          goes through a tunnel to its host, which is the host's
+          connection, as with CONNECT; then TLS with the host for https.
+          With socks5://, the client resolves the host's name
+          ({!RUNNER.resolve}) and gives the proxy its first address; with
+          socks5h://, the proxy resolves it. The URL's user and password,
+          if any, go to the proxy as RFC 1929 says. A refusal fails the
+          request ([`Connect], not sent), with the reply's code.
+
+          The connect timeout covers the proxy's TLS and tunnel too. *)
   cleartext : cleartext;
       (** Which hosts http URLs (and ws URLs) may reach, in cleartext:
           [Cleartext_local] by default, only this machine and those on its

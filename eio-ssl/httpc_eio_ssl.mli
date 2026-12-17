@@ -2,6 +2,11 @@
     OpenSSL's, through eio-ssl ([Runner_tls]). ocaml-tls stays available
     with [Ocaml_tls] in the configuration.
 
+    Through an https:// proxy, OpenSSL secures the connection to the
+    proxy, whose certificate it checks, but cannot run the host's TLS
+    inside it: https URLs through such a proxy fail ([`Connect], not
+    sent), and need [Ocaml_tls]; http and ws URLs go through.
+
     {[
       Eio_main.run @@ fun env ->
       Eio.Switch.run @@ fun sw ->

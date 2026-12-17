@@ -20,6 +20,16 @@ type tls =
 
 type protocol = [ `Http1 | `Http2 ]
 
+(* TLS to an https:// proxy, under the connection's own bytes (TLS to the
+   host, or HTTP in clear): its handshake, and the CONNECT exchange if any,
+   were done before the connection was made. Its records to write, those
+   that answer the proxy's included, wait in [records], in the order the
+   state made them. *)
+type proxy_tls = {
+  mutable state : Tls.Engine.state option; (* [None] once closed *)
+  records : string Queue.t;
+}
+
 type error = {
   sent : bool;
   reason :
@@ -174,6 +184,7 @@ and t = {
   mutable on_change : unit -> unit;
   mutable shut : bool;
   mutable pass : pass option;
+  mutable proxy_tls : proxy_tls option;
 }
 
 (* Each stream may hold this many bytes of a response body not read yet;
@@ -547,6 +558,7 @@ let create ?tls ?https ?(protocol = `Http1) () =
       on_change = ignore;
       shut = false;
       pass = None;
+      proxy_tls = None;
     }
   in
   (match (tls, protocol) with
@@ -918,48 +930,84 @@ let tls_failure t failure alert =
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
   wake_writer t
 
-let read_done t n =
-  if n <= 0 then read_eof t
-  else
-    match t.tls with
-    | No_tls ->
-        t.heard <- true;
-        feed t (Big (t.raw, n))
-    | Tls_closed -> ()
-    | Handshaking st | Established st -> (
-        let bytes = Bigstringaf.substring t.raw ~off:0 ~len:n in
-        let was_handshaking =
-          match t.tls with Handshaking _ -> true | _ -> false
-        in
-        match Tls.Engine.handle_tls st bytes with
-        | exception e ->
-            (* ocaml-tls returns its failures, but what it calls may raise:
+(* Bytes from the server, under the proxy's TLS if any. *)
+let received t data =
+  match t.tls with
+  | No_tls ->
+      t.heard <- true;
+      feed t data
+  | Tls_closed -> ()
+  | Handshaking st | Established st -> (
+      let bytes =
+        match data with
+        | Str s -> s
+        | Big (b, n) -> Bigstringaf.substring b ~off:0 ~len:n
+      in
+      let was_handshaking =
+        match t.tls with Handshaking _ -> true | _ -> false
+      in
+      match Tls.Engine.handle_tls st bytes with
+      | exception e ->
+          (* ocaml-tls returns its failures, but what it calls may raise:
                x509 1.2.0 raises [Not_found] on a certificate with a CRL
                reason that RFC 5280 does not assign (mirleft/ocaml-x509#202).
                The connection fails, without an alert, as the state is
                lost. *)
-            t.tls <- Tls_closed;
-            fail t ("TLS: " ^ Printexc.to_string e);
-            Option.iter (fun c -> c.codec_shutdown ()) t.codec;
-            wake_writer t
-        | Error (failure, `Response alert) -> tls_failure t failure alert
+          t.tls <- Tls_closed;
+          fail t ("TLS: " ^ Printexc.to_string e);
+          Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+          wake_writer t
+      | Error (failure, `Response alert) -> tls_failure t failure alert
+      | Ok (st, eof, `Response resp, `Data data) ->
+          Option.iter (fun r -> Queue.push r t.out) resp;
+          if Tls.Engine.handshake_in_progress st then t.tls <- Handshaking st
+          else (
+            t.tls <- Established st;
+            if was_handshaking then (
+              start_codec t
+                (match Tls.Engine.epoch st with
+                | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
+                | _ -> `Http1);
+              t.on_change ()));
+          Option.iter
+            (fun d ->
+              t.heard <- true;
+              feed t (Str d))
+            data;
+          wake_writer t;
+          if eof <> None then read_eof t)
+
+let set_proxy_tls t st =
+  t.proxy_tls <- Some { state = Some st; records = Queue.create () }
+
+let proxy_tls_failed t p msg =
+  p.state <- None;
+  fail t ("TLS to the proxy: " ^ msg);
+  Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+  wake_writer t
+
+let read_done t n =
+  if n <= 0 then read_eof t
+  else
+    match t.proxy_tls with
+    | None -> received t (Big (t.raw, n))
+    | Some { state = None; _ } -> ()
+    | Some ({ state = Some st; _ } as p) -> (
+        match
+          Tls.Engine.handle_tls st (Bigstringaf.substring t.raw ~off:0 ~len:n)
+        with
+        | exception e -> proxy_tls_failed t p (Printexc.to_string e)
+        | Error (failure, `Response alert) ->
+            Queue.push alert p.records;
+            proxy_tls_failed t p (failure_to_string failure)
         | Ok (st, eof, `Response resp, `Data data) ->
-            Option.iter (fun r -> Queue.push r t.out) resp;
-            if Tls.Engine.handshake_in_progress st then t.tls <- Handshaking st
-            else (
-              t.tls <- Established st;
-              if was_handshaking then (
-                start_codec t
-                  (match Tls.Engine.epoch st with
-                  | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
-                  | _ -> `Http1);
-                t.on_change ()));
+            p.state <- Some st;
             Option.iter
-              (fun d ->
-                t.heard <- true;
-                feed t (Str d))
-              data;
-            wake_writer t;
+              (fun r ->
+                Queue.push r p.records;
+                wake_writer t)
+              resp;
+            Option.iter (fun d -> received t (Str d)) data;
             if eof <> None then read_eof t)
 
 let read_failed t msg =
@@ -995,7 +1043,7 @@ let close_tls t =
       t.tls <- Tls_closed
   | No_tls | Tls_closed -> ()
 
-let next_write t =
+let next_write_inner t =
   if not (Queue.is_empty t.out) then take_out t 0
   else
     match (t.tls, t.codec) with
@@ -1025,6 +1073,33 @@ let next_write t =
         | `Close ->
             close_tls t;
             if Queue.is_empty t.out then `Close else take_out t 0)
+
+(* Under the proxy's TLS: what the connection writes, encrypted, after the
+   records waiting; and its close_notify once the connection's writing is
+   over. *)
+let next_write t =
+  match t.proxy_tls with
+  | None -> next_write_inner t
+  | Some p when not (Queue.is_empty p.records) ->
+      let records = List.of_seq (Queue.to_seq p.records) in
+      Queue.clear p.records;
+      `Write records
+  | Some { state = None; _ } -> `Close
+  | Some ({ state = Some st; _ } as p) -> (
+      match next_write_inner t with
+      | `Write strings when List.exists (fun s -> s <> "") strings -> (
+          match Tls.Engine.send_application_data st strings with
+          | Some (st, record) ->
+              p.state <- Some st;
+              `Write [ record ]
+          | None ->
+              proxy_tls_failed t p "cannot send";
+              `Close)
+      | (`Write _ | `Yield) as w -> w
+      | `Close ->
+          let _, alert = Tls.Engine.send_close_notify st in
+          p.state <- None;
+          `Write [ alert ])
 
 let write_done t =
   match t.writing with

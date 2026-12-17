@@ -34,10 +34,16 @@
   https://example.com/: direct
 -- https_proxy=https://secure.test
   http://example.com/: direct
-  https://example.com/: error: an https:// proxy: httpc supports http:// proxies only
+  https://example.com/: via https secure.test:443
 -- https_proxy=socks5://user:s3cret@socks.test:1080
   http://example.com/: direct
-  https://example.com/: error: a socks5:// proxy: httpc supports http:// proxies only
+  https://example.com/: via socks5 socks.test:1080 (user "user", a password of 6 bytes)
+-- all_proxy=socks5h://socks.test https_proxy=https://p.test
+  http://example.com/: via socks5h socks.test:1080
+  https://example.com/: via https p.test:443
+-- https_proxy=socks4://socks.test
+  http://example.com/: direct
+  https://example.com/: error: a socks4:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only
 == NO_PROXY
 -- http_proxy=http://p.test:1 https_proxy=http://p.test:1 NO_PROXY=*
   http://example.com/: direct
@@ -91,9 +97,9 @@
 -- http_proxy=http://p.test:1 no_proxy=a.test NO_PROXY=b.test
   http://a.test/: direct
   http://b.test/: via p.test:1
--- https_proxy=socks5://socks.test NO_PROXY=example.com
+-- https_proxy=socks4://socks.test NO_PROXY=example.com
   https://example.com/: direct
-  https://other.test/: error: a socks5:// proxy: httpc supports http:// proxies only
+  https://other.test/: error: a socks4:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only
 == the configuration
 -- No_proxy, with http_proxy and NO_PROXY set
   http://example.com: direct
@@ -104,9 +110,9 @@
   http://other.test: direct
   https://other.test: direct
 -- Proxy, not valid
-  http://example.com: error: a socks5:// proxy: httpc supports http:// proxies only
-  http://other.test: error: a socks5:// proxy: httpc supports http:// proxies only
-  https://other.test: error: a socks5:// proxy: httpc supports http:// proxies only
+  http://example.com: error: a socks4:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only
+  http://other.test: error: a socks4:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only
+  https://other.test: error: a socks4:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only
 == the proxy's URL
   http://proxy.test:3128: via proxy.test:3128
   proxy.test: via proxy.test:1080
@@ -125,11 +131,22 @@
   http://:3128: error: the proxy's URL has no host
   (with the password): error: the proxy's URL has no host
   http://pro xy.test: error: the proxy's host has characters that a URL does not allow there
-  https://proxy.test: error: an https:// proxy: httpc supports http:// proxies only
-  (with the password): error: a socks5h:// proxy: httpc supports http:// proxies only
-  socks4://proxy.test: error: a socks4:// proxy: httpc supports http:// proxies only
-  ftp://proxy.test: error: a proxy with the scheme ftp: httpc supports http:// proxies only
+  https://proxy.test: via https proxy.test:443
+  (with the password): via https proxy.test:8443 (Basic dXNlcjpzM2NyZXQ=)
+  socks5://proxy.test: via socks5 proxy.test:1080
+  (with the password): via socks5h proxy.test:1080 (user "user", a password of 6 bytes)
+  socks5://user@[::1]:9050: via socks5 [::1]:9050 (user "user", a password of 0 bytes)
+  socks5://us%3Aer:pa%40ss@proxy.test: via socks5 proxy.test:1080 (user "us:er", a password of 5 bytes)
+  socks5://uuuuuuuuuuuuuuuuuuuuu... (531 bytes): via socks5 proxy.test:1080 (user of 255 bytes, a password of 255 bytes)
+  socks5://uuuuuuuuuuuuuuuuuuuuu... (276 bytes): error: the SOCKS5 proxy's user or password is longer than 255 bytes
+  socks5://user:pppppppppppppppp... (285 bytes): error: the SOCKS5 proxy's user or password is longer than 255 bytes
+  (with the password): error: the SOCKS5 proxy's URL has a password but no user
+  socks4://proxy.test: error: a socks4:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only
+  socks4a://proxy.test: error: a socks4a:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only
+  socks://proxy.test: error: a socks:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only
+  ftp://proxy.test: error: a proxy with the scheme ftp: httpc supports http://, https://, socks5:// and socks5h:// proxies only
   (with the password): error: a proxy URL with a bad scheme
+  the keys of 9 proxies at p.test:1: 9 distinct
 == the answer to CONNECT
   "HTTP/1.1 200 Connection established\r\n\r\n": established
   "HTTP/1.0 200 OK\r\n\r\n": established
@@ -148,6 +165,45 @@
   "SSH-2.0-OpenSSH_9.6\r\n\r\n": malformed: the answer to CONNECT is not HTTP/1
   a head larger than the limit: malformed: an answer to CONNECT larger than 256 KiB
   lines without end: malformed: an answer to CONNECT larger than 256 KiB, after 261 lines
+== SOCKS5's exchange
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then established
+  socks5h://proxy.test, 192.0.2.1 -> "\005\001\000", "\005\001\000\001\192\000\002\001\001\187", then established
+  socks5h://proxy.test, 2001:db8::1 -> "\005\001\000", "\005\001\000\004 \001\r\184\000\000\000\000\000\000\000\000\000\000\000\001\001\187", then established
+  socks5://proxy.test, example.test at 192.0.2.9 -> "\005\001\000", "\005\001\000\001\192\000\002\t\001\187", then established
+  socks5://proxy.test, example.test at 2001:db8::9 -> "\005\001\000", "\005\001\000\004 \001\r\184\000\000\000\000\000\000\000\000\000\000\000\t\001\187", then established
+  socks5h://proxy.test, a name of 255 bytes -> "\005\001\000", no answer
+  socks5h://proxy.test, a name of 256 bytes -> then error: SOCKS5: the host's name is longer than 255 bytes, which the proxy cannot be given
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then established
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then established
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then established
+  (with the password), example.test -> "\005\002\000\002", "\001\004user\006s3cret", "\005\001\000\003\012example.test\001\187", then established
+  (with the password), example.test -> "\005\002\000\002", "\001\004user\006s3cret", "\005\001\000\003\012example.test\001\187", then established
+  (with the password), example.test -> "\005\002\000\002", "\005\001\000\003\012example.test\001\187", then established
+  (with the password), example.test -> "\005\002\000\002", "\001\004user\006s3cret", then failed: SOCKS5: the proxy refused the user and password (status 1)
+  (with the password), example.test -> "\005\002\000\002", then failed: SOCKS5: the proxy accepts neither no authentication nor a user and password
+  socks5h://proxy.test, example.test -> "\005\001\000", then failed: SOCKS5: the proxy wants authentication, and its URL gives no user and password
+  socks5h://proxy.test, example.test -> "\005\001\000", then failed: SOCKS5: the proxy wants a user and a password, which its URL does not give
+  socks5h://proxy.test, example.test -> "\005\001\000", then failed: SOCKS5: the proxy chose an authentication method that was not offered (1)
+  (with the password), example.test -> "\005\002\000\002", then failed: SOCKS5: the proxy chose an authentication method that was not offered (3)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: general SOCKS server failure (1)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: connection not allowed by ruleset (2)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: network unreachable (3)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: host unreachable (4)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: connection refused (5)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: TTL expired (6)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: command not supported (7)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: address type not supported (8)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: unassigned reply (9)
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy could not connect: unassigned reply (255)
+  socks5h://proxy.test, example.test -> "\005\001\000", then failed: SOCKS5: the proxy's answer is not SOCKS5
+  socks5h://proxy.test, example.test -> "\005\001\000", then failed: SOCKS5: the proxy's answer is not SOCKS5
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: the proxy's reply is not SOCKS5
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: an address of unknown type in the reply
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then failed: SOCKS5: bytes after the proxy's answer, before the client's
+  socks5h://proxy.test, example.test -> "\005\001\000", then failed: SOCKS5: bytes after the proxy's answer, before the client's
+  (with the password), example.test -> "\005\002\000\002", "\001\004user\006s3cret", then failed: SOCKS5: bytes after the proxy's answer, before the client's
+  socks5h://proxy.test, example.test -> "\005\001\000", then more
+  socks5h://proxy.test, example.test -> "\005\001\000", "\005\001\000\003\012example.test\001\187", then more
 == http through a proxy: absolute form, Host
   200 conn 1: GET http://example.test/a?b=c HTTP/1.1
   200 conn 1: GET http://Example.Test:8080/d HTTP/1.1
@@ -170,7 +226,7 @@
   the proxy's connection 1 got "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"
   connections opened: 2
 == http, a proxy that cannot be used
-  cannot connect: a socks5:// proxy: httpc supports http:// proxies only (the request was not sent) [sent = false]
+  cannot connect: a socks4:// proxy: httpc supports http://, https://, socks5:// and socks5h:// proxies only (the request was not sent) [sent = false]
   connections opened: 0
 == http, a proxy that refuses connections
   cannot connect: proxy proxy.test:3128: connection refused (the request was not sent) [sent = false]
@@ -188,11 +244,13 @@
 == https through a tunnel, the runner's TLS, HTTP/1.1
   200 HTTP/1.1 /
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the runner's TLS to example.test:443 (h2, http/1.1)
   connections opened: 1
 == https through a tunnel, the runner's TLS, HTTP/2
   200 HTTP/2 /a
   200 HTTP/2 /b
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the runner's TLS to example.test:443 (h2, http/1.1)
   connections opened: 1
 == https: a tunnel for each host
   200 HTTP/1.1 /
@@ -201,6 +259,9 @@
   the proxy's connection 1 got "CONNECT one.test:443 HTTP/1.1\r\nHost: one.test:443\r\n\r\n"
   the proxy's connection 2 got "CONNECT two.test:8443 HTTP/1.1\r\nHost: two.test:8443\r\n\r\n"
   the proxy's connection 3 got "CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n"
+  the runner's TLS to one.test:443 (h2, http/1.1)
+  the runner's TLS to two.test:8443 (h2, http/1.1)
+  the runner's TLS to [2001:db8::1]:443 (h2, http/1.1)
   connections opened: 3
 == https through a tunnel, with credentials: the proxy's to the proxy, the host's to the host
   200 HTTP/1.1 /, Authorization: Bearer origin
@@ -273,5 +334,217 @@
   cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://) (the request was not sent) [sent = false]
   200 HTTP/1.1 /
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 2
+== https:// proxy, http: absolute form over TLS, with credentials
+  200 conn 1: GET http://example.test/a HTTP/1.1
+  200 conn 1: GET http://other.test/b HTTP/1.1
+  the proxy's connection 1 got "GET http://example.test/a HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\nGET http://other.test/b HTTP/1.1\r\nHost: other.test\r\nAuthorization: Bearer origin\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 1
+== https:// proxy, https: TLS inside TLS, HTTP/1.1, with credentials
+  200 HTTP/1.1 /a, Authorization: Bearer origin
+  200 HTTP/1.1 /b
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 1
+== https:// proxy, https: TLS inside TLS, HTTP/2
+  200 HTTP/2 /a
+  200 HTTP/2 /b
+  200 HTTP/2 /c
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 1
+== https:// proxy: a certificate for another name
+  cannot connect: proxy proxy.test:3128: TLS: ... [sent = false]
+  cannot connect: proxy proxy.test:3128: TLS: ... [sent = false]
+  the proxy's connection 1 got ""
+  the proxy's connection 2 got ""
+  the proxy got the client's close_notify: false
+  the proxy got the client's close_notify: false
+  connections opened: 2
+== https:// proxy: a proxy that speaks no TLS
+  cannot connect: proxy proxy.test:3128: TLS: ... [sent = false]
+  the proxy's connection 1 got "a TLS hello, then an alert"
+  connections opened: 1
+== https:// proxy: it closes during the TLS handshake
+  cannot connect: proxy proxy.test:3128: it closed the connection during the TLS handshake (the request was not sent) [sent = false]
+  the proxy's connection 1 got "a TLS hello"
+  connections opened: 1
+== https:// proxy: it wants credentials (407), over TLS
+  cannot connect: proxy proxy.test:3128: it answered CONNECT with 407 (Proxy Authentication Required) (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: false
+  connections opened: 1
+== https:// proxy: it closes before answering CONNECT
+  cannot connect: proxy proxy.test:3128: it closed the connection before answering CONNECT (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: false
+  connections opened: 1
+== https:// proxy: bytes after its 200, over TLS
+  cannot connect: proxy proxy.test:3128: bytes after the answer to CONNECT, before TLS (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: false
+  connections opened: 1
+== https:// proxy: the tunnel opens, and the host's TLS fails
+  cannot connect: the server closed the connection before it could carry a request (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 1
+== https:// proxy: bodies larger than a TLS record, both ways
+  200, 300000 bytes, all x: true
+  200, the server got 250000 bytes
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 1
+== https:// proxy: its TLS fails once the tunnel is open
+  TLS to the proxy: ...
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  the proxy got the client's close_notify: false
+  connections opened: 1
+== https:// proxy, the runner's TLS: http
+  200 conn 1: GET http://example.test/a HTTP/1.1
+  the proxy's connection 1 got "GET http://example.test/a HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  the runner's TLS to proxy.test:3128 (http/1.1)
+  connections opened: 1
+== https:// proxy, the runner's TLS: ws, in a tunnel
+  switched, then hi
+  the proxy's connection 1 got "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  the runner's TLS to proxy.test:3128 (http/1.1)
+  connections opened: 1
+== https:// proxy, ocaml-tls: ws, in a tunnel over TLS
+  switched, then hi
+  the proxy's connection 1 got "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 1
+== https:// proxy, the runner's TLS: https is refused
+  cannot connect: proxy proxy.test:3128: an https:// proxy and an https URL need ocaml-tls (Ocaml_tls): the runner's TLS cannot run inside TLS (the request was not sent) [sent = false]
+  connections opened: 0
+== https:// proxy without TLS in the configuration
+  cannot connect: proxy proxy.test:3128: an https:// proxy needs TLS in the configuration (the request was not sent) [sent = false]
+  connections opened: 1
+== cleartext, local only: an https:// proxy that is not local
+  200 conn 1: GET http://localhost/ HTTP/1.1
+  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy (the request was not sent) [sent = false]
+  the proxy's connection 1 got "GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 1
+== socks5h, http: origin form, the host's name to the proxy
+  200 HTTP/1.1 /a, Authorization: Bearer origin
+  200 HTTP/1.1 /b
+  200 HTTP/1.1 /c
+  the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\000P"
+  the proxy's connection 2 got "\005\001\000\005\001\000\003\nother.test\031\144"
+  connections opened: 2
+== socks5h, https, ocaml-tls, HTTP/2, with a user and password
+  200 HTTP/2 /a
+  200 HTTP/2 /b, proxy-authorization: Basic theirs
+  the proxy's connection 1 got "\005\002\000\002\001\004user\006s3cret\005\001\000\003\012example.test\001\187"
+  connections opened: 1
+== socks5h, https, the runner's TLS
+  200 HTTP/2 /
+  the proxy's connection 1 got "\005\001\000\005\001\000\004 \001\r\184\000\000\000\000\000\000\000\000\000\000\000\001 \251"
+  the runner's TLS to [2001:db8::1]:8443 (h2, http/1.1)
+  connections opened: 1
+== socks5, the client resolves the name: IPv4
+  200 HTTP/1.1 /
+  200 HTTP/1.1 /
+  names resolved: 1
+  the proxy's connection 1 got "\005\001\000\005\001\000\001\192\000\002\001\000P"
+  the proxy's connection 2 got "\005\001\000\005\001\000\001\n\000\000\001\000P"
+  connections opened: 2
+== socks5, the client resolves the name: IPv6 first
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "\005\001\000\005\001\000\004 \001\r\184\000\000\000\000\000\000\000\000\000\000\000\001\001\187"
+  connections opened: 1
+== socks5, a name without an address
+  cannot connect: nowhere.test: no address (the request was not sent) [sent = false]
+  connections opened: 1
+== socks5h: a user and password refused
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy refused the user and password (status 1) (the request was not sent) [sent = false]
+  the proxy's connection 1 got "\005\002\000\002\001\004user\006s3cret"
+  connections opened: 1
+== socks5h: the proxy wants a user and password, the URL has none
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy wants authentication, and its URL gives no user and password (the request was not sent) [sent = false]
+  the proxy's connection 1 got "\005\001\000"
+  connections opened: 1
+== socks5h: each reply code
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: general SOCKS server failure (1) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: connection not allowed by ruleset (2) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: network unreachable (3) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: host unreachable (4) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: connection refused (5) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: TTL expired (6) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: command not supported (7) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: address type not supported (8) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy could not connect: unassigned reply (9) (the request was not sent) [sent = false]
+  the proxy's connection 1 got "\005\001\000\005\001\000\003\nhost9.test\000P"
+  connections opened: 9
+== socks5h: the proxy closes after the greeting
+  cannot connect: proxy proxy.test:3128: SOCKS5: it closed the connection before the tunnel was open (the request was not sent) [sent = false]
+  the proxy's connection 1 got "\005\001\000"
+  connections opened: 1
+== socks5h: the proxy closes after its choice of method
+  cannot connect: proxy proxy.test:3128: SOCKS5: it closed the connection before the tunnel was open (the request was not sent) [sent = false]
+  the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\000P"
+  connections opened: 1
+== socks5h: the proxy closes in the middle of its reply
+  cannot connect: proxy proxy.test:3128: SOCKS5: it closed the connection before the tunnel was open (the request was not sent) [sent = false]
+  the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\000P"
+  connections opened: 1
+== socks5h: the proxy does not answer, the connect timeout
+  cannot connect: proxy proxy.test:3128: timeout (the request was not sent) [sent = false]
+  the proxy's connection 1 got "\005\001\000"
+  connections opened: 1
+== socks5h: malformed answers
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy's answer is not SOCKS5 (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy's answer is not SOCKS5 (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy's reply is not SOCKS5 (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: an address of unknown type in the reply (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: bytes after the proxy's answer, before the client's (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: bytes after the proxy's answer, before the client's (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: SOCKS5: the proxy chose an authentication method that was not offered (1) (the request was not sent) [sent = false]
+  the proxy's connection 1 got "\005\001\000"
+  connections opened: 7
+== socks5h: a host's name longer than 255 bytes
+  cannot connect: proxy proxy.test:3128: SOCKS5: the host's name is longer than 255 bytes, which the proxy cannot be given (the request was not sent) [sent = false]
+  connections opened: 1
+== socks5h: a host in the no-proxy list goes directly
+  200 HTTP/1.1 /
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\000P"
+  connections opened: 2
+== socks5h: ws through the tunnel
+  switched, then hi
+  the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\000P"
+  connections opened: 1
+== cleartext, local only: socks5h, by the host's name
+  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy (the request was not sent) [sent = false]
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "\005\001\000\005\001\000\003\tlocalhost\000P"
+  connections opened: 1
+== cleartext, local only: socks5, by the host's address
+  cannot connect: example.test: not a local address (192.0.2.1): refused in cleartext (http://) (the request was not sent) [sent = false]
+  200 HTTP/1.1 /
+  cannot connect: 10.0.0.1: not a local address (10.0.0.1): refused in cleartext (http://) (the request was not sent) [sent = false]
+  200 HTTP/1.1 /
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "\005\001\000\005\001\000\001\169\254\169\254\000P"
+  the proxy's connection 2 got "\005\001\000\005\001\000\001\127\000\000\001\000P"
+  the proxy's connection 3 got "\005\001\000\005\001\000\004\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000P"
+  connections opened: 5
+== cleartext, local only: a SOCKS5 proxy that is not local
+  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://) (the request was not sent) [sent = false]
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\001\187"
   connections opened: 2
 == 0 failed checks

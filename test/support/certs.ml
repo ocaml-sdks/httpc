@@ -1,5 +1,5 @@
-(* Certificates made for the tests: a CA, and the certificate it signs
-   for example.test and 127.0.0.1. *)
+(* Certificates made for the tests: a CA, and the certificates it signs
+   for example.test and proxy.test, both for 127.0.0.1 too. *)
 
 let () = Mirage_crypto_rng_unix.use_default ()
 
@@ -59,6 +59,9 @@ let certificates name =
 let ca_signer = make_ca "Test CA"
 let ca = fst ca_signer
 let cert, key = leaf "example.test" ca_signer
+
+(* For an https:// proxy: proxy.test, and 127.0.0.1. *)
+let proxy_cert, proxy_key = leaf "proxy.test" ca_signer
 
 (* For client certificates: a CA for clients, a certificate that it signs,
    and one that another CA signs. *)

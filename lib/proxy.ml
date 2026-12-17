@@ -7,15 +7,26 @@ type config =
   | No_proxy
   | Proxy of { url : string; no_proxy : string }
 
+type kind = Http | Https | Socks5 | Socks5h
+
 type t = {
+  kind : kind;
   host : string;
   port : int;
   authorization : string option;
+  credentials : (string * string) option;
   key : string;
 }
 
-(* libcurl's port for a proxy that gives none (CURL_DEFAULT_PROXY_PORT). *)
-let default_port = 1080
+(* libcurl's port for a proxy that gives none: CURL_DEFAULT_PROXY_PORT,
+   and CURL_DEFAULT_HTTPS_PROXY_PORT for an https:// one. *)
+let default_port = function Https -> 443 | Http | Socks5 | Socks5h -> 1080
+
+let scheme_name = function
+  | Http -> "http"
+  | Https -> "https"
+  | Socks5 -> "socks5"
+  | Socks5h -> "socks5h"
 
 let base64 s =
   let alphabet =
@@ -92,8 +103,29 @@ let of_url url =
           String.sub url (i + 3) (String.length url - i - 3) )
     | None -> ("http", url)
   in
-  match scheme with
-  | "http" -> (
+  let kind =
+    match scheme with
+    | "http" -> Ok Http
+    | "https" -> Ok Https
+    | "socks5" -> Ok Socks5
+    | "socks5h" -> Ok Socks5h
+    | ("socks" | "socks4" | "socks4a") as s ->
+        Error
+          (Printf.sprintf
+             "a %s:// proxy: httpc supports http://, https://, socks5:// and \
+              socks5h:// proxies only"
+             s)
+    | s when is_scheme s ->
+        Error
+          (Printf.sprintf
+             "a proxy with the scheme %s: httpc supports http://, https://, \
+              socks5:// and socks5h:// proxies only"
+             s)
+    | _ -> Error "a proxy URL with a bad scheme"
+  in
+  match kind with
+  | Error m -> Error m
+  | Ok kind -> (
       let stop =
         match
           List.filter_map (fun c -> String.index_opt rest c) [ '/'; '?'; '#' ]
@@ -133,7 +165,7 @@ let of_url url =
       in
       let port =
         match port with
-        | None | Some "" -> Some default_port
+        | None | Some "" -> Some (default_port kind)
         | Some p when not (Syntax.is_digits p) -> None
         | Some p -> (
             match int_of_string_opt p with
@@ -146,9 +178,9 @@ let of_url url =
           Error
             "the proxy's host has characters that a URL does not allow there"
       | None -> Error "the proxy's URL has a bad port"
-      | Some port ->
+      | Some port -> (
           let host = String.lowercase_ascii host in
-          let authorization =
+          let credentials =
             match userinfo with
             | None | Some "" -> None
             | Some u ->
@@ -159,29 +191,44 @@ let of_url url =
                         String.sub u (i + 1) (String.length u - i - 1) )
                   | None -> (u, "")
                 in
-                Some
-                  ("Basic "
-                  ^ base64 (percent_decode user ^ ":" ^ percent_decode password)
-                  )
+                Some (percent_decode user, percent_decode password)
           in
-          Ok
-            {
-              host;
-              port;
-              authorization;
-              key =
-                Printf.sprintf "%s/%d/%s" host port
-                  (Option.value authorization ~default:"");
-            })
-  | "https" -> Error "an https:// proxy: httpc supports http:// proxies only"
-  | ("socks" | "socks4" | "socks4a" | "socks5" | "socks5h") as s ->
-      Error
-        (Printf.sprintf "a %s:// proxy: httpc supports http:// proxies only" s)
-  | s when is_scheme s ->
-      Error
-        (Printf.sprintf
-           "a proxy with the scheme %s: httpc supports http:// proxies only" s)
-  | _ -> Error "a proxy URL with a bad scheme"
+          match (kind, credentials) with
+          | (Socks5 | Socks5h), Some (user, password)
+            when String.length user > 255 || String.length password > 255 ->
+              (* RFC 1929: a byte gives each one's length. *)
+              Error
+                "the SOCKS5 proxy's user or password is longer than 255 bytes"
+          | (Socks5 | Socks5h), Some ("", _) ->
+              Error "the SOCKS5 proxy's URL has a password but no user"
+          | _ ->
+              let authorization =
+                match (kind, credentials) with
+                | (Http | Https), Some (user, password) ->
+                    Some ("Basic " ^ base64 (user ^ ":" ^ password))
+                | _ -> None
+              in
+              let credentials =
+                match kind with
+                | Socks5 | Socks5h -> credentials
+                | Http | Https -> None
+              in
+              Ok
+                {
+                  kind;
+                  host;
+                  port;
+                  authorization;
+                  credentials;
+                  key =
+                    String.concat "/"
+                      ([ scheme_name kind; host; string_of_int port ]
+                      @
+                      match (authorization, credentials) with
+                      | Some a, _ -> [ a ]
+                      | None, Some (u, p) -> [ base64 u ^ ":" ^ base64 p ]
+                      | None, None -> [ "" ]);
+                }))
 
 (* noproxy.c *)
 
@@ -401,3 +448,161 @@ let feed r s =
             `Malformed "bytes after the answer to CONNECT, before TLS"
           else `Established
       | Some s -> `Refused s)
+
+(* SOCKS5 (RFC 1928), with a user and a password (RFC 1929) *)
+
+type socks_phase = Method | Auth | Reply | Done
+
+type socks = {
+  credentials : (string * string) option;
+  request : string; (* the CONNECT request, sent once a method is chosen *)
+  input : Buffer.t; (* the bytes of the current phase's answer *)
+  mutable phase : socks_phase;
+}
+
+let byte n = String.make 1 (Char.chr n)
+let port_bytes port = byte (port lsr 8) ^ byte (port land 0xFF)
+
+let socks_address ?address host =
+  let ip a =
+    match a with
+    | Ipaddr.V4 v4 -> Ok (byte 1 ^ Ipaddr.V4.to_octets v4)
+    | Ipaddr.V6 v6 -> Ok (byte 4 ^ Ipaddr.V6.to_octets v6)
+  in
+  match address with
+  | Some a -> ip a
+  | None -> (
+      match Ipaddr.of_string host with
+      | Ok a -> ip a
+      | Error _ ->
+          let n = String.length host in
+          if n = 0 then Error "SOCKS5: an empty host name"
+          else if n > 255 then
+            Error
+              "SOCKS5: the host's name is longer than 255 bytes, which the \
+               proxy cannot be given"
+          else Ok (byte 3 ^ byte n ^ host))
+
+let socks_start (p : t) ?address ~host ~port () =
+  match socks_address ?address host with
+  | Error m -> Error m
+  | Ok address ->
+      let greeting =
+        (* VER, NMETHODS, METHODS: none, and a user and a password if the
+           URL gives them. *)
+        match p.credentials with
+        | None -> "\005\001\000"
+        | Some _ -> "\005\002\000\002"
+      in
+      Ok
+        ( {
+            credentials = p.credentials;
+            (* VER, CMD (CONNECT), RSV, ATYP and DST.ADDR, DST.PORT *)
+            request = "\005\001\000" ^ address ^ port_bytes port;
+            input = Buffer.create 32;
+            phase = Method;
+          },
+          greeting )
+
+let socks_auth (user, password) =
+  String.concat ""
+    [
+      byte 1;
+      byte (String.length user);
+      user;
+      byte (String.length password);
+      password;
+    ]
+
+let socks_reply = function
+  | 1 -> "general SOCKS server failure"
+  | 2 -> "connection not allowed by ruleset"
+  | 3 -> "network unreachable"
+  | 4 -> "host unreachable"
+  | 5 -> "connection refused"
+  | 6 -> "TTL expired"
+  | 7 -> "command not supported"
+  | 8 -> "address type not supported"
+  | _ -> "unassigned reply"
+
+let bytes_after = "SOCKS5: bytes after the proxy's answer, before the client's"
+
+(* Each phase's answer is decided as soon as its bytes allow: a failure,
+   from its first bytes; a success, once whole, and then only if no byte
+   follows it, as the proxy must wait for the client. *)
+let socks_feed s data =
+  Buffer.add_string s.input data;
+  let b = s.input in
+  let n = Buffer.length b in
+  let at i = Char.code (Buffer.nth b i) in
+  let next phase send =
+    if n > 2 then `Failed bytes_after
+    else (
+      Buffer.clear b;
+      s.phase <- phase;
+      `Send send)
+  in
+  match s.phase with
+  | Done -> `Failed bytes_after
+  | Method -> (
+      if n >= 1 && at 0 <> 5 then
+        `Failed "SOCKS5: the proxy's answer is not SOCKS5"
+      else if n < 2 then `More
+      else
+        match (at 1, s.credentials) with
+        | 0, _ -> next Reply s.request
+        | 2, Some c -> next Auth (socks_auth c)
+        | 2, None ->
+            `Failed
+              "SOCKS5: the proxy wants a user and a password, which its URL \
+               does not give"
+        | 0xFF, None ->
+            `Failed
+              "SOCKS5: the proxy wants authentication, and its URL gives no \
+               user and password"
+        | 0xFF, Some _ ->
+            `Failed
+              "SOCKS5: the proxy accepts neither no authentication nor a user \
+               and password"
+        | m, _ ->
+            `Failed
+              (Printf.sprintf
+                 "SOCKS5: the proxy chose an authentication method that was \
+                  not offered (%d)"
+                 m))
+  | Auth ->
+      (* The version, 1, is not checked, as with libcurl: some servers
+         answer 5. *)
+      if n < 2 then `More
+      else if at 1 <> 0 then
+        `Failed
+          (Printf.sprintf
+             "SOCKS5: the proxy refused the user and password (status %d)"
+             (at 1))
+      else next Reply s.request
+  | Reply -> (
+      if n >= 1 && at 0 <> 5 then
+        `Failed "SOCKS5: the proxy's reply is not SOCKS5"
+      else if n < 2 then `More
+      else if at 1 <> 0 then
+        `Failed
+          (Printf.sprintf "SOCKS5: the proxy could not connect: %s (%d)"
+             (socks_reply (at 1))
+             (at 1))
+      else if n < 4 then `More
+      else
+        let length =
+          match at 3 with
+          | 1 -> Some 10
+          | 4 -> Some 22
+          | 3 -> if n >= 5 then Some (7 + at 4) else Some max_int
+          | _ -> None
+        in
+        match length with
+        | None -> `Failed "SOCKS5: an address of unknown type in the reply"
+        | Some l when n < l -> `More
+        | Some l when n > l -> `Failed bytes_after
+        | Some _ ->
+            Buffer.clear b;
+            s.phase <- Done;
+            `Established)

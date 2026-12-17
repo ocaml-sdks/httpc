@@ -1,9 +1,9 @@
 (** Proxies: which one a request goes through, as libcurl reads them from
-    the environment, and the bytes of a CONNECT exchange. The client
-    ({!Client}) uses them; they do no I/O.
+    the environment, the bytes of a CONNECT exchange, and those of SOCKS5.
+    The client ({!Client}) uses them; they do no I/O.
 
-    Only http:// proxies are supported: the client speaks to them in
-    clear. *)
+    The client speaks to http:// proxies in clear, to https:// ones over
+    TLS, and to SOCKS5 ones (socks5:// and socks5h://) in clear. *)
 
 (** Where the proxies come from. *)
 type config =
@@ -19,22 +19,42 @@ type config =
           hosts that [no_proxy] gives, a list as [NO_PROXY]'s. The
           environment is not read. *)
 
+(** The kinds of proxies, by the scheme of their URL. *)
+type kind =
+  | Http  (** [http://]: in clear; CONNECT for tunnels. *)
+  | Https
+      (** [https://]: over TLS, whose certificate is checked as a server's,
+          for the proxy's name, with ALPN [http/1.1] only; then as [Http]
+          inside it. *)
+  | Socks5
+      (** [socks5://]: SOCKS5 in clear, the host's name resolved by the
+          client. *)
+  | Socks5h  (** [socks5h://]: the same, the name resolved by the proxy. *)
+
 type t = private {
+  kind : kind;
   host : string;  (** Without the brackets of an IPv6 address. *)
   port : int;
   authorization : string option;
-      (** The value of [Proxy-Authorization], from the URL's user and
-          password: [Basic], sent without waiting for a 407. *)
-  key : string;  (** The host, the port and the credentials, for a pool. *)
+      (** [Http] and [Https]: the value of [Proxy-Authorization], from the
+          URL's user and password: [Basic], sent without waiting for a
+          407. *)
+  credentials : (string * string) option;
+      (** [Socks5] and [Socks5h]: the user and the password, decoded, for
+          RFC 1929's authentication. *)
+  key : string;
+      (** The kind, the host, the port and the credentials, for a pool. *)
 }
-(** An http:// proxy. *)
 
 val of_url : string -> (t, string) result
-(** [of_url url]: the proxy at [url], [[http://][user[:password]@]host[:port]],
-    where the user and the password are percent-encoded, and the port is
-    1080 by default, as with libcurl. What follows the host and the port is
-    ignored. A scheme other than http, such as https or socks5, is an
-    error. The messages do not quote the URL, which may hold a password. *)
+(** [of_url url]: the proxy at [url],
+    [[scheme://][user[:password]@]host[:port]], where the scheme is [http]
+    (when there is none), [https], [socks5] or [socks5h], the user and the
+    password are percent-encoded, and the port is 1080 by default, 443 for
+    https, as with libcurl. What follows the host and the port is ignored.
+    Another scheme, such as socks4, is an error, as is a SOCKS5 user or
+    password longer than 255 bytes, or a password without a user. The
+    messages do not quote the URL, which may hold a password. *)
 
 val no_proxy : string -> host:string -> bool
 (** [no_proxy list ~host]: whether [list], as [NO_PROXY]'s, says to reach
@@ -94,3 +114,39 @@ val feed :
 (** Adds bytes from the proxy. A 2xx's [Content-Length] and
     [Transfer-Encoding] are ignored, as RFC 9110 asks: the tunnel starts
     after its head. *)
+
+(** {1 SOCKS5}
+
+    RFC 1928, with no authentication or, when the proxy's URL gives them, a
+    user and a password (RFC 1929). The client offers both then, and takes
+    the proxy's choice. *)
+
+type socks
+(** A SOCKS5 exchange, as it goes. *)
+
+val socks_start :
+  t ->
+  ?address:Ipaddr.t ->
+  host:string ->
+  port:int ->
+  unit ->
+  (socks * string, string) result
+(** [socks_start p ~host ~port ()] starts the exchange for a connection to
+    [host] and [port]: the bytes to send first. The host goes as [address]
+    if given (the client resolved it, for [Socks5]), else as an address if
+    it is one, else as a name, for the proxy to resolve. A name longer than
+    255 bytes is an error. *)
+
+val socks_feed :
+  socks ->
+  string ->
+  [ `More  (** The answer is not whole yet. *)
+  | `Send of string  (** Send these bytes, then read on. *)
+  | `Established  (** The proxy connected: the tunnel is open. *)
+  | `Failed of string
+    (** The proxy refused, by its reply's code or the authentication, or
+        sent what SOCKS5 does not allow, bytes after an answer included. *)
+  ]
+(** Adds bytes from the proxy. A failure is decided from the first bytes
+    that show it; a success once its answer is whole, and only if no byte
+    came after it. *)

@@ -40,8 +40,15 @@ val create :
     server's name for SNI and for checking its certificate, and the
     protocols that ALPN offers. In clear, [protocol] is the protocol
     (HTTP/1.1 by default), or [`Chosen_later] with {!choose}. [https] (by
-    default, whether there is [tls]) is the scheme of HTTP/2's
-    requests. *)
+    default, whether there is [tls]) is the scheme of HTTP/2's requests. *)
+
+val set_proxy_tls : t -> Tls.Engine.state -> unit
+(** TLS to an https:// proxy, under the connection, before its loops
+    start: the handshake is done, and the proxy's tunnel open if there is
+    one. The connection's bytes, its own TLS's records included, go
+    through it both ways, and its close_notify follows the connection's. A
+    failure of it fails the connection, with a message that starts with
+    ["TLS to the proxy: "]. *)
 
 val choose : t -> protocol -> unit
 (** The protocol of a connection in clear made without one. *)

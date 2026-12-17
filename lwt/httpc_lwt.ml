@@ -154,6 +154,19 @@ module Make_runner (T : TLS) = struct
       (fun fd -> { fd; flow = plain fd; closed = false })
       (connect_raw scope ~host ~port ~local_only)
 
+  (* For SOCKS5: IPv6 addresses first, then IPv4 ones. *)
+  let resolve _ host =
+    let ips family =
+      Lwt.map (List.filter_map ip) (resolve ~host ~port:0 family)
+    in
+    Lwt.bind (ips `V6) (fun v6 ->
+        Lwt.map
+          (fun v4 ->
+            List.fold_left
+              (fun l a -> if List.mem a l then l else l @ [ a ])
+              [] (v6 @ v4))
+          (ips `V4))
+
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls { tls } s ~host ~port ~alpn =
     Lwt.catch

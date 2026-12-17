@@ -16,6 +16,7 @@ module type RUNNER = sig
   type socket
 
   val connect : scope -> host:string -> port:int -> local_only:bool -> socket io
+  val resolve : scope -> string -> Ipaddr.t list io
 
   val start_tls :
     scope ->
@@ -364,10 +365,20 @@ module Make (R : RUNNER) = struct
     give : (conn, error) result -> unit;
   }
 
-  (* How a host's connections reach it: directly; through a proxy, which
-     takes http requests in absolute form, the host being the proxy; or
-     through a proxy's tunnel (CONNECT), for https. *)
-  type route = Direct | Forward of Proxy.t | Tunnel of Proxy.t
+  type channel = {
+    send : string list -> unit io;
+    receive : unit -> string io; (* [""] at the end of the input *)
+  }
+
+  (* How a host's connections reach it: directly; through an http:// or
+     https:// proxy, which takes http requests in absolute form, the host
+     being the proxy; through such a proxy's tunnel (CONNECT), for https;
+     or through a SOCKS5 proxy's, for any URL. *)
+  type route =
+    | Direct
+    | Forward of Proxy.t
+    | Tunnel of Proxy.t
+    | Socks of Proxy.t
 
   type host = {
     https : bool;
@@ -914,6 +925,26 @@ module Make (R : RUNNER) = struct
              if unused conn then idle t h conn));
     maybe_close_socket conn
 
+  (* ocaml-tls's configuration for a connection to [host]: its name, or its
+     address, checked against its certificate. *)
+  and ocaml_tls_config authenticator ~host ?certificates ?cached_ticket
+      ?ticket_cache ~alpn () =
+    let peer_name, ip =
+      match Ipaddr.of_string host with
+      | Ok ip -> (None, Some ip)
+      | Error _ -> (
+          match Domain_name.of_string host with
+          | Ok d -> (
+              match Domain_name.host d with
+              | Ok d -> (Some d, None)
+              | Error _ -> (None, None))
+          | Error _ -> (None, None))
+    in
+    Tls.Config.client
+      ~authenticator:(strict_authenticator authenticator)
+      ~ciphers ?peer_name ?ip ?certificates ?cached_ticket ?ticket_cache
+      ~alpn_protocols:alpn ()
+
   and open_connection t h =
     let http2 = t.config.http2 && not h.http1_only in
     let alpn = if http2 then [ "h2"; "http/1.1" ] else [ "http/1.1" ] in
@@ -923,28 +954,15 @@ module Make (R : RUNNER) = struct
         match t.config.tls with
         | No_tls | Runner_tls -> None
         | Ocaml_tls authenticator -> (
-            let peer_name, ip =
-              match Ipaddr.of_string h.name with
-              | Ok ip -> (None, Some ip)
-              | Error _ -> (
-                  match Domain_name.of_string h.name with
-                  | Ok d -> (
-                      match Domain_name.host d with
-                      | Ok d -> (Some d, None)
-                      | Error _ -> (None, None))
-                  | Error _ -> (None, None))
-            in
             let certificates =
               Option.map
                 (fun { chain; key } -> `Single (chain, key))
                 t.config.certificate
             in
             match
-              Tls.Config.client
-                ~authenticator:(strict_authenticator authenticator)
-                ~ciphers ?peer_name ?ip ?certificates
+              ocaml_tls_config authenticator ~host:h.name ?certificates
                 ?cached_ticket:(take_ticket h) ~ticket_cache:(ticket_cache h)
-                ~alpn_protocols:alpn ()
+                ~alpn ()
             with
             | Ok c -> Some (Ok c)
             | Error (`Msg m) ->
@@ -993,15 +1011,43 @@ module Make (R : RUNNER) = struct
     count t (fun s -> { s with opened = s.opened + 1 });
     Connection.set_on_change c (fun () -> changed t h conn);
     let proxy =
-      match h.route with Direct -> None | Forward p | Tunnel p -> Some p
+      match h.route with
+      | Direct -> None
+      | Forward p | Tunnel p | Socks p -> Some p
     in
     let dial_host, dial_port =
       match proxy with Some p -> (p.host, p.port) | None -> (h.name, h.port)
     in
     (* In cleartext: the driver keeps to the local addresses of the host,
-       or of the proxy, if [config.cleartext] says so; through a proxy,
-       {!cleartext_refused} has checked the host's name. *)
-    let local_only = (not h.https) && t.config.cleartext = Cleartext_local in
+       or of the proxy, if [config.cleartext] says so, but for an https://
+       proxy, to which the bytes go encrypted; through a proxy,
+       {!cleartext_refused} has checked the host's name, or the SOCKS5
+       exchange checks its address. *)
+    let cleartext_local =
+      (not h.https) && t.config.cleartext = Cleartext_local
+    in
+    let local_only =
+      cleartext_local
+      && match proxy with Some { kind = Https; _ } -> false | _ -> true
+    in
+    (* TLS to an https:// proxy: ocaml-tls's, with ALPN http/1.1 only, as
+       CONNECT over HTTP/2 is not supported, no client certificate, which
+       is the host's, and no ticket; or the runner's. *)
+    let proxy_tls =
+      match (proxy, t.config.tls) with
+      | Some ({ kind = Https; _ } as p), Ocaml_tls authenticator ->
+          Some
+            (match
+               ocaml_tls_config authenticator ~host:p.host ~alpn:[ "http/1.1" ]
+                 ()
+             with
+            | Ok c -> `Ocaml_tls c
+            | Error (`Msg m) -> `Error ("TLS: " ^ m))
+      | Some { kind = Https; _ }, Runner_tls -> Some `Runner
+      | Some { kind = Https; _ }, No_tls ->
+          Some (`Error "an https:// proxy needs TLS in the configuration")
+      | _ -> None
+    in
     (* Until the tunnel is open, a failure is the proxy's. *)
     let at_proxy = ref (proxy <> None) in
     let failure msg =
@@ -1021,34 +1067,101 @@ module Make (R : RUNNER) = struct
     (* The connect timeout, or [close], ended the connection meanwhile: its
        socket, if any, is closed. *)
     let stopped () = conn.shut || conn.gone in
+    (* The runner's TLS on the socket, to the host or to the proxy. *)
+    let start_tls socket ~host ~port ~alpn =
+      let* secured, chosen = R.start_tls t.scope socket ~host ~port ~alpn in
+      if conn.socket_closed then R.close secured
+      else conn.socket <- Some secured;
+      return (secured, chosen)
+    in
     R.spawn t.scope (fun () ->
         R.catch
           (fun () ->
             let* () =
-              match tls_error with
-              | Some m ->
+              match (tls_error, proxy_tls) with
+              | Some m, _ ->
                   at_proxy := false;
                   R.fail (Failure m)
-              | None -> return ()
+              | None, Some (`Error m) -> R.fail (Failure m)
+              | None, _ -> return ()
+            in
+            (* SOCKS5: the exchange, ready before the proxy's connection;
+               for socks5://, with the host's address. *)
+            let* socks_exchange =
+              match proxy with
+              | Some ({ kind = Socks5 | Socks5h; _ } as p) -> (
+                  (* The address that the proxy is given must be local, in
+                     cleartext, as a direct connection's. *)
+                  let local a =
+                    if cleartext_local && not (Happy_eyeballs.is_local a) then (
+                      at_proxy := false;
+                      R.fail
+                        (Failure (Happy_eyeballs.refused_message h.name [ a ])))
+                    else return (Some a)
+                  in
+                  let* address =
+                    match (p.kind, Ipaddr.of_string h.name) with
+                    | Socks5, Ok a -> local a
+                    | Socks5, Error _ -> (
+                        at_proxy := false;
+                        let* addresses = R.resolve t.scope h.name in
+                        at_proxy := true;
+                        match addresses with
+                        | [] ->
+                            at_proxy := false;
+                            R.fail (Failure (h.name ^ ": no address"))
+                        | a :: _ -> local a)
+                    | Socks5h, _ | (Http | Https), _ -> return None
+                  in
+                  match
+                    Proxy.socks_start p ?address ~host:h.name ~port:h.port ()
+                  with
+                  | Ok x -> return (Some x)
+                  | Error m -> R.fail (Failure m))
+              | _ -> return None
             in
             let* socket =
               R.connect t.scope ~host:dial_host ~port:dial_port ~local_only
             in
             conn.socket <- Some socket;
             let* () =
-              match h.route with
-              | Tunnel p when not (stopped ()) ->
-                  tunnel socket p ~host:h.name ~port:h.port
-              | _ -> return ()
+              if stopped () then return ()
+              else
+                match (h.route, proxy_tls) with
+                | Direct, _ -> return ()
+                | Socks _, _ ->
+                    socks (raw_channel socket) (Option.get socks_exchange)
+                | Tunnel p, None ->
+                    tunnel (raw_channel socket) p ~host:h.name ~port:h.port
+                | Forward _, None -> return ()
+                | (Forward p | Tunnel p), Some (`Ocaml_tls config) ->
+                    let* channel, state = proxy_handshake socket config in
+                    let* () =
+                      match h.route with
+                      | Tunnel _ when not (stopped ()) ->
+                          tunnel channel p ~host:h.name ~port:h.port
+                      | _ -> return ()
+                    in
+                    Connection.set_proxy_tls c (state ());
+                    return ()
+                | (Forward p | Tunnel p), Some `Runner -> (
+                    let* secured, _ =
+                      start_tls socket ~host:p.host ~port:p.port
+                        ~alpn:[ "http/1.1" ]
+                    in
+                    match h.route with
+                    | Tunnel _ when not (stopped ()) ->
+                        tunnel (raw_channel secured) p ~host:h.name ~port:h.port
+                    | _ -> return ())
+                | (Forward _ | Tunnel _), Some (`Error m) -> R.fail (Failure m)
             in
             at_proxy := false;
             let* () =
               if runner_tls && not (stopped ()) then (
-                let* secured, chosen =
-                  R.start_tls t.scope socket ~host:h.name ~port:h.port ~alpn
+                let* _, chosen =
+                  start_tls (Option.get conn.socket) ~host:h.name ~port:h.port
+                    ~alpn
                 in
-                if conn.socket_closed then R.close secured
-                else conn.socket <- Some secured;
                 Connection.choose c
                   (if chosen = Some "h2" && http2 then `Http2 else `Http1);
                 return ())
@@ -1074,20 +1187,104 @@ module Make (R : RUNNER) = struct
             connect_failed t h conn (failure msg);
             return ()))
 
+  (* What the client sends and reads before the connection's loops start:
+     a proxy's tunnel, or SOCKS5's exchange. [read] gives [""] at the end of
+     the input. *)
+  and raw_channel socket =
+    let buf = Bigstringaf.create 4096 in
+    {
+      send = R.write socket;
+      receive =
+        (fun () ->
+          let* n = R.read socket buf ~off:0 ~len:(Bigstringaf.length buf) in
+          return
+            (if n <= 0 then "" else Bigstringaf.substring buf ~off:0 ~len:n));
+    }
+
+  (* TLS to an https:// proxy, by ocaml-tls: the handshake, then a channel
+     over it, and the state for the connection once the channel is done
+     with. The proxy sends no data before the client's request: data then
+     is an error. *)
+  and proxy_handshake socket config =
+    let state, hello = Tls.Engine.client config in
+    let state = ref state in
+    let* () = R.write socket [ hello ] in
+    let buf = Bigstringaf.create 16384 in
+    (* The records that answer the proxy's, written before what follows. *)
+    let handle bytes =
+      match Tls.Engine.handle_tls !state bytes with
+      | exception e -> R.fail (Failure ("TLS: " ^ Printexc.to_string e))
+      | Error (f, `Response alert) ->
+          let* () =
+            R.catch (fun () -> R.write socket [ alert ]) (fun _ -> return ())
+          in
+          R.fail (Failure ("TLS: " ^ Tls.Engine.string_of_failure f))
+      | Ok (st, eof, `Response resp, `Data data) ->
+          state := st;
+          let* () =
+            match resp with Some r -> R.write socket [ r ] | None -> return ()
+          in
+          return (data, eof <> None)
+    in
+    let read () =
+      let* n = R.read socket buf ~off:0 ~len:(Bigstringaf.length buf) in
+      if n <= 0 then return None
+      else return (Some (Bigstringaf.substring buf ~off:0 ~len:n))
+    in
+    let rec handshake () =
+      if not (Tls.Engine.handshake_in_progress !state) then return ()
+      else
+        let* bytes = read () in
+        match bytes with
+        | None ->
+            R.fail (Failure "it closed the connection during the TLS handshake")
+        | Some bytes -> (
+            let* data, eof = handle bytes in
+            match data with
+            | Some _ ->
+                R.fail (Failure "it sent data before the client's request")
+            | None when eof ->
+                R.fail
+                  (Failure "it closed the connection during the TLS handshake")
+            | None -> handshake ())
+    in
+    let* () = handshake () in
+    let eof = ref false in
+    let rec receive () =
+      if !eof then return ""
+      else
+        let* bytes = read () in
+        match bytes with
+        | None -> return ""
+        | Some bytes -> (
+            let* data, e = handle bytes in
+            if e then eof := true;
+            match data with
+            | Some d when d <> "" -> return d
+            | _ -> if e then return "" else receive ())
+    in
+    let send strings =
+      match Tls.Engine.send_application_data !state strings with
+      | Some (st, record) ->
+          state := st;
+          R.write socket [ record ]
+      | None -> R.fail (Failure "TLS: cannot send")
+    in
+    return ({ send; receive }, fun () -> !state)
+
   (* The CONNECT exchange, before the connection's loops start: nothing
      else reads or writes the socket meanwhile, and the TLS handshake, the
      connection's or the runner's, starts on it right after. The proxy's
      answer is not read past its head: a refusal's body is left. *)
-  and tunnel socket (p : Proxy.t) ~host ~port =
-    let* () = R.write socket [ Proxy.connect_request p ~host ~port ] in
+  and tunnel channel (p : Proxy.t) ~host ~port =
+    let* () = channel.send [ Proxy.connect_request p ~host ~port ] in
     let reader = Proxy.reader () in
-    let buf = Bigstringaf.create 4096 in
     let rec loop () =
-      let* n = R.read socket buf ~off:0 ~len:(Bigstringaf.length buf) in
-      if n <= 0 then
+      let* data = channel.receive () in
+      if data = "" then
         R.fail (Failure "it closed the connection before answering CONNECT")
       else
-        match Proxy.feed reader (Bigstringaf.substring buf ~off:0 ~len:n) with
+        match Proxy.feed reader data with
         | `More -> loop ()
         | `Established -> return ()
         | `Refused 407 ->
@@ -1098,6 +1295,25 @@ module Make (R : RUNNER) = struct
             R.fail
               (Failure (Printf.sprintf "it answered CONNECT with %d" status))
         | `Malformed m -> R.fail (Failure m)
+    in
+    loop ()
+
+  (* SOCKS5's exchange, as the CONNECT one. *)
+  and socks channel (s, greeting) =
+    let* () = channel.send [ greeting ] in
+    let rec loop () =
+      let* data = channel.receive () in
+      if data = "" then
+        R.fail
+          (Failure "SOCKS5: it closed the connection before the tunnel was open")
+      else
+        match Proxy.socks_feed s data with
+        | `More -> loop ()
+        | `Send bytes ->
+            let* () = channel.send [ bytes ] in
+            loop ()
+        | `Established -> return ()
+        | `Failed m -> R.fail (Failure m)
     in
     loop ()
 
@@ -1178,6 +1394,8 @@ module Make (R : RUNNER) = struct
       | Forward p -> "forward/" ^ p.key
       | Tunnel p ->
           Printf.sprintf "%b/%s/%d/tunnel/%s" u.https u.host u.port p.key
+      | Socks p ->
+          Printf.sprintf "%b/%s/%d/socks/%s" u.https u.host u.port p.key
     in
     let key = if http1_only then key ^ "/http1" else key in
     match Hashtbl.find_opt t.hosts key with
@@ -1186,7 +1404,7 @@ module Make (R : RUNNER) = struct
         let name, port =
           match route with
           | Forward p -> (p.host, p.port)
-          | Direct | Tunnel _ -> (u.host, u.port)
+          | Direct | Tunnel _ | Socks _ -> (u.host, u.port)
         in
         let h =
           {
@@ -1523,7 +1741,7 @@ module Make (R : RUNNER) = struct
                 strip [ "proxy-authorization" ] headers
                 @ [ ("Proxy-Authorization", v) ]
             | None -> headers )
-      | Direct | Tunnel _ -> (u.target, headers)
+      | Direct | Tunnel _ | Socks _ -> (u.target, headers)
     in
     let length =
       match req.body with
@@ -1801,16 +2019,19 @@ module Make (R : RUNNER) = struct
     | _ -> false
 
   (* A request in cleartext that [config.cleartext] refuses, without
-     looking at the addresses: those through a proxy, which resolves the
+     looking at the addresses: those through a proxy that resolves the
      name, to a host that is not local by its name, and all of them with
-     [No_cleartext]. *)
+     [No_cleartext]. Directly, and through a socks5:// proxy, to which the
+     client gives an address, the address is checked. *)
   let cleartext_refused t (u : Url.t) route =
     if u.https then None
     else
       match (t.config.cleartext, route) with
-      | Cleartext_anywhere, _ | Cleartext_local, Direct -> None
+      | Cleartext_anywhere, _
+      | Cleartext_local, (Direct | Socks { kind = Socks5; _ }) ->
+          None
       | No_cleartext, _ -> Some (u.host ^ ": refused in cleartext (http://)")
-      | Cleartext_local, (Forward _ | Tunnel _) ->
+      | Cleartext_local, (Forward _ | Tunnel _ | Socks _) ->
           if Happy_eyeballs.is_local_name u.host then None
           else
             Some
@@ -1888,10 +2109,22 @@ module Make (R : RUNNER) = struct
             let route =
               match proxy with
               | None -> Direct
+              | Some ({ kind = Socks5 | Socks5h; _ } as p) -> Socks p
               | Some p ->
                   if u.https || upgrade <> None then Tunnel p else Forward p
             in
-            match cleartext_refused t u route with
+            let refused =
+              match (route, t.config.tls) with
+              | Tunnel ({ kind = Https; _ } as p), Runner_tls when u.https ->
+                  Some
+                    (Printf.sprintf
+                       "proxy %s: an https:// proxy and an https URL need \
+                        ocaml-tls (Ocaml_tls): the runner's TLS cannot run \
+                        inside TLS"
+                       (Proxy.authority ~host:p.host ~port:p.port))
+              | _ -> cleartext_refused t u route
+            in
+            match refused with
             | Some m ->
                 return
                   (Error { sent = false; reused = false; reason = `Connect m })

@@ -130,6 +130,12 @@ let served make =
    default. *)
 let remote : (string -> Ipaddr.t list) ref = ref (fun _ -> [])
 
+(* The addresses that [resolve] gives, for SOCKS5: those of [remote], or
+   127.0.0.1, unless [addresses] says otherwise; [resolved] counts the
+   queries. *)
+let addresses : (string -> Ipaddr.t list option) ref = ref (fun _ -> None)
+let resolved = ref 0
+
 let connect () ~host ~port ~local_only =
   incr connects;
   match !remote host with
@@ -149,7 +155,11 @@ let connect () ~host ~port ~local_only =
 
 (* The runner's own TLS, for [Runner_tls]: here, the bytes go in clear. The
    server is the one at the end of a proxy's tunnel, if any. *)
-let start_tls () s ~host:_ ~port:_ ~alpn =
+(* The runner's TLS's hosts, ports and ALPN, the last first. *)
+let tls_started : (string * int * string list) list ref = ref []
+
+let start_tls () s ~host ~port ~alpn =
+  tls_started := (host, port, alpn) :: !tls_started;
   let server = Server.innermost s.server in
   let protocol =
     if Server.has_h2 server && List.mem "h2" alpn then `Http2 else `Http1
@@ -251,9 +261,22 @@ let settle ?(d = 0.) () =
 (* Forgets the tasks, timers and reads of the tests before. *)
 let reset () =
   (remote := fun _ -> []);
+  (addresses := fun _ -> None);
+  tls_started := [];
+  resolved := 0;
   Queue.clear ready;
   timers := [];
   blocked := [];
   connects := 0;
   sockets := [];
   clock := 0.
+
+(* Shadows the resolution of promises, which comes before. *)
+let resolve () host =
+  incr resolved;
+  match !addresses host with
+  | Some l -> return l
+  | None -> (
+      match !remote host with
+      | _ :: _ as l -> return l
+      | [] -> return [ Ipaddr.of_string_exn "127.0.0.1" ])

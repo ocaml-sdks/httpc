@@ -325,6 +325,18 @@ module Make_runner (T : TLS) = struct
     Deferred.map (connect_raw scope ~host ~port ~local_only) ~f:(fun fd ->
         { fd; flow = plain fd; plain = true; closed = false })
 
+  (* For SOCKS5: IPv6 addresses first, then IPv4 ones. *)
+  let resolve _ host =
+    let ips family =
+      Deferred.map (resolve ~host ~port:0 family) ~f:(List.filter_map ip)
+    in
+    ips `V6 >>= fun v6 ->
+    ips `V4 >>= fun v4 ->
+    return
+      (List.fold_left
+         (fun l a -> if List.mem a l then l else l @ [ a ])
+         [] (v6 @ v4))
+
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls { tls } s ~host ~port ~alpn =
     catch

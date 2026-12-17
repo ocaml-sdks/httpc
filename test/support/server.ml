@@ -172,45 +172,44 @@ let rec feed t =
             if used > 0 then feed t
         | `Yield | `Close -> ())
 
-let rec input t s =
+(* Plain bytes from the client: to the tunnel, if open, else to [raw] or
+   the codec. *)
+let rec deliver t d =
+  match (t.tunnel, t.raw) with
+  | Some inner, _ -> input inner d
+  | None, Some f -> f d
+  | None, None ->
+      Buffer.add_string t.plain d;
+      feed t
+
+and input t s =
   if not t.silent then
-    match (t.raw, t.tls) with
-    | _ when t.tunnel <> None ->
+    match t.tls with
+    | No_tls ->
         t.received <- t.received + String.length s;
-        input (Option.get t.tunnel) s
-    | Some f, No_tls ->
-        t.received <- t.received + String.length s;
-        f s
-    | _, _ -> (
-        match t.tls with
-        | No_tls ->
-            t.received <- t.received + String.length s;
-            Buffer.add_string t.plain s;
-            feed t
-        | Tls_closed -> ()
-        | Tls st -> (
-            match Tls.Engine.handle_tls st s with
-            | Error (_, `Response alert) ->
-                Buffer.add_string t.out alert;
-                t.tls <- Tls_closed;
-                t.out_closed <- true
-            | Ok (st, eof, `Response resp, `Data data) ->
-                if eof <> None then t.close_notify <- true;
-                t.tls <- Tls st;
-                if not (Tls.Engine.handshake_in_progress st) then
-                  start t
-                    (match Tls.Engine.epoch st with
-                    | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
-                    | _ -> `Http1);
-                Option.iter (Buffer.add_string t.out) resp;
-                Option.iter
-                  (fun d ->
-                    t.received <- t.received + String.length d;
-                    match t.raw with
-                    | Some f -> f d
-                    | None -> Buffer.add_string t.plain d)
-                  data;
-                feed t))
+        deliver t s
+    | Tls_closed -> ()
+    | Tls st -> (
+        match Tls.Engine.handle_tls st s with
+        | Error (_, `Response alert) ->
+            Buffer.add_string t.out alert;
+            t.tls <- Tls_closed;
+            t.out_closed <- true
+        | Ok (st, eof, `Response resp, `Data data) ->
+            if eof <> None then t.close_notify <- true;
+            t.tls <- Tls st;
+            if not (Tls.Engine.handshake_in_progress st) then
+              start t
+                (match Tls.Engine.epoch st with
+                | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
+                | _ -> `Http1);
+            Option.iter (Buffer.add_string t.out) resp;
+            Option.iter
+              (fun d ->
+                t.received <- t.received + String.length d;
+                deliver t d)
+              data;
+            feed t)
 
 let rec input_eof t =
   match t.tunnel with
@@ -238,7 +237,9 @@ let rec pull t =
   if not t.out_closed then
     match t.tunnel with
     | Some inner ->
-        Buffer.add_string t.out (take inner max_int);
+        (* Over the proxy's TLS, if any. *)
+        let data = take inner max_int in
+        if data <> "" then encrypt t [ data ];
         if inner.out_closed && Buffer.length inner.out = 0 then
           t.out_closed <- true
     | None -> (
@@ -327,7 +328,7 @@ let send t s =
 
 (* A proxy's tunnel, from now on, to [inner]: what the client sends next
    goes to [inner], and what [inner] sends comes back, after what [t] sent
-   so far. *)
+   so far; over [t]'s TLS, if it has any (an https:// proxy). *)
 let open_tunnel t inner = t.tunnel <- Some inner
 
 (* The server at the end of the tunnels, if any. *)

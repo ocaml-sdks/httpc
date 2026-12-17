@@ -920,6 +920,10 @@ module Make (R : RUNNER) = struct
                match Connection.protocol c with
                | Some p -> h.protocol <- (p :> [ `Unknown | `Http1 | `Http2 ])
                | None -> ());
+             (* Freed a moment ago, as [idle] would record it: a waiting
+                request that may not be sent twice may take it. *)
+             if unused conn && conn.idle_timer = None then
+               conn.last_used <- R.now ();
              (* Given to a request first: after [close], an idle connection
                 closes, and the request would open another, and so on. *)
              dispatch t h;

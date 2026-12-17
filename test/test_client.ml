@@ -675,6 +675,39 @@ let () =
       ("a request body longer than its length", [ "12345"; "678"; "9abc" ]);
     ]
 
+(* A POST waits for the only connection, busy with a request that lasts
+   longer than [non_idempotent_reuse]: freed a moment ago, the connection
+   is fresh enough, and the POST takes it. *)
+let () =
+  test "a POST queued behind a long request takes its connection"
+    ~config:{ C.default_config with max_connections = 1 } (fun client ->
+      serve (fun _ conn reqd ->
+          let body = Printf.sprintf "conn %d" conn in
+          if (H.Reqd.request reqd).meth = `GET then
+            Vrun.after 6. (fun () -> respond reqd `OK body)
+          else respond reqd `OK body);
+      Vrun.spawn () (fun () ->
+          fetch ~label:"GET: " client "http://example.test/");
+      let* () = tick () in
+      let* r =
+        Client.send client
+          {
+            meth = "POST";
+            url = "http://example.test/";
+            headers = [];
+            body = Client.String "data";
+          }
+      in
+      match r with
+      | Error e ->
+          print "POST: %s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let* b = Client.Body.to_string resp.body in
+          print "POST: %d %s" resp.status
+            (match b with Ok b -> b | Error e -> C.error_to_string e);
+          Vrun.return ())
+
 (* The request's body fails once the response's head has come: the
    response's body, still coming, ends with the request's error, at once
    rather than at its read timeout. *)

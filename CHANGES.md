@@ -1,0 +1,43 @@
+# Changes
+
+## Unreleased
+
+The first version.
+
+- `httpc`: the connections, the pool and the client, written once
+  without I/O and run by the drivers below.
+  - HTTP/1.1 over httpun and HTTP/2 over h2, as ALPN chooses, both
+    vendored as private libraries, so that a program can link its own
+    httpun and h2.
+  - A pool of connections per scheme, host and port: connections reused,
+    a cap per host with a queue, idle ones closed, and over HTTP/2
+    requests at once on one connection, up to the server's limit.
+  - Timeouts: to connect, to wait for a connection, for the response's
+    head, for each read of a body, and for the whole request. Requests
+    can be cancelled, with the drivers' own cancellation.
+  - Bodies streamed both ways, gzip decompression when asked (camlzip),
+    with a limit on the decompressed size, and HTTP/1.1 and HTTP/2
+    trailers.
+  - Errors that say whether the request was sent, and counters of what
+    happened (`stats`).
+  - TLS through ocaml-tls, or the driver's own: certificates checked by
+    name or address, RSA keys of 2048 bits at least, ECDHE only, and
+    client certificates.
+  - http URLs only to this machine and those on its link by default
+    (`Cleartext_local`), so that a URL written `http://` by mistake does
+    not send credentials across the network in the clear.
+  - Proxies, from the environment as libcurl reads it or from the
+    configuration: http:// and https:// proxies, with CONNECT tunnels
+    for https, and SOCKS5 (`socks5://`, `socks5h://`).
+  - Happy eyeballs (RFC 8305): IPv6 and IPv4 resolved apart, attempts a
+    short delay apart, the first connection winning.
+  - Connections handed over after `101 Switching Protocols`, for a
+    WebSocket for instance (`upgrade`).
+- `httpc-eio`, `Httpc_eio`: the driver for Eio, with ocaml-tls.
+- `httpc-lwt`, `Httpc_lwt`: the driver for Lwt, with ocaml-tls.
+- `httpc-async`, `Httpc_async`: the driver for Async, with ocaml-tls.
+- `httpc-lwt-ssl`, `Httpc_lwt_ssl`: `Httpc_lwt` with OpenSSL, through
+  ocaml-ssl and lwt_ssl.
+- `httpc-eio-ssl`, `Httpc_eio_ssl`: `Httpc_eio` with OpenSSL, through
+  ocaml-ssl and eio-ssl. Not on opam until eio-ssl is released for
+  Eio 1.4.

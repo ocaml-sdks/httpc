@@ -1518,3 +1518,26 @@ let () =
               Server.inject server (Server.goaway ~last:1 ~code:0));
           Vrun.after 30. (fun () -> server.silent <- true));
       stream_get client "" "https://example.test/")
+
+(* In cleartext, only to local addresses by default. [Vrun.remote] gives
+   far.test an address of TEST-NET-1. *)
+let far host =
+  if host = "far.test" then [ Ipaddr.of_string_exn "192.0.2.1" ] else []
+
+let () =
+  test "cleartext, local only by default: a host that is not local fails"
+    (fun client ->
+      Vrun.remote := far;
+      serve (fun _ conn reqd ->
+          respond reqd `OK (Printf.sprintf "conn %d" conn));
+      let* () = fetch client "http://far.test/" in
+      fetch client "http://example.test/")
+
+let () =
+  test "cleartext anywhere: a host that is not local is reached"
+    ~config:{ C.default_config with cleartext = Cleartext_anywhere }
+    (fun client ->
+      Vrun.remote := far;
+      serve (fun _ conn reqd ->
+          respond reqd `OK (Printf.sprintf "conn %d" conn));
+      fetch client "http://far.test/")

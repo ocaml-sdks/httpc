@@ -68,6 +68,15 @@ let () =
   counted l [ client ] (fun () ->
       List.iter (fun p -> fetch client (url p)) [ "/a"; "/b"; "/c" ]);
 
+  (* 192.0.2.1 is of TEST-NET-1: refused before any connection. localhost
+     may give ::1 first, where nothing listens, then 127.0.0.1. *)
+  print "== cleartext, local only: an address that is not local";
+  fetch client "http://192.0.2.1:9/";
+  print "== localhost, by its name";
+  let local = Httpc_eio.create ~config ~sw ~net ~clock () in
+  fetch local (Printf.sprintf "http://localhost:%d/local" l.port);
+  Httpc_eio.close local;
+
   print "== four at once, at most two connections";
   let capped =
     Httpc_eio.create

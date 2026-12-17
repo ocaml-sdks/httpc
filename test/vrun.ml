@@ -125,18 +125,27 @@ let served make =
   sockets := s :: !sockets;
   return s
 
-let connect () ~host ~port =
+(* The hosts that are not local, with their addresses: with [local_only],
+   [connect] refuses them, as the drivers do. Every host is local by
+   default. *)
+let remote : (string -> Ipaddr.t list) ref = ref (fun _ -> [])
+
+let connect () ~host ~port ~local_only =
   incr connects;
-  match !hosts (host, port) with
-  | Serve make -> served make
-  | Slow (delay, make) ->
-      bind
-        (wait (fun k ->
-             after delay k;
-             ignore))
-        (fun () -> served make)
-  | Refuse -> fail (Failure "connection refused")
-  | Hang -> wait (fun _ -> ignore)
+  match !remote host with
+  | _ :: _ as addresses when local_only ->
+      fail (Failure (Httpc.Happy_eyeballs.refused_message host addresses))
+  | _ -> (
+      match !hosts (host, port) with
+      | Serve make -> served make
+      | Slow (delay, make) ->
+          bind
+            (wait (fun k ->
+                 after delay k;
+                 ignore))
+            (fun () -> served make)
+      | Refuse -> fail (Failure "connection refused")
+      | Hang -> wait (fun _ -> ignore))
 
 (* The runner's own TLS, for [Runner_tls]: here, the bytes go in clear. The
    server is the one at the end of a proxy's tunnel, if any. *)
@@ -239,6 +248,7 @@ let settle ?(d = 0.) () =
 
 (* Forgets the tasks, timers and reads of the tests before. *)
 let reset () =
+  (remote := fun _ -> []);
   Queue.clear ready;
   timers := [];
   blocked := [];

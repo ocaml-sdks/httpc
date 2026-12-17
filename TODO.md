@@ -42,9 +42,6 @@ is not worth it.
 - **No trailers over HTTP/1.1.** httpun reads the trailer section of a
   chunked body and drops it: `Body.trailers` gives them over HTTP/2
   only. gRPC runs over HTTP/2.
-- **Both address families resolved at once.** The resolver gives IPv6 and
-  IPv4 together, so a slow answer for one delays the other, where RFC 8305
-  starts with the first answer.
 
 ## Robustness
 
@@ -52,21 +49,6 @@ is not worth it.
   DESIGN.md), and so are decompressed bodies (`max_decompressed`).
   `Body.to_string ~max` caps any body; openapi-gen's runners cap the
   error bodies they keep at 64 KiB as they read them.
-- **Plain http:// by default.** httpc sends requests over cleartext TCP
-  to any host, as libcurl does, so a base URL written `http://` by mistake
-  sends an API key in the clear, with nothing to show for it. httpc
-  follows no redirect, so an https:// request is never downgraded. Mobile
-  platforms refuse cleartext unless the application allows it (Android
-  since API level 28, iOS's App Transport Security); libraries leave it
-  to an option (reqwest's `https_only`). Refusing it everywhere would
-  break legitimate uses: gcloud's metadata server
-  (`http://metadata.google.internal`, at 169.254.169.254), local servers
-  such as `wrangler dev`, test servers, and h2c. A middle way is a
-  setting, cleartext allowed always, only to loopback and link-local
-  addresses (checked on the resolved address, so that a name cannot get
-  around it), or never, with "local only" as the default. The proxy
-  itself, reached over http://, would stay allowed. To decide.
-
 ## Performance
 
 - **Session resumption with OpenSSL, upstream.** The drivers resume

@@ -46,6 +46,7 @@
    (= :version))
   (eio
    (>= 1.0))
+  ipaddr
   cstruct
   fmt
   ca-certs
@@ -62,6 +63,7 @@
    (= :version))
   (lwt
    (>= 5.6))
+  ipaddr
   bigstringaf
   ca-certs
   mirage-crypto-rng))
@@ -82,6 +84,7 @@
    (>= v0.16))
   (core_unix
    (>= v0.16))
+  ipaddr
   bigstringaf
   ca-certs
   mirage-crypto-rng))

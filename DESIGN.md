@@ -574,17 +574,37 @@ since they serve other requests too. Async's sockets are IPv4 only
 (`Socket.Type.tcp`), so the runner makes its own, over `Fd`, for both
 families; Async resolves names with `getaddrinfo` in a thread.
 
-The drivers connect to a host's addresses as RFC 8305 asks ("happy
-eyeballs"), with `Happy_eyeballs` in httpc, written once over the
-runner's primitives and tested on the virtual clock. The addresses
-alternate between IPv6 and IPv4, starting with the resolver's first; a
-new attempt starts every 250 ms, or at once when one fails, and the
-first connection wins. An IPv6 address that does not answer thus costs a
-quarter of a second, not the connect timeout. The opam package
+The drivers resolve a host and connect to its addresses as RFC 8305 asks
+("happy eyeballs"), with `Happy_eyeballs` in httpc, written once over
+the runner's primitives and tested on the virtual clock. The IPv6 and
+the IPv4 addresses are asked for apart, with `getaddrinfo` for one
+family each, in a thread: Eio's own `getaddrinfo` asks for both at once.
+The attempts start with the IPv6 answer, or with the IPv4 one if the
+IPv6 one has not come 50 ms later; an answer that comes later joins the
+addresses not tried yet, ahead of them. The addresses alternate between
+IPv6 and IPv4; a new attempt starts every 250 ms, or at once when one
+fails, and the first connection wins. An IPv6 address that does not
+answer thus costs a quarter of a second, not the connect timeout, and a
+slow answer for one family does not hold up the other. One difference
+with the RFC: IPv6 goes first, whatever the system's preference
+(`gai.conf`), which the two queries apart no longer give. The opam package
 happy-eyeballs does the same, but its versions since 2.0 are under the
-AGPL, which would bind the programs that use httpc. One difference with
-the RFC: the resolver gives both families at once, so a slow answer for
-one delays the other.
+AGPL, which would bind the programs that use httpc.
+
+http URLs go in cleartext only to local addresses by default
+(`config.cleartext`): loopback and link-local ones, so that a URL
+written `http://` by mistake does not send an API key over the network
+in the clear, while a cloud's metadata server
+(`http://metadata.google.internal`, 169.254.169.254), local servers and
+test servers stay reachable. The driver checks the addresses it
+resolved, so that a name cannot get around it, and leaves the others
+out. Through a proxy, the proxy must be local too, and the host, which
+the proxy resolves, local by its name: `localhost`, or a local address;
+https requests go through any proxy, in a tunnel. libcurl, Go and
+reqwest allow cleartext anywhere by default (reqwest has an
+`https_only` option); Android and iOS refuse it unless the application
+allows it. `Cleartext_anywhere` gives libcurl's behaviour, and
+`No_cleartext` refuses every http URL.
 
 ### openapi-gen's backends
 

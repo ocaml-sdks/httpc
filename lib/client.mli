@@ -79,8 +79,12 @@ module type RUNNER = sig
 
   type socket
 
-  val connect : scope -> host:string -> port:int -> socket io
-  (** A TCP connection; fails with [Failure] and a message. *)
+  val connect : scope -> host:string -> port:int -> local_only:bool -> socket io
+  (** A TCP connection; fails with [Failure] and a message. With
+      [local_only], only to the host's local addresses
+      ({!Happy_eyeballs.is_local}): it fails with
+      {!Happy_eyeballs.refused_message} if the host has no other. The
+      drivers resolve and connect with {!Happy_eyeballs.Make.connect_host}. *)
 
   val start_tls :
     scope ->
@@ -148,6 +152,17 @@ val certificate_of_files :
     certificates and the key. *)
 
 (** Where the proxies come from: see {!Proxy.config}. *)
+type cleartext =
+  | Cleartext_anywhere  (** http URLs reach any host, as with libcurl. *)
+  | Cleartext_local
+      (** http URLs reach only this machine and those on its link: the
+          host's addresses must be loopback or link-local ones
+          ({!Happy_eyeballs.is_local}), the others are left out. Through a
+          proxy, the proxy must be local too, and the host, which the proxy
+          resolves, must be [localhost] or such an address, written as one
+          ({!Happy_eyeballs.is_local_name}). The default. *)
+  | No_cleartext  (** http URLs fail. *)
+
 type proxy = Proxy.config =
   | From_env
       (** From the environment, as libcurl reads it: [http_proxy] for http
@@ -328,6 +343,15 @@ type config = {
           as [Proxy-Authorization: Basic], with each http request or with
           the CONNECT request, never to the host; error messages do not
           give them. The connect timeout covers the tunnel too. *)
+  cleartext : cleartext;
+      (** Which hosts http URLs (and ws URLs) may reach, in cleartext:
+          [Cleartext_local] by default, only this machine and those on its
+          link, such as a cloud's metadata server
+          ([http://metadata.google.internal]); so that a URL written
+          [http://] by mistake does not send credentials over the network
+          in the clear. A request refused fails with [`Connect], not sent.
+          An https request through a proxy is not affected: it goes through
+          it encrypted, in a tunnel. *)
 }
 
 val default_config : config

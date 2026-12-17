@@ -128,34 +128,30 @@ module Make_runner (T : TLS) = struct
 
   (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
      until one connects (RFC 8305). *)
-  let connect_raw scope ~host ~port =
-    Lwt.bind
-      (Lwt.catch
-         (fun () ->
-           Lwt_unix.getaddrinfo host (string_of_int port)
-             [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ])
-         (function
-           | Lwt.Canceled as e -> Lwt.fail e
-           | e -> Lwt.fail (Failure (host ^ ": " ^ message e))))
-      (fun addresses ->
-        let addresses =
-          Httpc.Happy_eyeballs.interleave
-            ~is_ipv6:(fun a -> Unix.domain_of_sockaddr a = Unix.PF_INET6)
-            (List.map (fun a -> a.Unix.ai_addr) addresses)
-        in
-        Lwt.bind (Race.connect scope ~attempt ~close:close_fd addresses)
-          (function
-          | Ok fd -> Lwt.return fd
-          | Error [] -> Lwt.fail (Failure (host ^ ": no address"))
-          | Error errors ->
-              (* The last failure. *)
-              Lwt.fail
-                (Failure (message (List.nth errors (List.length errors - 1))))))
+  let ip = function
+    | Unix.ADDR_INET (a, _) -> Some (Ipaddr_unix.of_inet_addr a)
+    | Unix.ADDR_UNIX _ -> None
 
-  let connect scope ~host ~port =
+  (* The host's addresses of one family. *)
+  let resolve ~host ~port family =
+    let family =
+      match family with `V6 -> Unix.PF_INET6 | `V4 -> Unix.PF_INET
+    in
+    Lwt.map
+      (List.map (fun a -> a.Unix.ai_addr))
+      (Lwt_unix.getaddrinfo host (string_of_int port)
+         [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ])
+
+  let connect_raw scope ~host ~port ~local_only =
+    Lwt.bind
+      (Race.connect_host scope ~resolve:(resolve ~host ~port) ~ip ~local_only
+         ~attempt ~close:close_fd ~message host)
+      (function Ok fd -> Lwt.return fd | Error m -> Lwt.fail (Failure m))
+
+  let connect scope ~host ~port ~local_only =
     Lwt.map
       (fun fd -> { fd; flow = plain fd; closed = false })
-      (connect_raw scope ~host ~port)
+      (connect_raw scope ~host ~port ~local_only)
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls { tls } s ~host ~port ~alpn =

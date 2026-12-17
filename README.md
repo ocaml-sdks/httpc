@@ -22,6 +22,11 @@ there is:
   whether a request was sent, and counters of what happened;
 - proxies, from the environment as libcurl reads it, or from the
   configuration: http:// proxies, with CONNECT tunnels for https;
+- http URLs only to this machine and those on its link by default
+  (loopback and link-local addresses), so that a URL written `http://`
+  by mistake does not send credentials across the network in the clear;
+- happy eyeballs (RFC 8305): IPv6 and IPv4 resolved apart, and attempts
+  a short delay apart, the first connection winning;
 - client certificates, with ocaml-tls and with OpenSSL;
 - connections handed over after `101 Switching Protocols`, for a
   WebSocket for instance: the bytes both ways, over the connection's

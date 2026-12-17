@@ -325,3 +325,10 @@ connections opened: 1, open: 0, failures: 1, retired: 1, requests: 1, unanswered
 "a" at 0s
 body: no answer to a PING within 5 s at 46s, trailers: none
 connections opened: 1, open: 0, failures: 1, goaways: 1, requests: 1, unanswered pings: 1, busy pings: 2
+== cleartext, local only by default: a host that is not local fails
+cannot connect: far.test: not a local address (192.0.2.1): refused in cleartext (http://) (the request was not sent)
+200 conn 1 (at 0s)
+connections opened: 2, open: 1, connect failures: 1, requests: 1
+== cleartext anywhere: a host that is not local is reached
+200 conn 1 (at 0s)
+connections opened: 1, open: 1, requests: 1

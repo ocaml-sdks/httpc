@@ -16,6 +16,7 @@
  (libraries
   httpc
   httpc_test_support
+  ipaddr
   httpun
   h2
   tls

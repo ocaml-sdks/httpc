@@ -254,4 +254,24 @@
   switched, then hi
   the proxy's connection 1 got "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n"
   connections opened: 1
+== cleartext, local only: through a proxy, by the host's name
+  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy (the request was not sent) [sent = false]
+  200 conn 1: GET http://localhost/ HTTP/1.1
+  200 conn 1: GET http://127.0.0.1:8080/ HTTP/1.1
+  200 conn 1: GET http://[::1]/ HTTP/1.1
+  the proxy's connection 1 got "GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\nGET http://127.0.0.1:8080/ HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\nGET http://[::1]/ HTTP/1.1\r\nHost: [::1]\r\n\r\n"
+  connections opened: 1
+== cleartext, local only: https through a proxy is not affected
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== no cleartext: http fails, through a proxy or not
+  cannot connect: localhost: refused in cleartext (http://) (the request was not sent) [sent = false]
+  cannot connect: direct.test: refused in cleartext (http://) (the request was not sent) [sent = false]
+  connections opened: 0
+== cleartext, local only: a proxy that is not local, http and https
+  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://) (the request was not sent) [sent = false]
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 2
 == 0 failed checks

@@ -15,7 +15,7 @@ module type RUNNER = sig
 
   type socket
 
-  val connect : scope -> host:string -> port:int -> socket io
+  val connect : scope -> host:string -> port:int -> local_only:bool -> socket io
 
   val start_tls :
     scope ->
@@ -90,6 +90,8 @@ type proxy = Proxy.config =
   | No_proxy
   | Proxy of { url : string; no_proxy : string }
 
+type cleartext = Cleartext_anywhere | Cleartext_local | No_cleartext
+
 type config = {
   max_connections : int;
   idle_timeout : float;
@@ -111,6 +113,7 @@ type config = {
   decompress : bool;
   max_decompressed : int;
   proxy : proxy;
+  cleartext : cleartext;
 }
 
 let default_config =
@@ -135,6 +138,7 @@ let default_config =
     decompress = false;
     max_decompressed = 64 * 1024 * 1024;
     proxy = From_env;
+    cleartext = Cleartext_local;
   }
 
 type error = {
@@ -861,6 +865,10 @@ module Make (R : RUNNER) = struct
     let dial_host, dial_port =
       match proxy with Some p -> (p.host, p.port) | None -> (h.name, h.port)
     in
+    (* In cleartext: the driver keeps to the local addresses of the host,
+       or of the proxy, if [config.cleartext] says so; through a proxy,
+       {!cleartext_refused} has checked the host's name. *)
+    let local_only = (not h.https) && t.config.cleartext = Cleartext_local in
     (* Until the tunnel is open, a failure is the proxy's. *)
     let at_proxy = ref (proxy <> None) in
     let failure msg =
@@ -890,7 +898,9 @@ module Make (R : RUNNER) = struct
                   R.fail (Failure m)
               | None -> return ()
             in
-            let* socket = R.connect t.scope ~host:dial_host ~port:dial_port in
+            let* socket =
+              R.connect t.scope ~host:dial_host ~port:dial_port ~local_only
+            in
             conn.socket <- Some socket;
             let* () =
               match h.route with
@@ -1646,6 +1656,24 @@ module Make (R : RUNNER) = struct
     | `Closed_before_response -> e.reused && (idempotent || not e.sent)
     | _ -> false
 
+  (* A request in cleartext that [config.cleartext] refuses, without
+     looking at the addresses: those through a proxy, which resolves the
+     name, to a host that is not local by its name, and all of them with
+     [No_cleartext]. *)
+  let cleartext_refused t (u : Url.t) route =
+    if u.https then None
+    else
+      match (t.config.cleartext, route) with
+      | Cleartext_anywhere, _ | Cleartext_local, Direct -> None
+      | No_cleartext, _ -> Some (u.host ^ ": refused in cleartext (http://)")
+      | Cleartext_local, (Forward _ | Tunnel _) ->
+          if Happy_eyeballs.is_local_name u.host then None
+          else
+            Some
+              (u.host
+             ^ ": not a local host: refused in cleartext (http://) through a \
+                proxy")
+
   let rec send_ ~upgrade t ?timeout ?response_timeout ?read_timeout ?idempotent
       ?decompress (req : request) =
     let idempotent =
@@ -1719,58 +1747,64 @@ module Make (R : RUNNER) = struct
               | Some p ->
                   if u.https || upgrade <> None then Tunnel p else Forward p
             in
-            let h = host ~http1_only:(upgrade <> None) t u route in
-            match h.down with
-            | Some (until, msg) when R.now () < until ->
+            match cleartext_refused t u route with
+            | Some m ->
                 return
-                  (Error
-                     {
-                       sent = false;
-                       reused = false;
-                       reason = `Connect (msg ^ ", a moment ago");
-                     })
-            | _ -> (
-                let not_placed =
-                  { sent = false; reused = false; reason = `Timeout }
-                in
-                let left = queued_until -. R.now () in
-                let* acquired =
-                  if left <= 0. then return (Error not_placed)
-                  else
-                    R.wait (fun k ->
-                        let cancel_timer = ref ignore in
-                        let give v =
-                          !cancel_timer ();
-                          k v
-                        in
-                        let w =
-                          { done_ = false; idempotent; unused_only; give }
-                        in
-                        Queue.push w h.waiters;
-                        if Float.is_finite left then
-                          cancel_timer :=
-                            R.timer t.scope left (fun () ->
-                                if not w.done_ then (
-                                  w.done_ <- true;
-                                  k (Error not_placed);
-                                  dispatch t h));
-                        dispatch t h;
-                        fun () ->
-                          w.done_ <- true;
-                          !cancel_timer ())
-                in
-                match acquired with
-                | Error e -> return (Error e)
-                | Ok conn ->
-                    conn.reserved <- conn.reserved - 1;
-                    if Connection.can_take conn.c then
-                      perform t h conn ?timeout ~response_timeout ~read_timeout
-                        ~gzip ~upgrade u req
-                    else (
-                      (* It went away, or closed, since it was given. *)
-                      changed t h conn;
-                      attempt t ?timeout ~response_timeout ~read_timeout ~gzip
-                        ~upgrade ~queued_until ~idempotent ~unused_only req))))
+                  (Error { sent = false; reused = false; reason = `Connect m })
+            | None -> (
+                let h = host ~http1_only:(upgrade <> None) t u route in
+                match h.down with
+                | Some (until, msg) when R.now () < until ->
+                    return
+                      (Error
+                         {
+                           sent = false;
+                           reused = false;
+                           reason = `Connect (msg ^ ", a moment ago");
+                         })
+                | _ -> (
+                    let not_placed =
+                      { sent = false; reused = false; reason = `Timeout }
+                    in
+                    let left = queued_until -. R.now () in
+                    let* acquired =
+                      if left <= 0. then return (Error not_placed)
+                      else
+                        R.wait (fun k ->
+                            let cancel_timer = ref ignore in
+                            let give v =
+                              !cancel_timer ();
+                              k v
+                            in
+                            let w =
+                              { done_ = false; idempotent; unused_only; give }
+                            in
+                            Queue.push w h.waiters;
+                            if Float.is_finite left then
+                              cancel_timer :=
+                                R.timer t.scope left (fun () ->
+                                    if not w.done_ then (
+                                      w.done_ <- true;
+                                      k (Error not_placed);
+                                      dispatch t h));
+                            dispatch t h;
+                            fun () ->
+                              w.done_ <- true;
+                              !cancel_timer ())
+                    in
+                    match acquired with
+                    | Error e -> return (Error e)
+                    | Ok conn ->
+                        conn.reserved <- conn.reserved - 1;
+                        if Connection.can_take conn.c then
+                          perform t h conn ?timeout ~response_timeout
+                            ~read_timeout ~gzip ~upgrade u req
+                        else (
+                          (* It went away, or closed, since it was given. *)
+                          changed t h conn;
+                          attempt t ?timeout ~response_timeout ~read_timeout
+                            ~gzip ~upgrade ~queued_until ~idempotent
+                            ~unused_only req)))))
 
   let send t = send_ ~upgrade:None t
 

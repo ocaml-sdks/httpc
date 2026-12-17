@@ -14,6 +14,7 @@ depends: [
   "async_unix" {>= "v0.16"}
   "core" {>= "v0.16"}
   "core_unix" {>= "v0.16"}
+  "ipaddr"
   "bigstringaf"
   "ca-certs"
   "mirage-crypto-rng"

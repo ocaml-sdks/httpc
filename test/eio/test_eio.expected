@@ -3,6 +3,10 @@
 200 you asked for /b
 200 you asked for /c
 connections opened: 1, accepted: 1
+== cleartext, local only: an address that is not local
+cannot connect: 192.0.2.1: not a local address (192.0.2.1): refused in cleartext (http://) (the request was not sent)
+== localhost, by its name
+200 you asked for /local
 == four at once, at most two connections
 200 you asked for /1
 200 you asked for /2

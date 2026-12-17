@@ -43,3 +43,87 @@
 == interleave
 6a 4a 6b 4b 6c
 4a 6a 4b 6b
+== IPv6 first: the attempts start with it, IPv4 joins
+0.01s: IPv6 answer
+0.01s: try 6a
+0.10s: IPv4 answer
+0.26s: try 4a
+0.31s: cancel 6a
+0.31s: connected to 4a
+== IPv4 first: a short wait for IPv6, which comes, and goes first
+0.01s: IPv4 answer
+0.03s: IPv6 answer
+0.03s: try 6a
+0.08s: connected to 6a
+== IPv4 first, IPv6 late: IPv4 starts after 50 ms, IPv6 joins ahead
+0.01s: IPv4 answer
+0.06s: try 4a
+0.20s: IPv6 answer
+0.31s: try 6a
+0.32s: cancel 4a
+0.32s: connected to 6a
+== the IPv6 query fails: IPv4 alone
+0.01s: IPv6 query failed
+0.02s: IPv4 answer
+0.02s: try 4a
+0.03s: connected to 4a
+== both queries fail
+0.01s: IPv6 query failed
+0.02s: IPv4 query failed
+0.02s: failed: host.test: no such host
+== no address of either family
+0.01s: IPv6 answer
+0.02s: IPv4 answer
+0.02s: failed: host.test: no address
+== all the attempts fail: the last failure
+0.01s: IPv6 answer
+0.01s: try 6a
+0.02s: IPv4 answer
+0.11s: try 4a
+0.31s: failed: 4a refused
+== local only: the other addresses are left out
+0.01s: IPv6 answer
+0.02s: IPv4 answer
+0.02s: try 4a
+0.03s: connected to 4a
+== local only, none local: refused
+0.01s: IPv6 answer
+0.02s: IPv4 answer
+0.02s: failed: host.test: not a local address (192.0.2.1): refused in cleartext (http://)
+== cancelled during the resolution
+0.02s: cancelled
+0.10s: IPv6 answer
+0.10s: IPv4 answer
+== is_local
+127.0.0.1 true
+127.1.2.3 true
+169.254.169.254 true
+10.0.0.1 false
+192.0.2.1 false
+::1 true
+fe80::1 true
+febf::1 true
+fec0::1 false
+::ffff:127.0.0.1 true
+::ffff:8.8.8.8 false
+2001:db8::1 false
+:: false
+== is_local_name
+localhost true
+LocalHost true
+a.localhost true
+localhost.example false
+127.0.0.1 true
+[::1] true
+::1 true
+169.254.169.254 true
+metadata.google.internal false
+example.test false
+== the IPv6 query hangs: IPv4 after 50 ms
+0.01s: IPv4 answer
+0.06s: try 4a
+0.07s: connected to 4a
+== the IPv6 query hangs, IPv4 fails: no wait for IPv6
+0.01s: IPv4 answer
+0.06s: try 4a
+0.16s: failed: 4a refused

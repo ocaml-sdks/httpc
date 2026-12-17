@@ -465,11 +465,19 @@ let fetch ?(headers = []) ?(label = "") client url =
           print "  %sbody: %s" label (C.error_to_string e);
           Vrun.return ())
 
-let test name ?(proxy = proxy_url) ?(no_proxy = "") ?(tls = C.No_tls) f =
+(* The tests send http requests to hosts that are not local: in cleartext
+   to any host, unless the test says otherwise. *)
+let test name ?(proxy = proxy_url) ?(no_proxy = "") ?(tls = C.No_tls)
+    ?(cleartext = C.Cleartext_anywhere) f =
   print "== %s" name;
   Vrun.reset ();
   let config =
-    { C.default_config with tls; proxy = Proxy { url = proxy; no_proxy } }
+    {
+      C.default_config with
+      tls;
+      proxy = Proxy { url = proxy; no_proxy };
+      cleartext;
+    }
   in
   let client = Client.create ~config () in
   (match Vrun.run (fun () -> f client) with
@@ -720,5 +728,38 @@ let () =
       | Error e ->
           print "  %s" (C.error_to_string e);
           Vrun.return ())
+
+let () =
+  test "cleartext, local only: through a proxy, by the host's name"
+    ~cleartext:C.Cleartext_local (fun client ->
+      forward_proxy ();
+      let* () = fetch client "http://example.test/" in
+      let* () = fetch client "http://localhost/" in
+      let* () = fetch client "http://127.0.0.1:8080/" in
+      fetch client "http://[::1]/")
+
+let () =
+  test "cleartext, local only: https through a proxy is not affected"
+    ~cleartext:C.Cleartext_local ~tls:ocaml_tls (fun client ->
+      connect_proxy (Open (origin ~tls:(server_tls [ "http/1.1" ])));
+      fetch client "https://example.test/")
+
+let () =
+  test "no cleartext: http fails, through a proxy or not"
+    ~cleartext:C.No_cleartext ~no_proxy:"direct.test" (fun client ->
+      forward_proxy ();
+      let* () = fetch client "http://localhost/" in
+      fetch client "http://direct.test/")
+
+let () =
+  test "cleartext, local only: a proxy that is not local, http and https"
+    ~cleartext:C.Cleartext_local ~tls:ocaml_tls (fun client ->
+      (Vrun.remote :=
+         function
+         | "proxy.test" -> [ Ipaddr.of_string_exn "192.0.2.7" ]
+         | _ -> []);
+      connect_proxy (Open (origin ~tls:(server_tls [ "http/1.1" ])));
+      let* () = fetch client "http://localhost/" in
+      fetch client "https://example.test/")
 
 let () = print "== %d failed checks" !failed

@@ -11,6 +11,7 @@ depends: [
   "ocaml" {>= "5.1"}
   "httpc" {= version}
   "eio" {>= "1.0"}
+  "ipaddr"
   "cstruct"
   "fmt"
   "ca-certs"

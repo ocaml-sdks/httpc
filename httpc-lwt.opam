@@ -11,6 +11,7 @@ depends: [
   "ocaml" {>= "4.14"}
   "httpc" {= version}
   "lwt" {>= "5.6"}
+  "ipaddr"
   "bigstringaf"
   "ca-certs"
   "mirage-crypto-rng"

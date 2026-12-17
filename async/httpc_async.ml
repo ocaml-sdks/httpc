@@ -297,29 +297,30 @@ module Make_runner (T : TLS) = struct
 
   (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
      until one connects (RFC 8305). Async resolves names in a thread. *)
-  let connect_raw scope ~host ~port =
-    catch
-      (fun () ->
-        Async_unix.Unix.Addr_info.get ~service:(string_of_int port) ~host
-          [ AI_SOCKTYPE SOCK_STREAM ])
-      (fun e -> failwith (host ^ ": " ^ message e))
-    >>= fun addresses ->
-    let addresses =
-      Httpc.Happy_eyeballs.interleave
-        ~is_ipv6:(fun a -> Unix.domain_of_sockaddr a = Unix.PF_INET6)
-        (List.map
-           (fun (a : Async_unix.Unix.Addr_info.t) -> a.ai_addr)
-           addresses)
-    in
-    Race.connect scope ~attempt ~close:close_fd addresses >>= function
-    | Ok fd -> return fd
-    | Error [] -> failwith (host ^ ": no address")
-    | Error errors ->
-        (* The last failure. *)
-        failwith (message (List.nth errors (List.length errors - 1)))
+  let ip = function
+    | Unix.ADDR_INET (a, _) -> Some (Ipaddr_unix.of_inet_addr a)
+    | Unix.ADDR_UNIX _ -> None
 
-  let connect scope ~host ~port =
-    Deferred.map (connect_raw scope ~host ~port) ~f:(fun fd ->
+  (* The host's addresses of one family. *)
+  let resolve ~host ~port family =
+    let family =
+      match family with `V6 -> Unix.PF_INET6 | `V4 -> Unix.PF_INET
+    in
+    Async_unix.Unix.Addr_info.get ~service:(string_of_int port) ~host
+      [ AI_FAMILY family; AI_SOCKTYPE SOCK_STREAM ]
+    >>= fun addresses ->
+    return
+      (List.map (fun (a : Async_unix.Unix.Addr_info.t) -> a.ai_addr) addresses)
+
+  let connect_raw scope ~host ~port ~local_only =
+    Race.connect_host scope ~resolve:(resolve ~host ~port) ~ip ~local_only
+      ~attempt ~close:close_fd ~message host
+    >>= function
+    | Ok fd -> return fd
+    | Error m -> failwith m
+
+  let connect scope ~host ~port ~local_only =
+    Deferred.map (connect_raw scope ~host ~port ~local_only) ~f:(fun fd ->
         { fd; flow = plain fd; plain = true; closed = false })
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)

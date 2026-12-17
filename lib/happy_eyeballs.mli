@@ -5,17 +5,35 @@
     second, not the whole connect timeout.
 
     It is written once over the primitives of a runner, and the drivers
-    give it their sockets. The addresses come from one resolution, with
-    both families at once ([getaddrinfo]): the queries for IPv6 and IPv4
-    are not sent apart. *)
+    give it their sockets and their resolver. {!Make.connect_host} asks for
+    the IPv6 and the IPv4 addresses apart, and starts with the first
+    answer. *)
 
 val interleave : is_ipv6:('a -> bool) -> 'a list -> 'a list
 (** The addresses in the order to try them: alternately of each family,
-    starting with that of the first address, each family in its order.
-    The resolver's order puts the preferred family first. *)
+    starting with that of the first address, each family in its order. *)
 
 val delay : float
 (** The delay between two attempts: 250 ms, as RFC 8305 recommends. *)
+
+val resolution_delay : float
+(** How long the IPv4 addresses, when they come first, wait for the IPv6
+    ones: 50 ms, as RFC 8305 recommends. *)
+
+val is_local : Ipaddr.t -> bool
+(** Whether an address is a loopback ([127.0.0.0/8], [::1]) or link-local
+    one ([169.254.0.0/16], [fe80::/10]), IPv4-mapped IPv6 addresses
+    included: requests in cleartext reach no other machine than this one,
+    or one on its link, such as a cloud's metadata server. *)
+
+val is_local_name : string -> bool
+(** Whether a host name is local without resolving it: [localhost], a name
+    under [.localhost] (RFC 6761), or a local address ({!is_local}), IPv6
+    ones with or without brackets. *)
+
+val refused_message : string -> Ipaddr.t list -> string
+(** The error of a cleartext request refused for going to these addresses
+    of the host. *)
 
 module Make (R : sig
   type 'a io
@@ -51,4 +69,39 @@ end) : sig
       [attempt addr ~on_cancel] connects to [addr]; it calls [on_cancel]
       with a function that stops it, and fails then. If [connect] is
       cancelled, the attempts are too. *)
+
+  val connect_host :
+    R.scope ->
+    ?delay:float ->
+    ?resolution_delay:float ->
+    resolve:([ `V6 | `V4 ] -> 'addr list R.io) ->
+    ip:('addr -> Ipaddr.t option) ->
+    local_only:bool ->
+    attempt:('addr -> on_cancel:((unit -> unit) -> unit) -> 'socket R.io) ->
+    close:('socket -> unit) ->
+    message:(exn -> string) ->
+    string ->
+    ('socket, string) result R.io
+  (** [connect_host scope ~resolve ~ip ~local_only ~attempt ~close ~message
+      host] resolves [host] and connects to it, as RFC 8305 asks.
+
+      [resolve `V6] and [resolve `V4] give the host's addresses of each
+      family; both start at once. The attempts start with the IPv6 answer,
+      or with the IPv4 one if it comes first and the IPv6 one does not come
+      within [resolution_delay] seconds ({!resolution_delay} by default).
+      The addresses go alternately of each family, IPv6 first; those of an
+      answer that comes later go before the addresses not tried yet. The
+      attempts then go as with {!connect}. A query that fails counts as an
+      empty answer. Once every address given has been tried and an attempt
+      failed, a query still in progress is not waited for. The order between
+      the families is IPv6 first, whatever the system's preference
+      ([gai.conf]); within a family, the resolver's.
+
+      With [local_only], the addresses that are not local ({!is_local}, by
+      [ip]) are left out, and a host with only such addresses fails with
+      {!refused_message}.
+
+      The error is the message of the last attempt's failure, by [message],
+      else the refusal, else the host and the failure of a query, else
+      "no address". *)
 end

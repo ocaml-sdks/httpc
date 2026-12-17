@@ -152,36 +152,36 @@ module Make_runner (T : TLS) = struct
     let timer = timer
   end)
 
-  let is_ipv6 = function
-    | `Tcp (ip, _) ->
-        Eio.Net.Ipaddr.fold ~v4:(fun _ -> false) ~v6:(fun _ -> true) ip
-    | `Unix _ -> false
+  let ip : Eio.Net.Sockaddr.stream -> Ipaddr.t option = function
+    | `Tcp (ip, _) -> Some (Ipaddr.of_octets_exn (ip :> string))
+    | `Unix _ -> None
+
+  (* The host's addresses of one family. Eio's [getaddrinfo] asks for both
+     at once: [Unix.getaddrinfo], in a thread as Eio's, asks for one. *)
+  let resolve ~host ~port family =
+    let family =
+      match family with `V6 -> Unix.PF_INET6 | `V4 -> Unix.PF_INET
+    in
+    Eio_unix.run_in_systhread (fun () ->
+        Unix.getaddrinfo host (string_of_int port)
+          [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ])
+    |> List.map (fun a -> Eio_unix.Net.sockaddr_of_unix_stream a.Unix.ai_addr)
 
   (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
      until one connects (RFC 8305). *)
-  let connect_raw ({ net; _ } as scope) ~host ~port =
-    let addresses =
-      match
-        Eio.Net.getaddrinfo_stream ~service:(string_of_int port) net host
-      with
-      | l -> Httpc.Happy_eyeballs.interleave ~is_ipv6 l
-      | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-      | exception e -> failwith (host ^ ": " ^ message e)
-    in
+  let connect_raw scope ~host ~port ~local_only =
     match
-      Race.connect scope ~attempt:(connect_one scope)
+      Race.connect_host scope ~resolve:(resolve ~host ~port) ~ip ~local_only
+        ~attempt:(connect_one scope)
         ~close:(fun (_, release) ->
           ignore (Eio.Promise.try_resolve release () : bool))
-        addresses
+        ~message host
     with
     | Ok s -> s
-    | Error [] -> failwith (host ^ ": no address")
-    | Error errors ->
-        (* The last failure. *)
-        failwith (message (List.nth errors (List.length errors - 1)))
+    | Error m -> failwith m
 
-  let connect scope ~host ~port =
-    let stream, release = connect_raw scope ~host ~port in
+  let connect scope ~host ~port ~local_only =
+    let stream, release = connect_raw scope ~host ~port ~local_only in
     let flow = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
     { flow; tcp = flow; stream; release; closed = false }
 

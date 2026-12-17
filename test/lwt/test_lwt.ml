@@ -166,6 +166,8 @@ let main () =
         List.iter (print "%s") (List.sort compare !lines);
         Lwt.return ())
   in
+  print "== cleartext, local only: an address that is not local";
+  let* () = fetch client "http://192.0.2.1:9/" in
   print "== HTTP/2: a timeout, then no answer to the PING";
   let pinging =
     Httpc_lwt.create ~config:{ tls_config with ping_timeout = 0.5 } ()

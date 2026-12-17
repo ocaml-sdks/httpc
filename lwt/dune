@@ -1,5 +1,5 @@
 (library
  (name httpc_lwt)
  (public_name httpc-lwt)
- (libraries httpc lwt lwt.unix bigstringaf unix ca-certs mirage-crypto-rng
+ (libraries httpc ipaddr ipaddr.unix lwt lwt.unix bigstringaf unix ca-certs mirage-crypto-rng
   mirage-crypto-rng.unix))

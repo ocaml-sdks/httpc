@@ -75,4 +75,7 @@ val create :
   clock:_ Eio.Time.clock ->
   unit ->
   t
-(** A client, by default with {!default_config}. *)
+(** A client, by default with {!default_config}. It connects through [net],
+    but resolves names with the system's [getaddrinfo], in a thread, for
+    IPv6 and IPv4 apart (RFC 8305), which Eio's [getaddrinfo] does not do:
+    a [net] of one's own does not resolve the names. *)

@@ -69,6 +69,14 @@ module type RUNNER = sig
   (** Seconds, for timeouts, from a monotonic clock: only differences
       count, and setting the system's clock must not change them. *)
 
+  val yield : unit -> unit io
+  (** Lets the other tasks that are ready run, before this one goes on. A
+      connection's reading calls it after a read that handed a caller its
+      response, or a chunk of a body as a slice of the bytes read (HTTP/2),
+      so that the caller takes it before more is read: the next chunk then
+      goes to the caller where it was read too, rather than being copied to
+      wait. *)
+
   type scope
   (** What owns the background tasks and the sockets: an Eio switch; nothing
       for Lwt and Async. *)

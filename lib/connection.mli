@@ -64,6 +64,13 @@ val read_done : t -> int -> unit
 (** [n] bytes were read where {!next_read} said, [0] at the end of the
     input. *)
 
+val handed_over : t -> bool
+(** Whether, since the last call, a read handed a caller a response or a
+    chunk of a body as a slice of the bytes read, over HTTP/2, with more
+    of the body to come: the caller should run before the next read, so
+    that it asks for the next chunk before that comes, and gets it in
+    place too. *)
+
 val read_failed : t -> string -> unit
 (** The socket failed while reading. *)
 

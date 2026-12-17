@@ -78,6 +78,12 @@ let wait register =
 let cancel p = p.cancel ()
 let now () = !clock
 
+(* Resolved once the tasks ready now have run. *)
+let yield () =
+  let p = { st = Pending []; cancel = ignore } in
+  Queue.push (fun () -> resolve p (Ok ())) ready;
+  p
+
 type scope = unit
 
 let spawn () f =

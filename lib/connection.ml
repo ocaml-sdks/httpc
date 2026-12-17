@@ -163,6 +163,7 @@ and t = {
   mutable pins : int;
       (* chunks given that are slices of [plain], which must stay as they
          are: [plain] is then not compacted (see [read_body_slice]) *)
+  mutable handed : bool; (* see [handed_over] *)
   mutable writing : int option; (* the codec's bytes in the write in flight *)
   mutable taken : int; (* the codec's bytes taken for writing *)
   mutable written : int; (* the codec's bytes handed to the socket *)
@@ -546,6 +547,7 @@ let create ?tls ?https ?(protocol = `Http1) () =
       plain_off = 0;
       plain_len = 0;
       pins = 0;
+      handed = false;
       writing = None;
       taken = 0;
       written = 0;
@@ -883,6 +885,11 @@ let read_eof t =
     fire_pass t;
     end_reading t;
     wake_writer t)
+
+let handed_over t =
+  let handed = t.handed in
+  t.handed <- false;
+  handed
 
 let rec next_read t =
   if t.reading_ended then `Close
@@ -1469,6 +1476,11 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
                     headers;
               r.responded <- true;
               r.reader <- Some (R2 body);
+              (* A body of a frame or less has no next chunk to read in
+                 place: no yield for it. *)
+              (match r.expected with
+              | Some n when n <= 16384L -> ()
+              | _ -> if not r.server_ended then t.handed <- true);
               r.on_response { status; headers }
       in
       (* h2 gives the trailers before the end of the body, which the caller
@@ -1590,7 +1602,8 @@ let read_body_slice r ~on_chunk ~on_eof =
         if once () then (
           if buf == r.conn.plain then (
             r.pin <- Some buf;
-            r.conn.pins <- r.conn.pins + 1);
+            r.conn.pins <- r.conn.pins + 1;
+            if not r.server_ended then r.conn.handed <- true);
           r.received <- Int64.add r.received (Int64.of_int len);
           on_chunk buf ~off ~len)
       in

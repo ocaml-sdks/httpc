@@ -7,6 +7,7 @@ module type RUNNER = sig
   val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
   val wait : (('a -> unit) -> unit -> unit) -> 'a io
   val now : unit -> float
+  val yield : unit -> unit io
 
   type scope
 
@@ -1344,7 +1345,10 @@ module Make (R : RUNNER) = struct
         in
         if n > 0 then conn.last_heard <- R.now ();
         if n >= 0 then Connection.read_done conn.c n;
-        read_loop conn
+        if Connection.handed_over conn.c then
+          let* () = R.yield () in
+          read_loop conn
+        else read_loop conn
 
   and write_loop conn =
     match Connection.next_write conn.c with

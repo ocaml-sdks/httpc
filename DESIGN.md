@@ -87,7 +87,7 @@ the released httpun and h2 (`vendor/README.md`).
 
 The pool and the client are written once, in a functor over a small
 `RUNNER` signature: a monad, a way to wait for a callback, a clock,
-timers, background tasks, and TCP sockets. gcloud's gRPC client has the
+a way to let other tasks run, timers, background tasks, and TCP sockets. gcloud's gRPC client has the
 same signature. Each driver gives its runner: Eio, Lwt or Async. Tests
 give a runner with a virtual clock, whose sockets are connected in
 memory to servers that are also state machines (httpun's and h2's

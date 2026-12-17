@@ -675,6 +675,63 @@ let () =
       ("a request body longer than its length", [ "12345"; "678"; "9abc" ]);
     ]
 
+(* The request's body fails once the response's head has come: the
+   response's body, still coming, ends with the request's error, at once
+   rather than at its read timeout. *)
+let () =
+  test "a request body that fails after the response's head" (fun client ->
+      serve (fun _ _ reqd ->
+          let w =
+            H.Reqd.respond_with_streaming reqd
+              (H.Response.create
+                 ~headers:
+                   (H.Headers.of_list [ ("Transfer-Encoding", "chunked") ])
+                 `OK)
+          in
+          H.Body.Writer.write_string w "first";
+          H.Body.Writer.flush w ignore);
+      let sent = ref false in
+      let next () =
+        if not !sent then (
+          sent := true;
+          Vrun.return (Some "start"))
+        else
+          let* () =
+            Vrun.wait (fun k ->
+                Vrun.after 1. k;
+                ignore)
+          in
+          failwith "the source failed"
+      in
+      let* r =
+        Client.send client
+          {
+            meth = "POST";
+            url = "http://example.test/";
+            headers = [];
+            body = Client.Stream { length = None; next };
+          }
+      in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let rec read () =
+            let* c = Client.Body.next resp.body in
+            match c with
+            | Ok (Some s) ->
+                print "chunk %S at %gs" s (Vrun.now ());
+                read ()
+            | Ok None ->
+                print "end at %gs" (Vrun.now ());
+                Vrun.return ()
+            | Error e ->
+                print "error at %gs: %s" (Vrun.now ()) (C.error_to_string e);
+                Vrun.return ()
+          in
+          read ())
+
 let () =
   test "https without TLS configured" (fun client ->
       fetch client "https://example.test/")

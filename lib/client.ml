@@ -1809,9 +1809,15 @@ module Make (R : RUNNER) = struct
             }
           in
           body_ref := Some b;
+          (* Before the response's head, the request fails; after it, the
+             response's body, if it is still coming, ends with the error:
+             the server may wait for the rest of the request. *)
           let fail_with e =
             if not !settled then (
               settle (Error e);
+              Body.abort b)
+            else if b.error = None && not b.ended then (
+              b.error <- Some e;
               Body.abort b)
           in
           (* [response_timeout]: no progress for that long before the

@@ -119,6 +119,10 @@ connections opened: 1, open: 0, requests: 1
 == a request body longer than its length
 the request's body failed: longer than its length (10 bytes)
 connections opened: 1, open: 0, requests: 1
+== a request body that fails after the response's head
+chunk "first" at 0s
+error at 1s: the request's body failed: the source failed
+connections opened: 1, open: 0, requests: 1
 == https without TLS configured
 https needs TLS in the configuration (the request was not sent)
 connections opened: 0, open: 0

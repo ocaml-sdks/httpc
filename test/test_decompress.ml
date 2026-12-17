@@ -196,7 +196,7 @@ let url ~h2 = if h2 then "https://example.test/" else "http://example.test/"
 
 (* Sends a request, reads its body (with [Body.to_string], or chunk by
    chunk), and gives what came. *)
-let fetch ?decompress ?(meth = "GET") ?(headers = []) ?max ?(chunks = false) ~h2
+let fetch ?decompress ?(meth = `GET) ?(headers = []) ?max ?(chunks = false) ~h2
     client =
   let* r =
     Client.send client ?decompress
@@ -303,7 +303,7 @@ let () =
         ~headers:[ ("accept-encoding", "gzip") ]
         (answer [ hello ]);
       one ~h2 "a range" ~headers:[ ("Range", "bytes=0-") ] (answer [ hello ]);
-      one ~h2 "HEAD" ~meth:"HEAD"
+      one ~h2 "HEAD" ~meth:`HEAD
         (answer ~length:false
            ~headers:[ ("Content-Encoding", "gzip"); ("Content-Length", "33") ]
            []);
@@ -439,7 +439,7 @@ let () =
           let* r =
             Client.send client
               {
-                meth = "GET";
+                meth = `GET;
                 url = url ~h2:true;
                 headers = [];
                 body = Client.Empty;

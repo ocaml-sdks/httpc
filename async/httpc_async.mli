@@ -5,7 +5,7 @@
         let client = Httpc_async.create () in
         Deferred.bind
           (Httpc_async.send client
-             { meth = "GET"; url = "https://example.com/"; headers = [];
+             { meth = `GET; url = "https://example.com/"; headers = [];
                body = Empty })
           ~f:(function
             | Ok resp ->

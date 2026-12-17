@@ -35,7 +35,7 @@ type action =
 type body = No_body | Body of string | Stream of int64 option * string list
 
 type req = {
-  meth : string;
+  meth : Httpc.Client.meth;
   url : string;
   headers : (string * string) list;
   body : body;
@@ -44,7 +44,7 @@ type req = {
 
 let get =
   {
-    meth = "GET";
+    meth = `GET;
     url = "http://example.test/";
     headers = [];
     body = No_body;
@@ -52,7 +52,7 @@ let get =
   }
 
 let get_next = { get with url = "http://example.test/next" }
-let post = { get with meth = "POST"; body = Body "hello" }
+let post = { get with meth = `POST; body = Body "hello" }
 
 type verdict =
   | Conforms
@@ -301,7 +301,11 @@ let send run client i (r : req) =
                 | [] -> Vrun.return None);
           }
   in
-  let label = Printf.sprintf "%d. %s %s" i r.meth (target r.url) in
+  let label =
+    Printf.sprintf "%d. %s %s" i
+      (Httpc.Client.meth_to_string r.meth)
+      (target r.url)
+  in
   let* res =
     Client.send client ~timeout:5. ?idempotent:r.idempotent
       { meth = r.meth; url = r.url; headers = r.headers; body }
@@ -1009,7 +1013,7 @@ let () =
 
 (* Responses without a body, whatever their fields say *)
 
-let head = { get with meth = "HEAD" }
+let head = { get with meth = `HEAD }
 
 let () =
   section "Responses without a body"
@@ -1201,7 +1205,7 @@ let () =
            (idempotent:true)"
         "the same, with a POST said to be idempotent" [ [ Send ok ]; [ Close ] ];
       case
-        ~next:(Some { get_next with meth = "PUT"; body = Body "hello" })
+        ~next:(Some { get_next with meth = `PUT; body = Body "hello" })
         ~rule:"RFC 9110 §9.2.2: PUT is idempotent" "the same, with a PUT"
         [ [ Send ok ]; [ Close ] ];
       case
@@ -1209,7 +1213,7 @@ let () =
           (Some
              {
                get_next with
-               meth = "PUT";
+               meth = `PUT;
                body = Stream (Some 5L, [ "hel"; "lo" ]);
              })
         ~rule:"DESIGN.md: a streamed body is not sent again"
@@ -1264,7 +1268,7 @@ let () =
 
 (* The request: what httpc writes *)
 
-let req ?(meth = "GET") ?(url = "http://example.test/") ?(headers = [])
+let req ?(meth = `GET) ?(url = "http://example.test/") ?(headers = [])
     ?(body = No_body) () =
   { meth; url; headers; body; idempotent = None }
 
@@ -1293,10 +1297,10 @@ let () =
               the program, which is the user agent, may give one. curl sends \
               its own")
         "no User-Agent" (req ());
-      sent ~rule:"RFC 9110 §8.6, as above" "HEAD" (req ~meth:"HEAD" ());
-      sent ~rule:"RFC 9110 §8.6, as above" "DELETE" (req ~meth:"DELETE" ());
-      sent ~rule:"RFC 9110 §8.6, as above" "OPTIONS" (req ~meth:"OPTIONS" ());
-      sent ~rule:"RFC 9110 §8.6, as above" "TRACE" (req ~meth:"TRACE" ());
+      sent ~rule:"RFC 9110 §8.6, as above" "HEAD" (req ~meth:`HEAD ());
+      sent ~rule:"RFC 9110 §8.6, as above" "DELETE" (req ~meth:`DELETE ());
+      sent ~rule:"RFC 9110 §8.6, as above" "OPTIONS" (req ~meth:`OPTIONS ());
+      sent ~rule:"RFC 9110 §8.6, as above" "TRACE" (req ~meth:`TRACE ());
       sent
         ~rule:
           "RFC 9112 §3.2.3: CONNECT's request target is the authority-form \
@@ -1307,18 +1311,18 @@ let () =
               configuration's proxy: it refuses the method from the caller, \
               rather than send it with the origin-form")
         "CONNECT"
-        (req ~meth:"CONNECT" ~url:"http://example.test:443" ());
+        (req ~meth:(`Other "CONNECT") ~url:"http://example.test:443" ());
       sent
         ~rule:
           "RFC 9110 §8.6: SHOULD send Content-Length when the method defines a \
            meaning for content"
         "POST, with a body"
-        (req ~meth:"POST" ~body:(Body "hello") ());
+        (req ~meth:`POST ~body:(Body "hello") ());
       sent ~rule:"RFC 9110 §8.6, as above" "POST, with an empty body"
-        (req ~meth:"POST" ());
+        (req ~meth:`POST ());
       sent ~rule:"RFC 9110 §8.6: a streamed body of known length"
         "PUT, a streamed body with its length"
-        (req ~meth:"PUT" ~body:(Stream (Some 5L, [ "hel"; "lo" ])) ());
+        (req ~meth:`PUT ~body:(Stream (Some 5L, [ "hel"; "lo" ])) ());
       (* curl 8.20.0 also sends chunked on a new connection. *)
       sent
         ~rule:
@@ -1329,21 +1333,21 @@ let () =
              "httpc sends chunked on a new connection, before it knows the \
               server's version, as curl does")
         "PATCH, a streamed body without length"
-        (req ~meth:"PATCH" ~body:(Stream (None, [ "hel"; "lo" ])) ());
+        (req ~meth:`PATCH ~body:(Stream (None, [ "hel"; "lo" ])) ());
       sent ~rule:"RFC 9112 §7.1: a chunk of size 0 is the last one"
         "a streamed body with an empty piece"
-        (req ~meth:"POST" ~body:(Stream (None, [ "hel"; ""; "lo" ])) ());
+        (req ~meth:`POST ~body:(Stream (None, [ "hel"; ""; "lo" ])) ());
       sent ~rule:"RFC 9112 §6.2: the body has the announced length"
         "a streamed body shorter than its length"
-        (req ~meth:"POST" ~body:(Stream (Some 5L, [ "hel" ])) ());
+        (req ~meth:`POST ~body:(Stream (Some 5L, [ "hel" ])) ());
       sent ~rule:"RFC 9112 §6.2, as above"
         "a streamed body longer than its length"
-        (req ~meth:"POST" ~body:(Stream (Some 5L, [ "hel"; "lo!!" ])) ());
+        (req ~meth:`POST ~body:(Stream (Some 5L, [ "hel"; "lo!!" ])) ());
       sent
         ~rule:
           "client.mli: Content-Length and Transfer-Encoding are httpc's to set"
         "the caller's Content-Length and Transfer-Encoding"
-        (req ~meth:"POST"
+        (req ~meth:`POST
            ~headers:
              [ ("Content-Length", "99"); ("Transfer-Encoding", "chunked") ]
            ~body:(Body "hello") ());
@@ -1378,16 +1382,17 @@ let () =
           (Choice
              "a method in lowercase is sent as it is; client.mli asks for \
               uppercase")
-        "a method in lowercase" (req ~meth:"get" ());
+        "a method in lowercase"
+        (req ~meth:(`Other "get") ());
       case
-        ~next:(Some { get_next with meth = "get" })
+        ~next:(Some { get_next with meth = `Other "get" })
         ~rule:
           "RFC 9110 §9.2.2: a client SHOULD NOT retry a request of a method \
            not known to be idempotent; \"get\" is not GET (§9.1)"
         "a method in lowercase, as the server closes the reused connection"
         [ [ Send ok ]; [ Close ] ];
       sent ~rule:"RFC 9110 §9.1: method = token" "a method with a space"
-        (req ~meth:"GE T" ());
+        (req ~meth:(`Other "GE T") ());
       sent ~rule:"RFC 9110 §5.1: field-name = token"
         "a header name with a space"
         (req ~headers:[ ("X A", "b") ] ());

@@ -89,11 +89,11 @@ let error e =
 
 let request : _ =
   if work = "echo" then fun meth_url ->
-    ( "POST",
+    ( `POST,
       meth_url,
       [ ("content-type", "application/octet-stream") ],
       Some echo_body )
-  else fun meth_url -> ("GET", meth_url, [], None)
+  else fun meth_url -> (`GET, meth_url, [], None)
 
 (* User and system time of this process. *)
 let cpu () =
@@ -282,7 +282,7 @@ module type SEND = sig
     | Stream of { length : int64 option; next : unit -> string option io }
 
   type request = {
-    meth : string;
+    meth : Httpc.Client.meth;
     url : string;
     headers : (string * string) list;
     body : body;

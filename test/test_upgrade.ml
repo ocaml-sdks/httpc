@@ -95,7 +95,7 @@ let test name ?(tls = C.No_tls) ?certificate ?(config = C.default_config) f =
     (List.length !Vrun.timers) (Client.opened client)
 
 let request ?(headers = [ ("Sec-WebSocket-Version", "13") ]) url =
-  { Client.meth = "GET"; url; headers; body = Client.Empty }
+  { Client.meth = `GET; url; headers; body = Client.Empty }
 
 let show_error what e =
   print "%s: %s" what (C.error_to_string e);

@@ -4,7 +4,7 @@
         let client = Httpc_lwt.create () in
         Lwt.bind
           (Httpc_lwt.send client
-             { meth = "GET"; url = "https://example.com/"; headers = [];
+             { meth = `GET; url = "https://example.com/"; headers = [];
                body = Empty })
           (function
             | Ok resp -> Lwt.map ignore (Httpc_lwt.Body.to_string resp.body)

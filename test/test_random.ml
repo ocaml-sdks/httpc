@@ -205,8 +205,8 @@ let hosts rng config ~https =
               server)
 
 let request rng client ~id ~https =
-  let meth = pick rng [ "GET"; "GET"; "POST" ] in
-  if meth = "POST" then Hashtbl.replace posts id ();
+  let meth = pick rng [ `GET; `GET; `POST ] in
+  if meth = `POST then Hashtbl.replace posts id ();
   let timeout = 0.5 +. Random.State.float rng 6. in
   let cancel_after =
     if Random.State.int rng 4 = 0 then Some (Random.State.float rng 5.)
@@ -219,7 +219,7 @@ let request rng client ~id ~https =
         meth;
         url = (if https then "https" else "http") ^ "://example.test/";
         headers = [ ("x-id", string_of_int id) ];
-        body = (if meth = "POST" then String "{}" else Empty);
+        body = (if meth = `POST then String "{}" else Empty);
       }
   in
   Option.iter (fun d -> Vrun.after d (fun () -> Vrun.cancel p)) cancel_after;
@@ -228,14 +228,15 @@ let request rng client ~id ~https =
       (fun () -> Vrun.bind p (fun r -> Vrun.return (Some r)))
       (function
         | Vrun.Cancelled ->
-            trace "request %d (%s): cancelled" id meth;
+            trace "request %d (%s): cancelled" id (C.meth_to_string meth);
             Vrun.return None
         | e -> Vrun.fail e)
   in
   match r with
   | None -> Vrun.return ()
   | Some (Error e) ->
-      trace "request %d (%s): %s%s" id meth (C.error_to_string e)
+      trace "request %d (%s): %s%s" id (C.meth_to_string meth)
+        (C.error_to_string e)
         (if e.sent then "" else " [not sent]");
       if (not e.sent) && times id > 0 then
         violation "request %d: said not sent, but the server saw it (%s)" id
@@ -243,18 +244,21 @@ let request rng client ~id ~https =
       Vrun.return ()
   | Some (Ok resp) ->
       if abort then (
-        trace "request %d (%s): %d, body aborted" id meth resp.status;
+        trace "request %d (%s): %d, body aborted" id (C.meth_to_string meth)
+          resp.status;
         Client.Body.abort resp.body;
         Vrun.return ())
       else
         let* body = Client.Body.to_string resp.body in
         (match body with
         | Ok b ->
-            trace "request %d (%s): %d %s" id meth resp.status b;
+            trace "request %d (%s): %d %s" id (C.meth_to_string meth)
+              resp.status b;
             if b <> body_of id then
               violation "request %d: got the response %S" id b
         | Error e ->
-            trace "request %d (%s): body: %s" id meth (C.error_to_string e));
+            trace "request %d (%s): body: %s" id (C.meth_to_string meth)
+              (C.error_to_string e));
         Vrun.return ()
 
 let run_seed seed =

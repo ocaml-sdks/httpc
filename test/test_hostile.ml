@@ -175,7 +175,7 @@ let check_headers headers =
 (* Sends [requests] GETs one after the other, and prints what came. *)
 let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     ?(deadline = 3.) ?(quiet = false) ?tls ?(config = Fun.id) ?(https = h2)
-    ?(meth = "GET") ?(body = (Client.Empty : Client.body)) name respond =
+    ?(meth = `GET) ?(body = (Client.Empty : Client.body)) name respond =
   if not quiet then print "== %s%s" name (if h2 then " (HTTP/2)" else "");
   Vrun.reset ();
   let tls =
@@ -469,7 +469,7 @@ let () =
       Server.send s
         (headers ~stream (block 200 [ ("content-length", "5") ])
         ^ data ~stream "ok"));
-  case ~h2:true ~meth:"HEAD" "HEAD: a Content-Length without a body, allowed"
+  case ~h2:true ~meth:`HEAD "HEAD: a Content-Length without a body, allowed"
     (fun s ~conn:_ ~stream ~n:_ ->
       Server.send s
         (headers ~end_stream:true ~stream
@@ -493,10 +493,10 @@ let () =
     frame ~typ:4 ~flags:0 ~stream:0 "\x00\x04\x00\x00\x00\x00" ^ settings_ack
   in
   case ~h2:true "no window for a POST's body (INITIAL_WINDOW_SIZE = 0)"
-    ~greet:no_window ~meth:"POST" ~body:(String "hello") ~timeout:1.
+    ~greet:no_window ~meth:`POST ~body:(String "hello") ~timeout:1.
     (fun _ ~conn:_ ~stream:_ ~n:_ -> ());
   case ~h2:true "no window for a POST's body, and an answer at once"
-    ~greet:no_window ~meth:"POST" ~body:(String "hello")
+    ~greet:no_window ~meth:`POST ~body:(String "hello")
     (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
   let unknown ~stream = frame ~typ:0xfa ~flags:0 ~stream "whatever" in
   case ~h2:true "frames of an unknown type"
@@ -779,7 +779,7 @@ let unread ~h2 =
   (match
      Vrun.run ~max_time:3600. (fun () ->
          let* r =
-           Client.send client { meth = "GET"; url; headers = []; body = Empty }
+           Client.send client { meth = `GET; url; headers = []; body = Empty }
          in
          match r with
          | Error e ->
@@ -877,7 +877,7 @@ let stalled_beside ~pong =
     let* r =
       Client.send client
         {
-          meth = "GET";
+          meth = `GET;
           url = "https://example.test/";
           headers = [];
           body = Empty;
@@ -928,7 +928,7 @@ let expect name respond =
          let* r =
            Client.send client
              {
-               meth = "PUT";
+               meth = `PUT;
                url = "http://example.test/";
                headers = [ ("Expect", "100-continue") ];
                body = String (String.make 1000 'x');
@@ -980,11 +980,12 @@ let () =
     (fun (meth, body) ->
       let log = Buffer.create 64 in
       frame_log := Some log;
-      case ~h2:true ~meth ?body (meth ^ ": the frames sent")
+      case ~h2:true ~meth ?body
+        (C.meth_to_string meth ^ ": the frames sent")
         (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
       frame_log := None;
       print "  sent:%s" (Buffer.contents log))
-    [ ("GET", None); ("POST", Some (Client.String "hello")) ]
+    [ (`GET, None); (`POST, Some (Client.String "hello")) ]
 
 (* TLS with ocaml-tls, against a server that never answers the client's
    hello, or answers with garbage. *)

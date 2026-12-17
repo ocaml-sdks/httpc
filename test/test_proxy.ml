@@ -627,7 +627,7 @@ let brief m =
 
 let fetch ?(headers = []) ?(label = "") client url =
   let* r =
-    Client.send client { meth = "GET"; url; headers; body = Client.Empty }
+    Client.send client { meth = `GET; url; headers; body = Client.Empty }
   in
   match r with
   | Error e ->
@@ -869,7 +869,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "CONNECT";
+            meth = `Other "CONNECT";
             url = "http://example.test:443/";
             headers = [];
             body = Empty;
@@ -886,7 +886,7 @@ let upgrade_ws client =
   let* r =
     Client.upgrade client ~protocol:"websocket"
       {
-        meth = "GET";
+        meth = `GET;
         url = "ws://example.test/chat";
         headers = [];
         body = Client.Empty;
@@ -1143,7 +1143,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "GET";
+            meth = `GET;
             url = "https://example.test/big";
             headers = [];
             body = Client.Empty;
@@ -1168,7 +1168,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "POST";
+            meth = `POST;
             url = "https://example.test/up";
             headers = [];
             body = Client.String (String.make 250_000 'y');

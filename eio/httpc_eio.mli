@@ -10,7 +10,7 @@
       in
       match
         Httpc_eio.send client
-          { meth = "GET"; url = "https://example.com/"; headers = [];
+          { meth = `GET; url = "https://example.com/"; headers = [];
             body = Empty }
       with
       | Ok resp -> ignore (Httpc_eio.Body.to_string resp.body)

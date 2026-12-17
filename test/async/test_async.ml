@@ -11,7 +11,7 @@ module H = Httpun
 let fetch ?timeout ?(print = print "%s") client url =
   let* r =
     Httpc_async.send client ?timeout
-      { meth = "GET"; url; headers = []; body = Empty }
+      { meth = `GET; url; headers = []; body = Empty }
   in
   match r with
   | Error e ->
@@ -148,7 +148,7 @@ let main () =
     counted ~note:" (the interrupted one closed)" l [ client ] (fun () ->
         let* r =
           Httpc_async.send client
-            { meth = "GET"; url = url "/stream"; headers = []; body = Empty }
+            { meth = `GET; url = url "/stream"; headers = []; body = Empty }
         in
         let* () =
           match r with

@@ -13,7 +13,7 @@ module H = Httpun
 let fetch ?timeout client url =
   let* r =
     Httpc_lwt_ssl.send client ?timeout
-      { meth = "GET"; url; headers = []; body = Empty }
+      { meth = `GET; url; headers = []; body = Empty }
   in
   match r with
   | Error { reason = `Connect m; _ } ->
@@ -124,7 +124,7 @@ let main ca_file =
   let checked url ctx =
     let c = Httpc_lwt_ssl.create ~config ~context:ctx () in
     let* r =
-      Httpc_lwt_ssl.send c { meth = "GET"; url; headers = []; body = Empty }
+      Httpc_lwt_ssl.send c { meth = `GET; url; headers = []; body = Empty }
     in
     let* r =
       match r with
@@ -213,7 +213,7 @@ let main ca_file =
   let show_sent client url =
     let* r =
       Httpc_lwt_ssl.send client
-        { meth = "GET"; url; headers = []; body = Empty }
+        { meth = `GET; url; headers = []; body = Empty }
     in
     match r with
     | Error ({ reason = `Connect m; _ } as e) ->

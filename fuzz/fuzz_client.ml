@@ -212,7 +212,7 @@ let check input =
     let post i = posts && i mod 2 = 1 in
     let one i =
       let meth, body =
-        if post i then ("POST", Client.String "abc") else ("GET", Client.Empty)
+        if post i then (`POST, Client.String "abc") else (`GET, Client.Empty)
       in
       let url = Printf.sprintf "%s://example.test/r%d" scheme i in
       let p =

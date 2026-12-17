@@ -55,7 +55,7 @@ let first_line m =
 
 let fetch client url =
   let* r =
-    Client.send client { meth = "GET"; url; headers = []; body = Client.Empty }
+    Client.send client { meth = `GET; url; headers = []; body = Client.Empty }
   in
   match r with
   | Error e ->

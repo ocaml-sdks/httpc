@@ -157,6 +157,25 @@ module type RUNNER = sig
   val close : socket -> unit
 end
 
+(** {1 Requests} *)
+
+type meth =
+  [ `GET
+  | `HEAD
+  | `POST
+  | `PUT
+  | `DELETE
+  | `PATCH
+  | `OPTIONS
+  | `TRACE
+  | `Other of string ]
+(** A request's method. [`Other] is for the others, such as WebDAV's: in
+    uppercase, since methods are case-sensitive and "get" is not GET.
+    [`Other "CONNECT"] fails: CONNECT asks a proxy for a tunnel, which
+    httpc opens itself. *)
+
+val meth_to_string : meth -> string
+
 (** {1 Configuration} *)
 
 (** How https connections are secured. *)
@@ -538,9 +557,7 @@ module type S = sig
             is sent chunked. *)
 
   type request = {
-    meth : string;
-        (** In uppercase: methods are case-sensitive, and "get" is not
-            GET. *)
+    meth : meth;
     url : string;  (** Absolute: http or https. *)
     headers : (string * string) list;
         (** [Host], [Content-Length] and [Transfer-Encoding] are added:

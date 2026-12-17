@@ -10,7 +10,7 @@ open Listener
 let fetch ?timeout ?(label = "") client url =
   match
     Httpc_eio.send client ?timeout
-      { meth = "GET"; url; headers = []; body = Empty }
+      { meth = `GET; url; headers = []; body = Empty }
   with
   | Error e -> print "%s%s" label (C.error_to_string e)
   | Ok resp -> (
@@ -114,7 +114,7 @@ let () =
   in
   (match
      Httpc_eio.send one
-       { meth = "GET"; url = url "/first"; headers = []; body = Empty }
+       { meth = `GET; url = url "/first"; headers = []; body = Empty }
    with
   | Error e -> print "first: %s" (C.error_to_string e)
   | Ok first ->
@@ -208,7 +208,7 @@ let () =
           match
             Httpc_eio.send secure2
               {
-                meth = "GET";
+                meth = `GET;
                 url = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p;
                 headers = [];
                 body = Empty;
@@ -285,7 +285,7 @@ let () =
   (match
      Httpc_eio.send denied
        {
-         meth = "GET";
+         meth = `GET;
          url = Printf.sprintf "https://127.0.0.1:%d/d" ls.port;
          headers = [];
          body = Empty;
@@ -300,7 +300,7 @@ let () =
   let no_ports s = Str.global_replace (Str.regexp ":[0-9]+") ":<port>" s in
   let fetch_no_ports client url =
     match
-      Httpc_eio.send client { meth = "GET"; url; headers = []; body = Empty }
+      Httpc_eio.send client { meth = `GET; url; headers = []; body = Empty }
     with
     | Error e -> print "%s" (no_ports (C.error_to_string e))
     | Ok resp -> print "%d" resp.status
@@ -396,7 +396,7 @@ let () =
   in
   let show client url =
     match
-      Httpc_eio.send client { meth = "GET"; url; headers = []; body = Empty }
+      Httpc_eio.send client { meth = `GET; url; headers = []; body = Empty }
     with
     | Error e ->
         let m = C.error_to_string e in
@@ -493,7 +493,7 @@ let () =
   (match
      Httpc_eio.upgrade client ~protocol:"test"
        {
-         meth = "GET";
+         meth = `GET;
          url = Printf.sprintf "ws://127.0.0.1:%d/chat" port;
          headers = [];
          body = Empty;

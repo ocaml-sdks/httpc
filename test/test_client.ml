@@ -36,7 +36,7 @@ let serve handler =
 
 let get ?timeout client url =
   Client.send client ?timeout
-    { meth = "GET"; url; headers = []; body = Client.Empty }
+    { meth = `GET; url; headers = []; body = Client.Empty }
 
 (* Sends a GET, reads its body, prints what happened. *)
 let fetch ?timeout ?(label = "") client url =
@@ -150,7 +150,7 @@ let () =
       serve (fun _ _ reqd ->
           incr served;
           respond reqd `OK "ok");
-      let send ~label ?(meth = "GET") ?(url = "http://example.test/")
+      let send ~label ?(meth = `GET) ?(url = "http://example.test/")
           ?(headers = []) () =
         let* r =
           Client.send client { meth; url; headers; body = Client.Empty }
@@ -166,7 +166,8 @@ let () =
         | Error _ -> Vrun.return ()
       in
       let* () =
-        send ~label:"a method with a space" ~meth:"GET /x HTTP/1.1\r\nX:" ()
+        send ~label:"a method with a space"
+          ~meth:(`Other "GET /x HTTP/1.1\r\nX:") ()
       in
       let* () =
         send ~label:"a header value with CRLF"
@@ -240,7 +241,7 @@ let () =
           let* r =
             Client.send client
               {
-                meth;
+                meth = `Other meth;
                 url = "http://example.test" ^ path;
                 headers = [ (name, value) ];
                 body = Client.Empty;
@@ -323,7 +324,7 @@ let () =
 let post ?idempotent ~label client url =
   let* r =
     Client.send client ?idempotent
-      { meth = "POST"; url; headers = []; body = Client.String label }
+      { meth = `POST; url; headers = []; body = Client.String label }
   in
   match r with
   | Error e ->
@@ -577,7 +578,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "POST";
+            meth = `POST;
             url = "http://example.test/";
             headers = [];
             body = Client.Stream { length = None; next };
@@ -614,7 +615,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "POST";
+            meth = `POST;
             url = "http://example.test/2";
             headers = [];
             body = Client.String "{}";
@@ -632,7 +633,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "PUT";
+            meth = `PUT;
             url = "http://example.test/";
             headers = [];
             body = Client.Stream { length = Some 10L; next };
@@ -662,7 +663,7 @@ let () =
           let* r =
             Client.send client
               {
-                meth = "PUT";
+                meth = `PUT;
                 url = "http://example.test/";
                 headers = [];
                 body = Client.Stream { length = Some 10L; next };
@@ -688,7 +689,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "PUT";
+            meth = `PUT;
             url = "http://example.test/";
             headers = [];
             body = Client.String (String.make 100_000 'a');
@@ -723,7 +724,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "POST";
+            meth = `POST;
             url = "http://example.test/";
             headers = [];
             body = Client.String "data";
@@ -770,7 +771,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "POST";
+            meth = `POST;
             url = "http://example.test/";
             headers = [];
             body = Client.Stream { length = None; next };
@@ -1250,7 +1251,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "PUT";
+            meth = `PUT;
             url = "http://example.test/up";
             headers = [];
             body = Client.Stream { length = Some 10_000L; next };
@@ -1330,7 +1331,7 @@ let () =
       let* r =
         Client.send client
           {
-            meth = "PUT";
+            meth = `PUT;
             url = "https://example.test/up";
             headers = [];
             body = Client.Stream { length = None; next };
@@ -1366,7 +1367,7 @@ let upload ?(label = "") client url ~chunks ~size ~every =
   let* r =
     Client.send client
       {
-        meth = "PUT";
+        meth = `PUT;
         url;
         headers = [];
         body =
@@ -1481,7 +1482,7 @@ let read_chunks label (resp : Client.response) =
 
 let send_te client url =
   Client.send client
-    { meth = "GET"; url; headers = [ ("TE", "trailers") ]; body = Client.Empty }
+    { meth = `GET; url; headers = [ ("TE", "trailers") ]; body = Client.Empty }
 
 let () =
   test "HTTP/2: TE: trailers reaches the server, and the trailers come back"

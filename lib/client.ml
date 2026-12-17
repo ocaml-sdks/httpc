@@ -42,6 +42,28 @@ end
 
 exception Handshake_refused of string
 
+type meth =
+  [ `GET
+  | `HEAD
+  | `POST
+  | `PUT
+  | `DELETE
+  | `PATCH
+  | `OPTIONS
+  | `TRACE
+  | `Other of string ]
+
+let meth_to_string : meth -> string = function
+  | `GET -> "GET"
+  | `HEAD -> "HEAD"
+  | `POST -> "POST"
+  | `PUT -> "PUT"
+  | `DELETE -> "DELETE"
+  | `PATCH -> "PATCH"
+  | `OPTIONS -> "OPTIONS"
+  | `TRACE -> "TRACE"
+  | `Other s -> s
+
 type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
 type certificate = { chain : X509.Certificate.t list; key : X509.Private_key.t }
 
@@ -227,7 +249,7 @@ module type S = sig
     | Stream of { length : int64 option; next : unit -> string option io }
 
   type request = {
-    meth : string;
+    meth : meth;
     url : string;
     headers : (string * string) list;
     body : body;
@@ -1497,7 +1519,7 @@ module Make (R : RUNNER) = struct
     | Stream of { length : int64 option; next : unit -> string option io }
 
   type request = {
-    meth : string;
+    meth : meth;
     url : string;
     headers : (string * string) list;
     body : body;
@@ -1712,9 +1734,9 @@ module Make (R : RUNNER) = struct
      asks a proxy for a tunnel, with a target of its own (RFC 9112 §3.2.3);
      httpc opens its tunnels itself. *)
   let invalid_request (req : request) =
-    if not (Syntax.is_token req.meth) then
-      Some (Printf.sprintf "a method %S" req.meth)
-    else if req.meth = "CONNECT" then
+    if not (Syntax.is_token (meth_to_string req.meth)) then
+      Some (Printf.sprintf "a method %S" (meth_to_string req.meth))
+    else if meth_to_string req.meth = "CONNECT" then
       Some "CONNECT, which asks a proxy for a tunnel: httpc opens its own"
     else
       List.find_map
@@ -1749,7 +1771,7 @@ module Make (R : RUNNER) = struct
      range of the compressed body. As Go's client. *)
   let asks_gzip ~decompress (req : request) =
     decompress
-    && String.uppercase_ascii req.meth <> "HEAD"
+    && String.uppercase_ascii (meth_to_string req.meth) <> "HEAD"
     && not
          (List.exists
             (fun (n, _) ->
@@ -1799,7 +1821,7 @@ module Make (R : RUNNER) = struct
     in
     let length =
       match req.body with
-      | Empty when no_content_expected req.meth -> `None
+      | Empty when no_content_expected (meth_to_string req.meth) -> `None
       | Empty -> `Fixed 0L
       | String s -> `Fixed (Int64.of_int (String.length s))
       | Stream { length = Some n; _ } -> `Fixed n
@@ -1821,7 +1843,7 @@ module Make (R : RUNNER) = struct
           let r =
             lazy
               (Connection.request conn.c ~upgrade:(upgrade <> None)
-                 ~meth:req.meth ~target ~headers ~length
+                 ~meth:(meth_to_string req.meth) ~target ~headers ~length
                  ~on_response:(fun (resp : Connection.response) ->
                    keep_alive t conn resp.headers;
                    settle (Ok resp))
@@ -2103,7 +2125,9 @@ module Make (R : RUNNER) = struct
   let rec send_ ~upgrade t ?timeout ?response_timeout ?read_timeout ?idempotent
       ?decompress (req : request) =
     let idempotent =
-      match idempotent with Some i -> i | None -> idempotent_method req.meth
+      match idempotent with
+      | Some i -> i
+      | None -> idempotent_method (meth_to_string req.meth)
     in
     let response_timeout =
       Option.value response_timeout ~default:t.config.response_timeout

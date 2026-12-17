@@ -14,7 +14,7 @@ module H = Httpun
 let fetch ?timeout client url =
   match
     Httpc_eio_ssl.send client ?timeout
-      { meth = "GET"; url; headers = []; body = Empty }
+      { meth = `GET; url; headers = []; body = Empty }
   with
   | Error { reason = `Connect m; _ } ->
       (* OpenSSL's messages change between versions: the start only. *)
@@ -136,7 +136,7 @@ let () =
     let c = Httpc_eio_ssl.create ~config ~context:ctx ~sw ~net ~clock () in
     let r =
       match
-        Httpc_eio_ssl.send c { meth = "GET"; url; headers = []; body = Empty }
+        Httpc_eio_ssl.send c { meth = `GET; url; headers = []; body = Empty }
       with
       | Error { reason = `Connect m; _ } ->
           let start = "TLS: the server's certificate: " in
@@ -246,7 +246,7 @@ let () =
   (match
      Httpc_eio_ssl.send over_tls
        {
-         meth = "GET";
+         meth = `GET;
          url = url l1 "127.0.0.1" "/a";
          headers = [];
          body = Empty;
@@ -336,7 +336,7 @@ let () =
   let show client url =
     match
       Httpc_eio_ssl.send client
-        { meth = "GET"; url; headers = []; body = Empty }
+        { meth = `GET; url; headers = []; body = Empty }
     with
     | Error ({ reason = `Connect m; _ } as e) ->
         (* OpenSSL's messages change between versions: the start, and
@@ -544,7 +544,7 @@ let () =
       let get c =
         result
           (Httpc_eio_ssl.send c
-             { meth = "GET"; url = u; headers = []; body = Empty })
+             { meth = `GET; url = u; headers = []; body = Empty })
       in
       print "%s: OpenSSL: %s; ocaml-tls: %s" label (get openssl) (get ocaml_tls);
       Httpc_eio_ssl.close openssl;
@@ -597,14 +597,14 @@ let () =
         Httpc_eio.Body.abort resp.body;
         resp.status)
       (Httpc_eio.send ocaml_tls
-         { meth = "GET"; url; headers = []; body = Empty })
+         { meth = `GET; url; headers = []; body = Empty })
   and with_openssl url =
     Result.map
       (fun (resp : Httpc_eio_ssl.response) ->
         Httpc_eio_ssl.Body.abort resp.body;
         resp.status)
       (Httpc_eio_ssl.send client
-         { meth = "GET"; url; headers = []; body = Empty })
+         { meth = `GET; url; headers = []; body = Empty })
   in
   List.iter
     (fun (c : Refusals.case) ->

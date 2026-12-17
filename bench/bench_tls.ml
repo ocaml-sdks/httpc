@@ -20,7 +20,7 @@ let slice =
 let get client path =
   match
     Httpc_eio_ssl.send client
-      { meth = "GET"; url = base ^ path; headers = []; body = Empty }
+      { meth = `GET; url = base ^ path; headers = []; body = Empty }
   with
   | Error e -> failwith (C.error_to_string e)
   | Ok resp ->

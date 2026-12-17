@@ -11,7 +11,7 @@ module H = Httpun
 let fetch ?timeout ?(label = "") client url =
   let* r =
     Httpc_lwt.send client ?timeout
-      { meth = "GET"; url; headers = []; body = Empty }
+      { meth = `GET; url; headers = []; body = Empty }
   in
   match r with
   | Error e ->
@@ -146,7 +146,7 @@ let main () =
             (fun p ->
               let* r =
                 Httpc_lwt.send secure2
-                  { meth = "GET"; url = u2 p; headers = []; body = Empty }
+                  { meth = `GET; url = u2 p; headers = []; body = Empty }
               in
               let* line =
                 match r with

@@ -174,14 +174,14 @@ let check_headers headers =
 
 (* Sends [requests] GETs one after the other, and prints what came. *)
 let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
-    ?(deadline = 3.) ?(quiet = false) ?(config = Fun.id) ?(https = h2)
+    ?(deadline = 3.) ?(quiet = false) ?tls ?(config = Fun.id) ?(https = h2)
     ?(meth = "GET") ?(body = (Client.Empty : Client.body)) name respond =
   if not quiet then print "== %s%s" name (if h2 then " (HTTP/2)" else "");
   Vrun.reset ();
-  let config =
-    config { C.default_config with tls = (if h2 then Runner_tls else No_tls) }
+  let tls =
+    match tls with Some t -> t | None -> if h2 then C.Runner_tls else No_tls
   in
-  let client = Client.create ~config () in
+  let client = Client.create ~tls ~config:(config C.default_config) () in
   let greet =
     match greet with
     | Some g -> g
@@ -262,11 +262,11 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     print "  read %d bytes, at %gs" took (Vrun.now () -. 100.));
   outcomes
 
-let case ?h2 ?greet ?requests ?timeout ?deadline ?config ?https ?meth ?body name
-    respond =
+let case ?h2 ?greet ?requests ?timeout ?deadline ?tls ?config ?https ?meth ?body
+    name respond =
   ignore
-    (run_case ?h2 ?greet ?requests ?timeout ?deadline ?config ?https ?meth ?body
-       name respond
+    (run_case ?h2 ?greet ?requests ?timeout ?deadline ?tls ?config ?https ?meth
+       ?body name respond
       : string list)
 
 (* Sends [chunk] every 10 ms, for ever (until the client closes). *)
@@ -765,10 +765,7 @@ let unread ~h2 =
   print "== a body without end, not read (%s)"
     (if h2 then "HTTP/2" else "HTTP/1.1");
   Vrun.reset ();
-  let config =
-    { C.default_config with tls = (if h2 then Runner_tls else No_tls) }
-  in
-  let client = Client.create ~config () in
+  let client = Client.create ~tls:(if h2 then Runner_tls else No_tls) () in
   host ~h2
     ~greet:(if h2 then settings ^ settings_ack else "")
     (fun s ~conn:_ ~stream ~n:_ ->
@@ -867,8 +864,8 @@ let stalled_beside ~pong =
   print "== a body that stops, beside a slow response (HTTP/2, PING %s)"
     (if pong then "answered" else "not answered");
   Vrun.reset ();
-  let config = { C.default_config with tls = Runner_tls; read_timeout = 1. } in
-  let client = Client.create ~config () in
+  let config = { C.default_config with read_timeout = 1. } in
+  let client = Client.create ~tls:Runner_tls ~config () in
   host ~pong ~h2:true ~greet:(settings ^ settings_ack)
     (fun s ~conn:_ ~stream ~n ->
       if n = 1 then
@@ -924,7 +921,7 @@ let () =
 let expect name respond =
   print "== Expect: 100-continue, %s" name;
   Vrun.reset ();
-  let client = Client.create () in
+  let client = Client.create ~tls:No_tls () in
   host ~h2:false ~greet:"" respond;
   (match
      Vrun.run ~max_time:3600. (fun () ->
@@ -993,16 +990,11 @@ let () =
    hello, or answers with garbage. *)
 let () =
   Mirage_crypto_rng_unix.use_default ();
-  let ocaml_tls (c : C.config) =
-    {
-      c with
-      tls = Ocaml_tls (fun ?ip:_ ~host:_ _ -> Ok None);
-      connect_timeout = 2.;
-    }
-  in
-  case "a TLS handshake that never ends" ~https:true ~config:ocaml_tls
+  let tls = C.Ocaml_tls (fun ?ip:_ ~host:_ _ -> Ok None) in
+  let config (c : C.config) = { c with connect_timeout = 2. } in
+  case "a TLS handshake that never ends" ~https:true ~tls ~config
     (fun _ ~conn:_ ~stream:_ ~n:_ -> ());
-  case "a TLS handshake, answered with garbage" ~https:true ~config:ocaml_tls
+  case "a TLS handshake, answered with garbage" ~https:true ~tls ~config
     ~greet:"\x00\xff garbage\r\n\r\n" (fun _ ~conn:_ ~stream:_ ~n:_ -> ())
 
 (* Valid responses, damaged at random: a byte changed, removed or added,

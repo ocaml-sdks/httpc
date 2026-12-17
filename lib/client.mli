@@ -176,7 +176,23 @@ type certificate = {
   key : X509.Private_key.t;  (** The private key of the first. *)
 }
 (** A client certificate, for TLS client authentication ("mutual TLS"):
-    what the client shows to a server that asks for one. *)
+    what the client shows to a server that asks for one, given to the
+    client when it is made ({!S.create}). Without one, a server that asks
+    gets none. It goes to every https host of the client that asks, so a
+    certificate meant for one service needs a client of its own; a
+    client's connections, its pool and its TLS sessions all have the same
+    one. With [Runner_tls], the OpenSSL drivers load it into the context
+    they make ([Httpc_eio_ssl.create], [Httpc_lwt_ssl.create]); a context
+    of one's own has its own certificate, if any.
+
+    A server that refuses the certificate, or wants one and gets none,
+    fails the request with [`Connect], not sent. With TLS 1.3, the
+    client's side of the handshake ends before the server checks the
+    certificate, and a request may go: the server's refusal then comes as
+    an alert in place of the response, which fails the request in the same
+    way ({!Httpc.Client.Handshake_refused}). A certificate that ocaml-tls
+    does not take (see {!certificate_of_pem}) fails the requests with
+    [`Connect], before any connection. *)
 
 val certificate_of_pem :
   chain:string -> key:string -> (certificate, [ `Msg of string ]) result
@@ -270,25 +286,6 @@ type config = {
           keeps sending them more often than every 5 minutes while the
           server sends nothing. *)
   connect_timeout : float;  (** Seconds for TCP, a proxy's tunnel, and TLS. *)
-  tls : tls;
-  certificate : certificate option;
-      (** The client certificate that a server may ask for, [None] by
-          default: then a server that asks gets none. It goes to every
-          https host of the client that asks, so a certificate meant for
-          one service needs a client of its own; a client's connections,
-          its pool and its TLS sessions all have the same one. With
-          [Runner_tls], the OpenSSL drivers load it into the context they
-          make ([Httpc_eio_ssl.create], [Httpc_lwt_ssl.create]); a context
-          of one's own has its own certificate, if any.
-
-          A server that refuses the certificate, or wants one and gets
-          none, fails the request with [`Connect], not sent. With TLS 1.3,
-          the client's side of the handshake ends before the server checks
-          the certificate, and a request may go: the server's refusal then
-          comes as an alert in place of the response, which fails the
-          request in the same way ({!Httpc.Client.Handshake_refused}). A certificate
-          that ocaml-tls does not take (see {!certificate_of_pem}) fails
-          the requests with [`Connect], before any connection. *)
   http2 : bool;
       (** Whether https connections offer HTTP/2, through ALPN. The server
           chooses: HTTP/2 or HTTP/1.1. http URLs use HTTP/1.1. *)
@@ -425,9 +422,10 @@ type config = {
 
 val default_config : config
 (** 8 connections per host, idle for at most 30 seconds (90 over HTTP/2),
-    20 seconds to
-    connect, [No_tls] (the drivers give their TLS), HTTP/2 offered, no
-    decompression, no PINGs while busy, proxies from the environment. *)
+    20 seconds to connect, HTTP/2 offered, no decompression, no PINGs
+    while busy, proxies from the environment. A configuration of one's own
+    starts from it: [{ default_config with max_connections = 4 }]. New
+    fields may come in later versions. *)
 
 (** {1 Errors} *)
 
@@ -521,7 +519,11 @@ module type S = sig
   type t
   (** A pool and its configuration, shared by any number of requests. *)
 
-  val create : ?config:config -> scope -> t
+  val create :
+    tls:tls -> ?certificate:certificate -> ?config:config -> scope -> t
+  (** A client whose https connections are secured by [tls], with the
+      client certificate [certificate], if any. The drivers give their
+      own TLS by default. *)
 
   (** A request's body. *)
   type body =

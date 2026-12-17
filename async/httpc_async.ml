@@ -414,13 +414,14 @@ let seed_rng =
       | _ -> ()
       | exception _ -> Mirage_crypto_rng_unix.use_default ())
 
-let default_config () =
+(* ocaml-tls, with the system's CA certificates. *)
+let system_tls () =
   match Ca_certs.authenticator () with
-  | Ok a -> { Httpc.Client.default_config with tls = Ocaml_tls a }
+  | Ok a -> Httpc.Client.Ocaml_tls a
   | Error (`Msg m) ->
       failwith ("httpc-async: the system's CA certificates: " ^ m)
 
-let create ?config () =
+let create ?tls ?certificate ?config () =
   seed_rng ();
-  let config = match config with Some c -> c | None -> default_config () in
-  create ~config { Runner.tls = () }
+  let tls = match tls with Some t -> t | None -> system_tls () in
+  create ~tls ?certificate ?config { Runner.tls = () }

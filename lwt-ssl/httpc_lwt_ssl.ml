@@ -26,11 +26,8 @@ let use_certificate ctx (c : Httpc.Client.certificate) =
       | exception Ssl.Unmatching_keys -> fail "the key is not the certificate's"
       )
 
-let context ?ca_file ?certificate () =
+let configure ?ca_file ctx =
   Lazy.force init;
-  let ctx =
-    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
-  in
   Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
   (* Security level 2 whatever the system's configuration (RSA keys of
      2048 bits, no SHA-1), and no finite-field Diffie-Hellman before TLS
@@ -42,9 +39,30 @@ let context ?ca_file ?certificate () =
   | None ->
       if not (Ssl.set_default_verify_paths ctx) then
         failwith "httpc-lwt-ssl: the system's CA certificates");
-  Ssl.set_verify ctx [ Ssl.Verify_peer ] None;
+  Ssl.set_verify ctx [ Ssl.Verify_peer ] None
+
+let context ?ca_file ?certificate () =
+  Lazy.force init;
+  let ctx =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
+  in
+  configure ?ca_file ctx;
   Option.iter (use_certificate ctx) certificate;
   ctx
+
+(* After the handshake, whatever the context: a certificate from the
+   server, which OpenSSL checked against the CA certificates and the name
+   or address ([Ssl.set_host], [Ssl.set_ip]). OpenSSL checks it and keeps
+   the result even when the context does not ask it to verify the peer:
+   a context without CA certificates fails here. *)
+let check_peer ssl =
+  (match Ssl.get_certificate ssl with
+  | _ -> ()
+  | exception Ssl.Certificate_error _ ->
+      failwith "the server sent no certificate");
+  match Ssl.get_verify_result ssl with
+  | 0 -> ()
+  | n -> failwith ("the server's certificate: " ^ Ssl.get_verify_error_string n)
 
 let message = function
   | Failure m | Invalid_argument m -> m
@@ -85,6 +103,7 @@ module Openssl = struct
         if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
         Lwt.map
           (fun s ->
+            check_peer ssl;
             let rec write b off len =
               if len = 0 then Lwt.return ()
               else
@@ -129,24 +148,23 @@ end
 module Runner = Httpc_lwt.Make_runner (Openssl)
 include Httpc.Client.Make (Runner)
 
-let default_config = { Httpc.Client.default_config with tls = Runner_tls }
-
 (* The context: the caller's, or one made once a connection needs it, or
    at once with the configuration's certificate, so that a certificate
    that OpenSSL does not take fails here. *)
-let make_context (config : Httpc.Client.config) ctx =
-  match (ctx, config.certificate, config.tls) with
+let make_context ~tls ~certificate ctx =
+  match (ctx, certificate, (tls : Httpc.Client.tls)) with
   | Some _, Some _, Runner_tls ->
       invalid_arg
-        "Httpc_lwt_ssl.create: a client certificate in the configuration, and \
-         a context: give the certificate to the context ([context \
-         ~certificate])"
+        "Httpc_lwt_ssl.create: a client certificate and a context: give the \
+         certificate to the context ([context ~certificate])"
   | Some c, _, _ -> Lazy.from_val c
   | None, Some certificate, Runner_tls ->
       Lazy.from_val (context ~certificate ())
   | None, _, _ -> lazy (context ())
 
-let create ?(config = default_config) ?context:ctx () =
+let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?context:ctx ()
+    =
   Httpc_lwt.ignore_sigpipe ();
-  (match config.tls with Ocaml_tls _ -> Httpc_lwt.seed_rng () | _ -> ());
-  create ~config { Runner.tls = { ctx = make_context config ctx } }
+  (match tls with Ocaml_tls _ -> Httpc_lwt.seed_rng () | _ -> ());
+  create ~tls ?certificate ?config
+    { Runner.tls = { ctx = make_context ~tls ~certificate ctx } }

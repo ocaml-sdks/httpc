@@ -67,18 +67,23 @@ val seed_rng : unit -> unit
 (** Seeds Mirage_crypto_rng's generator, which ocaml-tls needs, from the
     system, unless it is seeded already. {!create} calls it. *)
 
-val default_config : unit -> Httpc.Client.config
-(** {!Httpc.Client.default_config} with ocaml-tls, which checks server
-    certificates against the system's CA certificates. *)
-
 val create :
+  ?tls:Httpc.Client.tls ->
+  ?certificate:Httpc.Client.certificate ->
   ?config:Httpc.Client.config ->
   sw:Eio.Switch.t ->
   net:_ Eio.Net.t ->
   clock:_ Eio.Time.clock ->
   unit ->
   t
-(** A client, by default with {!default_config}. It connects through [net],
+(** A client. [tls] secures https connections: by default ocaml-tls, which checks
+    server certificates against the system's CA certificates (raises
+    [Failure] if they cannot be read). [certificate] is the client
+    certificate shown to servers that ask for one
+    ({!Httpc.Client.certificate}). [config] is
+    {!Httpc.Client.default_config} by default.
+
+    It connects through [net],
     but resolves names with the system's [getaddrinfo], in a thread, for
     IPv6 and IPv4 apart (RFC 8305), which Eio's [getaddrinfo] does not do:
     a [net] of one's own does not resolve the names. *)

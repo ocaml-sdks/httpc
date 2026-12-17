@@ -133,7 +133,7 @@ chunk "first" at 0s
 error at 1s: the request's body failed: the source failed
 connections opened: 1, open: 0, requests: 1
 == https without TLS configured
-https needs TLS in the configuration (the request was not sent)
+https needs TLS, and the client has none (No_tls) (the request was not sent)
 connections opened: 0, open: 0
 == https with the runner's TLS
 200 over the runner's TLS (at 0s)

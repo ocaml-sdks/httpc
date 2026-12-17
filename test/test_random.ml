@@ -276,7 +276,6 @@ let run_seed seed =
       http2_idle_ping_interval = 0.;
       http2_busy_ping = infinity;
       connect_timeout = 0.5 +. Random.State.float rng 3.;
-      tls = (if https then Runner_tls else No_tls);
       http2 = Random.State.int rng 4 > 0;
       ping_timeout = 0.5 +. Random.State.float rng 5.;
       max_lifetime =
@@ -294,7 +293,6 @@ let run_seed seed =
       fail_fast =
         (if Random.State.int rng 4 = 0 then Random.State.float rng 5. else 0.);
       proxy = No_proxy;
-      certificate = None;
       cleartext = C.default_config.cleartext;
     }
   in
@@ -311,7 +309,9 @@ let run_seed seed =
   trace "seed %d: %s, HTTP/2 %b, cap %d, idle %.2fs, lifetime %.2fs" seed
     (if https then "https" else "http")
     config.http2 config.max_connections config.idle_timeout config.max_lifetime;
-  let client = Client.create ~config () in
+  let client =
+    Client.create ~tls:(if https then Runner_tls else No_tls) ~config ()
+  in
   hosts rng config ~https;
   let n = 1 + Random.State.int rng 15 in
   (* Sometimes, [close] while requests go on: they still end. *)

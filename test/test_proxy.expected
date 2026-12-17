@@ -431,8 +431,8 @@
 == https:// proxy, the runner's TLS: https is refused
   cannot connect: proxy proxy.test:3128: an https:// proxy and an https URL need ocaml-tls (Ocaml_tls): the runner's TLS cannot run inside TLS (the request was not sent) [sent = false]
   connections opened: 0
-== https:// proxy without TLS in the configuration
-  cannot connect: proxy proxy.test:3128: an https:// proxy needs TLS in the configuration (the request was not sent) [sent = false]
+== https:// proxy, and a client without TLS
+  cannot connect: proxy proxy.test:3128: an https:// proxy needs TLS, and the client has none (No_tls) (the request was not sent) [sent = false]
   connections opened: 1
 == cleartext, local only: an https:// proxy that is not local
   200 conn 1: GET http://localhost/ HTTP/1.1

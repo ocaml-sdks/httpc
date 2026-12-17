@@ -84,10 +84,10 @@ let stats (s : C.stats) =
          ("busy pings", s.busy_pings);
        ])
 
-let test name ?(config = C.default_config) f =
+let test name ?(tls = C.No_tls) ?(config = C.default_config) f =
   print "== %s" name;
   Vrun.reset ();
-  let client = Client.create ~config () in
+  let client = Client.create ~tls ~config () in
   Vrun.run (fun () -> f client);
   Vrun.settle ();
   print "connections opened: %d, open: %d%s" (Client.opened client)
@@ -801,8 +801,7 @@ let () =
       fetch client "https://example.test/")
 
 let () =
-  test "https with the runner's TLS"
-    ~config:{ C.default_config with tls = Runner_tls } (fun client ->
+  test "https with the runner's TLS" ~tls:C.Runner_tls (fun client ->
       serve (fun _ _ reqd -> respond reqd `OK "over the runner's TLS");
       fetch client "https://example.test/")
 
@@ -819,8 +818,7 @@ let authenticator =
 
 let () =
   test "https with ocaml-tls, twice on one connection"
-    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
-    (fun client ->
+    ~tls:(C.Ocaml_tls authenticator) (fun client ->
       (Vrun.hosts :=
          fun _ ->
            Vrun.Serve
@@ -857,8 +855,7 @@ let server_tls_tickets =
        ())
 
 let () =
-  test "https with ocaml-tls, sessions resumed"
-    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
+  test "https with ocaml-tls, sessions resumed" ~tls:(C.Ocaml_tls authenticator)
     (fun client ->
       (* Each connection closes after its request. *)
       (Vrun.hosts :=
@@ -876,8 +873,7 @@ let () =
 
 let () =
   test "https with ocaml-tls, a certificate for another name"
-    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
-    (fun client ->
+    ~tls:(C.Ocaml_tls authenticator) (fun client ->
       (Vrun.hosts :=
          fun _ ->
            Vrun.Serve
@@ -908,8 +904,7 @@ let closing () =
 
 let () =
   test "https with ocaml-tls, a server that closes during the handshake"
-    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
-    (fun client ->
+    ~tls:(C.Ocaml_tls authenticator) (fun client ->
       closing ();
       fetch client "https://example.test/")
 
@@ -970,14 +965,12 @@ let at_once ?timeout client urls =
       check ();
       ignore)
 
-let runner_tls = { C.default_config with tls = Runner_tls }
-
 let numbered n =
   List.init n (fun i ->
       (Printf.sprintf "%d: " (i + 1), Printf.sprintf "https://example.test/%d" i))
 
 let () =
-  test "HTTP/2: eight at once on one connection" ~config:runner_tls
+  test "HTTP/2: eight at once on one connection" ~tls:C.Runner_tls
     (fun client ->
       serve2 (fun _ conn reqd ->
           Vrun.after 1. (fun () ->
@@ -985,8 +978,8 @@ let () =
       at_once client (numbered 8))
 
 let () =
-  test "HTTP/2: the server takes two streams at once"
-    ~config:{ runner_tls with max_connections = 2 } (fun client ->
+  test "HTTP/2: the server takes two streams at once" ~tls:C.Runner_tls
+    ~config:{ C.default_config with max_connections = 2 } (fun client ->
       serve2 ~max_concurrent:2 (fun _ conn reqd ->
           Vrun.after 1. (fun () ->
               respond2 reqd `OK (Printf.sprintf "conn %d" conn)));
@@ -1000,8 +993,7 @@ let server_tls2 =
 
 let () =
   test "HTTP/2 through ALPN: one connection while the protocol is unknown"
-    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
-    (fun client ->
+    ~tls:(C.Ocaml_tls authenticator) (fun client ->
       serve2 ~tls:server_tls2 (fun _ conn reqd ->
           Vrun.after 1. (fun () ->
               respond2 reqd `OK (Printf.sprintf "HTTP/2, conn %d" conn)));
@@ -1009,8 +1001,7 @@ let () =
 
 let () =
   test "HTTP/1.1 through ALPN: then a connection for each request"
-    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
-    (fun client ->
+    ~tls:(C.Ocaml_tls authenticator) (fun client ->
       let n = ref 0 in
       (Vrun.hosts :=
          fun _ ->
@@ -1025,8 +1016,8 @@ let () =
       at_once client (numbered 4))
 
 let () =
-  test "HTTP/2 not offered: HTTP/1.1" ~config:{ runner_tls with http2 = false }
-    (fun client ->
+  test "HTTP/2 not offered: HTTP/1.1" ~tls:C.Runner_tls
+    ~config:{ C.default_config with http2 = false } (fun client ->
       serve2
         ~h1:(fun reqd -> respond reqd `OK "HTTP/1.1")
         (fun _ _ reqd -> respond2 reqd `OK "HTTP/2");
@@ -1034,7 +1025,7 @@ let () =
 
 let () =
   test "HTTP/2: a timeout resets its stream, not the connection"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       (* The server answers the PING that follows the timeout. *)
       serve2 (fun _ conn reqd ->
           match (H2.Reqd.request reqd).target with
@@ -1045,7 +1036,7 @@ let () =
 
 let () =
   test "HTTP/2: a timeout, then no answer to the PING: a new connection"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun server conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/hang" -> ()
@@ -1065,7 +1056,7 @@ let () =
 
 let () =
   test "HTTP/2: no answer to the PING, a whole response not read yet stands"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun server _conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/slow" ->
@@ -1095,7 +1086,7 @@ let () =
 
 let () =
   test "HTTP/2: a timeout, then GOAWAY instead of the PING's answer"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun server conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/first" ->
@@ -1121,7 +1112,7 @@ let () =
 
 let () =
   test "HTTP/2: idle for 25 s, a PING at 20 s, the connection reused"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun _ conn reqd ->
           respond2 reqd `OK (Printf.sprintf "conn %d" conn));
       let* () = fetch client "https://example.test/a" in
@@ -1130,7 +1121,7 @@ let () =
 
 let () =
   test "HTTP/2: idle, PINGs at 20, 50 and 80 s, closed at 90 s"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun _ conn reqd ->
           respond2 reqd `OK (Printf.sprintf "conn %d" conn));
       let* () = fetch client "https://example.test/a" in
@@ -1142,7 +1133,7 @@ let () =
 
 let () =
   test "HTTP/2: idle, the server gone: the PING finds it before a request"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun server conn reqd ->
           respond2 reqd `OK (Printf.sprintf "conn %d" conn);
           (* The server, or the network, is gone after this response. *)
@@ -1154,7 +1145,7 @@ let () =
 
 let () =
   test "HTTP/2: a request cancelled, then no answer to the PING"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun server conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/slow" -> server.silent <- true
@@ -1176,7 +1167,7 @@ let () =
 
 let () =
   test "HTTP/2: a body given up resets its stream, not the connection"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun _ conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/big" -> respond2 reqd `OK (String.make 100_000 'x')
@@ -1190,8 +1181,7 @@ let () =
       fetch client "https://example.test/after")
 
 let () =
-  test "HTTP/2: after GOAWAY, a new connection" ~config:runner_tls
-    (fun client ->
+  test "HTTP/2: after GOAWAY, a new connection" ~tls:C.Runner_tls (fun client ->
       serve2 (fun server conn reqd ->
           respond2 reqd `OK (Printf.sprintf "conn %d" conn);
           Server.inject server (Server.goaway ~last:1 ~code:0));
@@ -1200,7 +1190,7 @@ let () =
       fetch client "https://example.test/b")
 
 let () =
-  test "HTTP/2: a stream refused, sent again once" ~config:runner_tls
+  test "HTTP/2: a stream refused, sent again once" ~tls:C.Runner_tls
     (fun client ->
       (* The client's streams: 1, 3... *)
       let streams = ref 0 in
@@ -1218,7 +1208,7 @@ let () =
       Vrun.return ())
 
 let () =
-  test "HTTP/2: the server closes the connection" ~config:runner_tls
+  test "HTTP/2: the server closes the connection" ~tls:C.Runner_tls
     (fun client ->
       serve2 (fun server conn reqd ->
           respond2 reqd `OK (Printf.sprintf "conn %d" conn);
@@ -1233,7 +1223,8 @@ let () =
 
 let () =
   test "https to a host that hangs: three at once fail together"
-    ~config:{ runner_tls with connect_timeout = 5. } (fun client ->
+    ~tls:C.Runner_tls ~config:{ C.default_config with connect_timeout = 5. }
+    (fun client ->
       (Vrun.hosts := fun _ -> Vrun.Hang);
       let* () = at_once client (numbered 3) in
       print "all failed at %gs" (Vrun.now ());
@@ -1280,7 +1271,7 @@ let () =
 
 let () =
   test "HTTP/2: GOAWAY refuses the streams after its last, sent again"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun server conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/0" ->
@@ -1301,7 +1292,7 @@ let () =
 
 let () =
   test "HTTP/2: GOAWAY with an error, then the stream sent again"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun server conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/0" ->
@@ -1316,7 +1307,7 @@ let () =
 
 let () =
   test "HTTP/2: a streamed body larger than the stream's window"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun _ _ reqd ->
           let body = H2.Reqd.request_body reqd in
           let n = ref 0 in
@@ -1420,7 +1411,7 @@ let () =
 
 let () =
   test "HTTP/2: an upload that the server stops reading fails 60 s later"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       (* The server does not read the body: no credit comes back past the
          first 65,535 bytes, which the third piece goes beyond. *)
       serve2 ~window:65535 (fun _ _ _ -> ());
@@ -1494,7 +1485,7 @@ let send_te client url =
 
 let () =
   test "HTTP/2: TE: trailers reaches the server, and the trailers come back"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun _ _ reqd ->
           let te =
             Option.value ~default:"none"
@@ -1515,7 +1506,8 @@ let () =
 
 let () =
   test "HTTP/2: trailers of a gzip body, once it is decompressed"
-    ~config:{ runner_tls with decompress = true } (fun client ->
+    ~tls:C.Runner_tls ~config:{ C.default_config with decompress = true }
+    (fun client ->
       let gz =
         (* "hello", compressed with gzip. *)
         "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00"
@@ -1534,7 +1526,7 @@ let () =
 
 let () =
   test "HTTP/2: a body aborted before its trailers, the connection reused"
-    ~config:runner_tls (fun client ->
+    ~tls:C.Runner_tls (fun client ->
       serve2 (fun _ conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/stream" ->
@@ -1722,7 +1714,8 @@ let () =
 
 (* PINGs while busy (HTTP/2): a stream that the server feeds with pauses. *)
 
-let busy = { runner_tls with http2_busy_ping = 20.; read_timeout = infinity }
+let busy =
+  { C.default_config with http2_busy_ping = 20.; read_timeout = infinity }
 
 let stream_get client label url =
   let* r = get client url in
@@ -1733,27 +1726,27 @@ let stream_get client label url =
   | Ok resp -> read_chunks label resp
 
 let () =
-  test "HTTP/2, PINGs while busy: pauses of 15 s, no PING" ~config:busy
-    (fun client ->
+  test "HTTP/2, PINGs while busy: pauses of 15 s, no PING" ~tls:C.Runner_tls
+    ~config:busy (fun client ->
       serve2 (fun _ _ reqd ->
           stream2 reqd (List.init 4 (fun i -> (15., string_of_int i))));
       stream_get client "" "https://example.test/")
 
 let () =
   test "HTTP/2, PINGs while busy: a pause of 50 s, PINGs at 20 and 40 s"
-    ~config:busy (fun client ->
+    ~tls:C.Runner_tls ~config:busy (fun client ->
       serve2 (fun _ _ reqd -> stream2 reqd [ (0., "a"); (50., "b") ]);
       stream_get client "" "https://example.test/")
 
 let () =
-  test "HTTP/2, PINGs while busy: 1 s is taken as 10 s"
+  test "HTTP/2, PINGs while busy: 1 s is taken as 10 s" ~tls:C.Runner_tls
     ~config:{ busy with http2_busy_ping = 1. } (fun client ->
       serve2 (fun _ _ reqd -> stream2 reqd [ (0., "a"); (25., "b") ]);
       stream_get client "" "https://example.test/")
 
 let () =
   test "HTTP/2, PINGs while busy: the server gone, the connection fails"
-    ~config:busy (fun client ->
+    ~tls:C.Runner_tls ~config:busy (fun client ->
       serve2 (fun server conn reqd ->
           match (H2.Reqd.request reqd).target with
           | "/stream" ->
@@ -1766,7 +1759,7 @@ let () =
 
 let () =
   test "HTTP/2, PINGs while busy: one at a time, with a long ping_timeout"
-    ~config:{ busy with ping_timeout = 30. } (fun client ->
+    ~tls:C.Runner_tls ~config:{ busy with ping_timeout = 30. } (fun client ->
       serve2 (fun server _ reqd ->
           stream2 reqd [ (0., "a"); (100., "b") ];
           Vrun.after 1. (fun () -> server.silent <- true));
@@ -1774,7 +1767,7 @@ let () =
 
 let () =
   test "HTTP/2, PINGs while busy: a stream, then idle PINGs as before"
-    ~config:busy (fun client ->
+    ~tls:C.Runner_tls ~config:busy (fun client ->
       serve2 (fun _ _ reqd -> stream2 reqd [ (0., "a"); (30., "b") ]);
       let* () = stream_get client "" "https://example.test/" in
       let* () = sleep 55. in
@@ -1783,7 +1776,7 @@ let () =
 
 let () =
   test "HTTP/2, PINGs while busy: a connection past its lifetime too"
-    ~config:{ busy with max_lifetime = 10. } (fun client ->
+    ~tls:C.Runner_tls ~config:{ busy with max_lifetime = 10. } (fun client ->
       serve2 (fun server _ reqd ->
           stream2 reqd [ (0., "a"); (100., "b") ];
           Vrun.after 30. (fun () -> server.silent <- true));
@@ -1791,7 +1784,7 @@ let () =
 
 let () =
   test "HTTP/2, PINGs while busy: after GOAWAY, the stream's server gone"
-    ~config:busy (fun client ->
+    ~tls:C.Runner_tls ~config:busy (fun client ->
       serve2 (fun server _ reqd ->
           stream2 reqd [ (0., "a"); (100., "b") ];
           Vrun.after 1. (fun () ->

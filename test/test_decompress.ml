@@ -240,19 +240,15 @@ let fetch ?decompress ?(meth = "GET") ?(headers = []) ?max ?(chunks = false) ~h2
             (Printf.sprintf "%s, body: %s" head
                (match e.reason with `Failed m -> m | _ -> C.error_to_string e)))
 
-let config ~h2 =
-  {
-    C.default_config with
-    decompress = true;
-    tls = (if h2 then Runner_tls else No_tls);
-  }
+let config ~h2:_ = { C.default_config with decompress = true }
+let tls ~h2 = if h2 then C.Runner_tls else No_tls
 
 (* Runs [f], then prints what the server saw and the connections. *)
 let test ?config:(cfg = config) ~h2 name f =
   print "== %s%s" name (if h2 then " (HTTP/2)" else "");
   Vrun.reset ();
   seen := [];
-  let client = Client.create ~config:(cfg ~h2) () in
+  let client = Client.create ~tls:(tls ~h2) ~config:(cfg ~h2) () in
   let outcomes = Vrun.run (fun () -> f client) in
   Vrun.settle ~d:100. ();
   List.iter (fun s -> print "  asked: %s" s) (List.rev !seen);
@@ -545,7 +541,7 @@ let () =
       List.iter
         (fun (how, pieces) ->
           Vrun.reset ();
-          let client = Client.create ~config:(config ~h2) () in
+          let client = Client.create ~tls:(tls ~h2) ~config:(config ~h2) () in
           serve ~h2 (fun () -> answer ~length pieces);
           let o = Vrun.run (fun () -> fetch ~h2 client) in
           Vrun.settle ~d:100. ();

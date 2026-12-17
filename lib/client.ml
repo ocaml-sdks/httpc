@@ -110,8 +110,6 @@ type config = {
   http2_idle_ping_interval : float;
   http2_busy_ping : float;
   connect_timeout : float;
-  tls : tls;
-  certificate : certificate option;
   http2 : bool;
   ping_timeout : float;
   max_lifetime : float;
@@ -135,8 +133,6 @@ let default_config =
     http2_idle_ping_interval = 30.;
     http2_busy_ping = infinity;
     connect_timeout = 20.;
-    tls = No_tls;
-    certificate = None;
     http2 = true;
     ping_timeout = 5.;
     max_lifetime = 600.;
@@ -222,7 +218,8 @@ module type S = sig
   type scope
   type t
 
-  val create : ?config:config -> scope -> t
+  val create :
+    tls:tls -> ?certificate:certificate -> ?config:config -> scope -> t
 
   type body =
     | Empty
@@ -432,6 +429,8 @@ module Make (R : RUNNER) = struct
 
   type t = {
     config : config;
+    tls : tls;
+    certificate : certificate option;
     proxy : https:bool -> host:string -> (Proxy.t option, string) result;
     scope : R.scope;
     hosts : (string, host) Hashtbl.t;
@@ -440,9 +439,11 @@ module Make (R : RUNNER) = struct
     mutable closing : bool;
   }
 
-  let create ?(config = default_config) scope =
+  let create ~tls ?certificate ?(config = default_config) scope =
     {
       config;
+      tls;
+      certificate;
       proxy = Proxy.resolve config.proxy;
       scope;
       hosts = Hashtbl.create 8;
@@ -987,13 +988,13 @@ module Make (R : RUNNER) = struct
     let tls =
       if not h.https then None
       else
-        match t.config.tls with
+        match t.tls with
         | No_tls | Runner_tls -> None
         | Ocaml_tls authenticator -> (
             let certificates =
               Option.map
                 (fun { chain; key } -> `Single (chain, key))
-                t.config.certificate
+                t.certificate
             in
             match
               ocaml_tls_config authenticator ~host:h.name ?certificates
@@ -1009,7 +1010,7 @@ module Make (R : RUNNER) = struct
                       else "TLS: the client certificate: " ^ m)))
     in
     let runner_tls =
-      h.https && match t.config.tls with Runner_tls -> true | _ -> false
+      h.https && match t.tls with Runner_tls -> true | _ -> false
     in
     (* An https connection whose TLS cannot be configured fails before it
        connects: it never goes in clear. *)
@@ -1076,7 +1077,7 @@ module Make (R : RUNNER) = struct
        CONNECT over HTTP/2 is not supported, no client certificate, which
        is the host's, and no ticket; or the runner's. *)
     let proxy_tls =
-      match (proxy, t.config.tls) with
+      match (proxy, t.tls) with
       | Some ({ kind = Https; _ } as p), Ocaml_tls authenticator ->
           Some
             (match
@@ -1087,7 +1088,9 @@ module Make (R : RUNNER) = struct
             | Error (`Name m | `Certificate m) -> `Error ("TLS: " ^ m))
       | Some { kind = Https; _ }, Runner_tls -> Some `Runner
       | Some { kind = Https; _ }, No_tls ->
-          Some (`Error "an https:// proxy needs TLS in the configuration")
+          Some
+            (`Error
+               "an https:// proxy needs TLS, and the client has none (No_tls)")
       | _ -> None
     in
     (* Until the tunnel is open, a failure is the proxy's. *)
@@ -1471,7 +1474,7 @@ module Make (R : RUNNER) = struct
             protocol =
               (if
                  u.https && t.config.http2 && (not http1_only)
-                 && match t.config.tls with No_tls -> false | _ -> true
+                 && match t.tls with No_tls -> false | _ -> true
                then `Unknown
                else `Http1);
           }
@@ -2147,14 +2150,13 @@ module Make (R : RUNNER) = struct
                reused = false;
                reason = `Invalid_request (Option.get (invalid_request req));
              })
-    | Ok u when u.https && match t.config.tls with No_tls -> true | _ -> false
-      ->
+    | Ok u when u.https && match t.tls with No_tls -> true | _ -> false ->
         return
           (Error
              {
                sent = false;
                reused = false;
-               reason = `Url "https needs TLS in the configuration";
+               reason = `Url "https needs TLS, and the client has none (No_tls)";
              })
     | Ok u -> (
         match t.proxy ~https:u.https ~host:u.host with
@@ -2172,7 +2174,7 @@ module Make (R : RUNNER) = struct
                   if u.https || upgrade <> None then Tunnel p else Forward p
             in
             let refused =
-              match (route, t.config.tls) with
+              match (route, t.tls) with
               | Tunnel ({ kind = Https; _ } as p), Runner_tls when u.https ->
                   Some
                     (Printf.sprintf

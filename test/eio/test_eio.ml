@@ -168,9 +168,7 @@ let () =
       [ Certs.ca ]
   in
   let secure =
-    Httpc_eio.create
-      ~config:{ config with tls = Ocaml_tls authenticator }
-      ~sw ~net ~clock ()
+    Httpc_eio.create ~tls:(Ocaml_tls authenticator) ~config ~sw ~net ~clock ()
   in
   (* The certificate names 127.0.0.1 too. *)
   counted ls [ secure ] (fun () ->
@@ -201,9 +199,7 @@ let () =
   in
   let l2 = listen ~sw ~net ~clock ~tls:server_tls2 ~h2 handler in
   let secure2 =
-    Httpc_eio.create
-      ~config:{ config with tls = Ocaml_tls authenticator }
-      ~sw ~net ~clock ()
+    Httpc_eio.create ~tls:(Ocaml_tls authenticator) ~config ~sw ~net ~clock ()
   in
   counted l2 [ secure2 ] (fun () ->
       (* Sorted: they end at about the same time. *)
@@ -231,8 +227,8 @@ let () =
   Httpc_eio.close secure;
   print "== HTTP/2: a timeout, then no answer to the PING";
   let pinging =
-    Httpc_eio.create
-      ~config:{ config with tls = Ocaml_tls authenticator; ping_timeout = 0.5 }
+    Httpc_eio.create ~tls:(Ocaml_tls authenticator)
+      ~config:{ config with ping_timeout = 0.5 }
       ~sw ~net ~clock ()
   in
   let u p = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p in
@@ -246,11 +242,10 @@ let () =
   print "== https through a proxy's tunnel, HTTP/1.1 and HTTP/2";
   let r = relay ~sw ~net in
   let proxied =
-    Httpc_eio.create
+    Httpc_eio.create ~tls:(Ocaml_tls authenticator)
       ~config:
         {
           config with
-          tls = Ocaml_tls authenticator;
           proxy =
             Proxy
               {
@@ -274,11 +269,10 @@ let () =
   print "== a proxy that wants other credentials";
   r.deny <- true;
   let denied =
-    Httpc_eio.create
+    Httpc_eio.create ~tls:(Ocaml_tls authenticator)
       ~config:
         {
           config with
-          tls = Ocaml_tls authenticator;
           proxy =
             Proxy
               {
@@ -312,13 +306,8 @@ let () =
     | Ok resp -> print "%d" resp.status
   in
   let proxied_by url =
-    Httpc_eio.create
-      ~config:
-        {
-          config with
-          tls = Ocaml_tls authenticator;
-          proxy = Proxy { url; no_proxy = "" };
-        }
+    Httpc_eio.create ~tls:(Ocaml_tls authenticator)
+      ~config:{ config with proxy = Proxy { url; no_proxy = "" } }
       ~sw ~net ~clock ()
   in
   print "== an https:// proxy: TLS inside TLS, and http in absolute form";
@@ -398,9 +387,8 @@ let () =
       ok
   in
   let with_certificate certificate =
-    Httpc_eio.create
-      ~config:{ config with tls = Ocaml_tls authenticator; certificate }
-      ~sw ~net ~clock ()
+    Httpc_eio.create ~tls:(Ocaml_tls authenticator) ?certificate ~config ~sw
+      ~net ~clock ()
   in
   let right = Some { C.chain = [ Certs.client_cert ]; key = Certs.client_key }
   and wrong =
@@ -440,12 +428,10 @@ let () =
   print "through a proxy's tunnel, the right one:";
   r.deny <- false;
   let tunnelled =
-    Httpc_eio.create
+    Httpc_eio.create ~tls:(Ocaml_tls authenticator) ?certificate:right
       ~config:
         {
           config with
-          tls = Ocaml_tls authenticator;
-          certificate = right;
           proxy =
             Proxy
               {
@@ -586,9 +572,8 @@ let () =
       Eio.Promise.resolve saw (loop (Tls.Engine.server server_tls)));
   Eio.Switch.run (fun sw ->
       let client =
-        Httpc_eio.create
-          ~config:{ config with tls = Ocaml_tls authenticator }
-          ~sw ~net ~clock ()
+        Httpc_eio.create ~tls:(Ocaml_tls authenticator) ~config ~sw ~net ~clock
+          ()
       in
       fetch client (Printf.sprintf "https://127.0.0.1:%d/" port);
       Httpc_eio.close client);

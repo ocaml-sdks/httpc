@@ -26,11 +26,8 @@ let use_certificate ctx (c : Httpc.Client.certificate) =
       | exception Ssl.Unmatching_keys -> fail "the key is not the certificate's"
       )
 
-let context ?ca_file ?certificate () =
+let configure ?ca_file ctx =
   Lazy.force init;
-  let ctx =
-    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
-  in
   Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
   (* Security level 2 whatever the system's configuration (RSA keys of
      2048 bits, no SHA-1), and no finite-field Diffie-Hellman before TLS
@@ -42,9 +39,30 @@ let context ?ca_file ?certificate () =
   | None ->
       if not (Ssl.set_default_verify_paths ctx) then
         failwith "httpc-eio-ssl: the system's CA certificates");
-  Ssl.set_verify ctx [ Ssl.Verify_peer ] None;
+  Ssl.set_verify ctx [ Ssl.Verify_peer ] None
+
+let context ?ca_file ?certificate () =
+  Lazy.force init;
+  let ctx =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
+  in
+  configure ?ca_file ctx;
   Option.iter (use_certificate ctx) certificate;
   ctx
+
+(* After the handshake, whatever the context: a certificate from the
+   server, which OpenSSL checked against the CA certificates and the name
+   or address ([Ssl.set_host], [Ssl.set_ip]). OpenSSL checks it and keeps
+   the result even when the context does not ask it to verify the peer:
+   a context without CA certificates fails here. *)
+let check_peer ssl =
+  (match Ssl.get_certificate ssl with
+  | _ -> ()
+  | exception Ssl.Certificate_error _ ->
+      failwith "the server sent no certificate");
+  match Ssl.get_verify_result ssl with
+  | 0 -> ()
+  | n -> failwith ("the server's certificate: " ^ Ssl.get_verify_error_string n)
 
 let message = function
   | Failure m -> m
@@ -115,9 +133,12 @@ module Openssl = struct
         Ssl.set_host ssl host);
     if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
     match Eio_ssl.connect c with
-    | flow ->
-        ( checked (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl,
-          Ssl.get_negotiated_alpn_protocol ssl )
+    | flow -> (
+        match check_peer ssl with
+        | () ->
+            ( checked (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl,
+              Ssl.get_negotiated_alpn_protocol ssl )
+        | exception Failure m -> failwith ("TLS: " ^ m))
     | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> failwith ("TLS: " ^ message e)
 end
@@ -125,29 +146,27 @@ end
 module Runner = Httpc_eio.Make_runner (Openssl)
 include Httpc.Client.Make (Runner)
 
-let default_config = { Httpc.Client.default_config with tls = Runner_tls }
-
 (* The context: the caller's, or one made once a connection needs it, or
    at once with the configuration's certificate, so that a certificate
    that OpenSSL does not take fails here. *)
-let make_context (config : Httpc.Client.config) ctx =
-  match (ctx, config.certificate, config.tls) with
+let make_context ~tls ~certificate ctx =
+  match (ctx, certificate, (tls : Httpc.Client.tls)) with
   | Some _, Some _, Runner_tls ->
       invalid_arg
-        "Httpc_eio_ssl.create: a client certificate in the configuration, and \
-         a context: give the certificate to the context ([context \
-         ~certificate])"
+        "Httpc_eio_ssl.create: a client certificate and a context: give the \
+         certificate to the context ([context ~certificate])"
   | Some c, _, _ -> Lazy.from_val c
   | None, Some certificate, Runner_tls ->
       Lazy.from_val (context ~certificate ())
   | None, _, _ -> lazy (context ())
 
-let create ?(config = default_config) ?context:ctx ~sw ~net ~clock () =
-  (match config.tls with Ocaml_tls _ -> Httpc_eio.seed_rng () | _ -> ());
-  create ~config
+let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?context:ctx
+    ~sw ~net ~clock () =
+  (match tls with Ocaml_tls _ -> Httpc_eio.seed_rng () | _ -> ());
+  create ~tls ?certificate ?config
     {
       Runner.sw;
       net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
       clock :> float Eio.Time.clock_ty Eio.Resource.t;
-      tls = { ctx = make_context config ctx };
+      tls = { ctx = make_context ~tls ~certificate ctx };
     }

@@ -42,24 +42,23 @@ let url =
 
 let expected = if work = "echo" then String.length echo_body else download_size
 
+let client_tls =
+  match tls with
+  | "ocaml-tls" ->
+      let ca =
+        In_channel.with_open_bin ca_file In_channel.input_all
+        |> X509.Certificate.decode_pem_multiple |> Result.get_ok
+      in
+      C.Ocaml_tls
+        (X509.Authenticator.chain_of_trust
+           ~time:(fun () -> Some (Ptime_clock.now ()))
+           ca)
+  | "none" | "openssl" -> C.Runner_tls
+  | s -> failwith ("TLS: " ^ s)
+
 let config =
-  let tls =
-    match tls with
-    | "ocaml-tls" ->
-        let ca =
-          In_channel.with_open_bin ca_file In_channel.input_all
-          |> X509.Certificate.decode_pem_multiple |> Result.get_ok
-        in
-        C.Ocaml_tls
-          (X509.Authenticator.chain_of_trust
-             ~time:(fun () -> Some (Ptime_clock.now ()))
-             ca)
-    | "none" | "openssl" -> C.Runner_tls
-    | s -> failwith ("TLS: " ^ s)
-  in
   {
     C.default_config with
-    tls;
     http2 = proto = "h2";
     max_connections = (if proto = "h2" then 1 else n);
     proxy = No_proxy;
@@ -351,7 +350,7 @@ module Eio_bench = struct
       match tls with
       | "none" when proto = "h2" ->
           let c =
-            H2c_client.create ~config
+            H2c_client.create ~tls:client_tls ~config
               {
                 R.sw;
                 net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
@@ -363,11 +362,14 @@ module Eio_bench = struct
           (O.f c, fun () -> H2c_client.opened c)
       | "openssl" ->
           let context = Httpc_eio_ssl.context ~ca_file () in
-          let c = Httpc_eio_ssl.create ~config ~context ~sw ~net ~clock () in
+          let c =
+            Httpc_eio_ssl.create ~tls:client_tls ~config ~context ~sw ~net
+              ~clock ()
+          in
           let module O = One (Httpc_eio_ssl) in
           (O.f c, fun () -> Httpc_eio_ssl.opened c)
       | _ ->
-          let c = Httpc_eio.create ~config ~sw ~net ~clock () in
+          let c = Httpc_eio.create ~tls:client_tls ~config ~sw ~net ~clock () in
           let module O = One (Httpc_eio) in
           (O.f c, fun () -> Httpc_eio.opened c)
     in
@@ -443,16 +445,16 @@ module Lwt_bench = struct
     let send, opened =
       match tls with
       | "none" when proto = "h2" ->
-          let c = H2c_client.create ~config { R.tls = () } in
+          let c = H2c_client.create ~tls:client_tls ~config { R.tls = () } in
           let module O = One (H2c_client) in
           (O.f c, fun () -> H2c_client.opened c)
       | "openssl" ->
           let context = Httpc_lwt_ssl.context ~ca_file () in
-          let c = Httpc_lwt_ssl.create ~config ~context () in
+          let c = Httpc_lwt_ssl.create ~tls:client_tls ~config ~context () in
           let module O = One (Httpc_lwt_ssl) in
           (O.f c, fun () -> Httpc_lwt_ssl.opened c)
       | _ ->
-          let c = Httpc_lwt.create ~config () in
+          let c = Httpc_lwt.create ~tls:client_tls ~config () in
           let module O = One (Httpc_lwt) in
           (O.f c, fun () -> Httpc_lwt.opened c)
     in

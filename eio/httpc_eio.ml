@@ -305,15 +305,16 @@ let seed_rng =
       | _ -> ()
       | exception _ -> Mirage_crypto_rng_unix.use_default ())
 
-let default_config () =
+(* ocaml-tls, with the system's CA certificates. *)
+let system_tls () =
   match Ca_certs.authenticator () with
-  | Ok a -> { Httpc.Client.default_config with tls = Ocaml_tls a }
+  | Ok a -> Httpc.Client.Ocaml_tls a
   | Error (`Msg m) -> failwith ("httpc-eio: the system's CA certificates: " ^ m)
 
-let create ?config ~sw ~net ~clock () =
+let create ?tls ?certificate ?config ~sw ~net ~clock () =
   seed_rng ();
-  let config = match config with Some c -> c | None -> default_config () in
-  create ~config
+  let tls = match tls with Some t -> t | None -> system_tls () in
+  create ~tls ?certificate ?config
     {
       Runner.sw;
       net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;

@@ -20,9 +20,11 @@ The first version.
     trailers.
   - Errors that say whether the request was sent, and counters of what
     happened (`stats`).
-  - TLS through ocaml-tls, or the driver's own: certificates checked by
-    name or address, RSA keys of 2048 bits at least, ECDHE only, and
-    client certificates.
+  - TLS through ocaml-tls, or the driver's own, chosen when the client
+    is made (`create ~tls`), with a client certificate if any
+    (`~certificate`): certificates checked by name or address, RSA keys
+    of 2048 bits at least, ECDHE only. The configuration record holds the
+    rest, from `{ default_config with ... }`.
   - http URLs only to this machine and those on its link by default
     (`Cleartext_local`), so that a URL written `http://` by mistake does
     not send credentials across the network in the clear.
@@ -37,7 +39,9 @@ The first version.
 - `httpc-lwt`, `Httpc_lwt`: the driver for Lwt, with ocaml-tls.
 - `httpc-async`, `Httpc_async`: the driver for Async, with ocaml-tls.
 - `httpc-lwt-ssl`, `Httpc_lwt_ssl`: `Httpc_lwt` with OpenSSL, through
-  ocaml-ssl and lwt_ssl.
+  ocaml-ssl and lwt_ssl. A context of one's own is used as it is, but every
+  connection checks that OpenSSL verified the server's certificate and
+  name; `configure` gives such a context httpc's settings.
 - `httpc-eio-ssl`, `Httpc_eio_ssl`: `Httpc_eio` with OpenSSL, through
   ocaml-ssl and eio-ssl. Not on opam until eio-ssl is released for
   Eio 1.4.

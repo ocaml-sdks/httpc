@@ -99,13 +99,9 @@ let () =
   Eio.Switch.run @@ fun sw ->
   let config c = { c with C.connect_timeout = 15. } in
   let ocaml_tls =
-    Httpc_eio.create
-      ~config:(config (Httpc_eio.default_config ()))
-      ~sw ~net ~clock ()
+    Httpc_eio.create ~config:(config C.default_config) ~sw ~net ~clock ()
   and openssl =
-    Httpc_eio_ssl.create
-      ~config:(config Httpc_eio_ssl.default_config)
-      ~sw ~net ~clock ()
+    Httpc_eio_ssl.create ~config:(config C.default_config) ~sw ~net ~clock ()
   in
   let get_ocaml_tls url =
     Result.map

@@ -86,7 +86,7 @@ let () =
   let context = Httpc_eio_ssl.context ~ca_file () in
   let config =
     {
-      Httpc_eio_ssl.default_config with
+      Httpc.Client.default_config with
       idle_timeout = 2.;
       http2_idle_timeout = 2.;
     }
@@ -126,6 +126,38 @@ let () =
   print "%s" (fetch stranger (url l1 "127.0.0.1" "/a"));
   print "== a name that the certificate does not give";
   print "%s" (fetch client (url l1 "localhost" "/a"));
+  (* A context of one's own that does not verify the peer: httpc checks
+     the result of OpenSSL's verification all the same. *)
+  print "== a context of one's own that verifies nothing";
+  let bare () =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
+  in
+  let checked url ctx =
+    let c = Httpc_eio_ssl.create ~config ~context:ctx ~sw ~net ~clock () in
+    let r =
+      match
+        Httpc_eio_ssl.send c { meth = "GET"; url; headers = []; body = Empty }
+      with
+      | Error { reason = `Connect m; _ } ->
+          let start = "TLS: the server's certificate: " in
+          if String.starts_with ~prefix:start m then start ^ "..."
+          else "connect failed, otherwise: " ^ m
+      | Error e -> C.error_to_string e
+      | Ok resp ->
+          Httpc_eio_ssl.Body.abort resp.body;
+          string_of_int resp.status
+    in
+    Httpc_eio_ssl.close c;
+    r
+  in
+  print "no CA certificates: %s" (checked (url l1 "127.0.0.1" "/a") (bare ()));
+  let with_ca = bare () in
+  Ssl.load_verify_locations with_ca ca_file "";
+  print "the CA, another name: %s" (checked (url l1 "localhost" "/a") with_ca);
+  print "the CA, the right name: %s" (checked (url l1 "127.0.0.1" "/a") with_ca);
+  let configured = bare () in
+  Httpc_eio_ssl.configure ~ca_file configured;
+  print "configured: %s" (checked (url l1 "127.0.0.1" "/a") configured);
   print "== a request cancelled with its fibre";
   Eio.Fiber.first
     (fun () -> print "%s" (fetch client (url l1 "127.0.0.1" "/slow")))
@@ -368,11 +400,7 @@ let () =
   print "in the configuration, with the default context:";
   (* The system's CA certificates, as OpenSSL finds them: the test CA. *)
   Unix.putenv "SSL_CERT_FILE" ca_file;
-  let c =
-    Httpc_eio_ssl.create
-      ~config:{ config with certificate = Some right }
-      ~sw ~net ~clock ()
-  in
+  let c = Httpc_eio_ssl.create ~certificate:right ~config ~sw ~net ~clock () in
   show c (url asking1 "127.0.0.1" "/");
   show c (url asking2 "127.0.0.1" "/");
   Httpc_eio_ssl.close c;
@@ -510,8 +538,7 @@ let () =
           ~context:(Httpc_eio_ssl.context ~ca_file ?certificate ())
           ~sw ~net ~clock ()
       and ocaml_tls =
-        Httpc_eio_ssl.create
-          ~config:{ config with tls = Ocaml_tls authenticator; certificate }
+        Httpc_eio_ssl.create ~tls:(Ocaml_tls authenticator) ?certificate ~config
           ~sw ~net ~clock ()
       in
       let get c =
@@ -547,8 +574,7 @@ let () =
   rooted "with its chain" chained;
   print "in the configuration, and a context:";
   (match
-     Httpc_eio_ssl.create
-       ~config:{ config with certificate = Some right }
+     Httpc_eio_ssl.create ~certificate:right ~config
        ~context:(Httpc_eio_ssl.context ~ca_file ())
        ~sw ~net ~clock ()
    with
@@ -558,16 +584,12 @@ let () =
   (* With each TLS: ocaml-tls, through httpc-eio, and OpenSSL. *)
   let ocaml_tls =
     Httpc_eio.create
-      ~config:
-        {
-          config with
-          tls =
-            Ocaml_tls
-              (X509.Authenticator.chain_of_trust
-                 ~time:(fun () -> Some (Ptime_clock.now ()))
-                 [ Certs.ca ]);
-        }
-      ~sw ~net ~clock ()
+      ~tls:
+        (Ocaml_tls
+           (X509.Authenticator.chain_of_trust
+              ~time:(fun () -> Some (Ptime_clock.now ()))
+              [ Certs.ca ]))
+      ~config ~sw ~net ~clock ()
   in
   let with_ocaml_tls url =
     Result.map

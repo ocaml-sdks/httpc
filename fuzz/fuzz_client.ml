@@ -193,13 +193,7 @@ let check input =
     let all = Buffer.create 256 in
     host ~h2 ~pong ~pieces ~all;
     let config =
-      let c =
-        {
-          C.default_config with
-          tls = (if h2 then Runner_tls else No_tls);
-          proxy = No_proxy;
-        }
-      in
+      let c = { C.default_config with proxy = No_proxy } in
       if short then
         {
           c with
@@ -211,7 +205,9 @@ let check input =
         }
       else c
     in
-    let client = Client.create ~config () in
+    let client =
+      Client.create ~tls:(if h2 then Runner_tls else No_tls) ~config ()
+    in
     let scheme = if h2 then "https" else "http" in
     let post i = posts && i mod 2 = 1 in
     let one i =

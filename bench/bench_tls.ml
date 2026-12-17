@@ -73,9 +73,10 @@ let () =
       List.iter
         (fun (name, tls) ->
           Printf.printf "%s, %s\n%!" name protocol;
-          let config = { C.default_config with tls; http2 } in
+          let config = { C.default_config with http2 } in
           let client () =
-           fun sw -> Httpc_eio_ssl.create ~config ~context ~sw ~net ~clock ()
+           fun sw ->
+            Httpc_eio_ssl.create ~tls ~config ~context ~sw ~net ~clock ()
           in
           Eio.Switch.run (fun sw ->
               let c = client () sw in

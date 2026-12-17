@@ -79,7 +79,7 @@ let main ca_file =
   let context = Httpc_lwt_ssl.context ~ca_file () in
   let config =
     {
-      Httpc_lwt_ssl.default_config with
+      Httpc.Client.default_config with
       idle_timeout = 2.;
       http2_idle_timeout = 2.;
     }
@@ -115,6 +115,44 @@ let main ca_file =
   let* () = show stranger (url l1 "127.0.0.1" "/a") in
   print "== a name that the certificate does not give";
   let* () = show client (url l1 "localhost" "/a") in
+  (* A context of one's own that does not verify the peer: httpc checks
+     the result of OpenSSL's verification all the same. *)
+  print "== a context of one's own that verifies nothing";
+  let bare () =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
+  in
+  let checked url ctx =
+    let c = Httpc_lwt_ssl.create ~config ~context:ctx () in
+    let* r =
+      Httpc_lwt_ssl.send c { meth = "GET"; url; headers = []; body = Empty }
+    in
+    let* r =
+      match r with
+      | Error { reason = `Connect m; _ } ->
+          let start = "TLS: the server's certificate: " in
+          Lwt.return
+            (if String.starts_with ~prefix:start m then start ^ "..."
+             else "connect failed, otherwise: " ^ m)
+      | Error e -> Lwt.return (Httpc.Client.error_to_string e)
+      | Ok resp ->
+          Httpc_lwt_ssl.Body.abort resp.body;
+          Lwt.return (string_of_int resp.status)
+    in
+    Httpc_lwt_ssl.close c;
+    Lwt.return r
+  in
+  let* r = checked (url l1 "127.0.0.1" "/a") (bare ()) in
+  print "no CA certificates: %s" r;
+  let with_ca = bare () in
+  Ssl.load_verify_locations with_ca ca_file "";
+  let* r = checked (url l1 "localhost" "/a") with_ca in
+  print "the CA, another name: %s" r;
+  let* r = checked (url l1 "127.0.0.1" "/a") with_ca in
+  print "the CA, the right name: %s" r;
+  let configured = bare () in
+  Httpc_lwt_ssl.configure ~ca_file configured;
+  let* r = checked (url l1 "127.0.0.1" "/a") configured in
+  print "configured: %s" r;
   print "== a request cancelled with its promise";
   let* () =
     Lwt.pick

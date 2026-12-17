@@ -71,11 +71,11 @@ let switching ?tls ?(answer = switch "websocket") ?(first = "") () =
           in
           Lazy.force s)
 
-let test name ?(config = C.default_config) f =
+let test name ?(tls = C.No_tls) ?certificate ?(config = C.default_config) f =
   print "== %s" name;
   Vrun.reset ();
   heads := [];
-  let client = Client.create ~config () in
+  let client = Client.create ~tls ?certificate ~config () in
   (match Vrun.run (fun () -> f client) with
   | () -> ()
   | exception e -> print "the run failed: %s" (Printexc.to_string e));
@@ -250,9 +250,7 @@ let authenticator =
     [ Certs.ca ]
 
 let () =
-  test "wss with ocaml-tls"
-    ~config:{ C.default_config with tls = Ocaml_tls authenticator }
-    (fun client ->
+  test "wss with ocaml-tls" ~tls:(Ocaml_tls authenticator) (fun client ->
       switching ~tls:server_tls ~first:"hi" ();
       upgraded client "wss://example.test/chat" (fun u ->
           let* r = read_n u 2 in
@@ -267,8 +265,8 @@ let () =
           Vrun.return ()))
 
 let () =
-  test "wss with the runner's TLS, HTTP/2 not offered"
-    ~config:{ C.default_config with tls = Runner_tls } (fun client ->
+  test "wss with the runner's TLS, HTTP/2 not offered" ~tls:Runner_tls
+    (fun client ->
       switching ();
       upgraded client "wss://example.test/chat" (fun u ->
           print "the server's protocol: %s"
@@ -333,9 +331,7 @@ let () =
     (fun (label, certificate) ->
       test
         ("wss with ocaml-tls, to a server that asks for a certificate: " ^ label)
-        ~config:
-          { C.default_config with tls = Ocaml_tls authenticator; certificate }
-        (fun client ->
+        ~tls:(Ocaml_tls authenticator) ?certificate (fun client ->
           switching ~tls:(Certs.asking [ "h2"; "http/1.1" ]) ();
           let* r =
             Client.upgrade client ~protocol:"websocket"

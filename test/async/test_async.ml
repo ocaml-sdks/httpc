@@ -211,8 +211,8 @@ let main () =
       ~time:(fun () -> Some (Ptime_clock.now ()))
       [ Certs.ca ]
   in
-  let tls_config = { config with tls = Ocaml_tls authenticator } in
-  let secure = Httpc_async.create ~config:tls_config () in
+  let tls = Httpc.Client.Ocaml_tls authenticator in
+  let secure = Httpc_async.create ~tls ~config () in
   let* () =
     counted ls [ secure ] (fun () ->
         let* () =
@@ -235,7 +235,7 @@ let main () =
   in
   let* l2 = listen ~tls:(server_tls [ "h2"; "http/1.1" ]) ~h2 handler in
   let u2 p = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p in
-  let secure2 = Httpc_async.create ~config:tls_config () in
+  let secure2 = Httpc_async.create ~tls ~config () in
   let* () =
     counted l2 [ secure2 ] (fun () ->
         let lines = ref [] in
@@ -260,7 +260,7 @@ let main () =
         fetch secure2 (u2 "/after"))
   in
   print "== HTTP/2: the request that opened the connection interrupted";
-  let shared = Httpc_async.create ~config:tls_config () in
+  let shared = Httpc_async.create ~tls ~config () in
   let* () =
     counted l2 [ shared ] (fun () ->
         (* The first opens the connection, which both then use. *)
@@ -278,7 +278,7 @@ let main () =
   in
   print "== HTTP/2: a timeout, then no answer to the PING";
   let pinging =
-    Httpc_async.create ~config:{ tls_config with ping_timeout = 0.5 } ()
+    Httpc_async.create ~tls ~config:{ config with ping_timeout = 0.5 } ()
   in
   let* () = fetch pinging (u2 "/before") in
   let* () = fetch ~timeout:0.3 pinging (u2 "/silent") in

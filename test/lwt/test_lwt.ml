@@ -114,8 +114,8 @@ let main () =
       ~time:(fun () -> Some (Ptime_clock.now ()))
       [ Certs.ca ]
   in
-  let tls_config = { config with tls = Ocaml_tls authenticator } in
-  let secure = Httpc_lwt.create ~config:tls_config () in
+  let tls = Httpc.Client.Ocaml_tls authenticator in
+  let secure = Httpc_lwt.create ~tls ~config () in
   let* () =
     counted ls [ secure ] (fun () ->
         let* () =
@@ -137,7 +137,7 @@ let main () =
   in
   let* l2 = listen ~tls:(server_tls [ "h2"; "http/1.1" ]) ~h2 handler in
   let u2 p = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p in
-  let secure2 = Httpc_lwt.create ~config:tls_config () in
+  let secure2 = Httpc_lwt.create ~tls ~config () in
   let* () =
     counted l2 [ secure2 ] (fun () ->
         let lines = ref [] in
@@ -170,7 +170,7 @@ let main () =
   let* () = fetch client "http://192.0.2.1:9/" in
   print "== HTTP/2: a timeout, then no answer to the PING";
   let pinging =
-    Httpc_lwt.create ~config:{ tls_config with ping_timeout = 0.5 } ()
+    Httpc_lwt.create ~tls ~config:{ config with ping_timeout = 0.5 } ()
   in
   let* () = fetch pinging (u2 "/before") in
   let* () = fetch ~timeout:0.3 pinging (u2 "/silent") in
@@ -180,10 +180,10 @@ let main () =
   print "== through a SOCKS5 proxy, http and https";
   let* sr = socks_relay () in
   let socks =
-    Httpc_lwt.create
+    Httpc_lwt.create ~tls
       ~config:
         {
-          tls_config with
+          config with
           proxy =
             Proxy
               {

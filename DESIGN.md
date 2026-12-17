@@ -335,8 +335,20 @@ such as OpenSSL. ocaml-ssl, the binding to OpenSSL, reads and writes a
 file descriptor itself: it has no memory buffers that a connection
 without I/O could feed. So with OpenSSL, the runner secures the socket
 (`start_tls`), tells which protocol ALPN chose, and the
-connection sees plain HTTP. The configuration chooses: `Ocaml_tls` with
-an authenticator, or `Runner_tls`.
+connection sees plain HTTP. The client chooses when it is made
+(`create ~tls`): `Ocaml_tls` with an authenticator, or `Runner_tls`.
+Each driver has its default, ocaml-tls with the system's CA
+certificates, or OpenSSL for the `-ssl` drivers. TLS is not in the
+configuration record, so that `{ default_config with ... }`, the way to
+change one setting, is right with every driver.
+
+With OpenSSL, a context of one's own is used as it is, but every
+connection checks, after the handshake, that the server gave a
+certificate and that OpenSSL's verification of it passed, the chain and
+the host's name or address: OpenSSL verifies and keeps the result even
+when the context does not ask it to fail the handshake. A context made
+without CA certificates, or without `Ssl.set_verify`, thus fails closed.
+`configure` gives such a context httpc's settings.
 
 ocaml-tls keeps TLS inside the tests on a virtual clock. OpenSSL is
 there for its speed and its maturity. A driver's OpenSSL support is a
@@ -569,8 +581,8 @@ shared.
 ### Client certificates
 
 A server may ask the client for a certificate: TLS client
-authentication, or mutual TLS. The configuration gives one
-(`certificate`), a chain and its private key, as libcurl's
+authentication, or mutual TLS. The client is given one when it is made
+(`create ~certificate`), a chain and its private key, as libcurl's
 `CURLOPT_SSLCERT` and `CURLOPT_SSLKEY` do. `certificate_of_files` reads
 them from PEM files, and `certificate_of_pem` from strings; both check,
 as ocaml-tls does, that the key is the certificate's, so that a wrong
@@ -584,12 +596,12 @@ in clear.
 
 With OpenSSL, the certificate goes into the driver's context: the
 OpenSSL drivers' `context` takes one, and `create` makes its context at
-once with the configuration's, so that OpenSSL's refusal comes from
+once with the client's, so that OpenSSL's refusal comes from
 `create`. A context of one's own can hold what httpc's record cannot,
 such as an encrypted key, with `Ssl.set_password_callback` and
 `Ssl.use_certificate` (libcurl's `CURLOPT_KEYPASSWD`). Since httpc cannot
 see that context's certificate, `create` refuses a context of one's own
-together with a certificate in the configuration. Async's driver has no
+together with a certificate. Async's driver has no
 OpenSSL yet; with ocaml-tls, all drivers take the certificate.
 
 The certificate belongs to the client, not to a host or a request. The

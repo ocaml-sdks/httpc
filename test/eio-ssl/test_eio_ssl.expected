@@ -17,6 +17,11 @@ connections opened: 2, open: 1
 connect failed: TLS:...
 == a name that the certificate does not give
 connect failed: TLS:...
+== a context of one's own that verifies nothing
+no CA certificates: TLS: the server's certificate: ...
+the CA, another name: TLS: the server's certificate: ...
+the CA, the right name: 200
+configured: 200
 == a request cancelled with its fibre
 cancelled
 200 HTTP/1.1, you asked for /after
@@ -104,7 +109,7 @@ another CA's: OpenSSL: cannot connect, decrypt error (sent: false); ocaml-tls: c
 from an intermediate CA, TLS 1.3:
 with its chain: OpenSSL: 200 OpenSSL; ocaml-tls: 200 OpenSSL
 in the configuration, and a context:
-Httpc_eio_ssl.create: a client certificate in the configuration, and a context: give the certificate to the context ([context ~certificate])
+Httpc_eio_ssl.create: a client certificate and a context: give the certificate to the context ([context ~certificate])
 == servers that https must refuse
 an expired certificate: ocaml-tls refused, OpenSSL refused
 a certificate not valid yet: ocaml-tls refused, OpenSSL refused

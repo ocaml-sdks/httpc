@@ -338,13 +338,7 @@ let send run client i (r : req) =
           add run "  %s, body: error: %s" head (C.error_to_string e);
           Vrun.return ())
 
-let config =
-  {
-    C.default_config with
-    tls = No_tls;
-    response_timeout = 5.;
-    read_timeout = 5.;
-  }
+let config = { C.default_config with response_timeout = 5.; read_timeout = 5. }
 
 let trace c mode =
   Vrun.reset ();
@@ -358,7 +352,7 @@ let trace c mode =
       inputs = [];
     }
   in
-  let client = Client.create ~config () in
+  let client = Client.create ~tls:No_tls ~config () in
   serve run mode c;
   let pause d = Vrun.wait (fun k -> Vrun.timer () d k) in
   let finished = ref false in

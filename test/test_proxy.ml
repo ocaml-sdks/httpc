@@ -652,14 +652,9 @@ let test name ?(proxy = proxy_url) ?(no_proxy = "") ?(tls = C.No_tls)
   print "== %s" name;
   Vrun.reset ();
   let config =
-    {
-      C.default_config with
-      tls;
-      proxy = Proxy { url = proxy; no_proxy };
-      cleartext;
-    }
+    { C.default_config with proxy = Proxy { url = proxy; no_proxy }; cleartext }
   in
-  let client = Client.create ~config () in
+  let client = Client.create ~tls ~config () in
   (match Vrun.run (fun () -> f client) with
   | () -> ()
   | exception e -> check ("the run failed: " ^ Printexc.to_string e) false);
@@ -1226,7 +1221,7 @@ let () =
       fetch client "https://example.test/")
 
 let () =
-  test "https:// proxy without TLS in the configuration" ~proxy:https_proxy_url
+  test "https:// proxy, and a client without TLS" ~proxy:https_proxy_url
     (fun client ->
       forward_proxy ();
       fetch client "http://example.test/")

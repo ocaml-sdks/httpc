@@ -72,12 +72,7 @@ let test name ?certificate ?version ?trust alpn =
   print "== %s" name;
   Vrun.reset ();
   serve (server_tls ?version ?trust alpn);
-  let client =
-    Client.create
-      ~config:
-        { C.default_config with tls = Ocaml_tls authenticator; certificate }
-      ()
-  in
+  let client = Client.create ~tls:(Ocaml_tls authenticator) ?certificate () in
   Vrun.run (fun () ->
       let* () = fetch client "https://example.test/" in
       fetch client "https://example.test/");
@@ -151,14 +146,7 @@ let () =
            in
            Lazy.force server));
   let client =
-    Client.create
-      ~config:
-        {
-          C.default_config with
-          tls = Ocaml_tls authenticator;
-          certificate = Some wrong;
-        }
-      ()
+    Client.create ~tls:(Ocaml_tls authenticator) ~certificate:wrong ()
   in
   Vrun.run (fun () -> fetch client "https://example.test/");
   Vrun.settle ();
@@ -255,11 +243,7 @@ let () =
        (Tls.Config.server
           ~certificates:(`Single ([ Certs.cert ], Certs.key))
           ~alpn_protocols:[ "http/1.1" ] ()));
-  let client =
-    Client.create
-      ~config:{ C.default_config with tls = Ocaml_tls authenticator }
-      ()
-  in
+  let client = Client.create ~tls:(Ocaml_tls authenticator) () in
   Vrun.run (fun () ->
       let* () = fetch client "https://example.test/" in
       let* () = fetch client "https://under_score.test/" in

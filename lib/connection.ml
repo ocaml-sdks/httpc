@@ -120,6 +120,9 @@ and h2 = {
   mutable goaway_received : bool;
       (* the server sent GOAWAY: h2 then ends the streams itself, refusing
          those it did not process *)
+  mutable to_ack : int;
+      (* PING and SETTINGS frames since the last write that ended: h2 queues
+         an acknowledgement for each *)
 }
 
 and proto = Pending | P1 of H.Client_connection.t | P2 of h2
@@ -518,6 +521,7 @@ let start_codec t protocol =
                 max_concurrent = None;
                 next_stream = 1;
                 goaway_received = false;
+                to_ack = 0;
               };
           t.codec <- Some (h2_codec h2))
 
@@ -698,15 +702,19 @@ let rec pump t =
         | `Read -> if codec_take t c t.plain_len > 0 then pump t
         | `Yield | `Close -> ())
 
+let max_to_ack = 10_000
+
 (* What h2 does not report, after h2 has read the frames: a response is
    delivered before a reset that follows it is looked at. *)
 let tap_events t h events =
   List.iter
     (function
       | H2_tap.Settings ->
+          h.to_ack <- h.to_ack + 1;
           if not h.settings then (
             h.settings <- true;
             t.on_change ())
+      | H2_tap.Ping -> h.to_ack <- h.to_ack + 1
       | H2_tap.Max_concurrent_streams n ->
           h.max_concurrent <- Some n;
           t.on_change ()
@@ -725,7 +733,16 @@ let tap_events t h events =
       | H2_tap.Rst_stream _ | H2_tap.End_stream _
       | H2_tap.Header_block_too_large ->
           ())
-    events
+    events;
+  (* A server that sends PINGs or SETTINGS and does not read what the
+     client writes makes h2's queue of acknowledgements grow for as long as
+     the connection lives: it stops at Go's limit (maxQueuedControlFrames). *)
+  if h.to_ack > max_to_ack then
+    fail t
+      (Printf.sprintf
+         "the server sent %d PING or SETTINGS frames without reading their \
+          acknowledgements"
+         h.to_ack)
 
 (* What the frames say before h2 reads them: whether a reset with NO_ERROR
    comes before the end of the response. *)
@@ -1140,6 +1157,7 @@ let write_done t =
   | Some n -> (
       t.writing <- None;
       t.written <- t.written + n;
+      (match t.proto with P2 h when n > 0 -> h.to_ack <- 0 | _ -> ());
       if n > 0 then
         match t.codec with
         | Some c -> c.report_write_result (`Ok n)

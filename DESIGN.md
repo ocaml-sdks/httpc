@@ -202,7 +202,11 @@ connection before h2 reads it. Decoded headers have the same limit,
 since a small block may repeat entries of HPACK's table. A body that
 never ends, and frames that carry nothing (`PING`, `SETTINGS`, empty
 `DATA` or `CONTINUATION`) sent for ever, are left to the caller's
-timeout or cancellation. If h2 or httpun raises on what the server sent,
+timeout or cancellation, but for what they would make the client
+store: h2 queues an acknowledgement for each `PING` and `SETTINGS`, so a
+connection that receives more than 10,000 of them between two writes
+that end, as Go's limit, fails. A server that reads the
+acknowledgements may send as many as it likes. If h2 or httpun raises on what the server sent,
 as httpun does on a response that no request waits for, the connection
 reads no more and leaves the pool: its requests fail, except those whose
 response had come whole. `test/test_hostile.ml`

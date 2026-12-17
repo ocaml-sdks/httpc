@@ -33,6 +33,9 @@ The first version.
     the compressed headers tells nothing about them: `Authorization`,
     cookies, and headers whose name says key, token, secret, password or
     session (`sensitive_headers`).
+  - Hostile servers: limits on the response's head, on header blocks
+    and on decompressed bodies, and on the PING and SETTINGS frames
+    whose acknowledgements a server does not read.
   - http URLs only to this machine and those on its link by default
     (`Cleartext_local`), so that a URL written `http://` by mistake does
     not send credentials across the network in the clear.

@@ -1021,6 +1021,39 @@ let () =
             { c with sensitive_headers = "plain" :: c.sensitive_headers }) );
     ]
 
+(* PINGs and SETTINGS, each of which h2 acknowledges: a server that sends
+   many and reads nothing fails the connection, rather than make h2's queue
+   grow; one that reads the acknowledgements may send as many as it likes. *)
+let () =
+  let pings n =
+    String.concat ""
+      (List.init n (fun _ -> frame ~typ:6 ~flags:0 ~stream:0 "12345678"))
+  in
+  case ~h2:true "PINGs, 4,000 at a time, and the acknowledgements never read"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Vrun.stall_writes := true;
+      let rec go k =
+        if k > 0 then (
+          Server.send s (pings 4_000);
+          Vrun.after 0.1 (fun () -> go (k - 1)))
+      in
+      go 5);
+  case ~h2:true "10,001 SETTINGS, and the acknowledgements never read"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Vrun.stall_writes := true;
+      Server.send s
+        (String.concat ""
+           (List.init 10_001 (fun _ -> frame ~typ:4 ~flags:0 ~stream:0 ""))));
+  case ~h2:true "30,000 PINGs, the acknowledgements read along the way"
+    (fun s ~conn:_ ~stream ~n:_ ->
+      let rec go k =
+        if k = 0 then Server.send s (ok2 ~stream)
+        else (
+          Server.send s (pings 6_000);
+          Vrun.after 0.1 (fun () -> go (k - 1)))
+      in
+      go 5)
+
 (* TLS with ocaml-tls, against a server that never answers the client's
    hello, or answers with garbage. *)
 let () =

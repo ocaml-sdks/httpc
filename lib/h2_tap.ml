@@ -13,6 +13,7 @@ type event =
     (* the stream's last frame from the server, once its last byte is in:
        for a block of headers, the last byte of its last CONTINUATION *)
   | Settings (* a SETTINGS frame, not an acknowledgement *)
+  | Ping (* a PING frame, not an acknowledgement *)
   | Header_block_too_large
 (* a block of headers larger than the limit given to [create] *)
 
@@ -132,6 +133,7 @@ let feed_from t n ~blit ~add =
             events := Header_block_too_large :: !events;
             t.block <- -1)
           else if t.flags land 4 <> 0 then t.block <- -1;
+        if t.typ = 6 && t.flags land 1 = 0 then events := Ping :: !events;
         if (t.typ = 3 || t.typ = 7 || t.typ = 4) && len > 0 then
           (* [len] comes from the server, up to 16 MiB, before h2 refuses
              a frame that large: the buffer grows with the bytes that come. *)

@@ -2,12 +2,20 @@
    Runner_tls), against a server whose own TLS stays the same:
      bench_tls.exe CA-FILE BASE-URL
    BASE-URL serves /big and /small (bench/run.sh sets one up). Each test
-   gives the time it takes and the processor time of this process. *)
+   gives the time it takes and the processor time of this process. Bodies
+   are read with Body.next, or with Body.next_slice when the environment
+   sets BENCH_READ=next_slice. *)
 
 module C = Httpc.Client
 
 let ca_file = Sys.argv.(1)
 let base = Sys.argv.(2)
+
+let slice =
+  match Sys.getenv_opt "BENCH_READ" with
+  | None | Some "next" -> false
+  | Some "next_slice" -> true
+  | Some s -> failwith ("BENCH_READ: " ^ s)
 
 let get client path =
   match
@@ -24,7 +32,13 @@ let get client path =
         | Ok None -> n
         | Error e -> failwith (C.error_to_string e)
       in
-      drain 0
+      let rec drain_slices n =
+        match Httpc_eio_ssl.Body.next_slice resp.body with
+        | Ok (Some { len; _ }) -> drain_slices (n + len)
+        | Ok None -> n
+        | Error e -> failwith (C.error_to_string e)
+      in
+      if slice then drain_slices 0 else drain 0
 
 let cpu () =
   let t = Unix.times () in

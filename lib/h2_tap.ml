@@ -133,7 +133,9 @@ let feed_from t n ~blit ~add =
             t.block <- -1)
           else if t.flags land 4 <> 0 then t.block <- -1;
         if (t.typ = 3 || t.typ = 7 || t.typ = 4) && len > 0 then
-          t.keep <- Some (Buffer.create len);
+          (* [len] comes from the server, up to 16 MiB, before h2 refuses
+             a frame that large: the buffer grows with the bytes that come. *)
+          t.keep <- Some (Buffer.create (min len 16384));
         if len = 0 then (
           events := List.rev_append (event t "") !events;
           frame_done t events))

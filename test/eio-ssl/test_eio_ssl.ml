@@ -324,13 +324,21 @@ let () =
      its own, [Certs.cert] by default. With [old], it speaks TLS 1.0 and
      1.1 only. It refuses nothing that OpenSSL can do (security level 0):
      the client is the one to refuse. *)
-  let openssl_server ?(max = Ssl.TLSv1_3) ?(old = false)
+  let openssl_server ?(max = Ssl.TLSv1_3) ?(old = false) ?(dhe = false)
       ?(chain = [ Certs.cert ]) ?(key = Certs.key) trust =
     let ctx =
       Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Server_context
     in
-    Ssl.set_cipher_list ctx "ALL:@SECLEVEL=0";
-    if old then (
+    Ssl.set_cipher_list ctx
+      (if dhe then "kDHE:@SECLEVEL=0" else "ALL:@SECLEVEL=0");
+    if dhe then (
+      let file = Filename.temp_file "httpc" ".pem" in
+      Out_channel.with_open_bin file (fun oc ->
+          output_string oc Refusals.ffdhe2048);
+      Ssl.init_dh_from_file ctx file;
+      Sys.remove file;
+      Ssl.set_max_protocol_version ctx Ssl.TLSv1_2)
+    else if old then (
       Ssl.set_min_protocol_version ctx (Ssl.TLSv1 [@alert "-deprecated"]);
       Ssl.set_max_protocol_version ctx (Ssl.TLSv1_1 [@alert "-deprecated"]))
     else Ssl.set_max_protocol_version ctx max;
@@ -519,7 +527,8 @@ let () =
       let port =
         match c.server with
         | Plain -> (listen ~sw ~net ~clock handler).port
-        | Tls { chain; key; old } -> openssl_server ~old ~chain ~key None
+        | Tls { chain; key; old; dhe } ->
+            openssl_server ~old ~dhe ~chain ~key None
       in
       let url = Printf.sprintf "https://%s:%d/" c.host port in
       print "%s: ocaml-tls %s, OpenSSL %s" c.label

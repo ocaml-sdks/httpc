@@ -43,16 +43,10 @@ is not worth it.
   DESIGN.md), and so are decompressed bodies (`max_decompressed`).
   `Body.to_string ~max` caps any body; openapi-gen's runners cap the
   error bodies they keep at 64 KiB as they read them.
-- **Weak servers that ocaml-tls accepts.** The tests in
-  `test/eio-ssl` show servers that both TLS libraries must refuse, and
-  ocaml-tls accepts one of them, a certificate with a 1024-bit RSA key,
-  which OpenSSL refuses at Ubuntu's default security level (httpc sets
-  none). On badssl.com (`checks/badssl`), ocaml-tls also accepts
-  Diffie-Hellman over a 1024-bit group and over a group with a small
-  subgroup (OpenSSL accepts the latter too). httpc could ask for 2048-bit
-  RSA keys, and leave out the finite-field Diffie-Hellman cipher suites,
-  from its ocaml-tls configuration. Neither library checks whether a
-  certificate was revoked.
+- **Revocation.** Neither TLS library checks whether a server's
+  certificate was revoked (`checks/badssl`: revoked.badssl.com is
+  accepted). Browsers rely on lists their vendors push; for httpc, OCSP
+  stapling would be the place to start.
 
 ## Performance
 

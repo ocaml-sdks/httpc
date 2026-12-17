@@ -27,6 +27,7 @@
    (>= 2.0))
   bigstringaf
   x509
+  mirage-crypto-pk
   domain-name
   ipaddr
   ptime

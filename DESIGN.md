@@ -339,6 +339,16 @@ there for its speed and its maturity. A driver's OpenSSL support is a
 package of its own, so that a program that does not want OpenSSL does
 not depend on it.
 
+Both ask the same of a server, whatever the system's configuration:
+OpenSSL's security level 2, which refuses RSA keys under 2048 bits and
+SHA-1 signatures, set on the contexts the drivers make, and with
+ocaml-tls, a check of the chain's RSA keys after the authenticator's.
+Neither does finite-field Diffie-Hellman before TLS 1.3: the server
+chooses the group, and badssl.com showed ocaml-tls taking one of 1024
+bits, and both taking one with a small subgroup. ECDHE does the same
+job with named curves. `test/eio-ssl` tries servers that both must
+refuse; `checks/badssl` tries badssl.com's, by hand.
+
 `bench/run.sh` measures both from httpc-eio, against lighttpd on the
 same machine, with TLS 1.3, AES-128-GCM and X25519 on both sides. On
 2026-12-15, with OCaml 5.4.0, tls 2.1.5, mirage-crypto 2.4.1, ocaml-ssl

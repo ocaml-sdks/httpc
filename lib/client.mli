@@ -118,7 +118,10 @@ end
 type tls =
   | Ocaml_tls of X509.Authenticator.t
       (** ocaml-tls, inside the connection: the runner moves encrypted
-          bytes. The authenticator checks server certificates. A new
+          bytes. The authenticator checks server certificates, and httpc
+          refuses RSA keys under 2048 bits in their chain, and finite-field
+          Diffie-Hellman before TLS 1.3, where the server chooses the group,
+          as OpenSSL does at its security level 2. A new
           connection resumes a TLS 1.3 session with a ticket from an earlier
           one to the same host, when the server gives tickets. *)
   | Runner_tls

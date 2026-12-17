@@ -32,6 +32,11 @@ let context ?ca_file ?certificate () =
     Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
   in
   Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
+  (* Security level 2 whatever the system's configuration (RSA keys of
+     2048 bits, no SHA-1), and no finite-field Diffie-Hellman before TLS
+     1.3, where the server chooses the group: as httpc does with
+     ocaml-tls. *)
+  Ssl.set_cipher_list ctx "DEFAULT:!kDHE:@SECLEVEL=2";
   (match ca_file with
   | Some file -> Ssl.load_verify_locations ctx file ""
   | None ->

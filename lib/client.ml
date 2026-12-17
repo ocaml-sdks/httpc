@@ -280,6 +280,42 @@ module type S = sig
   val close : t -> unit
 end
 
+(* What httpc asks of a server's TLS on top of the authenticator, with
+   ocaml-tls, as OpenSSL does at security level 2: RSA keys of 2048 bits
+   at least in the chain, and no finite-field Diffie-Hellman, where the
+   server chooses the group, and may choose a weak one. ocaml-tls takes
+   RSA keys from 1024 bits, and groups from 1024 bits. TLS 1.3's
+   Diffie-Hellman groups are named, so they stay. *)
+let min_rsa_bits = 2048
+
+let strict_authenticator (authenticator : X509.Authenticator.t) :
+    X509.Authenticator.t =
+ fun ?ip ~host certificates ->
+  let small c =
+    match X509.Certificate.public_key c with
+    | `RSA key -> Mirage_crypto_pk.Rsa.pub_bits key < min_rsa_bits
+    | _ -> false
+  in
+  match authenticator ?ip ~host certificates with
+  | Ok chain as ok -> (
+      let checked =
+        match (chain, certificates) with
+        | Some (chain, anchor), _ -> chain @ [ anchor ]
+        | None, leaf :: _ -> [ leaf ]
+        | None, [] -> []
+      in
+      match List.find_opt small checked with
+      | None -> ok
+      | Some c ->
+          Error
+            (`Msg
+               (Format.asprintf "an RSA key under %d bits, in %a" min_rsa_bits
+                  X509.Distinguished_name.pp
+                  (X509.Certificate.subject c))))
+  | Error _ as e -> e
+
+let ciphers = List.filter Tls.Ciphersuite.ecdhe Tls.Config.Ciphers.default
+
 module Make (R : RUNNER) = struct
   type 'a io = 'a R.io
   type scope = R.scope
@@ -809,7 +845,9 @@ module Make (R : RUNNER) = struct
                 t.config.certificate
             in
             match
-              Tls.Config.client ~authenticator ?peer_name ?ip ?certificates
+              Tls.Config.client
+                ~authenticator:(strict_authenticator authenticator)
+                ~ciphers ?peer_name ?ip ?certificates
                 ?cached_ticket:(take_ticket h) ~ticket_cache:(ticket_cache h)
                 ~alpn_protocols:alpn ()
             with

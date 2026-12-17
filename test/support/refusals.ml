@@ -9,6 +9,9 @@ type server =
       chain : X509.Certificate.t list;  (** the leaf first *)
       key : X509.Private_key.t;
       old : bool;  (** TLS 1.0 and 1.1 only, else any version *)
+      dhe : bool;
+          (** TLS 1.2 with finite-field Diffie-Hellman only, over
+              {!ffdhe2048} *)
     }
 
 type case = {
@@ -82,7 +85,20 @@ let intermediate ?(key_type = `ED25519) ~ca name =
   in
   (cert, key)
 
-let server ?(old = false) (chain, key) = Tls { chain; key; old }
+let server ?(old = false) ?(dhe = false) (chain, key) =
+  Tls { chain; key; old; dhe }
+
+(* RFC 7919's group of 2048 bits, which OpenSSL's server takes as a
+   file. *)
+let ffdhe2048 =
+  "-----BEGIN DH PARAMETERS-----\n\
+   MIIBCAKCAQEA//////////+t+FRYortKmq/cViAnPTzx2LnFg84tNpWp4TZBFGQz\n\
+   +8yTnc4kmz75fS/jY2MMddj2gbICrsRhetPfHtXV/WVhJDP1H18GbtCFY2VVPe0a\n\
+   87VXE15/V8k1mE8McODmi3fipona8+/och3xWKE2rec1MKzKT0g6eXq8CrGCsyT7\n\
+   YdEIqUuyyOP7uWrat2DX9GgdT0Kj3jlN9K5W7edjcrsZCwenyO4KbXCeAvzhzffi\n\
+   7MA0BM0oNC9hkXL+nOmFg/+OTxIy7vKBg8P+OxtMb61zO7X8vC7CIAXFjvGDfRaD\n\
+   ssbzSibBsu/6iGtCOGEoXJf//////////wIBAg==\n\
+   -----END DH PARAMETERS-----\n"
 
 let cases () =
   let good = leaf () in
@@ -167,6 +183,11 @@ let cases () =
       server =
         (* Before TLS 1.2, an RSA key: Ed25519 has no cipher suite. *)
         server ~old:true (leaf ~key_type:`RSA ~bits:2048 ());
+    };
+    {
+      label = "finite-field Diffie-Hellman only (TLS 1.2, a 2048-bit group)";
+      host = "127.0.0.1";
+      server = server ~dhe:true (leaf ~key_type:`RSA ~bits:2048 ());
     };
     {
       label = "no TLS: the server answers in cleartext";

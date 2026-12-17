@@ -1,0 +1,112 @@
+== HTTP/1.1: the bytes the server receives
+-- a path and a query as they are: dot segments, %2F, //, + and %20, parameters out of order; the fragment dropped (200)
+    GET /a/./b/../%2F//c%7e?z=1&a=%20+x&a=2&b HTTP/1.1\r\n
+    Host: example.test\r\n
+    \r\n
+    
+-- an explicit default port stays in Host (200)
+    GET / HTTP/1.1\r\n
+    Host: example.test:80\r\n
+    \r\n
+    
+-- the caller's Host is kept (200)
+    GET / HTTP/1.1\r\n
+    host: other.test\r\n
+    \r\n
+    
+-- headers in their order and case, duplicates kept, values as given (200)
+    GET / HTTP/1.1\r\n
+    Host: example.test\r\n
+    X-Amz-Date: 20261218T120000Z\r\n
+    x-dup: one\r\n
+    X-Spaces: a  b   c\r\n
+    x-dup: two\r\n
+    Authorization: AWS4-HMAC-SHA256 Credential=K/20261218/r/s/aws4_request\r\n
+    \r\n
+    
+-- a string body: Content-Length computed, the caller's replaced (200)
+    PUT /k HTTP/1.1\r\n
+    Host: example.test\r\n
+    x-amz-content-sha256: UNSIGNED-PAYLOAD\r\n
+    Content-Length: 5\r\n
+    \r\n
+    hello
+-- a stream with a length: Content-Length, and the bytes as they are (200)
+    PUT /k HTTP/1.1\r\n
+    Host: example.test\r\n
+    Content-Encoding: aws-chunked\r\n
+    Content-Length: 16\r\n
+    \r\n
+    5;sig=a\r\n
+    hello\r\n
+    
+-- a stream without a length: chunked over HTTP/1.1 (200)
+    PUT /k HTTP/1.1\r\n
+    Host: example.test\r\n
+    Transfer-Encoding: chunked\r\n
+    \r\n
+    5\r\n
+    hello\r\n
+    0\r\n
+    \r\n
+    
+-- decompress: Accept-Encoding added (200)
+    GET / HTTP/1.1\r\n
+    Host: example.test\r\n
+    Accept-Encoding: gzip\r\n
+    \r\n
+    
+== HTTP/2: the request as the server decodes it
+-- a path and a query as they are: dot segments, %2F, //, + and %20, parameters out of order; the fragment dropped (200)
+    :method GET
+    :path /a/./b/../%2F//c%7e?z=1&a=%20+x&a=2&b
+    :scheme https
+    :authority example.test
+-- an explicit default port stays in Host (200)
+    :method GET
+    :path /
+    :scheme https
+    :authority example.test:443
+-- the caller's Host is kept (200)
+    :method GET
+    :path /
+    :scheme https
+    :authority other.test
+-- headers in their order and case, duplicates kept, values as given (200)
+    :method GET
+    :path /
+    :scheme https
+    :authority example.test
+    x-amz-date 20261218T120000Z
+    x-dup one
+    x-spaces a  b   c
+    x-dup two
+    authorization AWS4-HMAC-SHA256 Credential=K/20261218/r/s/aws4_request
+-- a string body: Content-Length computed, the caller's replaced (200)
+    :method PUT
+    :path /k
+    :scheme https
+    :authority example.test
+    x-amz-content-sha256 UNSIGNED-PAYLOAD
+    content-length 5
+    body "hello"
+-- a stream with a length: Content-Length, and the bytes as they are (200)
+    :method PUT
+    :path /k
+    :scheme https
+    :authority example.test
+    content-encoding aws-chunked
+    content-length 16
+    body "5;sig=a\r\nhello\r\n"
+-- a stream without a length: chunked over HTTP/1.1 (200)
+    :method PUT
+    :path /k
+    :scheme https
+    :authority example.test
+    body "hello"
+-- decompress: Accept-Encoding added (200)
+    :method GET
+    :path /
+    :scheme https
+    :authority example.test
+    accept-encoding gzip

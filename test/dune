@@ -9,10 +9,10 @@
 (executables
  (names test_connection test_h2 test_client test_random test_happy_eyeballs
   test_hostile test_split test_conformance test_decompress test_proxy
-  test_client_cert test_upgrade)
+  test_client_cert test_upgrade test_wire)
  (modules vrun test_connection test_h2 test_client test_random
   test_happy_eyeballs test_hostile test_split test_conformance
-  test_decompress test_proxy test_client_cert test_upgrade)
+  test_decompress test_proxy test_client_cert test_upgrade test_wire)
  (flags (:standard -open Httpc_vendored))
  (libraries
   httpc
@@ -168,3 +168,13 @@
     test_upgrade.output
     (run %{exe:test_upgrade.exe}))
    (diff test_upgrade.expected test_upgrade.output))))
+
+(rule
+ (alias runtest)
+ (package httpc)
+ (action
+  (progn
+   (with-stdout-to
+    test_wire.output
+    (run %{exe:test_wire.exe}))
+   (diff test_wire.expected test_wire.output))))

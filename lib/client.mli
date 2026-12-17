@@ -31,6 +31,33 @@
     ([reused]). A request that was not sent can be sent again whatever its
     method.
 
+    {b What is sent.} A request goes out as it is given, so that it can be
+    signed before it is sent, as AWS's SigV4 signs a request:
+
+    - The path and the query are sent unchanged: [./] and [../] stay,
+      percent-escapes are neither decoded nor added, and the parameters
+      keep their order. Only the fragment, after [#], is left out. Through
+      an http:// proxy, an http request names its whole URL, as proxies
+      expect.
+    - [Host] is the request's own, if it has one; otherwise the URL's host
+      and port as written: [http://example.com:80/] gives
+      [Host: example.com:80]. Over HTTP/2, [:authority] takes the same
+      value.
+    - The headers keep their order, the case of their names and their
+      values, and a header given twice is sent twice. Over HTTP/2, names go
+      in lowercase, as HTTP/2 requires, and the headers that HTTP/2 does
+      not allow are left out: [Connection], [Keep-Alive],
+      [Proxy-Connection], [Transfer-Encoding], [Upgrade], and [TE] unless
+      it is [trailers].
+    - httpc adds three headers, no more: [Host], when the request has
+      none; [Content-Length] from the body, or [Transfer-Encoding: chunked]
+      over HTTP/1.1 for a stream of unknown length, in place of the
+      request's own; and [Accept-Encoding: gzip] with [decompress], when
+      the request asks for no encoding itself.
+    - The body is sent as it is. A stream with a length goes with that
+      [Content-Length]: a body that the caller frames itself, as AWS's
+      [aws-chunked] does, goes unchanged.
+
     httpc follows no redirect, and sends a request a second time in one case
     only, at once: when the server did not process it (HTTP/2's refused
     streams), or when a connection that had carried requests closes before
@@ -577,8 +604,9 @@ module type S = sig
     meth : meth;
     url : string;  (** Absolute: http or https. *)
     headers : (string * string) list;
-        (** [Host], [Content-Length] and [Transfer-Encoding] are added:
-            no [Content-Length] for an empty body with GET, HEAD, DELETE,
+        (** Sent as they are, with [Host], [Content-Length] or
+            [Transfer-Encoding] added (see "What is sent" above): no
+            [Content-Length] for an empty body with GET, HEAD, DELETE,
             OPTIONS or TRACE, whose meaning does not anticipate one. *)
     body : body;
   }

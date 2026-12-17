@@ -3,12 +3,13 @@
       let main () =
         let client = Httpc_lwt.create () in
         Lwt.bind
-          (Httpc_lwt.send client
+          (Httpc_lwt.with_response client
              { meth = `GET; url = "https://example.com/"; headers = [];
-               body = Empty })
+               body = Empty }
+             (fun resp -> Httpc_lwt.Body.to_string resp.body))
           (function
-            | Ok resp -> Lwt.map ignore (Httpc_lwt.Body.to_string resp.body)
-            | Error e ->
+            | Ok (Ok body) -> Lwt_io.print body
+            | Ok (Error e) | Error e ->
                 prerr_endline (Httpc.Client.error_to_string e);
                 Lwt.return ())
     ]}

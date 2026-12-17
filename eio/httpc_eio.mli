@@ -9,12 +9,14 @@
           ~clock:(Eio.Stdenv.clock env) ()
       in
       match
-        Httpc_eio.send client
+        Httpc_eio.with_response client
           { meth = `GET; url = "https://example.com/"; headers = [];
             body = Empty }
+          (fun resp -> Httpc_eio.Body.to_string resp.body)
       with
-      | Ok resp -> ignore (Httpc_eio.Body.to_string resp.body)
-      | Error e -> prerr_endline (Httpc.Client.error_to_string e)
+      | Ok (Ok body) -> print_string body
+      | Ok (Error e) | Error e ->
+          prerr_endline (Httpc.Client.error_to_string e)
     ]}
 
     The connections belong to the switch: they close when it ends, and

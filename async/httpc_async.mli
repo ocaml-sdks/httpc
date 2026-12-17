@@ -4,13 +4,15 @@
       let main () =
         let client = Httpc_async.create () in
         Deferred.bind
-          (Httpc_async.send client
+          (Httpc_async.with_response client
              { meth = `GET; url = "https://example.com/"; headers = [];
-               body = Empty })
+               body = Empty }
+             (fun resp -> Httpc_async.Body.to_string resp.body))
           ~f:(function
-            | Ok resp ->
-                Deferred.ignore_m (Httpc_async.Body.to_string resp.body)
-            | Error e ->
+            | Ok (Ok body) ->
+                print_string body;
+                Deferred.return ()
+            | Ok (Error e) | Error e ->
                 prerr_endline (Httpc.Client.error_to_string e);
                 Deferred.return ())
     ]}

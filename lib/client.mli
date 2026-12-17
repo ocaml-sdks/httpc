@@ -647,7 +647,29 @@ module type S = sig
       ({!Httpc.Client.config}).
 
       [decompress] replaces the configuration's for this request: whether
-      it asks for gzip, and decompresses the body ({!Httpc.Client.config}). *)
+      it asks for gzip, and decompresses the body ({!Httpc.Client.config}).
+
+      {!with_response} frees the connection itself. *)
+
+  val with_response :
+    t ->
+    ?timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    request ->
+    (response -> 'a io) ->
+    ('a, error) result io
+  (** [with_response t r f] sends [r] as {!send} does, and gives its
+      response to [f]. When [f] returns, raises, or is cancelled, a body
+      that [f] has not read to its end is aborted ({!Body.abort}), so that
+      no connection waits for a reader that has gone. The body cannot be
+      read after [f].
+
+      A body read to its end, with {!Body.to_string}, or with {!Body.next}
+      until it gives [None], leaves its connection in the pool. One left
+      unread closes an HTTP/1.1 connection, and resets an HTTP/2 stream. *)
 
   (** A connection handed over after [101 Switching Protocols]: the bytes
       of the new protocol, both ways, as they are. The connection is the

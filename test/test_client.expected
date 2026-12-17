@@ -373,3 +373,21 @@ connections opened: 2, open: 1, connect failures: 1, requests: 1
 == cleartext anywhere: a host that is not local is reached
 200 conn 1 (at 0s)
 connections opened: 1, open: 1, requests: 1
+== with_response: what happens to the connection
+read: conn 1, open: 1
+204, body left: 204, open: 1
+Content-Length: 0, body left: 200, open: 1
+HEAD, read: , open: 1
+HEAD, body left: 200, open: 1
+read again: conn 1, open: 1
+a body left unread: 200, open: 1
+a stream left: 200, open: 0
+raised: Failure("oops"), open: 0
+cancelled: cancelled, open: 0
+connections opened: 3, open: 0, requests: 10, reused: 7
+== with_response over HTTP/2
+204, body left: 204, open: 1
+a body left unread: 200, open: 1
+a stream left: 200, open: 1
+after: hello, open: 1
+connections opened: 1, open: 1, requests: 4, reused: 3

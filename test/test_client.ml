@@ -1815,3 +1815,143 @@ let () =
       serve (fun _ conn reqd ->
           respond reqd `OK (Printf.sprintf "conn %d" conn));
       fetch client "http://far.test/")
+
+(* [with_response]: a body that [f] leaves is aborted, so that the
+   connection does not wait; an empty body, or one read to its end, keeps
+   it. *)
+let () =
+  test "with_response: what happens to the connection" (fun client ->
+      serve (fun _ conn reqd ->
+          let req = H.Reqd.request reqd in
+          match req.target with
+          | _ when req.meth = `HEAD ->
+              (* A length, and no body. *)
+              H.Reqd.respond_with_string reqd
+                (H.Response.create
+                   ~headers:(H.Headers.of_list [ ("Content-Length", "6") ])
+                   `OK)
+                ""
+          | "/204" -> respond reqd `No_content ""
+          | "/empty" -> respond reqd `OK ""
+          | "/stream" ->
+              let w =
+                H.Reqd.respond_with_streaming reqd
+                  (H.Response.create
+                     ~headers:
+                       (H.Headers.of_list [ ("Transfer-Encoding", "chunked") ])
+                     `OK)
+              in
+              H.Body.Writer.write_string w "never all of it";
+              H.Body.Writer.flush w ignore
+          | _ -> respond reqd `OK (Printf.sprintf "conn %d" conn));
+      let one ?(meth = `GET) label path f =
+        let* r =
+          Client.with_response client
+            {
+              meth;
+              url = "http://example.test" ^ path;
+              headers = [];
+              body = Empty;
+            }
+            f
+        in
+        (match r with
+        | Ok s -> print "%s: %s, open: %d" label s (Client.connections client)
+        | Error e -> print "%s: %s" label (C.error_to_string e));
+        tick ()
+      in
+      let status (resp : Client.response) =
+        Vrun.return (string_of_int resp.status)
+      in
+      let read (resp : Client.response) =
+        let* b = Client.Body.to_string resp.body in
+        Vrun.return (match b with Ok b -> b | Error e -> C.error_to_string e)
+      in
+      let* () = one "read" "/" read in
+      let* () = one "204, body left" "/204" status in
+      let* () = one "Content-Length: 0, body left" "/empty" status in
+      let* () = one ~meth:`HEAD "HEAD, read" "/" read in
+      let* () = one ~meth:`HEAD "HEAD, body left" "/" status in
+      let* () = one "read again" "/" read in
+      let* () = one "a body left unread" "/" status in
+      let* () = one "a stream left" "/stream" status in
+      let* () =
+        Vrun.catch
+          (fun () -> one "f raises" "/stream" (fun _ -> failwith "oops"))
+          (fun e ->
+            print "raised: %s, open: %d" (show_exn e)
+              (Client.connections client);
+            Vrun.return ())
+      in
+      let p =
+        one "cancelled" "/stream" (fun resp ->
+            let* _ = Client.Body.next resp.body in
+            let* _ = Client.Body.next resp.body in
+            Vrun.return "the end?")
+        |> fun p -> Vrun.bind p (fun () -> Vrun.return ())
+      in
+      Vrun.after 1. (fun () -> Vrun.cancel p);
+      Vrun.catch
+        (fun () -> p)
+        (fun e ->
+          print "cancelled: %s, open: %d" (show_exn e)
+            (Client.connections client);
+          Vrun.return ()))
+
+(* Over HTTP/2, a body left by [with_response]'s function resets its
+   stream only. *)
+let () =
+  test "with_response over HTTP/2" ~tls:C.Runner_tls (fun client ->
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               Server.create
+                 ~h2:(fun reqd ->
+                   let req = H2.Reqd.request reqd in
+                   let headers = H2.Headers.of_list in
+                   match req.target with
+                   | "/204" ->
+                       H2.Reqd.respond_with_string reqd
+                         (H2.Response.create `No_content)
+                         ""
+                   | "/stream" ->
+                       let w =
+                         H2.Reqd.respond_with_streaming reqd
+                           (H2.Response.create `OK)
+                       in
+                       H2.Body.Writer.write_string w "never all of it";
+                       H2.Body.Writer.flush w ignore
+                   | _ ->
+                       H2.Reqd.respond_with_string reqd
+                         (H2.Response.create
+                            ~headers:(headers [ ("content-length", "5") ])
+                            `OK)
+                         "hello")
+                 (fun _ -> assert false)));
+      let one label path f =
+        let* r =
+          Client.with_response client
+            {
+              meth = `GET;
+              url = "https://example.test" ^ path;
+              headers = [];
+              body = Empty;
+            }
+            f
+        in
+        (match r with
+        | Ok s -> print "%s: %s, open: %d" label s (Client.connections client)
+        | Error e -> print "%s: %s" label (C.error_to_string e));
+        tick ()
+      in
+      let status (resp : Client.response) =
+        Vrun.return (string_of_int resp.status)
+      in
+      let* () = one "204, body left" "/204" status in
+      let* () = one "a body left unread" "/" status in
+      let* () = one "a stream left" "/stream" status in
+      one "after" "/" (fun resp ->
+          let* b = Client.Body.to_string resp.body in
+          Vrun.return
+            (match b with Ok b -> b | Error e -> C.error_to_string e)))

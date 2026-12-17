@@ -15,6 +15,10 @@ The first version.
   - Timeouts: to connect, to wait for a connection, for the response's
     head, for each read of a body, and for the whole request. Requests
     can be cancelled, with the drivers' own cancellation.
+  - Requests with a method from a variant (`` `GET ``, `` `POST ``, ...,
+    `` `Other ``), and `with_response`, which gives the response to a
+    function and then frees the connection whatever happened: a body
+    left unread is aborted, unless it has already come whole.
   - Bodies streamed both ways, gzip decompression when asked (camlzip),
     with a limit on the decompressed size, and HTTP/1.1 and HTTP/2
     trailers.

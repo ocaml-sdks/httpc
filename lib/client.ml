@@ -284,6 +284,17 @@ module type S = sig
     request ->
     (response, error) result io
 
+  val with_response :
+    t ->
+    ?timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    request ->
+    (response -> 'a io) ->
+    ('a, error) result io
+
   module Upgraded : sig
     type t
 
@@ -1612,6 +1623,25 @@ module Make (R : RUNNER) = struct
                   !cancel_timer ();
                   abort b)
 
+    (* A body that [with_response]'s function left: what has come already,
+       up to 64 KiB, is dropped, and a body that ends there, such as that
+       of a 204 or of a HEAD, keeps its connection; any other is aborted.
+       Nothing waits: only the callbacks run at once count. *)
+    let release b =
+      let rec drop left =
+        if b.ended || b.error <> None then ()
+        else
+          let now = ref true and chunk = ref 0 and at_end = ref false in
+          Connection.read_body_slice b.r
+            ~on_chunk:(fun _ ~off:_ ~len -> if !now then chunk := len)
+            ~on_eof:(fun () -> if !now then at_end := true);
+          now := false;
+          if !at_end && b.error = None then b.ended <- true
+          else if !chunk > 0 && !chunk <= left then drop (left - !chunk)
+          else abort b
+      in
+      drop 65536
+
     (* The body fails, after it came whole or not: over HTTP/1.1, a
        connection whose body did not come whole closes. *)
     let fail b reason =
@@ -2268,6 +2298,24 @@ module Make (R : RUNNER) = struct
                             ~unused_only req)))))
 
   let send t = send_ ~upgrade:None t
+
+  let with_response t ?timeout ?response_timeout ?read_timeout ?idempotent
+      ?decompress req f =
+    let* r =
+      send t ?timeout ?response_timeout ?read_timeout ?idempotent ?decompress
+        req
+    in
+    match r with
+    | Error e -> return (Error e)
+    | Ok resp ->
+        R.catch
+          (fun () ->
+            let* v = f resp in
+            Body.release resp.body;
+            return (Ok v))
+          (fun exn ->
+            Body.release resp.body;
+            R.fail exn)
 
   module Upgraded = struct
     type t = {

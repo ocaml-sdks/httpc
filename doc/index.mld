@@ -7,7 +7,8 @@ ocaml-tls, or OpenSSL with the [-ssl] packages.
 {1 The drivers}
 
 Each package gives a client for one concurrency library, with
-[create], [send] and the body's functions:
+[create], [with_response] (or [send], for a body read beyond the
+function that gets the response) and the body's functions:
 
 - {{:../httpc-eio/Httpc_eio/index.html}[httpc-eio]}, with Eio, and
   {{:../httpc-eio-ssl/Httpc_eio_ssl/index.html}[httpc-eio-ssl]}, the same with OpenSSL;

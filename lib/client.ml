@@ -1965,6 +1965,7 @@ module Make (R : RUNNER) = struct
             let before_response = not !settled in
             settled := true;
             !cancel_timer ();
+            !cancel_progress_timer ();
             Body.abort b;
             if before_response then check_alive t h conn)
     in

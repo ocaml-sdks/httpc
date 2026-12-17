@@ -56,16 +56,17 @@ proposed upstream (see `vendor/README.md`), so they need no setup:
 
 ```sh
 opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
-opam pin add -n ssl "git+https://github.com/vouillon/ocaml-ssl.git#$(cat vendor/OCAML_SSL_VERSION)"
+opam pin add -n ssl "git+https://github.com/savonet/ocaml-ssl.git#$(cat vendor/OCAML_SSL_VERSION)"
 opam install --deps-only --with-test ./*.opam
 dune runtest
 ```
 
 eio-ssl is pinned because its release needs Eio before 1.4; its
 development version, at the commit in `vendor/EIO_SSL_VERSION`, works
-with later ones. ocaml-ssl is pinned to a branch that adds session
-resumption, at the commit in `vendor/OCAML_SSL_VERSION`, which
-`httpc-eio-ssl` and `httpc-lwt-ssl` use. Without them, build the other
+with later ones. ocaml-ssl is pinned to a commit of its main branch,
+in `vendor/OCAML_SSL_VERSION`, with session resumption and read-ahead,
+which `httpc-eio-ssl` and `httpc-lwt-ssl` use and which are not released
+yet. Without them, build the other
 packages alone:
 
 ```sh

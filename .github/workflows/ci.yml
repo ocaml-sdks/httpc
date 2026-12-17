@@ -30,9 +30,9 @@ jobs:
           ocaml-compiler: ${{ matrix.ocaml }}
       # httpc, httpc-lwt and httpc-async on every version; httpc-eio needs
       # OCaml 5.
-      # ocaml-ssl with session resumption: a branch, at the commit in
-      # vendor/OCAML_SSL_VERSION.
-      - run: opam pin add -n ssl "git+https://github.com/vouillon/ocaml-ssl.git#$(cat vendor/OCAML_SSL_VERSION)"
+      # ocaml-ssl with session resumption and read-ahead, merged but not
+      # released: upstream's commit in vendor/OCAML_SSL_VERSION.
+      - run: opam pin add -n ssl "git+https://github.com/savonet/ocaml-ssl.git#$(cat vendor/OCAML_SSL_VERSION)"
       - if: matrix.ocaml == '4.14'
         run: |
           opam install --deps-only --with-test ./httpc.opam ./httpc-lwt.opam ./httpc-lwt-ssl.opam ./httpc-async.opam

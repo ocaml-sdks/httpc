@@ -37,6 +37,11 @@ let context ?ca_file ?certificate () =
      1.3, where the server chooses the group: as httpc does with
      ocaml-tls. *)
   Ssl.set_cipher_list ctx "DEFAULT:!kDHE:@SECLEVEL=2";
+  (* OpenSSL reads a record's header and its body in two system calls;
+     with read-ahead, it reads as much as the socket has. The driver calls
+     SSL_read before it waits for the socket, so no byte that OpenSSL
+     has read ahead waits for more to come. *)
+  Ssl.set_read_ahead ctx true;
   (match ca_file with
   | Some file -> Ssl.load_verify_locations ctx file ""
   | None ->

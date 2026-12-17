@@ -5,7 +5,8 @@ type event =
   | Goaway of { last : int; code : int; debug : string }
   | Max_concurrent_streams of int
   | End_stream of int
-    (* the stream's last frame from the server, seen at its header *)
+    (* the stream's last frame from the server, once its last byte is in:
+       for a block of headers, the last byte of its last CONTINUATION *)
   | Settings  (** a SETTINGS frame, not an acknowledgement *)
   | Header_block_too_large
       (** a block of headers (HEADERS or PUSH_PROMISE, and its CONTINUATION

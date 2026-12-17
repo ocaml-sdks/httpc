@@ -174,8 +174,8 @@ let check_headers headers =
 
 (* Sends [requests] GETs one after the other, and prints what came. *)
 let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
-    ?(quiet = false) ?(config = Fun.id) ?(https = h2) ?(meth = "GET")
-    ?(body = (Client.Empty : Client.body)) name respond =
+    ?(deadline = 3.) ?(quiet = false) ?(config = Fun.id) ?(https = h2)
+    ?(meth = "GET") ?(body = (Client.Empty : Client.body)) name respond =
   if not quiet then print "== %s%s" name (if h2 then " (HTTP/2)" else "");
   Vrun.reset ();
   let config =
@@ -221,10 +221,10 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
               (Printf.sprintf "%d, body: %s" resp.status (C.error_to_string e)))
   in
   (* A body may last until the connection closes, which these servers may
-     never do: the caller's deadline, 3 s, ends it. *)
+     never do: the caller's deadline, 3 s by default, ends it. *)
   let one () =
     let p = one () in
-    let stop = Vrun.timer () 3. (fun () -> Vrun.cancel p) in
+    let stop = Vrun.timer () deadline (fun () -> Vrun.cancel p) in
     let* o =
       Vrun.catch
         (fun () -> p)
@@ -262,10 +262,11 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     print "  read %d bytes, at %gs" took (Vrun.now () -. 100.));
   outcomes
 
-let case ?h2 ?greet ?requests ?timeout ?config ?https ?meth ?body name respond =
+let case ?h2 ?greet ?requests ?timeout ?deadline ?config ?https ?meth ?body name
+    respond =
   ignore
-    (run_case ?h2 ?greet ?requests ?timeout ?config ?https ?meth ?body name
-       respond
+    (run_case ?h2 ?greet ?requests ?timeout ?deadline ?config ?https ?meth ?body
+       name respond
       : string list)
 
 (* Sends [chunk] every 10 ms, for ever (until the client closes). *)
@@ -715,6 +716,23 @@ let () =
       Server.send s
         (headers ~stream (block 200 []) ^ String.sub d 0 (String.length d - 2));
       Server.close s);
+  (* The last DATA frame cut short, and the connection then fails, here
+     because the server answers no PING: the body did not come in full. *)
+  case ~h2:true "a DATA frame with END_STREAM cut short, then silence"
+    ~deadline:30.
+    ~config:(fun c ->
+      {
+        c with
+        http2_busy_ping = 10.;
+        ping_timeout = 1.;
+        read_timeout = Float.infinity;
+      })
+    (fun s ~conn:_ ~stream ~n:_ ->
+      let d = data ~stream (String.make 100 'a') in
+      Server.send s
+        (headers ~stream (block 200 [])
+        ^ data ~end_stream:false ~stream "hello"
+        ^ String.sub d 0 50));
   (* Over HTTP/1.1, httpun drops the trailers of a chunked body: the body
      comes, without them. *)
   case "trailers after a chunked body" (fun s ~conn:_ ~stream:_ ~n:_ ->

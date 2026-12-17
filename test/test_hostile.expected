@@ -240,6 +240,9 @@
 == a DATA frame with END_STREAM cut short, then the end (HTTP/2)
   200, body: malformed response: unexpected eof
   read 39 bytes, at 0s
+== a DATA frame with END_STREAM cut short, then silence (HTTP/2)
+  200, body: no answer to a PING within 1 s
+  read 92 bytes, at 11s
 == trailers after a chunked body
   200, 2 bytes "ok", trailers Grpc-Status: "0"
   read 75 bytes, at 0s

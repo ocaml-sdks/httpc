@@ -1,5 +1,5 @@
 (* The frame headers of the server's HTTP/2 bytes: the ends of the server's
-   side of its streams (END_STREAM), the server's SETTINGS (the connection is ready once the first one is in),
+   side of its streams (END_STREAM, once the frame is in), the server's SETTINGS (the connection is ready once the first one is in),
    its SETTINGS_MAX_CONCURRENT_STREAMS (h2 does not limit its streams by
    it), a RST_STREAM (h2 closes a stream reset with NO_ERROR without
    telling it), a GOAWAY. Only these frames' payloads are kept. From gcloud's gRPC
@@ -10,7 +10,8 @@ type event =
   | Goaway of { last : int; code : int; debug : string }
   | Max_concurrent_streams of int
   | End_stream of int
-    (* the stream's last frame from the server, seen at its header *)
+    (* the stream's last frame from the server, once its last byte is in:
+       for a block of headers, the last byte of its last CONTINUATION *)
   | Settings (* a SETTINGS frame, not an acknowledgement *)
   | Header_block_too_large
 (* a block of headers larger than the limit given to [create] *)
@@ -25,6 +26,9 @@ type t = {
   mutable typ : int;
   mutable flags : int;
   mutable stream : int;
+  mutable ending : int;
+      (* the stream whose END_STREAM was seen, until its last byte, or -1 *)
+  mutable ends_here : bool; (* that last byte is this frame's last *)
 }
 
 let create ~max_block () =
@@ -38,7 +42,16 @@ let create ~max_block () =
     typ = 0;
     flags = 0;
     stream = 0;
+    ending = -1;
+    ends_here = false;
   }
+
+(* The end of a frame's payload. *)
+let frame_done t events =
+  if t.ends_here then (
+    events := End_stream t.ending :: !events;
+    t.ending <- -1;
+    t.ends_here <- false)
 
 let u32 s off = Int32.to_int (String.get_int32_be s off) land 0x7FFF_FFFF
 
@@ -81,12 +94,13 @@ let feed_from t n ~blit ~add =
       (match t.keep with Some b -> add b !pos k | None -> ());
       t.skip <- t.skip - k;
       pos := !pos + k;
-      if t.skip = 0 then
-        match t.keep with
+      if t.skip = 0 then (
+        (match t.keep with
         | Some b ->
             t.keep <- None;
             events := List.rev_append (event t (Buffer.contents b)) !events
-        | None -> ())
+        | None -> ());
+        frame_done t events))
     else
       let k = min (9 - t.hfill) (n - !pos) in
       blit !pos t.head t.hfill k;
@@ -101,9 +115,14 @@ let feed_from t n ~blit ~add =
         t.flags <- Bytes.get_uint8 t.head 4;
         t.stream <- Int32.to_int (Bytes.get_int32_be t.head 5) land 0x7FFF_FFFF;
         t.skip <- len;
-        (* DATA or HEADERS with END_STREAM *)
+        (* DATA or HEADERS with END_STREAM: the stream ends at the end of
+           this frame, or for a block of headers, at the end of the frame
+           with END_HEADERS. *)
         if (t.typ = 0 || t.typ = 1) && t.flags land 1 <> 0 then
-          events := End_stream t.stream :: !events;
+          t.ending <- t.stream;
+        t.ends_here <-
+          t.ending >= 0
+          && (t.typ = 0 || ((t.typ = 1 || t.typ = 9) && t.flags land 4 <> 0));
         (* Blocks of headers: HEADERS or PUSH_PROMISE, then CONTINUATION
            frames until END_HEADERS. *)
         if t.typ = 1 || t.typ = 5 then t.block <- len
@@ -115,7 +134,9 @@ let feed_from t n ~blit ~add =
           else if t.flags land 4 <> 0 then t.block <- -1;
         if (t.typ = 3 || t.typ = 7 || t.typ = 4) && len > 0 then
           t.keep <- Some (Buffer.create len);
-        if len = 0 then events := List.rev_append (event t "") !events)
+        if len = 0 then (
+          events := List.rev_append (event t "") !events;
+          frame_done t events))
   done;
   List.rev !events
 

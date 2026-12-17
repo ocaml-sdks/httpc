@@ -73,3 +73,8 @@ one file with both: ok
 a chain of two: ok
 a chain in the wrong order: the client certificate: public / private key combination
 a file that is not there: /nonexistent/client.pem: No such file or directory
+== names that cannot be checked
+200 HTTP/1.1
+cannot connect: TLS: cannot check a certificate for the name under_score.test, which is not a host name (the request was not sent) (sent: false)
+cannot connect: TLS: cannot check a certificate for the name my_bucket.example.test, which is not a host name (the request was not sent) (sent: false)
+connects: 1

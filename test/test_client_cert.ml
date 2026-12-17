@@ -243,3 +243,26 @@ let () =
   Sys.remove file;
   show "a file that is not there"
     (C.certificate_of_files ~chain:"/nonexistent/client.pem" ~key:file)
+
+(* Names that ocaml-tls cannot check a certificate against, an underscore
+   for instance: the request fails before it connects, rather than taking
+   any certificate the CA signed. The server's is for example.test. *)
+let () =
+  print "== names that cannot be checked";
+  Vrun.reset ();
+  serve
+    (Result.get_ok
+       (Tls.Config.server
+          ~certificates:(`Single ([ Certs.cert ], Certs.key))
+          ~alpn_protocols:[ "http/1.1" ] ()));
+  let client =
+    Client.create
+      ~config:{ C.default_config with tls = Ocaml_tls authenticator }
+      ()
+  in
+  Vrun.run (fun () ->
+      let* () = fetch client "https://example.test/" in
+      let* () = fetch client "https://under_score.test/" in
+      fetch client "https://my_bucket.example.test/");
+  Vrun.settle ();
+  print "connects: %d" !Vrun.connects

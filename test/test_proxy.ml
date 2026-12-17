@@ -1044,6 +1044,15 @@ let () =
       let* () = fetch client "https://example.test/" in
       fetch client "http://example.test/")
 
+(* A proxy's name that ocaml-tls cannot check a certificate against:
+   refused before any connection. *)
+let () =
+  test "https:// proxy: a name that cannot be checked"
+    ~proxy:"https://my_proxy.test:3128" ~tls:ocaml_tls (fun client ->
+      connect_proxy ~tls:(proxy_tls ())
+        (Open (origin ~tls:(server_tls [ "http/1.1" ])));
+      fetch client "https://example.test/")
+
 (* A proxy that answers the client's TLS hello with [answer]. *)
 let hello_proxy answer =
   proxy_host (fun _ b ->

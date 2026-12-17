@@ -365,6 +365,9 @@
   the proxy got the client's close_notify: false
   the proxy got the client's close_notify: false
   connections opened: 2
+== https:// proxy: a name that cannot be checked
+  cannot connect: proxy my_proxy.test:3128: TLS: ... [sent = false]
+  connections opened: 1
 == https:// proxy: a proxy that speaks no TLS
   cannot connect: proxy proxy.test:3128: TLS: ... [sent = false]
   the proxy's connection 1 got "a TLS hello, then an alert"

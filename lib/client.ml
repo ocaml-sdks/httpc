@@ -927,24 +927,31 @@ module Make (R : RUNNER) = struct
     maybe_close_socket conn
 
   (* ocaml-tls's configuration for a connection to [host]: its name, or its
-     address, checked against its certificate. *)
+     address, checked against its certificate. Without either, ocaml-tls
+     would check no name and take any certificate the authenticator
+     trusts: a host that is neither an address nor a name it takes (one
+     with an underscore, for instance) is refused. *)
   and ocaml_tls_config authenticator ~host ?certificates ?cached_ticket
       ?ticket_cache ~alpn () =
-    let peer_name, ip =
+    let peer =
       match Ipaddr.of_string host with
-      | Ok ip -> (None, Some ip)
+      | Ok ip -> Ok (None, Some ip)
       | Error _ -> (
-          match Domain_name.of_string host with
-          | Ok d -> (
-              match Domain_name.host d with
-              | Ok d -> (Some d, None)
-              | Error _ -> (None, None))
-          | Error _ -> (None, None))
+          match Result.bind (Domain_name.of_string host) Domain_name.host with
+          | Ok d -> Ok (Some d, None)
+          | Error _ ->
+              Error
+                (`Name
+                   ("cannot check a certificate for the name " ^ host
+                  ^ ", which is not a host name")))
     in
-    Tls.Config.client
-      ~authenticator:(strict_authenticator authenticator)
-      ~ciphers ?peer_name ?ip ?certificates ?cached_ticket ?ticket_cache
-      ~alpn_protocols:alpn ()
+    Result.bind peer (fun (peer_name, ip) ->
+        Result.map_error
+          (fun (`Msg m) -> `Certificate m)
+          (Tls.Config.client
+             ~authenticator:(strict_authenticator authenticator)
+             ~ciphers ?peer_name ?ip ?certificates ?cached_ticket ?ticket_cache
+             ~alpn_protocols:alpn ()))
 
   and open_connection t h =
     let http2 = t.config.http2 && not h.http1_only in
@@ -966,7 +973,8 @@ module Make (R : RUNNER) = struct
                 ~alpn ()
             with
             | Ok c -> Some (Ok c)
-            | Error (`Msg m) ->
+            | Error (`Name m) -> Some (Error ("TLS: " ^ m))
+            | Error (`Certificate m) ->
                 Some
                   (Error
                      (if certificates = None then "TLS: " ^ m
@@ -1043,7 +1051,7 @@ module Make (R : RUNNER) = struct
                  ()
              with
             | Ok c -> `Ocaml_tls c
-            | Error (`Msg m) -> `Error ("TLS: " ^ m))
+            | Error (`Name m | `Certificate m) -> `Error ("TLS: " ^ m))
       | Some { kind = Https; _ }, Runner_tls -> Some `Runner
       | Some { kind = Https; _ }, No_tls ->
           Some (`Error "an https:// proxy needs TLS in the configuration")

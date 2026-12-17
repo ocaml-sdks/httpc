@@ -665,7 +665,10 @@ module type S = sig
       [decompress] replaces the configuration's for this request: whether
       it asks for gzip, and decompresses the body ({!Httpc.Client.config}).
 
-      {!with_response} frees the connection itself. *)
+      {!with_response} frees the connection itself. It is also the safe
+      way to race requests: a response that comes as its request is
+      cancelled may still be returned, and a combinator such as [Lwt.pick]
+      or [Eio.Fiber.first] then drops it, with a body that nobody reads. *)
 
   val with_response :
     t ->

@@ -166,6 +166,41 @@ let main () =
         List.iter (print "%s") (List.sort compare !lines);
         Lwt.return ())
   in
+  (* Two responses that come in the same read: the second is resolved
+     before Lwt.pick, run after the first, cancels it, and Lwt.pick drops
+     it. With [send], its body, which nobody reads, would hold the
+     connection for ever; [with_response] releases it. *)
+  print "== Lwt.pick over two responses that come together";
+  let waiting = ref [] in
+  let h2 ~wake ~silence:_ reqd =
+    waiting := reqd :: !waiting;
+    if List.length !waiting = 2 then (
+      List.iter (fun r -> respond2 r `OK "both") !waiting;
+      waiting := [];
+      wake ())
+  in
+  let* l3 = listen ~tls:(server_tls [ "h2" ]) ~h2 handler in
+  let picky = Httpc_lwt.create ~tls ~config () in
+  let* () =
+    Lwt_list.iter_s
+      (fun i ->
+        let one p =
+          Httpc_lwt.with_response picky
+            {
+              meth = `GET;
+              url = Printf.sprintf "https://127.0.0.1:%d/%s%d" l3.port p i;
+              headers = [];
+              body = Empty;
+            }
+            (fun resp -> Httpc_lwt.Body.to_string resp.body)
+        in
+        let* _ = Lwt.pick [ one "a"; one "b" ] in
+        Lwt_unix.sleep 0.05)
+      (List.init 20 Fun.id)
+  in
+  Httpc_lwt.close picky;
+  let* () = Lwt_unix.sleep 0.3 in
+  print "after close, open: %d" (Httpc_lwt.connections picky);
   print "== cleartext, local only: an address that is not local";
   let* () = fetch client "http://192.0.2.1:9/" in
   print "== HTTP/2: a timeout, then no answer to the PING";

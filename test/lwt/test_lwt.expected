@@ -29,6 +29,8 @@ connections opened: 1, accepted: 1
 200 HTTP/2, you asked for /3
 200 HTTP/2, you asked for /4
 connections opened: 1, accepted: 1
+== Lwt.pick over two responses that come together
+after close, open: 0
 == cleartext, local only: an address that is not local
 cannot connect: 192.0.2.1: not a local address (192.0.2.1): refused in cleartext (http://) (the request was not sent)
 == HTTP/2: a timeout, then no answer to the PING

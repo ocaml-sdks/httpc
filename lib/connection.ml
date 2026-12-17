@@ -167,7 +167,8 @@ and t = {
   mutable write_failure : string option;
       (* The socket failed while writing: the reading goes on, since the
          server may have answered (an early error, typically). *)
-  mutable active : request list; (* in the order they started *)
+  active : (int, request) Hashtbl.t;
+      (* by stream id: one per HTTP/2 stream, id 0 over HTTP/1.1 *)
   mutable writer_waiter : (unit -> unit) option;
   mutable codec_writer_waiting : bool;
   mutable on_change : unit -> unit;
@@ -210,20 +211,31 @@ let is_going_away t =
   | P2 h -> H2.Client_connection.is_going_away h.h2
   | Pending | P1 _ -> false
 
-let active t = List.length t.active
+(* The active requests in the order they started: stream ids grow. Over
+   HTTP/1.1, there is one at most, with id 0. *)
+let in_order t =
+  Hashtbl.fold (fun _ r acc -> r :: acc) t.active []
+  |> List.sort (fun a b -> compare a.id b.id)
+
+let is_active r =
+  match Hashtbl.find_opt r.conn.active r.id with
+  | Some x -> x == r
+  | None -> false
+
+let active t = Hashtbl.length t.active
 
 let capacity t =
   if not (is_ready t) then 0
   else
     match t.proto with
     | Pending -> 0
-    | P1 _ -> if t.active = [] then 1 else 0
+    | P1 _ -> if Hashtbl.length t.active = 0 then 1 else 0
     | P2 h ->
         if H2.Client_connection.is_going_away h.h2 then 0
         else
           max 0
             (Option.value h.max_concurrent ~default:default_max_concurrent
-            - List.length t.active)
+            - Hashtbl.length t.active)
 
 let can_take t = capacity t > 0
 
@@ -248,13 +260,12 @@ let call_flushes r =
 
 let remove r =
   let t = r.conn in
-  if List.memq r t.active then
-    t.active <- List.filter (fun x -> x != r) t.active
+  if is_active r then Hashtbl.remove t.active r.id
 
 (* The connection can take another request once this one has its response
    read to its end and its body closed. *)
 let release r =
-  if r.ended && r.body_closed && List.memq r r.conn.active then (
+  if r.ended && r.body_closed && is_active r then (
     remove r;
     r.conn.on_change ())
 
@@ -299,7 +310,9 @@ let fail t msg =
   let reason =
     if t.handshake_refused then `Handshake_refused msg else `Failed msg
   in
-  List.iter (fun r -> if not (whole_h2 r) then request_error r reason) t.active;
+  List.iter
+    (fun r -> if not (whole_h2 r) then request_error r reason)
+    (in_order t);
   t.on_change ()
 
 (* Over HTTP/2, a PING: [k true] once acknowledged, [k false] if the
@@ -318,7 +331,7 @@ let shutdown t =
     (* An HTTP/2 response that came in full stands, as in [fail]. *)
     List.iter
       (fun r -> if not (whole_h2 r) then request_error r `Aborted)
-      t.active;
+      (in_order t);
     (match t.codec with
     | Some c -> c.codec_shutdown ()
     | None -> (
@@ -373,7 +386,7 @@ let end_reading t =
             | _ ->
                 if r.responded then `Failed "the connection closed"
                 else `Closed_before_response))
-      t.active;
+      (in_order t);
     t.on_change ())
 
 (* The codecs *)
@@ -528,7 +541,7 @@ let create ?tls ?https ?(protocol = `Http1) () =
       handshake_refused = false;
       heard = false;
       write_failure = None;
-      active = [];
+      active = Hashtbl.create 16;
       writer_waiter = None;
       codec_writer_waiting = false;
       on_change = ignore;
@@ -581,7 +594,7 @@ let append_plain t data =
 let fail_malformed t m =
   if t.failure = None then t.failure <- Some ("malformed response: " ^ m);
   t.head <- None;
-  List.iter (fun r -> request_error r (`Malformed_response m)) t.active;
+  List.iter (fun r -> request_error r (`Malformed_response m)) (in_order t);
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
   wake_writer t;
   t.on_change ()
@@ -608,7 +621,7 @@ let codec_raised t e =
   in
   List.iter
     (fun r -> if not (whole r) then request_error r (`Malformed_response m))
-    t.active;
+    (in_order t);
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
   wake_writer t;
   t.on_change ()
@@ -661,7 +674,7 @@ let tap_events t h events =
       | H2_tap.Rst_stream { stream; code = 0 } -> (
           (* NO_ERROR: the server needs no more of the request, after a
              complete response; before it, the response is cut short. *)
-          match List.find_opt (fun r -> r.id = stream) t.active with
+          match Hashtbl.find_opt t.active stream with
           | Some r when r.cut -> request_error r (cut_short r)
           | Some r ->
               if not r.body_closed then (
@@ -680,11 +693,11 @@ let scan t events =
   List.iter
     (function
       | H2_tap.End_stream stream -> (
-          match List.find_opt (fun r -> r.id = stream) t.active with
+          match Hashtbl.find_opt t.active stream with
           | Some r -> r.server_ended <- true
           | None -> ())
       | H2_tap.Rst_stream { stream; code = 0 } -> (
-          match List.find_opt (fun r -> r.id = stream) t.active with
+          match Hashtbl.find_opt t.active stream with
           | Some r when not r.server_ended -> r.cut <- true
           | _ -> ())
       | _ -> ())
@@ -762,7 +775,7 @@ let rec head_bytes t scanned =
       in
       if is_interim start then (
         (if String.sub start 9 3 = "100" then
-           match t.active with r :: _ -> continue_ r `Continue | [] -> ());
+           match in_order t with r :: _ -> continue_ r `Continue | [] -> ());
         t.interim <- t.interim + 1;
         if t.interim > max_interim then
           failed
@@ -775,7 +788,7 @@ let rec head_bytes t scanned =
         t.head <- None;
         (* A request that asks to switch protocols: httpun takes the head
            only, since what follows a 101 is the new protocol's. *)
-        (match (t.active, t.codec) with
+        (match (in_order t, t.codec) with
         | r :: _, Some c when r.upgrade ->
             ignore (codec_take t c i);
             Option.iter (fun p -> p.live <- true) t.pass
@@ -1221,7 +1234,7 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
       on_error;
     }
   in
-  t.active <- t.active @ [ r ];
+  Hashtbl.replace t.active r.id r;
   (match t.proto with
   | Pending -> assert false
   | P1 h1 ->

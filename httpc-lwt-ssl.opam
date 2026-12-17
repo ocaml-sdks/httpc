@@ -16,8 +16,8 @@ depends: [
   "lwt" {>= "5.6"}
   "lwt_ssl" {>= "1.2.0"}
   "ssl" {>= "0.7.0"}
+  "x509"
   "tls" {with-test}
-  "x509" {with-test}
   "odoc" {with-doc}
 ]
 build: [

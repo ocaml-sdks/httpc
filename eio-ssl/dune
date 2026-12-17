@@ -1,4 +1,4 @@
 (library
  (name httpc_eio_ssl)
  (public_name httpc-eio-ssl)
- (libraries httpc httpc-eio eio eio.unix eio-ssl ssl unix))
+ (libraries httpc httpc-eio eio eio.unix eio-ssl ssl x509 unix))

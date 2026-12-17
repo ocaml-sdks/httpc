@@ -13,7 +13,11 @@ is not worth it.
   authentication other than Basic (Digest, NTLM, Negotiate), which
   libcurl has when asked. httpc fails the requests that would go through
   such a proxy.
-- **Client certificates** (milestone 4), with ocaml-tls and with OpenSSL.
+- **Client certificates beyond the PEM record** (milestone 4): with
+  ocaml-tls, encrypted PEM keys, which x509 does not read (PKCS #12 it
+  does, with its password); a certificate for each host or each request,
+  which the pool would then have to key by. With OpenSSL, a context of
+  one's own already takes encrypted keys.
 - **WebSockets** (milestone 5): a connection handed over after
   `101 Switching Protocols`, for the OpenAI SDK's WebSocket transports.
 - **gRPC** (milestone 5): moving gcloud's gRPC client onto httpc. httpc

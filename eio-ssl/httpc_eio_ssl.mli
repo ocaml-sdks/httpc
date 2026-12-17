@@ -12,10 +12,22 @@
       ...
     ]} *)
 
-val context : ?ca_file:string -> unit -> Ssl.context
+val context :
+  ?ca_file:string ->
+  ?certificate:Httpc.Client.certificate ->
+  unit ->
+  Ssl.context
 (** An OpenSSL context for clients: TLS 1.2 or later, server certificates
-    checked against [ca_file] (PEM), or else the system's CA
-    certificates. The server's name is checked for each connection. *)
+    checked against [ca_file] (PEM), or else the system's CA certificates.
+    The server's name is checked for each connection. With [certificate],
+    the client shows that certificate to the servers that ask for one; it
+    raises [Failure] if OpenSSL does not take it.
+
+    A context of one's own can do more, before it is given to {!create}:
+    [Ssl.set_password_callback] then [Ssl.use_certificate ctx cert_file
+    key_file] loads a certificate chain and an encrypted key from PEM
+    files, as libcurl's [CURLOPT_SSLCERT], [CURLOPT_SSLKEY] and
+    [CURLOPT_KEYPASSWD] do. *)
 
 module Openssl : Httpc_eio.TLS with type tag = [ `Generic | `Unix ]
 module Runner : module type of Httpc_eio.Make_runner (Openssl)
@@ -33,7 +45,10 @@ val create :
   unit ->
   t
 (** A client, by default with {!default_config}, and a {!context} made
-    once a connection needs it. A new connection resumes the TLS session of
+    once a connection needs it, or at once with the configuration's
+    certificate ([Httpc.Client.config]), if any. A [context] of one's own
+    has its certificate, if any: with a certificate in the configuration
+    too, and [Runner_tls], this raises [Invalid_argument]. A new connection resumes the TLS session of
     an earlier one to the same host and port, when the server allows it. With [Ocaml_tls] in [config], it seeds
     ocaml-tls's generator as {!Httpc_eio.create} does. Eio's network is that of [Eio_main]
     ([Eio.Stdenv.net]), whose sockets have a Unix file descriptor, which

@@ -1,7 +1,7 @@
 (executable
  (name test_eio_ssl)
  (libraries httpc httpc-eio-ssl httpc_test_support listener httpun h2 tls
-  x509 eio eio_main))
+  x509 eio eio_main eio-ssl eio.unix ssl unix str ptime.clock.os))
 
 (rule
  (alias runtest)

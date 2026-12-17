@@ -156,7 +156,66 @@ let main ca_file =
   let* () = Lwt_unix.sleep 2.5 in
   print "open after 2.5 s: %d" (Httpc_lwt_ssl.connections client);
   List.iter Httpc_lwt_ssl.close [ client; pinging; stranger ];
-  Lwt.return ()
+  print "== client certificates";
+  let h2_ok ~wake ~silence:_ reqd =
+    H2.Reqd.respond_with_string reqd
+      (H2.Response.create
+         ~headers:(H2.Headers.of_list [ ("content-length", "6") ])
+         `OK)
+      "HTTP/2";
+    wake ()
+  in
+  let ok ~wake:_ ~close:_ reqd = respond reqd `OK "HTTP/1.1" in
+  let* asking1 = listen ~tls:(Certs.asking [ "http/1.1" ]) ok in
+  let* asking2 = listen ~tls:(Certs.asking [ "h2"; "http/1.1" ]) ~h2:h2_ok ok in
+  let right = { C.chain = [ Certs.client_cert ]; key = Certs.client_key }
+  and wrong =
+    { C.chain = [ Certs.other_client_cert ]; key = Certs.other_client_key }
+  in
+  let show_sent client url =
+    let* r =
+      Httpc_lwt_ssl.send client
+        { meth = "GET"; url; headers = []; body = Empty }
+    in
+    match r with
+    | Error ({ reason = `Connect m; _ } as e) ->
+        (* OpenSSL's messages change between versions: the start, and
+           whether they name the alert. *)
+        print "connect failed: %s... (sent: %b, bad certificate: %b)"
+          (String.sub m 0 (min 4 (String.length m)))
+          e.sent
+          (Str.string_match (Str.regexp ".*bad certificate") m 0);
+        Lwt.return ()
+    | Error e ->
+        print "%s (sent: %b)" (C.error_to_string e) e.sent;
+        Lwt.return ()
+    | Ok resp -> (
+        let* b = Httpc_lwt_ssl.Body.to_string resp.body in
+        match b with
+        | Ok body ->
+            print "%d %s" resp.status body;
+            Lwt.return ()
+        | Error e ->
+            print "body: %s" (C.error_to_string e);
+            Lwt.return ())
+  in
+  Lwt_list.iter_s
+    (fun (label, (l : listener)) ->
+      Lwt_list.iter_s
+        (fun (which, certificate) ->
+          print "%s, %s:" label which;
+          let context = Httpc_lwt_ssl.context ~ca_file ?certificate () in
+          let c = Httpc_lwt_ssl.create ~config ~context () in
+          let* () = show_sent c (url l "127.0.0.1" "/") in
+          let* () = show_sent c (url l "127.0.0.1" "/") in
+          Httpc_lwt_ssl.close c;
+          Lwt.return ())
+        [
+          ("the right one", Some right);
+          ("none", None);
+          ("another CA's", Some wrong);
+        ])
+    [ ("HTTP/1.1, TLS 1.3", asking1); ("HTTP/2, TLS 1.3", asking2) ]
 
 let () =
   let ca_file = Filename.temp_file "httpc" ".pem" in

@@ -65,11 +65,23 @@ gcloud's HTTP/2 connection, and of httpun's and h2's own connections.
 A connection has two parts:
 
 - **TLS**, through `Tls.Engine` from ocaml-tls, which also has no I/O.
-  The handshake offers ALPN `h2` and `http/1.1`. TLS can also be left to
-  the runner (below).
+  The handshake offers, through ALPN, `h2` and `http/1.1`, or those of
+  the two that the client speaks. TLS can also be left to the runner
+  (below).
 - **The protocol**, chosen by ALPN once the handshake is done: HTTP/1.1
-  over httpun, or HTTP/2 over h2. A connection in clear speaks
-  HTTP/1.1, or HTTP/2 with prior knowledge (h2c), for tests.
+  over httpun, or HTTP/2 over h2. A client that does not speak HTTP/1.1
+  fails the connection when ALPN chooses anything else than `h2`. A
+  connection in clear speaks HTTP/1.1, or HTTP/2 from the first byte
+  (h2c, "prior knowledge").
+
+The protocols that a client speaks are a list (`config.protocols`):
+HTTP/1.1, HTTP/2 over TLS, and HTTP/2 in clear, as Go's
+`Transport.Protocols` has them. The default speaks HTTP/1.1 and HTTP/2
+over TLS. A gRPC client speaks HTTP/2 only, in clear too, for the local
+emulators of Google's services. Through an http:// or https:// proxy, an
+http request in HTTP/2 goes through a tunnel, as an upgrade does, since
+a proxy forwards HTTP/1.1. HTTP/3 would be one more protocol in the
+list.
 
 httpun's and h2's client connections take care of the wire format. The
 connection adds what the pool needs to know: whether it can take one

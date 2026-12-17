@@ -141,6 +141,7 @@ type proxy = Proxy.config =
   | Proxy of { url : string; no_proxy : string }
 
 type cleartext = Cleartext_anywhere | Cleartext_local | No_cleartext
+type protocol = [ `Http1_1 | `Http2 | `Http2_cleartext ]
 
 type config = {
   max_connections : int;
@@ -150,7 +151,7 @@ type config = {
   http2_idle_ping_interval : float;
   http2_busy_ping : float;
   connect_timeout : float;
-  http2 : bool;
+  protocols : protocol list;
   ping_timeout : float;
   max_lifetime : float;
   non_idempotent_reuse : float;
@@ -174,7 +175,7 @@ let default_config =
     http2_idle_ping_interval = 30.;
     http2_busy_ping = infinity;
     connect_timeout = 20.;
-    http2 = true;
+    protocols = [ `Http1_1; `Http2 ];
     ping_timeout = 5.;
     max_lifetime = 600.;
     non_idempotent_reuse = 5.;
@@ -497,6 +498,8 @@ module Make (R : RUNNER) = struct
   }
 
   let create ~tls ?certificate ?(config = default_config) scope =
+    if config.protocols = [] then
+      invalid_arg "Httpc.Client.create: no protocol in config.protocols";
     {
       config;
       tls;
@@ -508,6 +511,26 @@ module Make (R : RUNNER) = struct
       stats = no_stats;
       closing = false;
     }
+
+  let allows t p = List.mem p t.config.protocols
+
+  (* Why the client cannot send a request with that scheme, if it cannot:
+     none of its protocols carries it. *)
+  let unspoken t ~https ~upgrade =
+    if upgrade && not (allows t `Http1_1) then
+      Some
+        "an upgrade needs HTTP/1.1, which the client does not speak \
+         (config.protocols)"
+    else if https && not (allows t `Http1_1 || allows t `Http2) then
+      Some
+        "https needs HTTP/1.1 or HTTP/2, which the client does not speak \
+         (config.protocols)"
+    else if (not https) && not (allows t `Http1_1 || allows t `Http2_cleartext)
+    then
+      Some
+        "http needs HTTP/1.1 or HTTP/2 in clear, which the client does not \
+         speak (config.protocols)"
+    else None
 
   let rec drop_cancelled q =
     match Queue.peek_opt q.queue with
@@ -1040,8 +1063,11 @@ module Make (R : RUNNER) = struct
              ~alpn_protocols:alpn ()))
 
   and open_connection t h =
-    let http2 = t.config.http2 && not h.http1_only in
-    let alpn = if http2 then [ "h2"; "http/1.1" ] else [ "http/1.1" ] in
+    let http2 = allows t `Http2 && not h.http1_only in
+    let http1 = allows t `Http1_1 || h.http1_only in
+    let alpn =
+      (if http2 then [ "h2" ] else []) @ if http1 then [ "http/1.1" ] else []
+    in
     let tls =
       if not h.https then None
       else
@@ -1077,9 +1103,13 @@ module Make (R : RUNNER) = struct
       | _ when runner_tls ->
           ( Connection.create ~sensitive ~https:true ~protocol:`Chosen_later (),
             None )
-      | Some (Ok tls) -> (Connection.create ~sensitive ~tls (), None)
+      | Some (Ok tls) -> (Connection.create ~sensitive ~http1 ~tls (), None)
       | Some (Error m) -> (Connection.create ~sensitive ~https:true (), Some m)
-      | None -> (Connection.create ~sensitive (), None)
+      | None ->
+          ( Connection.create ~sensitive
+              ~protocol:(if http1 then `Http1 else `Http2)
+              (),
+            None )
     in
     let conn =
       {
@@ -1267,14 +1297,18 @@ module Make (R : RUNNER) = struct
             in
             at_proxy := false;
             let* () =
-              if runner_tls && not (stopped ()) then (
+              if runner_tls && not (stopped ()) then
                 let* _, chosen =
                   start_tls (Option.get conn.socket) ~host:h.name ~port:h.port
                     ~alpn
                 in
-                Connection.choose c
-                  (if chosen = Some "h2" && http2 then `Http2 else `Http1);
-                return ())
+                if chosen = Some "h2" && http2 then (
+                  Connection.choose c `Http2;
+                  return ())
+                else if http1 then (
+                  Connection.choose c `Http1;
+                  return ())
+                else R.fail (Failure (Connection.not_http2 chosen))
               else return ()
             in
             if stopped () then (
@@ -1531,11 +1565,13 @@ module Make (R : RUNNER) = struct
             down = None;
             tickets = [];
             protocol =
-              (if
-                 u.https && t.config.http2 && (not http1_only)
-                 && match t.tls with No_tls -> false | _ -> true
-               then `Unknown
-               else `Http1);
+              (if http1_only then `Http1
+               else if u.https then
+                 if not (allows t `Http2) then `Http1
+                 else if not (allows t `Http1_1) then `Http2
+                 else `Unknown
+               else if allows t `Http1_1 then `Http1
+               else `Http2);
           }
         in
         Hashtbl.add t.hosts key h;
@@ -2222,6 +2258,17 @@ module Make (R : RUNNER) = struct
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
+    | Ok u when unspoken t ~https:u.https ~upgrade:(upgrade <> None) <> None ->
+        return
+          (Error
+             {
+               sent = false;
+               reused = false;
+               reason =
+                 `Url
+                   (Option.get
+                      (unspoken t ~https:u.https ~upgrade:(upgrade <> None)));
+             })
     | Ok _ when invalid_request req <> None ->
         return
           (Error
@@ -2251,7 +2298,9 @@ module Make (R : RUNNER) = struct
               | None -> Direct
               | Some ({ kind = Socks5 | Socks5h; _ } as p) -> Socks p
               | Some p ->
-                  if u.https || upgrade <> None then Tunnel p else Forward p
+                  if u.https || upgrade <> None || not (allows t `Http1_1) then
+                    Tunnel p
+                  else Forward p
             in
             let refused =
               match (route, t.tls) with

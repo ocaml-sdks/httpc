@@ -57,7 +57,8 @@ The outer result is the request's; the inner one is the body's.
 Connections are pooled per host, with a limit on their number and a
 queue for the requests that wait. Over HTTP/2, many requests share one
 connection, and the server's protocol is chosen when the connection
-opens.
+opens. A client can also be limited to HTTP/2, over TLS and in clear,
+as gRPC requires.
 
 Each step of a request has its own timeout: waiting for a connection,
 connecting, waiting for the response, and reading the body. Requests can

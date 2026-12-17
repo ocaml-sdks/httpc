@@ -156,6 +156,7 @@ and pass = {
 and t = {
   sensitive : string -> bool; (* headers never indexed by HPACK *)
   https : bool;
+  http1 : bool; (* whether ALPN may settle on HTTP/1.1 *)
   mutable proto : proto;
   mutable codec : codec option;
   mutable tls : tls;
@@ -525,6 +526,10 @@ let start_codec t protocol =
               };
           t.codec <- Some (h2_codec h2))
 
+let not_http2 chosen =
+  "the server does not speak HTTP/2: ALPN "
+  ^ match chosen with Some p -> "chose " ^ p | None -> "chose nothing"
+
 let choose t protocol =
   start_codec t protocol;
   wake_writer t;
@@ -532,7 +537,7 @@ let choose t protocol =
 
 let create
     ?(sensitive = fun n -> n = "authorization" || n = "proxy-authorization")
-    ?tls ?https ?(protocol = `Http1) () =
+    ?tls ?https ?(http1 = true) ?(protocol = `Http1) () =
   let out = Queue.create () in
   let tls_state =
     match tls with
@@ -546,6 +551,7 @@ let create
     {
       sensitive;
       https = Option.value https ~default:(tls <> None);
+      http1;
       proto = Pending;
       codec = None;
       tls = tls_state;
@@ -1014,10 +1020,14 @@ let received t data =
           else (
             t.tls <- Established st;
             if was_handshaking then (
-              start_codec t
-                (match Tls.Engine.epoch st with
-                | Ok { alpn_protocol = Some "h2"; _ } -> `Http2
-                | _ -> `Http1);
+              let chosen =
+                match Tls.Engine.epoch st with
+                | Ok { alpn_protocol; _ } -> alpn_protocol
+                | Error () -> None
+              in
+              if chosen = Some "h2" then start_codec t `Http2
+              else if t.http1 then start_codec t `Http1
+              else fail t (not_http2 chosen);
               t.on_change ()));
           Option.iter
             (fun d ->

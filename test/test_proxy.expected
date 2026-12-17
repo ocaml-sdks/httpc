@@ -231,6 +231,11 @@
 == http, a proxy that refuses connections
   cannot connect: proxy proxy.test:3128: connection refused (the request was not sent) [sent = false]
   connections opened: 1
+== http, HTTP/2 in clear only: a tunnel, not the absolute form
+  200 HTTP/2 /a
+  200 HTTP/2 /b
+  the proxy's connection 1 got "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n"
+  connections opened: 1
 == https through a tunnel, ocaml-tls, HTTP/1.1
   200 HTTP/1.1 /a
   200 HTTP/1.1 /b

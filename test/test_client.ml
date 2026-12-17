@@ -1018,11 +1018,138 @@ let () =
 
 let () =
   test "HTTP/2 not offered: HTTP/1.1" ~tls:C.Runner_tls
-    ~config:{ C.default_config with http2 = false } (fun client ->
+    ~config:{ C.default_config with protocols = [ `Http1_1 ] } (fun client ->
       serve2
         ~h1:(fun reqd -> respond reqd `OK "HTTP/1.1")
         (fun _ _ reqd -> respond2 reqd `OK "HTTP/2");
       fetch client "https://example.test/")
+
+(* The protocols that the client speaks. *)
+let h2_only = { C.default_config with protocols = [ `Http2 ] }
+
+let fetch_sent client url =
+  let* r = get client url in
+  match r with
+  | Error e ->
+      print "%s%s" (C.error_to_string e)
+        (if e.sent then "" else " [sent = false]");
+      Vrun.return ()
+  | Ok resp ->
+      let* body = Client.Body.to_string resp.body in
+      print "%d %s" resp.status
+        (match body with Ok b -> b | Error e -> C.error_to_string e);
+      Vrun.return ()
+
+let show_alpn () =
+  List.iter
+    (fun (_, _, alpn) -> print "ALPN offered: %s" (String.concat ", " alpn))
+    (List.rev !Vrun.tls_started)
+
+let () =
+  test "HTTP/2 only, the runner's TLS: a server that speaks it"
+    ~tls:C.Runner_tls ~config:h2_only (fun client ->
+      serve2
+        ~h1:(fun reqd -> respond reqd `OK "HTTP/1.1")
+        (fun _ conn reqd ->
+          respond2 reqd `OK (Printf.sprintf "HTTP/2, conn %d" conn));
+      let* () = fetch client "https://example.test/a" in
+      let* () = fetch client "https://example.test/b" in
+      show_alpn ();
+      Vrun.return ())
+
+let () =
+  test "HTTP/2 only, the runner's TLS: a server that speaks HTTP/1.1 only"
+    ~tls:C.Runner_tls ~config:h2_only (fun client ->
+      serve (fun _ _ reqd -> respond reqd `OK "HTTP/1.1");
+      fetch_sent client "https://example.test/")
+
+let server_tls_h2 =
+  Result.get_ok
+    (Tls.Config.server
+       ~certificates:(`Single ([ Certs.cert ], Certs.key))
+       ~alpn_protocols:[ "h2"; "http/1.1" ] ())
+
+let server_tls_no_alpn =
+  Result.get_ok
+    (Tls.Config.server ~certificates:(`Single ([ Certs.cert ], Certs.key)) ())
+
+let () =
+  test "HTTP/2 only, ocaml-tls: a server that speaks it"
+    ~tls:(C.Ocaml_tls authenticator) ~config:h2_only (fun client ->
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               Server.create ~tls:server_tls_h2
+                 ~h2:(fun reqd -> respond2 reqd `OK "HTTP/2")
+                 (fun reqd -> respond reqd `OK "HTTP/1.1")));
+      fetch client "https://example.test/")
+
+let () =
+  test "HTTP/2 only, ocaml-tls: a server without ALPN"
+    ~tls:(C.Ocaml_tls authenticator) ~config:h2_only (fun client ->
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               Server.create ~tls:server_tls_no_alpn (fun reqd ->
+                   respond reqd `OK "HTTP/1.1")));
+      fetch_sent client "https://example.test/")
+
+let () =
+  test "HTTP/2 in clear: from the first byte, one connection"
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    (fun client ->
+      serve2
+        ~h1:(fun reqd -> respond reqd `OK "HTTP/1.1")
+        (fun _ conn reqd ->
+          respond2 reqd `OK (Printf.sprintf "HTTP/2, conn %d" conn));
+      let* () = fetch client "http://example.test/a" in
+      fetch client "http://example.test/b")
+
+let () =
+  test "gRPC's protocols: HTTP/2 over https and over http" ~tls:C.Runner_tls
+    ~config:{ C.default_config with protocols = [ `Http2; `Http2_cleartext ] }
+    (fun client ->
+      serve2
+        ~h1:(fun reqd -> respond reqd `OK "HTTP/1.1")
+        (fun _ conn reqd ->
+          respond2 reqd `OK (Printf.sprintf "HTTP/2, conn %d" conn));
+      let* () = fetch client "https://example.test/" in
+      fetch client "http://example.test/")
+
+let () =
+  test "schemes that none of the protocols carries" ~tls:C.Runner_tls
+    ~config:h2_only (fun client ->
+      let* () = fetch_sent client "http://example.test/" in
+      let* r =
+        Client.upgrade client ~protocol:"websocket"
+          {
+            meth = `GET;
+            url = "wss://example.test/";
+            headers = [];
+            body = Empty;
+          }
+      in
+      (match r with
+      | Error e -> print "upgrade: %s" (C.error_to_string e)
+      | Ok _ -> print "upgrade: went");
+      Vrun.return ())
+
+let () =
+  test "https, HTTP/2 in clear only" ~tls:C.Runner_tls
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    (fun client -> fetch_sent client "https://example.test/")
+
+let () =
+  print "== no protocol at all";
+  match
+    Client.create ~tls:C.No_tls
+      ~config:{ C.default_config with protocols = [] }
+      ()
+  with
+  | _ -> print "made"
+  | exception Invalid_argument m -> print "Invalid_argument: %s" m
 
 let () =
   test "HTTP/2: a timeout resets its stream, not the connection"

@@ -59,7 +59,7 @@ let client_tls =
 let config =
   {
     C.default_config with
-    http2 = proto = "h2";
+    protocols = (if proto = "h2" then [ `Http1_1; `Http2 ] else [ `Http1_1 ]);
     max_connections = (if proto = "h2" then 1 else n);
     proxy = No_proxy;
     (* With BENCH_TIMEOUTS=off, no timer per request: what they cost. *)

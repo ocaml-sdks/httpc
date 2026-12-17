@@ -182,6 +182,31 @@ val certificate_of_files :
 
 (** {1 Configuration} *)
 
+type protocol =
+  [ `Http1_1  (** HTTP/1.1, for http and https URLs. *)
+  | `Http2
+    (** HTTP/2 over TLS, for https URLs. The server chooses it through
+        ALPN. *)
+  | `Http2_cleartext
+    (** HTTP/2 without TLS, for http URLs, when [`Http1_1] is not in the
+        list. The client speaks HTTP/2 from the first byte, as gRPC's local
+        emulators expect: the server must speak it too. Through an http://
+        or https:// proxy, the request goes through a tunnel. *)
+  ]
+(** A protocol that the client may speak, in the [protocols] field of
+    {!config}. This type may gain cases in later versions, such as
+    HTTP/3.
+
+    The default, [[`Http1_1; `Http2]], speaks HTTP/1.1 over http, and over
+    https whichever of the two the server prefers. A gRPC client, which
+    needs HTTP/2, uses [[`Http2; `Http2_cleartext]]: an https server that
+    does not choose HTTP/2 then fails the request with [`Connect], and
+    http URLs use HTTP/2 too.
+
+    A request whose scheme none of the protocols carries fails with
+    [`Url]; so does {!S.upgrade} without [`Http1_1]. A {!config} without
+    any protocol makes a driver's [create] raise [Invalid_argument]. *)
+
 (** Which hosts http:// and ws:// URLs may reach, since their bytes travel
     unencrypted. It is the [cleartext] field of {!config}. *)
 type cleartext =
@@ -273,10 +298,9 @@ type config = {
   connect_timeout : float;
       (** Seconds to open a connection: TCP, a proxy's tunnel, and TLS,
           together. *)
-  http2 : bool;
-      (** Whether https connections offer HTTP/2. The server chooses
-          between HTTP/2 and HTTP/1.1 when the connection opens. http URLs
-          always use HTTP/1.1. *)
+  protocols : protocol list;
+      (** The protocols that the client speaks. With https, the server
+          chooses among those offered, when the connection opens. *)
   ping_timeout : float;
       (** Seconds to wait for the answer to a PING before taking the server
           as gone. The connection then fails with its requests in progress,
@@ -430,7 +454,7 @@ val default_config : config
     - [http2_idle_ping_interval = 30.]
     - [http2_busy_ping = infinity]: no PINGs while busy
     - [connect_timeout = 20.]
-    - [http2 = true]
+    - [protocols = [`Http1_1; `Http2]]
     - [ping_timeout = 5.]
     - [max_lifetime = 600.]
     - [non_idempotent_reuse = 5.]
@@ -462,7 +486,9 @@ type error = {
     [ `Url of string
       (** The URL cannot be used: it is not http or https, or it has
           characters that a URL does not allow, such as spaces or line
-          breaks. They must be percent-encoded. *)
+          breaks, which must be percent-encoded. Or the client cannot
+          speak its scheme: https with [No_tls], or a scheme that none of
+          its [protocols] carries. *)
     | `Invalid_request of string
       (** The method, or a header's name or value, has characters that
           HTTP does not allow, such as line breaks, which would change the

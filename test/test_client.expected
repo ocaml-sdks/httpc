@@ -197,6 +197,37 @@ connections opened: 4, open: 4, requests: 4
 == HTTP/2 not offered: HTTP/1.1
 200 HTTP/1.1 (at 0s)
 connections opened: 1, open: 1, requests: 1
+== HTTP/2 only, the runner's TLS: a server that speaks it
+200 HTTP/2, conn 1 (at 0s)
+200 HTTP/2, conn 1 (at 0s)
+ALPN offered: h2
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2 only, the runner's TLS: a server that speaks HTTP/1.1 only
+cannot connect: the server does not speak HTTP/2: ALPN chose http/1.1 (the request was not sent) [sent = false]
+connections opened: 1, open: 0, connect failures: 1
+== HTTP/2 only, ocaml-tls: a server that speaks it
+200 HTTP/2 (at 0s)
+connections opened: 1, open: 1, requests: 1
+== HTTP/2 only, ocaml-tls: a server without ALPN
+cannot connect: the server does not speak HTTP/2: ALPN chose nothing (the request was not sent) [sent = false]
+connections opened: 1, open: 0, connect failures: 1
+== HTTP/2 in clear: from the first byte, one connection
+200 HTTP/2, conn 1 (at 0s)
+200 HTTP/2, conn 1 (at 0s)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== gRPC's protocols: HTTP/2 over https and over http
+200 HTTP/2, conn 1 (at 0s)
+200 HTTP/2, conn 2 (at 0s)
+connections opened: 2, open: 2, requests: 2
+== schemes that none of the protocols carries
+http needs HTTP/1.1 or HTTP/2 in clear, which the client does not speak (config.protocols) (the request was not sent) [sent = false]
+upgrade: an upgrade needs HTTP/1.1, which the client does not speak (config.protocols) (the request was not sent)
+connections opened: 0, open: 0
+== https, HTTP/2 in clear only
+https needs HTTP/1.1 or HTTP/2, which the client does not speak (config.protocols) (the request was not sent) [sent = false]
+connections opened: 0, open: 0
+== no protocol at all
+Invalid_argument: Httpc.Client.create: no protocol in config.protocols
 == HTTP/2: a timeout resets its stream, not the connection
 timeout
 200 conn 1 (at 1s)

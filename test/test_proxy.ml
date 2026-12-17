@@ -648,11 +648,17 @@ let fetch ?(headers = []) ?(label = "") client url =
 (* The tests send http requests to hosts that are not local: in cleartext
    to any host, unless the test says otherwise. *)
 let test name ?(proxy = proxy_url) ?(no_proxy = "") ?(tls = C.No_tls)
-    ?(cleartext = C.Cleartext_anywhere) f =
+    ?(cleartext = C.Cleartext_anywhere)
+    ?(protocols = C.default_config.protocols) f =
   print "== %s" name;
   Vrun.reset ();
   let config =
-    { C.default_config with proxy = Proxy { url = proxy; no_proxy }; cleartext }
+    {
+      C.default_config with
+      proxy = Proxy { url = proxy; no_proxy };
+      cleartext;
+      protocols;
+    }
   in
   let client = Client.create ~tls ~config () in
   (match Vrun.run (fun () -> f client) with
@@ -728,6 +734,13 @@ let () =
   test "http, a proxy that refuses connections" (fun client ->
       (Vrun.hosts := fun _ -> Vrun.Refuse);
       fetch client "http://example.test/")
+
+let () =
+  test "http, HTTP/2 in clear only: a tunnel, not the absolute form"
+    ~protocols:[ `Http2_cleartext ] (fun client ->
+      connect_proxy (Open (origin ~h2:true));
+      let* () = fetch client "http://example.test/a" in
+      fetch client "http://example.test/b")
 
 let ocaml_tls = C.Ocaml_tls authenticator
 

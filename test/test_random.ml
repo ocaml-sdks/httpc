@@ -280,7 +280,9 @@ let run_seed seed =
       http2_idle_ping_interval = 0.;
       http2_busy_ping = infinity;
       connect_timeout = 0.5 +. Random.State.float rng 3.;
-      http2 = Random.State.int rng 4 > 0;
+      protocols =
+        (if Random.State.int rng 4 > 0 then [ `Http1_1; `Http2 ]
+         else [ `Http1_1 ]);
       ping_timeout = 0.5 +. Random.State.float rng 5.;
       max_lifetime =
         (if Random.State.bool rng then 2. +. Random.State.float rng 20.
@@ -313,7 +315,8 @@ let run_seed seed =
   in
   trace "seed %d: %s, HTTP/2 %b, cap %d, idle %.2fs, lifetime %.2fs" seed
     (if https then "https" else "http")
-    config.http2 config.max_connections config.idle_timeout config.max_lifetime;
+    (List.mem `Http2 config.protocols)
+    config.max_connections config.idle_timeout config.max_lifetime;
   let client =
     Client.create ~tls:(if https then Runner_tls else No_tls) ~config ()
   in

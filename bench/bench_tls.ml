@@ -73,7 +73,12 @@ let () =
       List.iter
         (fun (name, tls) ->
           Printf.printf "%s, %s\n%!" name protocol;
-          let config = { C.default_config with http2 } in
+          let config =
+            {
+              C.default_config with
+              protocols = (if http2 then [ `Http1_1; `Http2 ] else [ `Http1_1 ]);
+            }
+          in
           let client () =
            fun sw ->
             Httpc_eio_ssl.create ~tls ~config ~context ~sw ~net ~clock ()

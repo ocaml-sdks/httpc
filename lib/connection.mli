@@ -34,13 +34,16 @@ val create :
   ?sensitive:(string -> bool) ->
   ?tls:Tls.Config.client ->
   ?https:bool ->
+  ?http1:bool ->
   ?protocol:[ protocol | `Chosen_later ] ->
   unit ->
   t
 (** A connection, over TLS with [tls], or in clear. [tls] gives the
     server's name for SNI and for checking its certificate, and the
     protocols that ALPN offers. In clear, [protocol] is the protocol
-    (HTTP/1.1 by default), or [`Chosen_later] with {!choose}. [https] (by
+    (HTTP/1.1 by default), or [`Chosen_later] with {!choose}. Without
+    [http1] (true by default), a TLS handshake whose ALPN does not choose
+    [h2] fails the connection, with {!not_http2}'s message. [https] (by
     default, whether there is [tls]) is the scheme of HTTP/2's requests.
     Over HTTP/2, the headers whose name, in lowercase, is [sensitive] are
     never indexed by HPACK: by default, [authorization] and
@@ -53,6 +56,10 @@ val set_proxy_tls : t -> Tls.Engine.state -> unit
     through it both ways, and its close_notify follows the connection's. A
     failure of it fails the connection, with a message that starts with
     ["TLS to the proxy: "]. *)
+
+val not_http2 : string option -> string
+(** The message of a connection that must be HTTP/2, given what ALPN
+    chose. *)
 
 val choose : t -> protocol -> unit
 (** The protocol of a connection in clear made without one. *)

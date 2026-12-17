@@ -41,7 +41,9 @@ The tests run the client on a virtual clock, against servers (httpun's
 and h2's) that have no I/O either, and the Eio, Lwt and Async runners on
 real sockets. They also replay the inputs found by fuzzing httpun's and
 h2's clients, HPACK and the whole client (`fuzz/`), which a daily
-workflow keeps fuzzing.
+workflow keeps fuzzing. Servers that https must refuse, an expired
+certificate or an old TLS version for instance, are tried with both TLS
+libraries; `checks/badssl`, run by hand, tries those of badssl.com.
 `bench/run.sh` compares ocaml-tls with OpenSSL against lighttpd.
 `bench/run_h2.sh` sends many small requests at once over one HTTP/2
 connection, and downloads, against Go's net/http, with a given checkout

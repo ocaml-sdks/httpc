@@ -1,0 +1,4 @@
+; By hand, over the network: dune exec checks/badssl/badssl.exe
+(executable
+ (name badssl)
+ (libraries httpc httpc-eio httpc-eio-ssl eio eio_main))

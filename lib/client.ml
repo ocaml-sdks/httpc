@@ -1159,7 +1159,9 @@ module Make (R : RUNNER) = struct
   let host ?(http1_only = false) t (u : Url.t) route =
     let key =
       match route with
-      | Direct -> Printf.sprintf "%b/%s/%d" u.https u.host u.port
+      | Direct ->
+          String.concat ""
+            [ string_of_bool u.https; "/"; u.host; "/"; string_of_int u.port ]
       | Forward p -> "forward/" ^ p.key
       | Tunnel p ->
           Printf.sprintf "%b/%s/%d/tunnel/%s" u.https u.host u.port p.key

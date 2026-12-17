@@ -43,6 +43,9 @@ real sockets. They also replay the inputs found by fuzzing httpun's and
 h2's clients, HPACK and the whole client (`fuzz/`), which a daily
 workflow keeps fuzzing.
 `bench/run.sh` compares ocaml-tls with OpenSSL against lighttpd.
+`bench/run_h2.sh` sends many small requests at once over one HTTP/2
+connection, and downloads, against Go's net/http, with a given checkout
+of h2.
 
 ## Building
 

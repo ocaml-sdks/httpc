@@ -1,0 +1,5 @@
+; httpc with many requests at once, over HTTP/2 or HTTP/1.1: bench/run_h2.sh.
+(executable
+ (name bench_h2)
+ (libraries httpc httpc-eio httpc-eio-ssl httpc-lwt httpc-lwt-ssl x509
+  ptime.clock.os eio eio_main lwt lwt.unix unix))

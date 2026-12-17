@@ -368,7 +368,18 @@ let () =
   case "trailers that never end" (fun s ~conn:_ ~stream:_ ~n:_ ->
       Server.send s
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n";
-      endless s "X-a: b\r\n");
+      (* 1 KiB at a time: httpun takes 64 KiB of trailers. *)
+      endless s (String.concat "" (List.init 128 (fun _ -> "X-a: b\r\n"))));
+  case "a trailer line that never ends" (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        "HTTP/1.1 200 OK\r\n\
+         Transfer-Encoding: chunked\r\n\
+         \r\n\
+         2\r\n\
+         ok\r\n\
+         0\r\n\
+         X-a: ";
+      endless s (String.make 1024 'a'));
   case "empty chunks, for ever" (fun s ~conn:_ ~stream:_ ~n:_ ->
       Server.send s
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n";

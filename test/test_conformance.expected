@@ -694,12 +694,44 @@
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
   conforms
 == trailers
-  RFC 9112 §7.1.2: a trailer section, not given to the caller
+  RFC 9112 §7.1.2: a trailer section, given to the caller after the body
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "chunked"] "ok"
+  1. GET /: 200 [Transfer-Encoding: "chunked"] "ok", trailers [X-T: "1"; X-U: "2"]
   conn 1 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 open; opened 1, reused 1, sent again 0
+  conforms
+== obs-fold in a trailer field
+  RFC 9112 §5.2: a user agent MUST replace each obs-fold with SP, in a trailer field as in a header field
+  conn 1 <- GET / HTTP/1.1
+  1. GET /: 200 [Transfer-Encoding: "chunked"] "ok", trailers [X-T: "a b"]
+  conn 1 <- GET /next HTTP/1.1
+  2. GET /next: 200 [Content-Length: "4"] "next"
+  conn 1 open; opened 1, reused 1, sent again 0
+  conforms
+== a control character (0x01) in a trailer field
+  RFC 9110 §5.5: other control characters are invalid, and MAY be kept; in a trailer field as in a header field
+  conn 1 <- GET / HTTP/1.1
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: in the trailers, a control character in the value of X-T
+  conn 2 <- GET /next HTTP/1.1
+  2. GET /next: 200 [Content-Length: "4"] "next"
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
+  conforms, a choice: the response fails, as it does for a header field with one
+== a bare LF in a trailer field
+  RFC 9110 §5.5: CR, LF and NUL in a value: MUST reject the message or replace them with SP
+  conn 1 <- GET / HTTP/1.1
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: a CR, LF or NUL inside a trailer line
+  conn 2 <- GET /next HTTP/1.1
+  2. GET /next: 200 [Content-Length: "4"] "next"
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
+  conforms
+== a trailer line that is not a field
+  RFC 9112 §7.1.2: trailer-section = *( field-line CRLF )
+  conn 1 <- GET / HTTP/1.1
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: trailers>header: char ':'
+  conn 2 <- GET /next HTTP/1.1
+  2. GET /next: 200 [Content-Length: "4"] "next"
+  conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
   conforms
 == bare LF in the chunked framing
   RFC 9112 §2.2: a recipient MAY take a bare LF for a line terminator
@@ -1271,4 +1303,4 @@
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
   conforms
 
-163 cases, 0 deviations, 0 failed
+167 cases, 0 deviations, 0 failed

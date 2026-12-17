@@ -92,7 +92,7 @@ type request = {
   mutable expected : int64 option;
       (* HTTP/2: the body's length, from Content-Length *)
   mutable received : int64; (* HTTP/2: the bytes of the body read *)
-  mutable trailers : (string * string) list; (* HTTP/2: the response's *)
+  mutable trailers : (string * string) list; (* the response's *)
   upgrade : bool; (* HTTP/1.1: asks to switch protocols *)
   on_response : response -> unit;
   on_error : error -> unit;
@@ -693,6 +693,23 @@ let scan t events =
 let headers_size l =
   List.fold_left (fun n (k, v) -> n + String.length k + String.length v + 4) 0 l
 
+(* Trailers are checked as headers are, the size of their block too. h2
+   refuses pseudo-headers, upper-case names, and bytes that a field may not
+   hold, itself; httpun reads the fields of a trailer section as those of a
+   head, within 64 KiB. *)
+let bad_trailers trailers =
+  if headers_size trailers > max_head then
+    Some (Printf.sprintf "trailers larger than %d KiB" (max_head / 1024))
+  else
+    match
+      List.find_opt (fun (n, _) -> String.length n > 0 && n.[0] = ':') trailers
+    with
+    | Some (n, _) -> Some ("a pseudo-header in the trailers: " ^ n)
+    | None ->
+        Option.map
+          (fun m -> "in the trailers, " ^ m)
+          (Syntax.bad_header trailers)
+
 (* The end of the head in [plain], looking from [from] bytes in: an empty
    line. httpun ends lines at CRLF only, and so does this. *)
 let head_end t from =
@@ -1057,6 +1074,7 @@ let h2_headers headers ~length =
    NUL, then must end with CRLF. *)
 let parse_error = function
   | "header>eol: string" -> "a CR, LF or NUL inside a header line"
+  | "trailers>header>eol: string" -> "a CR, LF or NUL inside a trailer line"
   | "eol: string" ->
       "a line that does not end with CRLF, or a control character in the \
        status line"
@@ -1332,30 +1350,12 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
               r.reader <- Some (R2 body);
               r.on_response { status; headers }
       in
-      (* The trailers, checked as the headers are: h2 refuses pseudo-headers,
-         upper-case names, and bytes that a field may not hold, itself. h2
-         gives them before the end of the body, which the caller may not
-         have read yet: they are kept until then. *)
+      (* h2 gives the trailers before the end of the body, which the caller
+         may not have read yet: they are kept until then. *)
       let trailers_handler trailers =
         if not r.ended then
           let trailers = H2.Headers.to_list trailers in
-          let bad =
-            if headers_size trailers > max_head then
-              Some
-                (Printf.sprintf "trailers larger than %d KiB" (max_head / 1024))
-            else
-              match
-                List.find_opt
-                  (fun (n, _) -> String.length n > 0 && n.[0] = ':')
-                  trailers
-              with
-              | Some (n, _) -> Some ("a pseudo-header in the trailers: " ^ n)
-              | None ->
-                  Option.map
-                    (fun m -> "in the trailers, " ^ m)
-                    (Syntax.bad_header trailers)
-          in
-          match bad with
+          match bad_trailers trailers with
           | None -> r.trailers <- trailers
           | Some m -> (
               request_error r (`Malformed_response m);
@@ -1453,14 +1453,23 @@ let read_body_slice r ~on_chunk ~on_eof =
       in
       let on_eof () =
         if once () then (
-          (match r.expected with
+          (match (r.expected, reader) with
           | _ when r.cut -> request_error r (cut_short r)
-          | Some n when r.received < n ->
+          | Some n, _ when r.received < n ->
               request_error r
                 (`Malformed_response
                    (Printf.sprintf
                       "the body ended before its length (%Ld of %Ld bytes)"
                       r.received n))
+          | _, R1 body -> (
+              (* httpun has read the trailer section of a chunked body. A
+                 bad one fails the connection too, as bad headers do. *)
+              let trailers = H.Headers.to_list (H.Body.Reader.trailers body) in
+              match bad_trailers trailers with
+              | None ->
+                  r.trailers <- trailers;
+                  finish r
+              | Some m -> fail_malformed r.conn m)
           | _ -> finish r);
           on_eof ())
       in

@@ -259,20 +259,25 @@ or cancelled, gets a PING after it anyway. Values under 10 seconds are
 taken as 10, as grpc-go's clients do; gcloud has no floor.
 
 **Trailers.** A response's trailers, the fields that come after its
-body, are given once the body has ended (`Body.trailers`), over HTTP/2
-only: httpun reads the trailer section of a chunked body and drops it,
-and has no way to give it. h2 hands the trailers over as soon as their
-HEADERS frame is read, which may be before the caller has read the
-body's last bytes, so the connection keeps them until the body's end. A
-body aborted, or failed, has none. Trailers are checked as headers are.
-h2 refuses pseudo-headers, upper-case names, and names or values with
-bytes that a field may not hold (RFC 9113 §8.1 and §8.2.1); httpc checks
-them again as it checks headers, which also refuses a `Content-Length`
-that is not a number; the frame tap caps their block on the wire, and
-their decoded size is capped too, at the same 256 KiB as a head. A
-malformed block of trailers fails the body. A client says that it takes
-trailers with `TE: trailers`, which gRPC asks for: that is the only `TE`
-that HTTP/2 allows, and the only one that httpc passes on over HTTP/2.
+body, are given once the body has ended (`Body.trailers`), over both
+protocols. Over HTTP/1.1, they are the trailer section of a chunked body:
+httpun reads it with its header parser, so that a trailer field follows
+the rules of a header field (obs-fold unfolded, a bare CR or LF or a NUL
+an error), within 64 KiB, and gives it once the body has ended
+(`Body.Reader.trailers`, from our fork of httpun). h2 hands the trailers
+over as soon as their HEADERS frame is read, which may be before the
+caller has read the body's last bytes, so the connection keeps them until
+the body's end. A body aborted, or failed, has none. Trailers are checked
+as headers are. h2 refuses pseudo-headers, upper-case names, and names or
+values with bytes that a field may not hold (RFC 9113 §8.1 and §8.2.1);
+httpc checks them again as it checks headers, which also refuses a
+`Content-Length` that is not a number; the frame tap caps their block on
+the wire, and their decoded size is capped too, at the same 256 KiB as a
+head. A malformed block of trailers fails the body; over HTTP/1.1, the
+connection closes too, as it does after malformed headers. A client says
+that it takes trailers with `TE: trailers`, which gRPC asks for: that is
+the only `TE` that HTTP/2 allows, and the only one that httpc passes on
+over HTTP/2; over HTTP/1.1, a request's `TE` goes as the caller gives it.
 
 **Decompression** is asked for in the configuration (`decompress`), or
 for one request (`send ~decompress`). The request then has
@@ -652,8 +657,8 @@ released.
 5. **Hand-overs**: a connection given to a WebSocket after `101` (done:
    `Client.upgrade`, over HTTP/1.1, on a connection that leaves the pool
    once switched), and what gcloud's gRPC client needs to move onto
-   httpc. Its first needs are done: the response's trailers over HTTP/2,
-   and PINGs while streams are busy.
+   httpc. Its first needs are done: the response's trailers, and PINGs
+   while streams are busy.
 
 httpc becomes a default only once it has earned it: h2spec, an
 HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the SDKs'

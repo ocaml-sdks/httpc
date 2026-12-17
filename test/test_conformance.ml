@@ -323,7 +323,16 @@ let send run client i (r : req) =
       in
       match b with
       | Ok b ->
-          add run "  %s %s" head (show_string b);
+          let trailers = Client.Body.trailers resp.body in
+          List.iter
+            (fun h ->
+              if not (well_formed h) then
+                add run "  FAILED: a trailer delivered: %S: %S" (fst h) (snd h))
+            trailers;
+          if trailers = [] then add run "  %s %s" head (show_string b)
+          else
+            add run "  %s %s, trailers [%s]" head (show_string b)
+              (show_headers trailers);
           Vrun.return ()
       | Error e ->
           add run "  %s, body: error: %s" head (C.error_to_string e);
@@ -950,9 +959,35 @@ let () =
         (chunked "2\r\nokX\r\n0\r\n\r\n");
       resp ~rule:"RFC 9112 §7.1: chunk-data CRLF" "no CRLF after a chunk"
         (chunked "2\r\nok0\r\n\r\n");
-      resp ~rule:"RFC 9112 §7.1.2: a trailer section, not given to the caller"
+      resp
+        ~rule:
+          "RFC 9112 §7.1.2: a trailer section, given to the caller after the \
+           body"
         "trailers"
         (chunked "2\r\nok\r\n0\r\nX-T: 1\r\nX-U: 2\r\n\r\n");
+      resp
+        ~rule:
+          "RFC 9112 §5.2: a user agent MUST replace each obs-fold with SP, in \
+           a trailer field as in a header field"
+        "obs-fold in a trailer field"
+        (chunked "2\r\nok\r\n0\r\nX-T: a\r\n b\r\n\r\n");
+      resp
+        ~rule:
+          "RFC 9110 §5.5: other control characters are invalid, and MAY be \
+           kept; in a trailer field as in a header field"
+        ~verdict:
+          (Choice "the response fails, as it does for a header field with one")
+        "a control character (0x01) in a trailer field"
+        (chunked "2\r\nok\r\n0\r\nX-T: a\x01b\r\n\r\n");
+      resp
+        ~rule:
+          "RFC 9110 §5.5: CR, LF and NUL in a value: MUST reject the message \
+           or replace them with SP"
+        "a bare LF in a trailer field"
+        (chunked "2\r\nok\r\n0\r\nX-T: a\nX-U: b\r\n\r\n");
+      resp ~rule:"RFC 9112 §7.1.2: trailer-section = *( field-line CRLF )"
+        "a trailer line that is not a field"
+        (chunked "2\r\nok\r\n0\r\nnot a field\r\n\r\n");
       (* curl 8.20.0 takes the bare LFs: "ok". *)
       resp
         ~rule:

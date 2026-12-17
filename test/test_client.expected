@@ -284,6 +284,29 @@ aborted, trailers: none
 then: aborted
 200 conn 1 (at 2s)
 connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/1.1: trailers after a chunked body, the connection reused
+trailers before the end: none
+"a" at 0.001s
+"b" at 0.002s
+end at 0.005s, trailers: grpc-status: 0, x-conn: 1
+next: "a" at 0.006s
+next: "b" at 0.007s
+next: end at 0.01s, trailers: grpc-status: 0, x-conn: 1
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/1.1: trailers of a gzip body, once it is decompressed
+"hello" at 0.001s
+end at 0.003s, trailers: grpc-status: 0
+connections opened: 1, open: 1, requests: 1
+== HTTP/1.1: a bad trailer fails the body, and the connection
+"ok" at 0.001s
+body: malformed response: in the trailers, a control character in the value of x-a at 0.001s, trailers: none
+200 conn 2 (at 0.001s)
+connections opened: 2, open: 1, failures: 1, requests: 2
+== HTTP/1.1: a body aborted before its trailers
+"first"
+aborted, trailers: none
+200 conn 2 (at 0.001s)
+connections opened: 2, open: 1, requests: 2
 == HTTP/2, PINGs while busy: pauses of 15 s, no PING
 "0" at 15s
 "1" at 30s

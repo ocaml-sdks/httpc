@@ -506,15 +506,17 @@ module type S = sig
         before that, and after an error or {!abort}, this is [[]], as it
         is for a response without trailers.
 
-        Only HTTP/2 gives them: over HTTP/1.1, httpun reads the trailers of
-        a chunked body and drops them, so this is always [[]]. A request
-        says that it takes trailers with [TE: trailers], which gRPC's
-        servers ask for, and which httpc passes on over HTTP/2.
+        Over HTTP/1.1, they are the trailer section of a chunked body. A
+        request says that it takes trailers with [TE: trailers], which
+        gRPC's servers ask for, and which httpc passes on over HTTP/2;
+        over HTTP/1.1, [TE] goes as given.
 
         Trailers are checked as the response's headers are: a
         pseudo-header (RFC 9113 §8.1), a name or a value that a header may
         not have, or a block of trailers larger than a response's head may
-        be (256 KiB), fails the body with [`Malformed_response]. *)
+        be (256 KiB; over HTTP/1.1, a trailer section larger than 64 KiB),
+        fails the body with [`Malformed_response]. Over HTTP/1.1, the
+        connection then closes. *)
   end
 
   type response = {

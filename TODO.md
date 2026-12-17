@@ -29,19 +29,13 @@ is not worth it.
   its connection's flow control, GOAWAY and lifetime: worth it only for
   many sessions to one host.
 - **gRPC** (milestone 5): moving gcloud's gRPC client onto httpc. httpc
-  gives the response's trailers over HTTP/2 (`Body.trailers`), and sends
+  gives the response's trailers (`Body.trailers`), and sends
   PINGs while streams are busy (`http2_busy_ping`); the move itself may
   find more that the client needs.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
   It waits for the h2 and httpun fixes, for now in forks
   (`vendor/OCAML_H2_VERSION`, `vendor/HTTPUN_VERSION`), and for eio-ssl's
   next release.
-
-## Limits the design admits
-
-- **No trailers over HTTP/1.1.** httpun reads the trailer section of a
-  chunked body and drops it: `Body.trailers` gives them over HTTP/2
-  only. gRPC runs over HTTP/2.
 
 ## Robustness
 

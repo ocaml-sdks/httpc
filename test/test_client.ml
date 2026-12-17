@@ -1440,6 +1440,160 @@ let () =
       let* () = sleep 2. in
       fetch client "https://example.test/next")
 
+(* Trailers, over HTTP/1.1: httpun's server cannot send them, so the server
+   sends its own bytes. Each request's head gets [respond conn], the
+   response's pieces, each a millisecond after the one before. *)
+let serve_raw respond =
+  let conns = ref 0 in
+  Vrun.hosts :=
+    fun _ ->
+      Vrun.Serve
+        (fun () ->
+          incr conns;
+          let conn = !conns and input = ref "" in
+          let rec server =
+            lazy
+              (Server.raw (fun s ->
+                   input := !input ^ s;
+                   let rec heads () =
+                     match
+                       Str.search_forward
+                         (Str.regexp_string "\r\n\r\n")
+                         !input 0
+                     with
+                     | exception Not_found -> ()
+                     | j ->
+                         input :=
+                           String.sub !input (j + 4)
+                             (String.length !input - j - 4);
+                         let rec go = function
+                           | [] -> ()
+                           | p :: rest ->
+                               Server.send (Lazy.force server) p;
+                               Vrun.after 0.001 (fun () -> go rest)
+                         in
+                         go (respond conn);
+                         heads ()
+                   in
+                   heads ()))
+          in
+          Lazy.force server)
+
+let chunked_head ?(headers = []) () =
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+  ^ String.concat "" (List.map (fun (n, v) -> n ^ ": " ^ v ^ "\r\n") headers)
+  ^ "\r\n"
+
+let () =
+  test "HTTP/1.1: trailers after a chunked body, the connection reused"
+    (fun client ->
+      serve_raw (fun conn ->
+          [
+            chunked_head ();
+            "1\r\na\r\n";
+            "1\r\nb\r\n";
+            "0\r\n";
+            "grpc-status: 0\r\n";
+            Printf.sprintf "x-conn: %d\r\n\r\n" conn;
+          ]);
+      let* r = send_te client "http://example.test/" in
+      let* () =
+        match r with
+        | Error e ->
+            print "%s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            print "trailers before the end: %s"
+              (show_trailers (Client.Body.trailers resp.body));
+            read_chunks "" resp
+      in
+      let* r = get client "http://example.test/next" in
+      match r with
+      | Error e ->
+          print "next: %s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp -> read_chunks "next: " resp)
+
+let () =
+  test "HTTP/1.1: trailers of a gzip body, once it is decompressed"
+    ~config:{ C.default_config with decompress = true } (fun client ->
+      let gz =
+        (* "hello", compressed with gzip. *)
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00"
+      in
+      serve_raw (fun _ ->
+          [
+            chunked_head ~headers:[ ("Content-Encoding", "gzip") ] ();
+            Printf.sprintf "%x\r\n%s\r\n"
+              (String.length gz - 4)
+              (String.sub gz 0 (String.length gz - 4));
+            (* The gzip trailer's last bytes, with the last chunk. *)
+            Printf.sprintf "4\r\n%s\r\n0\r\n"
+              (String.sub gz (String.length gz - 4) 4);
+            "grpc-status: 0\r\n\r\n";
+          ]);
+      let* r = send_te client "http://example.test/" in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp -> read_chunks "" resp)
+
+let () =
+  test "HTTP/1.1: a bad trailer fails the body, and the connection"
+    (fun client ->
+      serve_raw (fun conn ->
+          if conn = 1 then
+            [ chunked_head (); "2\r\nok\r\n0\r\nx-a: \x01\r\n\r\n" ]
+          else
+            [
+              Printf.sprintf
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nconn %d" conn;
+            ]);
+      let* r = send_te client "http://example.test/" in
+      let* () =
+        match r with
+        | Error e ->
+            print "%s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp -> read_chunks "" resp
+      in
+      fetch client "http://example.test/next")
+
+let () =
+  test "HTTP/1.1: a body aborted before its trailers" (fun client ->
+      serve_raw (fun conn ->
+          [
+            chunked_head ();
+            "5\r\nfirst\r\n";
+            "6\r\nsecond\r\n0\r\n";
+            "grpc-status: 0\r\n\r\n";
+          ]
+          |> fun l ->
+          if conn = 1 then l
+          else
+            [
+              Printf.sprintf
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nconn %d" conn;
+            ]);
+      let* r = send_te client "http://example.test/" in
+      let* () =
+        match r with
+        | Error e ->
+            print "%s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let* c = Client.Body.next resp.body in
+            (match c with
+            | Ok (Some c) -> print "%S" c
+            | _ -> print "no first chunk");
+            Client.Body.abort resp.body;
+            print "aborted, trailers: %s"
+              (show_trailers (Client.Body.trailers resp.body));
+            Vrun.return ()
+      in
+      fetch client "http://example.test/next")
+
 (* PINGs while busy (HTTP/2): a stream that the server feeds with pauses. *)
 
 let busy = { runner_tls with http2_busy_ping = 20.; read_timeout = infinity }

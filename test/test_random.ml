@@ -297,6 +297,7 @@ let run_seed seed =
       fail_fast =
         (if Random.State.int rng 4 = 0 then Random.State.float rng 5. else 0.);
       proxy = No_proxy;
+      sensitive_headers = C.default_config.sensitive_headers;
       cleartext = C.default_config.cleartext;
     }
   in

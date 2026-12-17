@@ -65,6 +65,13 @@ let meth_to_string : meth -> string = function
   | `Other s -> s
 
 type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
+
+(* Whether [s] contains [sub]. *)
+let contains s sub =
+  let n = String.length s and m = String.length sub in
+  let rec at i = i + m <= n && (String.sub s i m = sub || at (i + 1)) in
+  at 0
+
 type certificate = { chain : X509.Certificate.t list; key : X509.Private_key.t }
 
 (* What Tls.Config.client checks of a client's certificate: that the key
@@ -144,6 +151,7 @@ type config = {
   max_decompressed : int;
   proxy : proxy;
   cleartext : cleartext;
+  sensitive_headers : string list;
 }
 
 let default_config =
@@ -167,6 +175,16 @@ let default_config =
     max_decompressed = 64 * 1024 * 1024;
     proxy = From_env;
     cleartext = Cleartext_local;
+    sensitive_headers =
+      [
+        "authorization";
+        "cookie";
+        "key";
+        "token";
+        "secret";
+        "password";
+        "session";
+      ];
   }
 
 type error = {
@@ -1045,15 +1063,17 @@ module Make (R : RUNNER) = struct
     let runner_tls =
       h.https && match t.tls with Runner_tls -> true | _ -> false
     in
+    let sensitive n = List.exists (contains n) t.config.sensitive_headers in
     (* An https connection whose TLS cannot be configured fails before it
        connects: it never goes in clear. *)
     let c, tls_error =
       match tls with
       | _ when runner_tls ->
-          (Connection.create ~https:true ~protocol:`Chosen_later (), None)
-      | Some (Ok tls) -> (Connection.create ~tls (), None)
-      | Some (Error m) -> (Connection.create ~https:true (), Some m)
-      | None -> (Connection.create (), None)
+          ( Connection.create ~sensitive ~https:true ~protocol:`Chosen_later (),
+            None )
+      | Some (Ok tls) -> (Connection.create ~sensitive ~tls (), None)
+      | Some (Error m) -> (Connection.create ~sensitive ~https:true (), Some m)
+      | None -> (Connection.create ~sensitive (), None)
     in
     let conn =
       {

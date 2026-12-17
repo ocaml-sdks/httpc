@@ -53,6 +53,9 @@ let ok2 ~stream =
    "type/flags", flag 1 being END_STREAM. *)
 let frame_log = ref None
 
+(* The sizes of the HEADERS frames that the client sends, when [Some]. *)
+let headers_sizes = ref None
+
 let requests_in ~h2 input =
   if not h2 then
     let rec heads i acc =
@@ -91,6 +94,9 @@ let requests_in ~h2 input =
               in
               Buffer.add_string log
                 (Printf.sprintf " %s/%d" kind (Char.code input.[off + 4]))
+          | _ -> ());
+          (match !headers_sizes with
+          | Some l when typ = 1 -> l := len :: !l
           | _ -> ());
           let acc = if typ = 1 then stream :: acc else acc in
           frames (off + 9 + len) acc pings
@@ -175,7 +181,8 @@ let check_headers headers =
 (* Sends [requests] GETs one after the other, and prints what came. *)
 let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     ?(deadline = 3.) ?(quiet = false) ?tls ?(config = Fun.id) ?(https = h2)
-    ?(meth = `GET) ?(body = (Client.Empty : Client.body)) name respond =
+    ?(meth = `GET) ?(headers = []) ?(body = (Client.Empty : Client.body)) name
+    respond =
   if not quiet then print "== %s%s" name (if h2 then " (HTTP/2)" else "");
   Vrun.reset ();
   let tls =
@@ -191,7 +198,7 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
   let url = (if https then "https" else "http") ^ "://example.test/" in
   let outcomes = ref [] in
   let one () =
-    let* r = Client.send client ~timeout { meth; url; headers = []; body } in
+    let* r = Client.send client ~timeout { meth; url; headers; body } in
     match r with
     | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
     | Ok resp -> (
@@ -262,11 +269,11 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
     print "  read %d bytes, at %gs" took (Vrun.now () -. 100.));
   outcomes
 
-let case ?h2 ?greet ?requests ?timeout ?deadline ?tls ?config ?https ?meth ?body
-    name respond =
+let case ?h2 ?greet ?requests ?timeout ?deadline ?tls ?config ?https ?meth
+    ?headers ?body name respond =
   ignore
     (run_case ?h2 ?greet ?requests ?timeout ?deadline ?tls ?config ?https ?meth
-       ?body name respond
+       ?headers ?body name respond
       : string list)
 
 (* Sends [chunk] every 10 ms, for ever (until the client closes). *)
@@ -986,6 +993,33 @@ let () =
       frame_log := None;
       print "  sent:%s" (Buffer.contents log))
     [ (`GET, None); (`POST, Some (Client.String "hello")) ]
+
+(* HPACK: a header indexed the first time goes as a reference the second,
+   while a credential goes in full each time, never indexed, so that its
+   compression tells nothing about it. *)
+let () =
+  let secret = String.make 40 'a' in
+  List.iter
+    (fun (name, config) ->
+      let sizes = ref [] in
+      headers_sizes := Some sizes;
+      case ~h2:true ~requests:2 ?config
+        ~headers:[ (name, secret) ]
+        (name ^ ": the sizes of two HEADERS frames")
+        (fun s ~conn:_ ~stream ~n:_ -> Server.send s (ok2 ~stream));
+      headers_sizes := None;
+      print "  %s" (String.concat ", " (List.rev_map string_of_int !sizes)))
+    [
+      ("x-plain", None);
+      ("authorization", None);
+      ("cookie", None);
+      ("x-api-key", None);
+      ("x-shopify-access-token", None);
+      ( "x-plain",
+        Some
+          (fun (c : C.config) ->
+            { c with sensitive_headers = "plain" :: c.sensitive_headers }) );
+    ]
 
 (* TLS with ocaml-tls, against a server that never answers the client's
    hello, or answers with garbage. *)

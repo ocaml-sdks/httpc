@@ -441,6 +441,16 @@ type config = {
           in the clear. A request refused fails with [`Connect], not sent.
           An https request through a proxy is not affected: it goes through
           it encrypted, in a tunnel. *)
+  sensitive_headers : string list;
+      (** HTTP/2 compresses headers (HPACK): a value sent again is sent as
+          a reference to the first. An attacker who can add text to the
+          requests and watch their size could find a secret that way, a
+          byte at a time (CRIME). A header whose name, in lowercase,
+          contains one of these strings is never indexed, and always sent
+          in full: by default, ["authorization"], ["cookie"], ["key"],
+          ["token"], ["secret"], ["password"] and ["session"], which take
+          in [Proxy-Authorization], [X-Api-Key] or
+          [X-Shopify-Access-Token]. *)
 }
 
 val default_config : config

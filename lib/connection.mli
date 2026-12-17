@@ -31,6 +31,7 @@ type t
 type protocol = [ `Http1 | `Http2 ]
 
 val create :
+  ?sensitive:(string -> bool) ->
   ?tls:Tls.Config.client ->
   ?https:bool ->
   ?protocol:[ protocol | `Chosen_later ] ->
@@ -40,7 +41,10 @@ val create :
     server's name for SNI and for checking its certificate, and the
     protocols that ALPN offers. In clear, [protocol] is the protocol
     (HTTP/1.1 by default), or [`Chosen_later] with {!choose}. [https] (by
-    default, whether there is [tls]) is the scheme of HTTP/2's requests. *)
+    default, whether there is [tls]) is the scheme of HTTP/2's requests.
+    Over HTTP/2, the headers whose name, in lowercase, is [sensitive] are
+    never indexed by HPACK: by default, [authorization] and
+    [proxy-authorization]. *)
 
 val set_proxy_tls : t -> Tls.Engine.state -> unit
 (** TLS to an https:// proxy, under the connection, before its loops

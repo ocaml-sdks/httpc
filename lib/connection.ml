@@ -151,6 +151,7 @@ and pass = {
 }
 
 and t = {
+  sensitive : string -> bool; (* headers never indexed by HPACK *)
   https : bool;
   mutable proto : proto;
   mutable codec : codec option;
@@ -525,7 +526,9 @@ let choose t protocol =
   wake_writer t;
   t.on_change ()
 
-let create ?tls ?https ?(protocol = `Http1) () =
+let create
+    ?(sensitive = fun n -> n = "authorization" || n = "proxy-authorization")
+    ?tls ?https ?(protocol = `Http1) () =
   let out = Queue.create () in
   let tls_state =
     match tls with
@@ -537,6 +540,7 @@ let create ?tls ?https ?(protocol = `Http1) () =
   in
   let t =
     {
+      sensitive;
       https = Option.value https ~default:(tls <> None);
       proto = Pending;
       codec = None;
@@ -1167,7 +1171,7 @@ let h2_forbidden =
 (* HTTP/2's headers: [:authority] for [Host], names in lowercase, without
    those of HTTP/1.1's connections. Credentials are never indexed by
    HPACK. *)
-let h2_headers headers ~length =
+let h2_headers ~sensitive headers ~length =
   let authority =
     List.find_map
       (fun (n, v) -> if String.lowercase_ascii n = "host" then Some v else None)
@@ -1188,10 +1192,7 @@ let h2_headers headers ~length =
     | `Chunked | `None -> headers
   in
   List.fold_left
-    (fun h (n, v) ->
-      H2.Headers.add h
-        ~sensitive:(n = "authorization" || n = "proxy-authorization")
-        n v)
+    (fun h (n, v) -> H2.Headers.add h ~sensitive:(sensitive n) n v)
     (match authority with
     | Some a -> H2.Headers.add H2.Headers.empty ":authority" a
     | None -> H2.Headers.empty)
@@ -1416,7 +1417,7 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
   | P2 h ->
       let req =
         H2.Request.create
-          ~headers:(h2_headers headers ~length)
+          ~headers:(h2_headers ~sensitive:t.sensitive headers ~length)
           ~scheme:(if t.https then "https" else "http")
           (H2.Method.of_string meth) target
       in

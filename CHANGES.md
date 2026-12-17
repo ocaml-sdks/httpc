@@ -29,6 +29,10 @@ The first version.
     (`~certificate`): certificates checked by name or address, RSA keys
     of 2048 bits at least, ECDHE only. The configuration record holds the
     rest, from `{ default_config with ... }`.
+  - Over HTTP/2, credentials never indexed by HPACK, so that the size of
+    the compressed headers tells nothing about them: `Authorization`,
+    cookies, and headers whose name says key, token, secret, password or
+    session (`sensitive_headers`).
   - http URLs only to this machine and those on its link by default
     (`Cleartext_local`), so that a URL written `http://` by mistake does
     not send credentials across the network in the clear.

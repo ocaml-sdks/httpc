@@ -14,8 +14,11 @@ is not worth it.
   libcurl has when asked. httpc fails the requests that would go through
   such a proxy.
 - **Client certificates** (milestone 4), with ocaml-tls and with OpenSSL.
-- **WebSockets** (milestone 5): a connection handed over after
-  `101 Switching Protocols`, for the OpenAI SDK's WebSocket transports.
+- **WebSockets** (milestone 5): httpc hands a connection over after
+  `101 Switching Protocols` (`Client.upgrade`), and leaves the frames to
+  the caller. The OpenAI SDK's WebSocket transports, which open their own
+  TLS connections, can move onto it, keeping the `websocket` library for
+  the frames; they check `Sec-WebSocket-Accept` themselves.
 - **gRPC** (milestone 5): moving gcloud's gRPC client onto httpc. httpc
   gives the response's trailers over HTTP/2 (`Body.trailers`), and sends
   PINGs while streams are busy (`http2_busy_ping`); the move itself may

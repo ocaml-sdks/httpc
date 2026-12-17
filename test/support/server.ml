@@ -35,6 +35,7 @@ type t = {
   mutable silent : bool;
       (* a server gone silent, such as behind a dead network: what it
          receives is lost, and it sends nothing *)
+  mutable close_notify : bool; (* the client's TLS close_notify came *)
   mutable tunnel : t option;
       (* a proxy's tunnel, once open: what the client sends goes to this
          server, and what it sends comes back *)
@@ -137,6 +138,7 @@ let create ?tls ?h2 ?max_concurrent ?window handler =
       raw = None;
       sent = 0;
       silent = false;
+      close_notify = false;
       tunnel = None;
     }
   in
@@ -176,10 +178,10 @@ let rec input t s =
     | _ when t.tunnel <> None ->
         t.received <- t.received + String.length s;
         input (Option.get t.tunnel) s
-    | Some f, _ ->
+    | Some f, No_tls ->
         t.received <- t.received + String.length s;
         f s
-    | None, _ -> (
+    | _, _ -> (
         match t.tls with
         | No_tls ->
             t.received <- t.received + String.length s;
@@ -192,7 +194,8 @@ let rec input t s =
                 Buffer.add_string t.out alert;
                 t.tls <- Tls_closed;
                 t.out_closed <- true
-            | Ok (st, _eof, `Response resp, `Data data) ->
+            | Ok (st, eof, `Response resp, `Data data) ->
+                if eof <> None then t.close_notify <- true;
                 t.tls <- Tls st;
                 if not (Tls.Engine.handshake_in_progress st) then
                   start t
@@ -203,7 +206,9 @@ let rec input t s =
                 Option.iter
                   (fun d ->
                     t.received <- t.received + String.length d;
-                    Buffer.add_string t.plain d)
+                    match t.raw with
+                    | Some f -> f d
+                    | None -> Buffer.add_string t.plain d)
                   data;
                 feed t))
 
@@ -305,15 +310,20 @@ let u32 n =
 let rst_stream ~stream ~code = frame ~typ:3 ~flags:0 ~stream (u32 code)
 let goaway ~last ~code = frame ~typ:7 ~flags:0 ~stream:0 (u32 last ^ u32 code)
 
-(* A server that sends what it is told ([send]), in clear: [input] gets
-   what the client sends. [h2]: it says yes to HTTP/2 through the runner's
-   TLS. *)
-let raw ?(h2 = false) input =
-  let t = create ?h2:(if h2 then Some (fun _ -> ()) else None) (fun _ -> ()) in
+(* A server that sends what it is told ([send]): [input] gets what the
+   client sends, decrypted with [tls]. [h2]: it says yes to HTTP/2 through
+   the runner's TLS. *)
+let raw ?tls ?(h2 = false) input =
+  let t =
+    create ?tls ?h2:(if h2 then Some (fun _ -> ()) else None) (fun _ -> ())
+  in
   t.raw <- Some input;
   t
 
-let send t s = Buffer.add_string t.out s
+let send t s =
+  match t.tls with
+  | Tls _ -> encrypt t [ s ]
+  | No_tls | Tls_closed -> Buffer.add_string t.out s
 
 (* A proxy's tunnel, from now on, to [inner]: what the client sends next
    goes to [inner], and what [inner] sends comes back, after what [t] sent

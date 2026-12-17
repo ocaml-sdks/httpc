@@ -246,4 +246,88 @@ let () =
            (C.error_to_string e))
   | Ok resp -> print "%d" resp.status);
   Httpc_eio.close denied;
+
+  print "== a connection handed over after a 101, on a real socket";
+  (* The server answers the head with a 101 and "hi", then sends back what
+     it gets, in upper case, until the client closes. *)
+  let socket =
+    Eio.Net.listen ~sw ~backlog:4 ~reuse_addr:true net
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+  in
+  let port =
+    match Eio.Net.listening_addr socket with
+    | `Tcp (_, port) -> port
+    | _ -> assert false
+  in
+  let ended, set_ended = Eio.Promise.create () in
+  Eio.Fiber.fork_daemon ~sw (fun () ->
+      Eio.Net.accept_fork ~sw socket ~on_error:ignore (fun flow _ ->
+          let b = Buffer.create 100 and c = Cstruct.create 1 in
+          let rec head () =
+            let n = Buffer.length b in
+            if not (n >= 4 && Buffer.sub b (n - 4) 4 = "\r\n\r\n") then (
+              ignore (Eio.Flow.single_read flow c : int);
+              Buffer.add_char b (Cstruct.get_char c 0);
+              head ())
+          in
+          head ();
+          Eio.Flow.copy_string
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: test\r\n\
+             Connection: Upgrade\r\n\
+             \r\n\
+             hi"
+            flow;
+          let buf = Cstruct.create 4096 in
+          let rec echo () =
+            match Eio.Flow.single_read flow buf with
+            | n ->
+                Eio.Flow.copy_string
+                  (String.uppercase_ascii (Cstruct.to_string ~len:n buf))
+                  flow;
+                echo ()
+            | exception (End_of_file | Eio.Io _) ->
+                Eio.Promise.resolve set_ended ()
+          in
+          echo ());
+      Eio.Fiber.await_cancel ());
+  let pooled = Httpc_eio.connections client in
+  (match
+     Httpc_eio.upgrade client ~protocol:"test"
+       {
+         meth = "GET";
+         url = Printf.sprintf "ws://127.0.0.1:%d/chat" port;
+         headers = [];
+         body = Empty;
+       }
+   with
+  | Error e -> print "upgrade: %s" (C.error_to_string e)
+  | Ok (`Response resp) -> print "no switch: %d" resp.status
+  | Ok (`Upgraded u) ->
+      let expected = "hiONETWOTHREE" in
+      let got = Buffer.create 100 in
+      Eio.Fiber.both
+        (fun () ->
+          List.iter
+            (fun s ->
+              match Httpc_eio.Upgraded.write u s with
+              | Ok () -> ()
+              | Error e -> print "write: %s" (C.error_to_string e))
+            [ "one"; "two"; "three" ])
+        (fun () ->
+          let rec read () =
+            if Buffer.length got < String.length expected then
+              match Httpc_eio.Upgraded.read u with
+              | Ok (Some s) ->
+                  Buffer.add_string got s;
+                  read ()
+              | Ok None -> print "read: the end, too soon"
+              | Error e -> print "read: %s" (C.error_to_string e)
+          in
+          read ());
+      print "read: %s" (Buffer.contents got);
+      print "out of the pool: %b" (Httpc_eio.connections client = pooled);
+      Httpc_eio.Upgraded.close u;
+      Eio.Promise.await ended;
+      print "the server saw the end");
   exit 0

@@ -676,4 +676,49 @@ let () =
       | Ok _ -> print "  sent");
       Vrun.return ())
 
+(* A request that switches protocols goes through a tunnel, ws too: a proxy
+   that forwards requests would not pass the switch on. *)
+let () =
+  test "ws through a proxy: a tunnel, in clear too" (fun client ->
+      connect_proxy
+        (Open
+           (fun () ->
+             let rec s =
+               lazy
+                 (Server.raw (fun data ->
+                      if contains data "\r\n\r\n" then
+                        Server.send (Lazy.force s)
+                          "HTTP/1.1 101 Switching Protocols\r\n\
+                           Upgrade: websocket\r\n\
+                           Connection: Upgrade\r\n\
+                           \r\n\
+                           hi"))
+             in
+             Lazy.force s));
+      let* r =
+        Client.upgrade client ~protocol:"websocket"
+          {
+            meth = "GET";
+            url = "ws://example.test/chat";
+            headers = [];
+            body = Client.Empty;
+          }
+      in
+      match r with
+      | Ok (`Upgraded u) ->
+          let* first = Client.Upgraded.read u in
+          print "  switched, then %s"
+            (match first with
+            | Ok (Some s) -> s
+            | Ok None -> "the end"
+            | Error e -> C.error_to_string e);
+          Client.Upgraded.close u;
+          Vrun.return ()
+      | Ok (`Response resp) ->
+          print "  %d" resp.status;
+          Vrun.return ()
+      | Error e ->
+          print "  %s" (C.error_to_string e);
+          Vrun.return ())
+
 let () = print "== %d failed checks" !failed

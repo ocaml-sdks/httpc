@@ -250,4 +250,8 @@
 == https: the user's own CONNECT is still refused
   invalid request: CONNECT, which asks a proxy for a tunnel: httpc opens its own (the request was not sent)
   connections opened: 0
+== ws through a proxy: a tunnel, in clear too
+  switched, then hi
+  the proxy's connection 1 got "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n"
+  connections opened: 1
 == 0 failed checks

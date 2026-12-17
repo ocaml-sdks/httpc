@@ -43,3 +43,7 @@ the proxy got: "CONNECT 127.0.0.1:<port> HTTP/1.1\r\nHost: 127.0.0.1:<port>\r\nP
 connections opened: 2
 == a proxy that wants other credentials
 cannot connect: proxy 127.0.0.1:<port>: it answered CONNECT with 407 (Proxy Authentication Required) (the request was not sent)
+== a connection handed over after a 101, on a real socket
+read: hiONETWOTHREE
+out of the pool: true
+the server saw the end

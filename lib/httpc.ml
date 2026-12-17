@@ -1,10 +1,10 @@
-(** An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections.
+(** An HTTP client, with HTTP/1.1, HTTP/2 and a pool of connections.
 
-    {!Client} is the client, written once over a runner, and its
-    configuration; the drivers run it: [Httpc_eio], [Httpc_lwt],
-    [Httpc_async], and with OpenSSL, [Httpc_eio_ssl] and [Httpc_lwt_ssl].
-    {!Happy_eyeballs} is how the drivers connect, for a runner of one's
-    own. *)
+    Programs use it through a driver: [Httpc_eio], [Httpc_lwt] or
+    [Httpc_async], or with OpenSSL, [Httpc_eio_ssl] and [Httpc_lwt_ssl].
+    {!Client} documents what the drivers share: requests, responses,
+    configuration and errors. {!Happy_eyeballs} is only for those who
+    write a driver. *)
 
 module Client = Client
 module Happy_eyeballs = Happy_eyeballs

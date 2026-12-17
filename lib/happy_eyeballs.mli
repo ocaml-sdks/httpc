@@ -1,13 +1,14 @@
-(** Connecting to a host's addresses, IPv6 and IPv4, as RFC 8305 asks:
-    attempts start one after the other, a short delay apart, without
-    waiting for the one before to fail, and the first connection wins.
-    A host whose IPv6 address does not answer thus costs a quarter of a
-    second, not the whole connect timeout.
+(** Connecting to a host that has both IPv6 and IPv4 addresses (RFC 8305,
+    "happy eyeballs"). Only drivers need it.
 
-    It is written once over the primitives of a runner, and the drivers
-    give it their sockets and their resolver. {!Make.connect_host} asks for
-    the IPv6 and the IPv4 addresses apart, and starts with the first
-    answer. *)
+    The attempts start one after the other, a short delay apart, without
+    waiting for the previous one to fail, and the first connection that
+    opens wins. So a host whose IPv6 address does not answer costs a
+    quarter of a second, not the whole connect timeout.
+
+    {!Make.connect_host} asks for the IPv6 and the IPv4 addresses
+    separately, and starts with the first answer. The drivers give it
+    their sockets and their resolver. *)
 
 val interleave : is_ipv6:('a -> bool) -> 'a list -> 'a list
 (** The addresses in the order to try them: alternately of each family,

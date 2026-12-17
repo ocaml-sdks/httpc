@@ -1,27 +1,61 @@
 {0 httpc}
 
-An HTTP client for OCaml, with HTTP/1.1 and HTTP/2, a pool of
-connections, and drivers for Eio, Lwt and Async. TLS goes through
-ocaml-tls, or OpenSSL with the [-ssl] packages.
+An HTTP client for OCaml. It speaks HTTP/1.1 and HTTP/2, keeps a pool of
+connections, and runs with Eio, Lwt or Async. https goes through
+ocaml-tls, or through OpenSSL with the [-ssl] packages.
 
-{1 The drivers}
+{1 Getting started}
 
-Each package gives a client for one concurrency library, with
-[create], [with_response] (or [send], for a body read beyond the
-function that gets the response) and the body's functions:
+httpc is not on opam yet. To use it, pin it from its repository:
 
-- {{:../httpc-eio/Httpc_eio/index.html}[httpc-eio]}, with Eio, and
-  {{:../httpc-eio-ssl/Httpc_eio_ssl/index.html}[httpc-eio-ssl]}, the same with OpenSSL;
-- {{:../httpc-lwt/Httpc_lwt/index.html}[httpc-lwt]}, with Lwt, and
-  {{:../httpc-lwt-ssl/Httpc_lwt_ssl/index.html}[httpc-lwt-ssl]}, the same with OpenSSL;
-- {{:../httpc-async/Httpc_async/index.html}[httpc-async]}, with Async.
+{[
+opam pin add git+https://github.com/ocaml-sdks/httpc.git
+]}
+
+Then pick the package for your concurrency library. Each has a page with
+examples:
+
+- {{:../httpc-eio/Httpc_eio/index.html}[httpc-eio]}, for Eio, and
+  {{:../httpc-eio-ssl/Httpc_eio_ssl/index.html}[httpc-eio-ssl]}, the
+  same with OpenSSL;
+- {{:../httpc-lwt/Httpc_lwt/index.html}[httpc-lwt]}, for Lwt, and
+  {{:../httpc-lwt-ssl/Httpc_lwt_ssl/index.html}[httpc-lwt-ssl]}, the
+  same with OpenSSL;
+- {{:../httpc-async/Httpc_async/index.html}[httpc-async]}, for Async.
+
+This program fetches a page with Eio and prints it:
+
+{[
+let () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let client =
+    Httpc_eio.create ~sw ~net:(Eio.Stdenv.net env)
+      ~clock:(Eio.Stdenv.clock env) ()
+  in
+  match
+    Httpc_eio.with_response client
+      { meth = `GET; url = "https://example.com/"; headers = [];
+        body = Empty }
+      (fun resp -> Httpc_eio.Body.to_string resp.body)
+  with
+  | Ok (Ok body) -> print_string body
+  | Ok (Error e) | Error e -> prerr_endline (Httpc.Client.error_to_string e)
+]}
+
+[with_response] sends a request and gives the response to a function,
+which reads the body. Once the function returns, the connection goes back
+to the pool. Use [send] instead when the body must be read after that
+function has returned.
 
 {1 The library}
 
-The drivers share the client, written once over a runner, and its
-configuration:
+Every driver gives the same functions to send requests and read
+responses. They are documented once, with the configuration and the
+errors, in {!Httpc.Client}.
 
-{!modules:Httpc.Client Httpc.Happy_eyeballs}
+{!Httpc.Happy_eyeballs} is only for those who write a driver of their
+own.
 
 The README and DESIGN.md, on
 {{:https://github.com/ocaml-sdks/httpc}GitHub}, say more about how httpc

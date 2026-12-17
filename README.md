@@ -1,60 +1,110 @@
 # httpc
 
-An HTTP client for OCaml, with HTTP/1.1 and HTTP/2, a pool of
-connections, and drivers for Eio, Lwt and Async. It is meant first for
-the runners of [openapi-gen](https://github.com/ocaml-sdks/openapi-gen),
-which send the requests of the [ocaml-sdks](https://github.com/ocaml-sdks)
-SDKs.
+An HTTP client for OCaml. It speaks HTTP/1.1 and HTTP/2, keeps a pool of
+connections, and runs with Eio, Lwt or Async. It was written to send the
+requests of the [ocaml-sdks](https://github.com/ocaml-sdks) SDKs, whose
+code [openapi-gen](https://github.com/ocaml-sdks/openapi-gen) generates,
+but nothing in it is specific to them.
 
-This is the start of it. [DESIGN.md](DESIGN.md) says what the runners
-need from a client, how httpc is built, and in which order. So far,
-there is:
+The documentation is at <https://ocaml-sdks.github.io/httpc/>.
 
-- connections without I/O: TLS through ocaml-tls, or the runner's own;
-  HTTP/1.1 over httpun, or HTTP/2 over h2, as ALPN chooses;
-- a pool: connections reused, a cap per host with a queue, idle
-  connections closed; over HTTP/2, requests at once on one connection,
-  up to the server's limit, and a new connection after GOAWAY;
-- a client written once over a runner: timeouts that start once a
-  request has a connection, limits on the wait for one and on reads of
-  a body, cancellation, streamed bodies both ways, gzip decompression
-  when asked, with a limit on the decompressed size, errors that say
-  whether a request was sent, and counters of what happened;
-- proxies, from the environment as libcurl reads it, or from the
-  configuration: http:// and https:// proxies, with CONNECT tunnels for
-  https (TLS inside TLS through an https:// proxy, with ocaml-tls), and
-  SOCKS5 (socks5:// and socks5h://);
-- http URLs only to this machine and those on its link by default
-  (loopback and link-local addresses), so that a URL written `http://`
-  by mistake does not send credentials across the network in the clear;
-- happy eyeballs (RFC 8305): IPv6 and IPv4 resolved apart, and attempts
-  a short delay apart, the first connection winning;
-- client certificates, with ocaml-tls and with OpenSSL;
-- connections handed over after `101 Switching Protocols`, for a
-  WebSocket for instance: the bytes both ways, over the connection's
-  TLS, whichever it is, and through a proxy's tunnel;
-- `httpc-eio`, the runner for Eio, and `httpc-eio-ssl`, which gives it
-  OpenSSL as its TLS;
-- `httpc-lwt` and `httpc-lwt-ssl`, the same for Lwt;
-- `httpc-async`, the runner for Async, with ocaml-tls only: OpenSSL
-  waits for async_ssl to build with OpenSSL 4.
+## Getting started
 
-The tests run the client on a virtual clock, against servers (httpun's
-and h2's) that have no I/O either, and the Eio, Lwt and Async runners on
-real sockets. They also replay the inputs found by fuzzing httpun's and
-h2's clients, HPACK and the whole client (`fuzz/`), which a daily
-workflow keeps fuzzing. Servers that https must refuse, an expired
-certificate or an old TLS version for instance, are tried with both TLS
-libraries; `checks/badssl`, run by hand, tries those of badssl.com.
-`bench/run.sh` compares ocaml-tls with OpenSSL against lighttpd.
-`bench/run_h2.sh` sends many small requests at once over one HTTP/2
-connection, and downloads, against Go's net/http, with a given checkout
-of h2.
+httpc is not on opam yet. To use it, pin it from this repository:
+
+```sh
+opam pin add git+https://github.com/ocaml-sdks/httpc.git
+```
+
+Then pick the package for your concurrency library:
+
+| Library | Package | Module |
+|---|---|---|
+| Eio | `httpc-eio` | `Httpc_eio` |
+| Lwt | `httpc-lwt` | `Httpc_lwt` |
+| Async | `httpc-async` | `Httpc_async` |
+
+These use ocaml-tls for https. `httpc-eio-ssl` and `httpc-lwt-ssl` use
+OpenSSL instead. There is no OpenSSL package for Async yet, because
+async_ssl does not build with OpenSSL 4.
+`httpc-eio-ssl` also needs a development version of eio-ssl: see
+[Building](#building).
+
+This program fetches a page with Eio and prints it:
+
+```ocaml
+let () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let client =
+    Httpc_eio.create ~sw ~net:(Eio.Stdenv.net env)
+      ~clock:(Eio.Stdenv.clock env) ()
+  in
+  match
+    Httpc_eio.with_response client
+      { meth = `GET; url = "https://example.com/"; headers = [];
+        body = Empty }
+      (fun resp -> Httpc_eio.Body.to_string resp.body)
+  with
+  | Ok (Ok body) -> print_string body
+  | Ok (Error e) | Error e -> prerr_endline (Httpc.Client.error_to_string e)
+```
+
+The outer result is the request's; the inner one is the body's.
+
+## What it does
+
+Connections are pooled per host, with a limit on their number and a
+queue for the requests that wait. Over HTTP/2, many requests share one
+connection, and the server's protocol is chosen when the connection
+opens.
+
+Each step of a request has its own timeout: waiting for a connection,
+connecting, waiting for the response, and reading the body. Requests can
+be cancelled. Bodies can be streamed both ways, and gzip responses can be
+decompressed, with a limit on the decompressed size. An error says
+whether the request may have reached the server, so that you know
+whether it is safe to send it again.
+
+Proxies come from the environment, as curl reads it, or from the
+configuration. httpc supports http://, https:// and SOCKS5 proxies.
+
+By default, http URLs only reach this machine and the machines on its
+local link, such as a cloud's metadata server. A URL written `http://`
+by mistake then cannot send credentials across the network unencrypted.
+
+When a host has both IPv6 and IPv4 addresses, httpc tries them in turn,
+a quarter of a second apart, and keeps the first connection that opens
+(the "happy eyeballs" algorithm, RFC 8305). A host whose IPv6 address
+does not answer costs a quarter of a second, not a whole timeout.
+
+httpc also supports client certificates, with both TLS libraries, and
+hands over the connection after `101 Switching Protocols`, for
+WebSockets.
+
+[DESIGN.md](DESIGN.md) explains how httpc is built.
+
+## Testing
+
+Most tests run the client on a virtual clock, against HTTP/1.1 and
+HTTP/2 servers that, like the client's connections, do no I/O. Others
+run the Eio, Lwt and Async drivers on real sockets.
+
+The tests also replay the inputs found by fuzzing, under `fuzz/`, and a
+daily workflow keeps fuzzing. Servers that https must refuse, such as
+one with an expired certificate or an old TLS version, are tried with
+both TLS libraries. `checks/badssl`, run by hand, tries the servers of
+badssl.com.
+
+There are two benchmarks. `bench/run.sh` compares ocaml-tls with OpenSSL
+against lighttpd. `bench/run_h2.sh` compares HTTP/2 transfers with those
+of Go's net/http.
 
 ## Building
 
-httpc carries its own copies of httpun and h2, from forks whose fixes are
-proposed upstream (see `vendor/README.md`), so they need no setup:
+httpc carries its own copies of httpun and h2, taken from forks whose
+fixes are proposed upstream (see `vendor/README.md`). They need no
+setup:
 
 ```sh
 opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
@@ -62,9 +112,10 @@ opam install --deps-only --with-test ./*.opam
 dune runtest
 ```
 
-eio-ssl is pinned because its release needs Eio before 1.4; its
-development version, at the commit in `vendor/EIO_SSL_VERSION`, works
-with later ones. Without it, build the other packages alone:
+The eio-ssl pin is there because the released eio-ssl requires an Eio
+older than 1.4. Its development version, at the commit recorded in
+`vendor/EIO_SSL_VERSION`, works with later versions. Without the pin,
+build the packages other than `httpc-eio-ssl`:
 
 ```sh
 dune build -p httpc,httpc-eio,httpc-lwt,httpc-lwt-ssl,httpc-async @install @runtest

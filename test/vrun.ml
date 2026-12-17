@@ -194,8 +194,17 @@ let read s buf ~off ~len =
     blocked := (s, fun () -> attempt (resolve p)) :: !blocked;
   p
 
+(* With [stall_writes], a server that reads nothing: writes wait until
+   the client closes the socket, and then fail. *)
+let stall_writes = ref false
+let stalled : (socket * ((unit, exn) result -> unit)) list ref = ref []
+
 let write s strings =
   if s.closed then fail (Failure "write on a closed socket")
+  else if !stall_writes then (
+    let p = { st = Pending []; cancel = ignore } in
+    stalled := (s, resolve p) :: !stalled;
+    p)
   else (
     List.iter (Server.input s.server) strings;
     return ())
@@ -205,7 +214,12 @@ let write_last = write
 let close s =
   if not s.closed then (
     s.closed <- true;
-    Server.input_eof s.server)
+    Server.input_eof s.server;
+    let mine, others = List.partition (fun (s', _) -> s' == s) !stalled in
+    stalled := others;
+    List.iter
+      (fun (_, k) -> k (Error (Failure "write on a closed socket")))
+      mine)
 
 let check_blocked () =
   let still = List.filter (fun (_, attempt) -> not (attempt ())) !blocked in
@@ -273,6 +287,8 @@ let reset () =
   Queue.clear ready;
   timers := [];
   blocked := [];
+  stall_writes := false;
+  stalled := [];
   connects := 0;
   sockets := [];
   clock := 0.

@@ -119,6 +119,10 @@ connections opened: 1, open: 0, requests: 1
 == a request body longer than its length
 the request's body failed: longer than its length (10 bytes)
 connections opened: 1, open: 0, requests: 1
+== an upload to a server that reads nothing
+timeout (the request was not sent) at 1s
+sockets closed: true
+connections opened: 1, open: 0, requests: 1
 == a POST queued behind a long request takes its connection
 GET: 200 conn 1 (at 6s)
 POST: 200 conn 1

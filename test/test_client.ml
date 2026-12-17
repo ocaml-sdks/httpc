@@ -675,6 +675,35 @@ let () =
       ("a request body longer than its length", [ "12345"; "678"; "9abc" ]);
     ]
 
+(* An upload to a server that reads nothing: the writes wait. At the
+   response's deadline the connection is aborted, and its socket closes,
+   though a write is still in progress. *)
+let () =
+  test "an upload to a server that reads nothing"
+    ~config:{ C.default_config with response_timeout = 1. } (fun client ->
+      serve (fun _ _ _ -> ());
+      Vrun.stall_writes := true;
+      let* r =
+        Client.send client
+          {
+            meth = "PUT";
+            url = "http://example.test/";
+            headers = [];
+            body = Client.String (String.make 100_000 'a');
+          }
+      in
+      (match r with
+      | Error e -> print "%s at %gs" (C.error_to_string e) (Vrun.now ())
+      | Ok _ -> print "a response?");
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 5. k;
+            ignore)
+      in
+      print "sockets closed: %b"
+        (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets);
+      Vrun.return ())
+
 (* A POST waits for the only connection, busy with a request that lasts
    longer than [non_idempotent_reuse]: freed a moment ago, the connection
    is fresh enough, and the POST takes it. *)

@@ -355,6 +355,9 @@ module Make (R : RUNNER) = struct
     mutable last_used : float; (* when it was last given or freed *)
     mutable lifetime_timer : unit -> unit; (* cancels it *)
     mutable failure_counted : bool;
+    mutable close_soon : unit -> unit;
+        (* closes the socket in a second, once: a write may wait for a peer
+           that reads nothing *)
   }
 
   type waiter = {
@@ -552,14 +555,16 @@ module Make (R : RUNNER) = struct
     | _ -> ()
 
   (* The socket closes once the writing is over and the connection is
-     done: a reading loop waiting for bytes then ends. *)
+     done: a reading loop waiting for bytes then ends. A write in progress
+     gets a second, as long as [write_last] waits for TLS's close_notify:
+     it may be blocked by a peer that reads nothing, which would keep the
+     socket and its loops for ever. *)
   let maybe_close_socket conn =
     if
-      (not conn.writing)
-      && (conn.shut
-         || Connection.failure conn.c <> None
-         || Connection.is_closed conn.c)
-    then close_socket conn
+      conn.shut
+      || Connection.failure conn.c <> None
+      || Connection.is_closed conn.c
+    then if conn.writing then conn.close_soon () else close_socket conn
 
   let shutdown conn =
     if not conn.shut then (
@@ -1018,8 +1023,13 @@ module Make (R : RUNNER) = struct
         last_used = R.now ();
         lifetime_timer = ignore;
         failure_counted = false;
+        close_soon = ignore;
       }
     in
+    conn.close_soon <-
+      (fun () ->
+        conn.close_soon <- ignore;
+        ignore (R.timer t.scope 1. (fun () -> close_socket conn) : unit -> unit));
     h.conns <- conn :: h.conns;
     count t (fun s -> { s with opened = s.opened + 1 });
     Connection.set_on_change c (fun () -> changed t h conn);

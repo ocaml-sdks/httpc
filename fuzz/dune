@@ -47,6 +47,7 @@
 
 (rule
  (alias runtest)
+ (package httpc)
  (deps
   (source_tree corpus))
  (action

@@ -59,6 +59,8 @@ body: secret
 can take: true
 == TLS, the wrong name
 ready: false, failure: TLS: authentication failure: leaf certificate X.509 certificate ...
+== TLS, a certificate that x509 cannot decode
+ready: false, failure: TLS: Not_found
 == switching protocols, cut anywhere
 101, Upgrade: test, Connection: Upgrade; flushed; read "HTTP/1.1 200 OK\r\n\r\nhello", then the end; wrote "ping" after the request
 == an upgrade refused

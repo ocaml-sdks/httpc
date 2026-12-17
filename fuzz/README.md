@@ -69,9 +69,15 @@ it is given before it handles any. `fuzz_x509` checks that what decodes
 encodes to bytes that decode again. A failure aborts the process, which
 AFL counts as a crash.
 
-For now, `fuzz_x509` and `fuzz_tls_client` let `Not_found` pass, a bug
-reported upstream and not fixed yet (`known_bug` in `tls_fixed.ml`), so
-that AFL looks for other bugs.
+One exception is let pass, a bug not fixed yet
+([mirleft/ocaml-x509#202](https://github.com/mirleft/ocaml-x509/issues/202)):
+x509 1.2.0 raises `Not_found` on a reasonCode extension whose reason RFC
+5280 does not assign, in a certificate or a revocation list.
+`Tls.Engine.handle_tls` raises it too, as the client decodes the server's
+certificates before it authenticates them. `fuzz_x509` and
+`fuzz_tls_client` let it pass when the input holds reasonCode's OID
+(`known_bug` in `tls_fixed.ml`), so that AFL looks for other bugs; the
+inputs `bug01-reason-code*` show it.
 
 `corpus/` holds the inputs AFL found, minimized with `afl-cmin`, and the
 inputs of every bug found so far. The seeds of the harnesses of ocaml-tls

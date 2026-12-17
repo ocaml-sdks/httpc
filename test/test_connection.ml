@@ -10,7 +10,7 @@ let print fmt = Printf.printf (fmt ^^ "\n%!")
 
 (* Moves bytes both ways until nothing moves. [eof]: the client sees the
    end of the input once the server has closed and its bytes are read. *)
-let run ?(max = 1000) c s =
+let run ?(max = 1000) ?(patch = Fun.id) c s =
   let rec loop n =
     if n > max then print "(run: too many steps)"
     else
@@ -24,7 +24,7 @@ let run ?(max = 1000) c s =
       (match C.next_read c with
       | `Read (buf, off, len) ->
           if Server.has_output s then (
-            let data = Server.take s len in
+            let data = patch (Server.take s len) in
             Bigstringaf.blit_from_string data ~src_off:0 buf ~dst_off:off
               ~len:(String.length data);
             C.read_done c (String.length data);
@@ -420,6 +420,47 @@ let () =
     (match String.index_opt failure '\n' with
     | Some i -> String.sub failure 0 i ^ " ..."
     | None -> failure)
+
+let () =
+  print "== TLS, a certificate that x509 cannot decode";
+  (* A certificate whose CRL reason is 7, which RFC 5280 does not assign:
+     the server's has 6, made 7 on the way, in TLS 1.2's clear
+     Certificate message. x509 1.2.0 raises Not_found on it
+     (mirleft/ocaml-x509#202). *)
+  let key = X509.Private_key.generate `ED25519 in
+  let cert =
+    let now = Ptime_clock.now () in
+    let span s = Option.get (Ptime.add_span now (Ptime.Span.of_int_s s)) in
+    let csr =
+      Result.get_ok (X509.Signing_request.create (Certs.dn "example.test") key)
+    in
+    Result.get_ok
+      (X509.Signing_request.sign csr ~valid_from:(span (-3600))
+         ~valid_until:(span 3600)
+         ~extensions:
+           X509.Extension.(singleton Reason (false, `Certificate_hold))
+         key (Certs.dn "example.test"))
+  in
+  let tls =
+    Result.get_ok
+      (Tls.Config.server ~version:(`TLS_1_2, `TLS_1_2)
+         ~certificates:(`Single ([ cert ], key))
+         ~alpn_protocols:[ "http/1.1" ] ())
+  in
+  let s = Server.create ~tls (fun reqd -> respond reqd `OK "") in
+  let c = C.create ~tls:(client_tls "example.test") () in
+  let reason = "\x55\x1d\x15\x04\x03\x0a\x01" in
+  let patch data =
+    match Str.search_forward (Str.regexp_string (reason ^ "\x06")) data 0 with
+    | i ->
+        let b = Bytes.of_string data in
+        Bytes.set b (i + String.length reason) '\x07';
+        Bytes.to_string b
+    | exception Not_found -> data
+  in
+  run ~patch c s;
+  print "ready: %b, failure: %s" (C.is_ready c)
+    (Option.value ~default:"none" (C.failure c))
 
 (* Switching protocols *)
 

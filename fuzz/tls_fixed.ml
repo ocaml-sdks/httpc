@@ -49,8 +49,21 @@ let client_config =
        ~peer_name:host ~ticket_cache ~alpn_protocols:[ "h2"; "http/1.1" ] ())
 
 (* Bugs found and not fixed yet, which the harnesses let pass so that AFL
-   looks for others: for now, a bug reported upstream that raises
-   [Not_found], which goes through Tls.Engine.handle_tls too. *)
+   looks for others. The corpus holds their inputs, whose names start
+   with "bug".
+
+   x509 1.2.0 decodes the reasonCode extension (2.5.29.21) of
+   certificates and CRLs with List.assoc, which raises Not_found for a
+   reason that RFC 5280 does not assign (mirleft/ocaml-x509#202). The
+   client decodes the server's certificates before it authenticates them:
+   Tls.Engine.handle_tls raises it too. *)
 exception Known_bug
 
-let known_bug (_ : string) e = e = Not_found
+let known_bug input e =
+  let contains sub =
+    let n = String.length input and k = String.length sub in
+    let rec at i = i + k <= n && (String.sub input i k = sub || at (i + 1)) in
+    at 0
+  in
+  (* reasonCode's OID, in DER. *)
+  e = Not_found && contains "\x55\x1d\x15"

@@ -8,6 +8,7 @@ homepage: "https://github.com/ocaml-sdks/httpc"
 bug-reports: "https://github.com/ocaml-sdks/httpc/issues"
 depends: [
   "dune" {>= "3.18"}
+  "mtime" {>= "2.0.0"}
   "ocaml" {>= "5.1"}
   "httpc" {= version}
   "eio" {>= "1.0"}

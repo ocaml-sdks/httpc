@@ -578,6 +578,9 @@ module Make (R : RUNNER) = struct
      once, as RFC 8446 asks, before its lifetime ends. *)
   let max_tickets = 4
 
+  (* ocaml-tls only takes differences of these timestamps, the age of a
+     ticket: they come from the runner's monotonic clock, and are dates of
+     1970. *)
   let timestamp () =
     Option.value (Ptime.of_float_s (R.now ())) ~default:Ptime.epoch
 

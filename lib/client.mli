@@ -65,7 +65,8 @@ module type RUNNER = sig
       function returned is called. *)
 
   val now : unit -> float
-  (** Seconds, for timeouts. *)
+  (** Seconds, for timeouts, from a monotonic clock: only differences
+      count, and setting the system's clock must not change them. *)
 
   type scope
   (** What owns the background tasks and the sockets: an Eio switch; nothing

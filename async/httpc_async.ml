@@ -217,7 +217,9 @@ module Make_runner (T : TLS) = struct
   let fail = raise
   let catch = catch
   let wait = wait
-  let now = Unix.gettimeofday
+
+  (* A monotonic clock: setting the system's clock moves no deadline. *)
+  let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
 
   type scope = { tls : T.config }
 

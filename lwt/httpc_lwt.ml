@@ -65,7 +65,8 @@ module Make_runner (T : TLS) = struct
     if Lwt.is_sleeping p then Lwt.on_cancel p undo;
     p
 
-  let now = Unix.gettimeofday
+  (* A monotonic clock: setting the system's clock moves no deadline. *)
+  let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
 
   type scope = { tls : T.config }
 

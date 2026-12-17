@@ -52,11 +52,6 @@ is not worth it.
   x509, as `chain_of_trust ~crls`, but a client would have to fetch them
   over http:// after the handshake, cache them, and choose what a failed
   fetch means. Worth doing as an option if someone asks.
-- **A monotonic clock.** The drivers' `now` is the system's clock
-  (`Unix.gettimeofday`), from which httpc computes its deadlines and a
-  connection's idle and busy times: when the clock is set back, timeouts
-  come late, and when it is set forward, early. Eio has a monotonic
-  clock; Lwt and Async would need `mtime`.
 
 ## Performance
 

@@ -54,6 +54,8 @@
  (name httpc-eio)
  (synopsis "httpc with Eio")
  (depends
+  (mtime
+   (>= 2.0.0))
   (ocaml
    (>= 5.1))
   (httpc
@@ -71,6 +73,8 @@
  (name httpc-lwt)
  (synopsis "httpc with Lwt")
  (depends
+  (mtime
+   (>= 2.0.0))
   (ocaml
    (>= 4.14))
   (httpc
@@ -86,6 +90,8 @@
  (name httpc-async)
  (synopsis "httpc with Async")
  (depends
+  (mtime
+   (>= 2.0.0))
   (ocaml
    (>= 4.14))
   (httpc

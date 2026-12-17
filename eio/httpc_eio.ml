@@ -50,7 +50,8 @@ module Make_runner (T : TLS) = struct
     tls : T.config;
   }
 
-  let now = Unix.gettimeofday
+  (* A monotonic clock: setting the system's clock moves no deadline. *)
+  let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
 
   let spawn { sw; _ } f =
     Eio.Fiber.fork_daemon ~sw (fun () ->

@@ -80,6 +80,7 @@ module Make_runner (T : TLS) = struct
         Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context)
 
   type socket = {
+    clock : float Eio.Time.clock_ty Eio.Resource.t;
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
     tcp : Eio.Flow.two_way_ty Eio.Resource.t;
         (* The TCP socket, under the TLS that [flow] may add. *)
@@ -190,7 +191,7 @@ module Make_runner (T : TLS) = struct
   let connect scope ~host ~port ~local_only =
     let stream, release = connect_raw scope ~host ~port ~local_only in
     let flow = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
-    { flow; tcp = flow; stream; release; closed = false }
+    { clock = scope.clock; flow; tcp = flow; stream; release; closed = false }
 
   let read s buf ~off ~len =
     if s.closed then 0
@@ -221,6 +222,17 @@ module Make_runner (T : TLS) = struct
     | () -> ()
     | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> failwith (message e)
+
+  (* Not cancelled with the scope's switch, which would end the connection
+     without TLS's close_notify, but given a second, in case the server no
+     longer reads. *)
+  let write_last s strings =
+    Eio.Cancel.protect (fun () ->
+        match
+          Eio.Time.with_timeout s.clock 1. (fun () -> Ok (write s strings))
+        with
+        | Ok () -> ()
+        | Error `Timeout -> failwith "the server took nothing for a second")
 
   (* TLS's close, then TCP's, which also wakes a read in progress. The
      socket's switch may have ended already. *)

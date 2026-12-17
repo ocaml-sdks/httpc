@@ -184,6 +184,8 @@ let write s strings =
     List.iter (Server.input s.server) strings;
     return ())
 
+let write_last = write
+
 let close s =
   if not s.closed then (
     s.closed <- true;

@@ -20,9 +20,8 @@
     The connections belong to the switch: they close when it ends, and
     they do not keep it open. A request is cancelled with its fibre.
     [close] only starts closing: with ocaml-tls, a background fibre then
-    sends the TLS close_notify, and a switch that ends at once cancels it,
-    so the server sees TCP close without it. Servers take that as an
-    unexpected end, which they may log as an error. *)
+    sends the TLS close_notify. A switch that ends at once lets it do so,
+    waiting at most a second. *)
 
 (** The runner, over a network whose sockets have the type [tag], with a
     TLS of its own: what [Runner_tls] uses ({!Httpc.Client.tls}). *)

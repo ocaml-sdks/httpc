@@ -366,6 +366,8 @@ module Make_runner (T : TLS) = struct
     in
     if s.plain then write () else catch write (fun e -> failwith (message e))
 
+  let write_last = write
+
   (* TLS's close, then TCP's, which also wakes a read in progress. *)
   let close s =
     if not s.closed then (

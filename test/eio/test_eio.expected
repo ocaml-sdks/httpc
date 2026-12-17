@@ -85,3 +85,6 @@ through a proxy's tunnel, the right one:
 read: hiONETWOTHREE
 out of the pool: true
 the server saw the end
+== ending the switch right after close, with ocaml-tls
+200 ok
+the server saw TLS's close_notify

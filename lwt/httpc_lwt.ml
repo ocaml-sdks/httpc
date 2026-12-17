@@ -194,6 +194,8 @@ module Make_runner (T : TLS) = struct
       (function
         | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
 
+  let write_last = write
+
   (* TLS's close, then TCP's, which also wakes a read in progress. *)
   let close s =
     if not s.closed then (

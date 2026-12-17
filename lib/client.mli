@@ -110,6 +110,14 @@ module type RUNNER = sig
       handshake that [start_tls] had seen end. *)
 
   val write : socket -> string list -> unit io
+
+  val write_last : socket -> string list -> unit io
+  (** The last bytes of a connection that httpc closes, a few dozen: TLS's
+      close_notify, after an HTTP/2 GOAWAY frame if any. A runner that
+      cancels its background tasks when their scope ends, as Eio does,
+      lets this write finish, within a short time, so that the server sees
+      the connection end properly. Others write as {!write} does. *)
+
   val close : socket -> unit
 end
 

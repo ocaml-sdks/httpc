@@ -27,6 +27,7 @@ module type RUNNER = sig
 
   val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
   val write : socket -> string list -> unit io
+  val write_last : socket -> string list -> unit io
   val close : socket -> unit
 end
 
@@ -1144,10 +1145,19 @@ module Make (R : RUNNER) = struct
         write_loop conn
     | `Write strings ->
         let socket = Option.get conn.socket in
+        (* What follows the shutdown of a connection is short, and the last
+           of it. *)
+        let last =
+          conn.shut
+          && List.fold_left (fun n s -> n + String.length s) 0 strings <= 1024
+        in
         let* () =
           R.catch
             (fun () ->
-              let* () = R.write socket strings in
+              let* () =
+                if last then R.write_last socket strings
+                else R.write socket strings
+              in
               Connection.write_done conn.c;
               return ())
             (fun e ->

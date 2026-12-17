@@ -436,4 +436,55 @@ let () =
       Httpc_eio.Upgraded.close u;
       Eio.Promise.await ended;
       print "the server saw the end");
+  print "== ending the switch right after close, with ocaml-tls";
+  (* A server that runs ocaml-tls itself, so as to tell TLS's close_notify
+     from TCP's end. *)
+  let socket =
+    Eio.Net.listen ~sw ~backlog:4 ~reuse_addr:true net
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+  in
+  let port =
+    match Eio.Net.listening_addr socket with
+    | `Tcp (_, port) -> port
+    | _ -> assert false
+  in
+  let seen, saw = Eio.Promise.create () in
+  Eio.Fiber.fork ~sw (fun () ->
+      Eio.Switch.run @@ fun sw ->
+      let flow, _ = Eio.Net.accept ~sw socket in
+      let send s = try Eio.Flow.copy_string s flow with Eio.Io _ -> () in
+      let buf = Cstruct.create 4096 in
+      let rec loop st =
+        match Eio.Flow.single_read flow buf with
+        | exception (End_of_file | Eio.Io _) -> "TCP's end, without TLS's"
+        | n -> (
+            match Tls.Engine.handle_tls st (Cstruct.to_string ~len:n buf) with
+            | Error _ -> "a TLS error"
+            | Ok (st, eof, `Response response, `Data data) ->
+                Option.iter send response;
+                let st =
+                  match data with
+                  | None -> st
+                  | Some _ -> (
+                      match
+                        Tls.Engine.send_application_data st
+                          [ "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" ]
+                      with
+                      | Some (st, out) ->
+                          send out;
+                          st
+                      | None -> st)
+                in
+                if eof = Some `Eof then "TLS's close_notify" else loop st)
+      in
+      Eio.Promise.resolve saw (loop (Tls.Engine.server server_tls)));
+  Eio.Switch.run (fun sw ->
+      let client =
+        Httpc_eio.create
+          ~config:{ config with tls = Ocaml_tls authenticator }
+          ~sw ~net ~clock ()
+      in
+      fetch client (Printf.sprintf "https://127.0.0.1:%d/" port);
+      Httpc_eio.close client);
+  print "the server saw %s" (Eio.Promise.await seen);
   exit 0

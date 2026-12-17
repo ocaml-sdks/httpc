@@ -46,6 +46,8 @@ The first version.
     short delay apart, the first connection winning.
   - Connections handed over after `101 Switching Protocols`, for a
     WebSocket for instance (`upgrade`).
+- Each driver below has a `create` of its own, and the functions of
+  `Httpc.Client.S`, which every driver shares.
 - `httpc-eio`, `Httpc_eio`: the driver for Eio, with ocaml-tls.
 - `httpc-lwt`, `Httpc_lwt`: the driver for Lwt, with ocaml-tls.
 - `httpc-async`, `Httpc_async`: the driver for Async, with ocaml-tls.

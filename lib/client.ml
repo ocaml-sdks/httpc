@@ -266,11 +266,7 @@ let error_to_string e =
 
 module type S = sig
   type 'a io
-  type scope
   type t
-
-  val create :
-    tls:tls -> ?certificate:certificate -> ?config:config -> scope -> t
 
   type body =
     | Empty
@@ -303,16 +299,6 @@ module type S = sig
     body : Body.t;
   }
 
-  val send :
-    t ->
-    ?timeout:float ->
-    ?response_timeout:float ->
-    ?read_timeout:float ->
-    ?idempotent:bool ->
-    ?decompress:bool ->
-    request ->
-    (response, error) result io
-
   val with_response :
     t ->
     ?timeout:float ->
@@ -323,6 +309,16 @@ module type S = sig
     request ->
     (response -> 'a io) ->
     ('a, error) result io
+
+  val send :
+    t ->
+    ?timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    request ->
+    (response, error) result io
 
   module Upgraded : sig
     type t
@@ -387,7 +383,6 @@ let ciphers = List.filter Tls.Ciphersuite.ecdhe Tls.Config.Ciphers.default
 
 module Make (R : RUNNER) = struct
   type 'a io = 'a R.io
-  type scope = R.scope
 
   let ( let* ) = R.bind
   let return = R.return

@@ -1,47 +1,65 @@
-(** httpc with Eio and OpenSSL: {!Httpc_eio}'s runner, whose TLS is
-    OpenSSL's, through eio-ssl ([Runner_tls]). ocaml-tls stays available:
-    [create ~tls:(Ocaml_tls authenticator)].
+(** httpc with Eio and OpenSSL.
 
-    Through an https:// proxy, OpenSSL secures the connection to the
-    proxy, whose certificate it checks, but cannot run the host's TLS
-    inside it: https URLs through such a proxy fail ([`Connect], not
-    sent), and need [Ocaml_tls]; http and ws URLs go through.
+    This driver is {!Httpc_eio} with OpenSSL, through eio-ssl, as its TLS.
+    This program fetches a page and prints it:
 
     {[
-      Eio_main.run @@ fun env ->
-      Eio.Switch.run @@ fun sw ->
-      let client =
-        Httpc_eio_ssl.create ~sw ~net:(Eio.Stdenv.net env)
-          ~clock:(Eio.Stdenv.clock env) ()
-      in
-      ...
-    ]} *)
+      let () =
+        Eio_main.run @@ fun env ->
+        Eio.Switch.run @@ fun sw ->
+        let client =
+          Httpc_eio_ssl.create ~sw ~net:(Eio.Stdenv.net env)
+            ~clock:(Eio.Stdenv.clock env) ()
+        in
+        match
+          Httpc_eio_ssl.with_response client
+            { meth = `GET; url = "https://example.com/"; headers = [];
+              body = Empty }
+            (fun resp -> Httpc_eio_ssl.Body.to_string resp.body)
+        with
+        | Ok (Ok body) -> print_string body
+        | Ok (Error e) | Error e ->
+            prerr_endline (Httpc.Client.error_to_string e)
+    ]}
+
+    Everything else works as with {!Httpc_eio}.
+
+    {1 Proxies}
+
+    Through an https:// proxy, OpenSSL secures the connection to the
+    proxy, but cannot run a second TLS connection, to the host, inside
+    it. https URLs through such a proxy fail with [`Connect], and
+    [sent = false]: they need ocaml-tls ([Ocaml_tls]). http and ws URLs go
+    through. *)
 
 val context :
   ?ca_file:string ->
   ?certificate:Httpc.Client.certificate ->
   unit ->
   Ssl.context
-(** An OpenSSL context for clients: TLS 1.2 or later, at security level 2
-    (RSA keys of 2048 bits at least, no SHA-1) whatever the system's
-    configuration, without finite-field Diffie-Hellman before TLS 1.3, and server certificates checked against
-    [ca_file] (PEM), or else the system's CA certificates.
-    The server's name is checked for each connection. With [certificate],
-    the client shows that certificate to the servers that ask for one; it
-    raises [Failure] if OpenSSL does not take it.
+(** An OpenSSL context, set up for a client:
 
-    A context of one's own can do more, before it is given to {!create}:
-    [Ssl.set_password_callback] then [Ssl.use_certificate ctx cert_file
-    key_file] loads a certificate chain and an encrypted key from PEM
-    files, as libcurl's [CURLOPT_SSLCERT], [CURLOPT_SSLKEY] and
-    [CURLOPT_KEYPASSWD] do. *)
+    - TLS 1.2 or later;
+    - OpenSSL's security level 2, whatever the system's configuration
+      says: RSA keys of at least 2048 bits, and no SHA-1 signatures;
+    - no finite-field Diffie-Hellman key exchange before TLS 1.3;
+    - the servers' certificates checked against the CA certificates in
+      [ca_file], a PEM file, or by default the system's.
+
+    The server's name is checked on each connection. [certificate] is the
+    client certificate, for the servers that ask for one: [context] raises
+    [Failure] if OpenSSL does not accept it.
+
+    To do more, make a context yourself, give it these settings with
+    {!configure}, and pass it to {!create}. For instance,
+    [Ssl.set_password_callback], then
+    [Ssl.use_certificate ctx cert_file key_file], loads a certificate and a
+    password-protected key from PEM files, as curl's [--cert], [--key] and
+    [--pass] do. *)
 
 val configure : ?ca_file:string -> Ssl.context -> unit
-(** Gives a context of one's own the settings of {!context}: TLS 1.2 or
-    later, security level 2, no finite-field Diffie-Hellman before TLS
-    1.3, and server certificates checked against [ca_file] (PEM), or else
-    the system's CA certificates. It leaves the context's certificate
-    alone: for a context with an encrypted key, for instance. *)
+(** Gives a context that you made yourself the settings that {!context}
+    gives, except for the client certificate, which it leaves alone. *)
 
 (**/**)
 
@@ -53,7 +71,10 @@ module Runner : module type of Httpc_eio.Make_runner (Openssl)
 
 (**/**)
 
-include Httpc.Client.S with type 'a io = 'a and type scope = Runner.scope
+type t
+(** A client: a pool of connections and its configuration, shared by any
+    number of requests. A client is not safe to use from several domains
+    at once: make one in each domain. *)
 
 val create :
   ?tls:Httpc.Client.tls ->
@@ -65,20 +86,28 @@ val create :
   clock:_ Eio.Time.clock ->
   unit ->
   t
-(** A client. [tls] secures https connections: OpenSSL by default
-    ([Runner_tls]), with a context ({!context}) made once a connection needs
-    it, or at once with [certificate], the client certificate, if any
-    ({!Httpc.Client.certificate}), so that a certificate OpenSSL does not
-    take fails here. [config] is {!Httpc.Client.default_config} by
-    default.
+(** [create ~sw ~net ~clock ()] makes a client.
 
-    A [context] of one's own is used as it is, with its certificate, if
-    any: with [certificate] too, and [Runner_tls], this raises
-    [Invalid_argument]. {!configure} gives it httpc's settings. Whatever
-    the context, a connection fails unless the server's certificate is
-    checked against the context's CA certificates, with the host's name or
-    address: a context without CA certificates fails every connection.
+    - [tls] secures https connections: OpenSSL by default
+      ([Runner_tls]), or ocaml-tls with [~tls:(Ocaml_tls authenticator)].
+    - [certificate] is the client certificate, for the servers that ask for
+      one.
+    - [context] is the OpenSSL context. By default, {!context} makes one
+      the first time a connection needs it. With [certificate], it makes
+      it at once, so that [create] raises [Failure] if OpenSSL does not
+      accept the certificate.
+    - [config] defaults to {!Httpc.Client.default_config}.
 
-    With [Ocaml_tls], it seeds ocaml-tls's generator as {!Httpc_eio.create} does. Eio's network is that of [Eio_main]
-    ([Eio.Stdenv.net]), whose sockets have a Unix file descriptor, which
-    OpenSSL needs. *)
+    A context that you give is used as it is, with its own client
+    certificate, if any. Giving both [context] and [certificate] with
+    [Runner_tls] raises [Invalid_argument]: give the certificate to the
+    context instead. Whatever the context, httpc checks the server's
+    certificate against the host's name or address, so a context without
+    CA certificates fails every connection.
+
+    [net] must be Eio_main's network ([Eio.Stdenv.net env]), whose sockets
+    have a Unix file descriptor, which OpenSSL needs. With [Ocaml_tls],
+    [create] seeds ocaml-tls's random number generator, as
+    {!Httpc_eio.create} does. *)
+
+include Httpc.Client.S with type 'a io = 'a and type t := t

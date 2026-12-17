@@ -270,48 +270,6 @@ let report ~wall ~c0 ~c1 ~(g0 : Gc.stat) ~(g1 : Gc.stat) ~connections =
     (g1.major_collections - g0.major_collections)
     connections
 
-(* What [One] needs of a client: [Httpc.Client.S] without [create], which
-   the OpenSSL drivers give with other arguments. *)
-module type SEND = sig
-  type 'a io
-  type t
-
-  type body =
-    | Empty
-    | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
-
-  type request = {
-    meth : Httpc.Client.meth;
-    url : string;
-    headers : (string * string) list;
-    body : body;
-  }
-
-  module Body : sig
-    type t
-    type slice = { buf : Bigstringaf.t; off : int; len : int }
-
-    val next_slice : t -> (slice option, C.error) result io
-  end
-
-  type response = {
-    status : int;
-    headers : (string * string) list;
-    body : Body.t;
-  }
-
-  val send :
-    t ->
-    ?timeout:float ->
-    ?response_timeout:float ->
-    ?read_timeout:float ->
-    ?idempotent:bool ->
-    ?decompress:bool ->
-    request ->
-    (response, C.error) result io
-end
-
 module Eio_bench = struct
   (* HTTP/2 in clear: the socket as it is, and h2 as ALPN's choice. *)
   module H2c = struct
@@ -326,7 +284,7 @@ module Eio_bench = struct
   module H2c_client = C.Make (R)
 
   (* One request, its body read and dropped: the bytes it had. *)
-  module One (X : SEND with type 'a io = 'a) = struct
+  module One (X : Httpc.Client.S with type 'a io = 'a) = struct
     let f (c : X.t) () =
       let meth, url, headers, body = request url in
       let body = match body with Some s -> X.String s | None -> X.Empty in
@@ -422,7 +380,7 @@ module Lwt_bench = struct
   module R = Httpc_lwt.Make_runner (H2c)
   module H2c_client = C.Make (R)
 
-  module One (X : SEND with type 'a io = 'a Lwt.t) = struct
+  module One (X : Httpc.Client.S with type 'a io = 'a Lwt.t) = struct
     let f (c : X.t) () =
       let meth, url, headers, body = request url in
       let body = match body with Some s -> X.String s | None -> X.Empty in

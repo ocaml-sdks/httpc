@@ -1,190 +1,111 @@
-(** The pool and the client, written once over a {!Httpc.Client.RUNNER}.
+(** Requests, responses, configuration and errors, shared by every driver.
 
-    {b The pool.} Connections are kept by scheme, host and port, and by
-    proxy, and the proxy's kind ({!config}'s [proxy]): an http request
-    through an http:// or https:// proxy takes a connection to the proxy,
-    whatever its host. A request
-    takes a connection that can take it, or waits for one in its host's
-    queue, first come first served. An HTTP/1.1 connection carries one
-    request at a time; an HTTP/2 connection, as many as the server allows.
-    A new connection opens while the host has fewer than [max_connections]
-    (open or opening): over HTTP/1.1, one for each request waiting; over
-    HTTP/2, or until the host's protocol is known, one at a time. It serves
-    the first request in the queue, which may not be the one that asked
-    for it. A connection closes once idle for [idle_timeout], and leaves
-    the pool as soon as the server closes it, or (HTTP/2) sends GOAWAY: the
-    requests in progress on it then go on.
+    You make requests through a driver: [Httpc_eio], [Httpc_lwt] or
+    [Httpc_async], or [Httpc_eio_ssl] and [Httpc_lwt_ssl] for OpenSSL. Each
+    driver includes the signature {!S}, documented here, and adds a
+    [create] of its own.
 
-    {b Requests.} {!S.send} returns once the response's status and
-    headers are known; its body is then read with {!S.Body.next}, which
-    keeps the connection until the body's end. The wait for a connection
-    is not counted in the request's timeouts, but in [queue_timeout]; the
-    wait for the response's head counts in [response_timeout], and the
-    wait for the body's bytes in [read_timeout] ({!Httpc.Client.config}). A request that is cancelled
-    (Lwt's [Lwt.cancel], Eio's cancellation of its fiber, Async's
-    [Httpc_async.with_interrupt]) gives back its
-    place in the queue, or ends the request if it was in progress, which
-    closes an HTTP/1.1 connection and resets an HTTP/2 stream.
+    {1:pool Connections}
 
-    {b Errors.} An error says whether a byte of the request was written
-    ([sent]), and whether the connection had carried a request before
-    ([reused]). A request that was not sent can be sent again whatever its
-    method.
+    The client keeps a pool of connections for each scheme, host and port,
+    and for each proxy. Through an http:// or https:// proxy, the http
+    requests to every host share the connections to that proxy.
 
-    {b What is sent.} A request goes out as it is given, so that it can be
-    signed before it is sent, as AWS's SigV4 signs a request:
+    A request uses a free connection if there is one. Otherwise it waits
+    in its host's queue, first come first served. An HTTP/1.1 connection
+    carries one request at a time, and an HTTP/2 connection carries as
+    many as the server allows.
 
-    - The path and the query are sent unchanged: [./] and [../] stay,
+    While a host has fewer than [max_connections] connections, open or
+    opening, the client opens new ones. Over HTTP/1.1, it opens one for
+    each waiting request. Over HTTP/2, or before it knows which version
+    the host speaks, it opens one at a time. A new connection serves the
+    first request in the queue, which may not be the request that caused
+    it to open.
+
+    A connection closes after [idle_timeout] without use. It leaves the
+    pool as soon as the server closes it, or as soon as an HTTP/2 server
+    says that it will take no new requests (a GOAWAY frame). The requests
+    already in progress on it carry on.
+
+    {1:requests Requests and timeouts}
+
+    {!S.with_response} sends a request and gives its response to a
+    function, once the status and the headers have arrived. The function
+    reads the body, and the connection is freed when it returns, whatever
+    happens. {!S.send} returns the response instead: its body must then be
+    read to its end, or aborted, to free the connection.
+
+    Each step of a request has its own limit, in seconds:
+
+    - Waiting for a connection: [queue_timeout], no limit by default.
+    - Opening a connection, with TCP, TLS and a proxy's tunnel:
+      [connect_timeout].
+    - From the moment the request has a connection to the end of the
+      response's headers: [response_timeout], the longest time without
+      progress, and the request's own [timeout], if it has one, which
+      limits the total.
+    - Reading the body: [read_timeout], for each wait for more bytes.
+
+    These settings are fields of {!config}. A request is cancelled the way
+    its driver cancels things: with [Lwt.cancel] for Lwt, by cancelling its
+    fiber for Eio, and with [Httpc_async.with_interrupt] for Async. A
+    request waiting for a connection then leaves the queue. A request in
+    progress ends, which closes an HTTP/1.1 connection, and resets only
+    its own stream on an HTTP/2 connection.
+
+    {1:retries When a request is sent twice}
+
+    httpc never follows redirects. It sends a request a second time, at
+    once, in two cases only:
+
+    - An HTTP/2 server says that it did not process the request.
+    - A connection that had already carried requests closes before any
+      byte of the response arrives. Servers close connections that they
+      consider idle this way. httpc then sends the request again only if
+      it may be sent twice (see [idempotent] in {!S.with_response}), or if
+      none of it was written.
+
+    A request whose body is a stream is never sent again. Over HTTP/1.1,
+    the second attempt uses a connection that has carried no request.
+
+    {1:sent What is sent}
+
+    A request goes out exactly as it is given, so that it can be signed
+    before it is sent, as AWS signs its requests (SigV4):
+
+    - The path and the query are sent unchanged. [./] and [../] stay,
       percent-escapes are neither decoded nor added, and the parameters
       keep their order. Only the fragment, after [#], is left out. Through
-      an http:// proxy, an http request names its whole URL, as proxies
+      an http:// proxy, an http request gives its whole URL, as proxies
       expect.
-    - [Host] is the request's own, if it has one; otherwise the URL's host
-      and port as written: [http://example.com:80/] gives
+    - [Host] is the request's own, if it has one. Otherwise it is the URL's
+      host and port as written: [http://example.com:80/] gives
       [Host: example.com:80]. Over HTTP/2, [:authority] takes the same
       value.
     - The headers keep their order, the case of their names and their
-      values, and a header given twice is sent twice. Over HTTP/2, names go
-      in lowercase, as HTTP/2 requires, and the headers that HTTP/2 does
-      not allow are left out: [Connection], [Keep-Alive],
+      values, and a header given twice is sent twice. Over HTTP/2, names
+      are sent in lowercase, as HTTP/2 requires, and the headers that
+      HTTP/2 does not allow are left out: [Connection], [Keep-Alive],
       [Proxy-Connection], [Transfer-Encoding], [Upgrade], and [TE] unless
-      it is [trailers].
-    - httpc adds three headers, no more: [Host], when the request has
-      none; [Content-Length] from the body, or [Transfer-Encoding: chunked]
-      over HTTP/1.1 for a stream of unknown length, in place of the
-      request's own; and [Accept-Encoding: gzip] with [decompress], when
-      the request asks for no encoding itself.
-    - The body is sent as it is. A stream with a length goes with that
-      [Content-Length]: a body that the caller frames itself, as AWS's
-      [aws-chunked] does, goes unchanged.
+      its value is [trailers].
+    - The body is sent as it is. A stream with a length is sent with that
+      length as its [Content-Length], so a body that the caller encodes
+      itself, such as AWS's [aws-chunked] format, arrives as written.
 
-    httpc follows no redirect, and sends a request a second time in one case
-    only, at once: when the server did not process it (HTTP/2's refused
-    streams), or when a connection that had carried requests closes before
-    any byte of the response, as servers close idle connections, and the
-    request may be sent twice or was not sent. A streamed body is not sent
-    again. Over HTTP/1.1, the second time goes on a connection that has
-    carried no request. *)
+    httpc adds three things, and nothing else:
 
-(** {1 Runners} *)
+    - [Host], when the request has none.
+    - The body's length. httpc removes any [Content-Length] or
+      [Transfer-Encoding] that the request has, and sends a
+      [Content-Length] computed from the body. Over HTTP/1.1, a stream
+      without a length is sent with [Transfer-Encoding: chunked] instead.
+      An empty body has no [Content-Length] with GET, HEAD, DELETE, OPTIONS
+      or TRACE, which normally have no body.
+    - [Accept-Encoding: gzip], when [decompress] is on, unless the request
+      has an [Accept-Encoding] or a [Range] header, or is a HEAD. *)
 
-exception Handshake_refused of string
-(** With TLS 1.3, the client's side of the handshake ends before the
-    server has checked the client's certificate, which it may refuse, or
-    want and not get. Its alert then comes in place of the first bytes
-    that the client reads, and a request may have been written: the
-    server did not process it. A runner's TLS ({!RUNNER.start_tls}) fails
-    that read with this exception, and a message, when it is an alert
-    about the handshake ({!Connection.handshake_alert}) before any data,
-    over TLS 1.3; the request then fails with [`Connect], not sent. *)
-
-(** What a driver gives the client: its concurrency, its clock, its sockets
-    and, optionally, its TLS. The drivers implement it; a runner of one's
-    own is possible, but this signature may gain functions in any 0.x
-    version. *)
-module type RUNNER = sig
-  type 'a io
-
-  val return : 'a -> 'a io
-  val bind : 'a io -> ('a -> 'b io) -> 'b io
-  val fail : exn -> 'a io
-  val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
-
-  val wait : (('a -> unit) -> unit -> unit) -> 'a io
-  (** [wait register]: [register k] arranges for [k v] to be called once,
-      from the runner's own thread of control, and returns a function that
-      undoes that; [v] is the result. If the waiting is cancelled before
-      [k] is called, the function returned is called. Once [k] has been
-      called, [wait] must return [v], even if it was cancelled meanwhile:
-      [v] may be a place on a connection, which would otherwise be lost. *)
-
-  val now : unit -> float
-  (** Seconds, for timeouts, from a monotonic clock: only differences
-      count, and setting the system's clock must not change them. *)
-
-  val yield : unit -> unit io
-  (** Lets the other tasks that are ready run, before this one goes on. A
-      connection's reading calls it after a read that handed a caller its
-      response, or a chunk of a body as a slice of the bytes read (HTTP/2),
-      so that the caller takes it before more is read: the next chunk then
-      goes to the caller where it was read too, rather than being copied to
-      wait. *)
-
-  type scope
-  (** What owns the background tasks and the sockets: an Eio switch; nothing
-      for Lwt and Async. *)
-
-  val spawn : scope -> (unit -> unit io) -> unit
-  (** Runs in the background. It must not fail. *)
-
-  val timer : scope -> float -> (unit -> unit) -> unit -> unit
-  (** [timer s d f] calls [f] in [d] seconds; the result cancels it. *)
-
-  type socket
-
-  val connect :
-    scope ->
-    host:string ->
-    port:int ->
-    local_only:bool ->
-    on_cancel:((unit -> unit) -> unit) ->
-    socket io
-  (** A TCP connection; fails with [Failure] and a message. With
-      [local_only], only to the host's local addresses
-      ({!Httpc.Happy_eyeballs.is_local}): it fails with
-      {!Httpc.Happy_eyeballs.refused_message} if the host has no other. The
-      drivers resolve and connect with
-      {!Httpc.Happy_eyeballs.Make.connect_host}.
-
-      It calls [on_cancel] with a function that stops it, which the client
-      calls at the connect timeout: the attempts end, their sockets close,
-      and [connect] fails with [Failure]. A socket connected all the same
-      may still be given, and the client closes it. *)
-
-  val resolve : scope -> string -> Ipaddr.t list io
-  (** [resolve scope name]: the addresses of a host's name, IPv6 ones
-      first, then IPv4 ones, each family in the resolver's order; [[]] if
-      it has none, or fails with [Failure] and a message. The client asks
-      for them for a SOCKS5 proxy ([socks5://]), which it gives the first
-      address. *)
-
-  val start_tls :
-    scope ->
-    socket ->
-    host:string ->
-    port:int ->
-    alpn:string list ->
-    (socket * string option) io
-  (** [start_tls scope socket ~host ~port ~alpn]: TLS by the runner itself,
-      such as OpenSSL, for [Runner_tls], on a socket from {!connect}, to
-      [host] and [port], directly or through a proxy's tunnel; or to an
-      https:// proxy, [host] and [port] being the proxy's, with ALPN
-      [http/1.1]. The socket
-      of the result reads and writes plain bytes; closing it closes
-      [socket] too. The result also gives the protocol that ALPN chose, if
-      any. The server's certificate is checked against [host]. On failure,
-      with [Failure] and a message, [socket] is closed. A runner without
-      its own TLS fails. *)
-
-  val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
-  (** At most [len] bytes; [0] at the end of the input. Fails with
-      [Failure] and a message, or with {!Httpc.Client.Handshake_refused} for a socket
-      secured by {!start_tls}, when the server refused the TLS 1.3
-      handshake that [start_tls] had seen end. *)
-
-  val write : socket -> string list -> unit io
-
-  val write_last : socket -> string list -> unit io
-  (** The last bytes of a connection that httpc closes, a few dozen: TLS's
-      close_notify, after an HTTP/2 GOAWAY frame if any. A runner that
-      cancels its background tasks when their scope ends, as Eio does,
-      lets this write finish, within a short time, so that the server sees
-      the connection end properly. Others write as {!val-write} does. *)
-
-  val close : socket -> unit
-end
-
-(** {1 Requests} *)
+(** {1 Methods} *)
 
 type meth =
   [ `GET
@@ -196,31 +117,34 @@ type meth =
   | `OPTIONS
   | `TRACE
   | `Other of string ]
-(** A request's method. [`Other] is for the others, such as WebDAV's: in
-    uppercase, since methods are case-sensitive and "get" is not GET.
-    [`Other "CONNECT"] fails: CONNECT asks a proxy for a tunnel, which
-    httpc opens itself. *)
+(** A request's method. [`Other] is for any other method, such as
+    WebDAV's, in uppercase: methods are case-sensitive, and "get" is not
+    GET. [`Other "CONNECT"] fails, since httpc opens proxy tunnels
+    itself. *)
 
 val meth_to_string : meth -> string
 
 val meth_of_string : string -> meth
-(** A constructor for the eight methods, in uppercase, or [`Other]. *)
+(** The constructor of one of the eight methods above, written in
+    uppercase, or [`Other]. *)
 
-(** {1 Configuration} *)
+(** {1 TLS} *)
 
-(** How https connections are secured. *)
+(** How https connections are secured. A driver's [create] chooses it. *)
 type tls =
   | Ocaml_tls of X509.Authenticator.t
-      (** ocaml-tls, inside the connection: the runner moves encrypted
-          bytes. The authenticator checks server certificates, and httpc
-          refuses RSA keys under 2048 bits in their chain, and finite-field
-          Diffie-Hellman before TLS 1.3, where the server chooses the group,
-          as OpenSSL does at its security level 2. A new
-          connection resumes a TLS 1.3 session with a ticket from an earlier
-          one to the same host, when the server gives tickets. *)
+      (** TLS by ocaml-tls. The authenticator checks the servers'
+          certificates. [Ca_certs.authenticator ()] returns one that trusts
+          the system's CA certificates, which is the default of [Httpc_eio],
+          [Httpc_lwt] and [Httpc_async]. Like OpenSSL at its security level
+          2, httpc refuses RSA keys under 2048 bits, and before TLS 1.3, key
+          exchanges whose parameters the server chooses (finite-field
+          Diffie-Hellman). With TLS 1.3, a later connection to the same
+          host resumes the TLS session when the server allows it. *)
   | Runner_tls
-      (** The runner's own TLS ({!RUNNER.start_tls}), such as OpenSSL. *)
-  | No_tls  (** https URLs fail. *)
+      (** The driver's own TLS, such as OpenSSL in [Httpc_eio_ssl] and
+          [Httpc_lwt_ssl]. *)
+  | No_tls  (** No TLS: https URLs fail. *)
 
 type certificate = {
   chain : X509.Certificate.t list;
@@ -228,313 +152,352 @@ type certificate = {
           certificates, if any, each signed by the next. *)
   key : X509.Private_key.t;  (** The private key of the first. *)
 }
-(** A client certificate, for TLS client authentication ("mutual TLS"):
-    what the client shows to a server that asks for one, given to the
-    client when it is made ({!S.create}). Without one, a server that asks
-    gets none. It goes to every https host of the client that asks, so a
-    certificate meant for one service needs a client of its own; a
-    client's connections, its pool and its TLS sessions all have the same
-    one. With [Runner_tls], the OpenSSL drivers load it into the context
-    they make ([Httpc_eio_ssl.create], [Httpc_lwt_ssl.create]); a context
-    of one's own has its own certificate, if any.
+(** A client certificate, for servers that ask for one (mutual TLS). A
+    client sends it to every https server that asks, so use a separate
+    client for each certificate. A driver's [create] takes it.
+
+    With OpenSSL, the drivers load it into the context they make. A
+    context that you make yourself carries its own certificate, if any.
 
     A server that refuses the certificate, or wants one and gets none,
-    fails the request with [`Connect], not sent. With TLS 1.3, the
-    client's side of the handshake ends before the server checks the
-    certificate, and a request may go: the server's refusal then comes as
-    an alert in place of the response, which fails the request in the same
-    way ({!Httpc.Client.Handshake_refused}). A certificate that ocaml-tls
-    does not take (see {!certificate_of_pem}) fails the requests with
-    [`Connect], before any connection. *)
+    fails the request with [`Connect], and [sent = false]. A certificate
+    that ocaml-tls does not accept (see {!certificate_of_pem}) fails the
+    requests the same way, before any connection opens. *)
 
 val certificate_of_pem :
   chain:string -> key:string -> (certificate, [ `Msg of string ]) result
 (** [certificate_of_pem ~chain ~key] reads a certificate chain and its
-    private key in PEM, and checks them as ocaml-tls does: that the key is
-    the certificate's, that an RSA key has at least 1024 bits, and that
-    each certificate of the chain is signed by the next. The key is an
+    private key in PEM. It checks them as ocaml-tls does: the key must be
+    the certificate's, an RSA key must have at least 1024 bits, and each
+    certificate of the chain must be signed by the next. The key is an
     unencrypted [PRIVATE KEY] (PKCS #8), [RSA PRIVATE KEY] or
-    [EC PRIVATE KEY]: x509 does not read encrypted PEM keys. A PKCS #12
-    file, which has a password, can be read with x509 ([X509.PKCS12]) to
-    make the record. Error messages do not quote the key. *)
+    [EC PRIVATE KEY], since x509 cannot read encrypted PEM keys. A PKCS #12
+    file, which has a password, can be read with x509's [X509.PKCS12] to
+    build the record. Error messages never quote the key. *)
 
 val certificate_of_files :
   chain:string -> key:string -> (certificate, [ `Msg of string ]) result
-(** The same from files, as libcurl's [CURLOPT_SSLCERT] and
-    [CURLOPT_SSLKEY] take them. Both may name one file holding the
-    certificates and the key. *)
+(** The same, from files, as curl's [--cert] and [--key] take them. Both
+    may name the same file, holding the certificates and the key. *)
 
-(** Where the proxies come from: see {!Proxy.config}. *)
+(** {1 Configuration} *)
+
+(** Which hosts http:// and ws:// URLs may reach, since their bytes travel
+    unencrypted. It is the [cleartext] field of {!config}. *)
 type cleartext =
-  | Cleartext_anywhere  (** http URLs reach any host, as with libcurl. *)
+  | Cleartext_anywhere  (** Any host, as with curl. *)
   | Cleartext_local
-      (** http URLs reach only this machine and those on its link: the
-          host's addresses must be loopback or link-local ones
-          ({!Httpc.Happy_eyeballs.is_local}), the others are left out. Through a
-          proxy, the proxy must be local too, but an https:// one, to which
-          the bytes go encrypted; and the host must be [localhost] or such
-          an address, written as one ({!Happy_eyeballs.is_local_name}),
-          since the proxy resolves its name; through a socks5:// proxy, the
-          client resolves it, and the address it gives the proxy must be
-          local. The default. *)
-  | No_cleartext  (** http URLs fail. *)
+      (** Only this machine and the machines on its local network link,
+          such as a cloud's metadata server: loopback and link-local
+          addresses ({!Httpc.Happy_eyeballs.is_local}). A host's other
+          addresses are skipped. This is the default.
 
-type proxy = Proxy.config =
+          Through a proxy, two more rules apply. The proxy must be local
+          too, unless it is an https:// proxy, since the bytes then travel
+          encrypted to it. And the host must be written as [localhost] or
+          as a local address ({!Httpc.Happy_eyeballs.is_local_name}),
+          because the proxy, not httpc, resolves its name. Through a
+          socks5:// proxy, httpc resolves the name itself, and checks that
+          the address it gives the proxy is local. *)
+  | No_cleartext  (** None: http URLs fail. *)
+
+(** Where the proxy comes from. It is the [proxy] field of {!config}. *)
+type proxy =
   | From_env
-      (** From the environment, as libcurl reads it: [http_proxy] for http
-          URLs (lowercase only: [HTTP_PROXY] may come from a request's
-          [Proxy] header in a CGI program), [https_proxy] or [HTTPS_PROXY]
-          for https URLs, else [all_proxy] or [ALL_PROXY]; and [no_proxy]
-          or [NO_PROXY], the hosts to reach directly ({!Proxy.no_proxy}).
-          The lowercase name comes first; an empty variable counts as
-          unset. The environment is read once, by {!S.create}. *)
+      (** From the environment, as curl reads it. http URLs use
+          [http_proxy], and https URLs use [https_proxy] or [HTTPS_PROXY].
+          Both fall back to [all_proxy] or [ALL_PROXY]. The hosts listed in
+          [no_proxy] or [NO_PROXY] are reached directly: names and
+          addresses separated by commas, where [example.com] also covers
+          its subdomains, and an address may give a number of bits
+          ([192.168.0.0/16]). When a name is set in both cases, the
+          lowercase one wins, and an empty variable counts as unset.
+
+          Uppercase [HTTP_PROXY] is ignored, because in a CGI program, a
+          request's [Proxy] header sets it. The environment is read once,
+          when the client is made. *)
   | No_proxy  (** Every request goes directly. *)
   | Proxy of { url : string; no_proxy : string }
-      (** Every request goes through the proxy at [url]
-          ({!Proxy.of_url}), but those to the hosts in [no_proxy], a list
-          as [NO_PROXY]'s. The environment is not read. *)
+      (** Every request goes through the proxy at [url], except those to
+          the hosts in [no_proxy], a list in the format of [NO_PROXY]. The
+          environment is not read. *)
 
 type config = {
   max_connections : int;
-      (** Per host: open, or opening. A connection that left the pool (after
-          GOAWAY, or past its lifetime) does not count while its last
-          requests end. *)
+      (** The most connections to one host, open or opening. A connection
+          that has left the pool, after a GOAWAY or past its lifetime, no
+          longer counts while its last requests finish. *)
   idle_timeout : float;
-      (** Seconds an idle HTTP/1.1 connection stays open: less than a load
-          balancer's, which may drop it without a word, and less than
-          servers commonly keep it, since a server that closes it just as a
-          request goes leaves the request's fate unknown. A server that
-          gives its own ([Keep-Alive: timeout=N]) gets a second less than
-          it, if that is shorter. A request goes to the connection used
-          last, so that the others close when not needed. *)
+      (** Seconds an idle HTTP/1.1 connection stays open. Keep it below the
+          idle timeouts of load balancers and servers: one that closes the
+          connection just as a request goes out leaves you unsure whether
+          the request was processed. If a server announces a shorter
+          timeout ([Keep-Alive: timeout=N]), the client uses one second
+          less than that. Requests go to the connection used most
+          recently, so that the ones not needed go idle and close. *)
   http2_idle_timeout : float;
-      (** Seconds an idle HTTP/2 connection stays open. It may be longer
+      (** Seconds an idle HTTP/2 connection stays open. It can be longer
           than [idle_timeout]: an HTTP/2 server that closes a connection
-          says which requests it did not process (GOAWAY), and those are
-          sent again. *)
+          says which requests it did not process, and httpc sends those
+          again. *)
   http2_idle_ping : float;
-      (** Seconds after which an idle HTTP/2 connection gets a PING; then
-          every [http2_idle_ping_interval] seconds while it stays idle. A
-          connection that a NAT or a load balancer dropped without a word
-          fails when no answer comes within [ping_timeout], rather than
-          with the next request; and the PING keeps such a middlebox from
-          dropping it. A request waits for the answer of a PING in
-          progress. [infinity] sends none. *)
+      (** Seconds after which an idle HTTP/2 connection gets a PING, then
+          another every [http2_idle_ping_interval] seconds while it stays
+          idle. A connection that a NAT or a load balancer dropped silently
+          is then found dead when the PING gets no answer within
+          [ping_timeout], instead of failing the next request. The PINGs
+          also keep such devices from dropping the connection. A request
+          waits for the answer to a PING in progress. [infinity] sends
+          none. *)
   http2_idle_ping_interval : float;
-      (** The defaults, 20 and 30 seconds, send three PINGs in 90 seconds
-          of idleness: gRPC's servers (grpc-go) close a connection that
-          sends a fourth without a response in between. *)
+      (** Seconds between the PINGs that follow the first one, while an
+          HTTP/2 connection stays idle. With the defaults, an idle
+          connection gets three PINGs in its 90 seconds: gRPC's servers
+          (grpc-go) close a connection that sends a fourth without a
+          response in between. *)
   http2_busy_ping : float;
       (** Seconds without a byte from the server, while an HTTP/2
-          connection has requests in progress, after which it gets a PING,
-          as gRPC's keepalive sends: a connection whose server is gone
-          then fails, with its requests, when no answer comes within
-          [ping_timeout], rather than when TCP gives up, which may take
-          many minutes. Long streams that may stay quiet, such as gRPC's,
-          need it. The connection takes no new request until the answer.
-          Values under 10 seconds are taken as 10, as grpc-go's clients
-          do. [infinity] by default: none. Servers limit how often a
-          client may send PINGs: by default, grpc-go's servers close with
-          GOAWAY ([ENHANCE_YOUR_CALM], "too_many_pings") a connection that
-          keeps sending them more often than every 5 minutes while the
-          server sends nothing. *)
-  connect_timeout : float;  (** Seconds for TCP, a proxy's tunnel, and TLS. *)
+          connection has requests in progress, after which the client sends
+          a PING. If no answer comes within [ping_timeout], the server is
+          taken as gone, and the connection fails with its requests.
+          Otherwise such a connection fails only when TCP gives up, which
+          can take many minutes. Long streams that may stay quiet, such as
+          gRPC's, need it. The connection takes no new request until the
+          answer comes. [infinity], the default, sends none.
+
+          Values under 10 seconds count as 10, as in grpc-go's clients.
+          Servers limit how often a client may send PINGs: by default,
+          grpc-go's servers close a connection that sends them more often
+          than every 5 minutes while the server sends nothing (a GOAWAY
+          with [ENHANCE_YOUR_CALM] and "too_many_pings"). *)
+  connect_timeout : float;
+      (** Seconds to open a connection: TCP, a proxy's tunnel, and TLS,
+          together. *)
   http2 : bool;
-      (** Whether https connections offer HTTP/2, through ALPN. The server
-          chooses: HTTP/2 or HTTP/1.1. http URLs use HTTP/1.1. *)
+      (** Whether https connections offer HTTP/2. The server chooses
+          between HTTP/2 and HTTP/1.1 when the connection opens. http URLs
+          always use HTTP/1.1. *)
   ping_timeout : float;
-      (** After a request's timeout on an HTTP/2 connection, which carries
-          other requests, or its cancellation before the response, the
-          client sends a PING, and gives the connection no request until
-          the answer: requests wait for it, for up to [ping_timeout]
-          seconds, before their own timeouts start. Without an answer
-          within [ping_timeout] seconds, the server is taken as gone: the
-          connection fails, with its requests in progress, and the next
-          requests go to a new one. The same for the PINGs sent to idle
-          connections ([http2_idle_ping]), and to busy ones
-          ([http2_busy_ping]). A connection has one PING at a time waiting
-          for its answer. *)
+      (** Seconds to wait for the answer to a PING before taking the server
+          as gone. The connection then fails with its requests in progress,
+          and later requests go to a new connection. The client sends a
+          PING:
+
+          - to an idle HTTP/2 connection ([http2_idle_ping]);
+          - to a busy one that has been silent ([http2_busy_ping]);
+          - after a request on an HTTP/2 connection shared with other
+            requests times out, or is cancelled before its response. Until
+            the answer, the connection takes no new request, and requests
+            wait for it, up to [ping_timeout], before their own timeouts
+            start.
+
+          A connection has at most one PING waiting for its answer. *)
   max_lifetime : float;
-      (** Seconds a connection is used for, give or take 10%: then it
-          takes no more requests, and closes once its requests are done.
-          A busy connection, which never goes idle, thus follows the
-          server's changes too: its address, its machines. *)
+      (** Seconds a connection is used for, give or take 10%. It then takes
+          no new request, and closes once its requests are done. So a
+          connection that is always busy, and never goes idle, still
+          follows the changes on the server's side, such as a new address
+          or new machines. *)
   non_idempotent_reuse : float;
-      (** A request that may not be sent twice reuses an HTTP/1.1
-          connection only if it was used in the last [non_idempotent_reuse]
-          seconds: a server may close a connection idle for longer just as
-          the request goes, and then whether it performed the request is
-          not known. Otherwise the request gets a new connection. 0 gives
-          such requests a new connection each. *)
+      (** A request that may not be sent twice, such as a POST, reuses an
+          HTTP/1.1 connection only if that connection was used in the last
+          [non_idempotent_reuse] seconds. Otherwise it gets a new
+          connection. A server may close a connection idle for longer just
+          as the request goes out, and then nobody knows whether it
+          processed the request. [0.] gives each such request a new
+          connection. *)
   queue_timeout : float;
-      (** Seconds a request may wait for a place on a connection: then it
-          fails with [`Timeout], not sent. A request waits when the host
-          has [max_connections] busy, or when an HTTP/2 server allows no
-          more streams, maybe none at all. [infinity] by default: no
-          limit. *)
+      (** Seconds a request may wait for a connection. It then fails with
+          [`Timeout], and [sent = false]. A request waits when its host has
+          [max_connections] busy connections, or when an HTTP/2 server
+          takes no more requests at once. [infinity] sets no limit. *)
   response_timeout : float;
       (** Seconds a request may go without progress before its response's
-          head: then it fails with [`Timeout]. The wait starts when the
-          request has a connection, and starts again each time a piece of
-          its body is written to the socket, so that a long upload is not
-          cut, but one that the server stops reading is. Once the body is
-          written, it is the time the server takes to answer. [60.] by
-          default; a server that may think for longer before answering,
-          such as a language model's, needs more, and [infinity] turns the
-          limit off. {!S.send} may give its own. *)
+          status and headers arrive. It then fails with [`Timeout]. The
+          clock starts when the request gets a connection, and starts again
+          each time a piece of its body is written. So a long upload is not
+          cut off, but one that the server stops reading is. Once the body
+          is written, this is the time the server takes to answer. A server
+          that may think for longer, such as a language model's, needs
+          more. [infinity] turns the limit off, and a request can have its
+          own (see {!S.with_response}). *)
   read_timeout : float;
-      (** Seconds that {!S.Body.next} may wait without a byte: then the
-          body fails with [`Timeout], and the request ends, as with
-          {!S.Body.abort}. Only the time the caller waits counts. [60.] by
-          default; a stream of events that may be quiet for longer, such as
-          server-sent events, needs more, or [infinity] for no limit.
-          {!S.send} may give its own. *)
+      (** Seconds that {!S.Body.next} may wait for the next bytes of a
+          body. The body then fails with [`Timeout], and the request ends,
+          as with {!S.Body.abort}. Only the time spent waiting counts. A
+          stream of events that may stay quiet for longer, such as
+          server-sent events, needs more. [infinity] turns the limit off,
+          and a request can have its own (see {!S.with_response}). *)
   fail_fast : float;
-      (** Seconds during which, once a connection to a host failed to open,
-          new requests to that host fail at once with the same error,
-          rather than each wait for its own [connect_timeout]. A connection
-          that opens ends it. Requests already waiting are not affected.
-          [0.] by default: off. *)
+      (** Seconds during which, after a connection to a host failed to
+          open, new requests to that host fail at once with the same error,
+          instead of each waiting for its own [connect_timeout]. A
+          connection that opens ends it, and requests already waiting are
+          not affected. [0.] turns it off. *)
   decompress : bool;
-      (** Whether requests ask for gzip ([Accept-Encoding: gzip]), and
-          decompress the bodies that come with it. [false] by default.
-          {!S.send} may say otherwise for a request. A request does not ask
-          when its headers have an [Accept-Encoding] (the caller then gets
-          the body as the server encoded it), or a [Range], or when its
-          method is HEAD.
+      (** Whether requests ask for gzip, and decompress what comes back. A
+          request can decide for itself (see {!S.with_response}). A request
+          does not ask for gzip when it has its own [Accept-Encoding]
+          header, in which case the caller gets the body as the server sent
+          it, nor when it has a [Range] header, nor for HEAD.
 
-          A response whose [Content-Encoding] is [gzip] (or [x-gzip]), and
-          nothing else, is decompressed as its body is read, and its
-          headers lose [Content-Encoding] and [Content-Length], which
-          describe the compressed body. A response with other codings, such
-          as [br], or [gzip, gzip], comes as it is, with its headers, as do
-          204 and 304. The body may hold several gzip members, one after the
-          other, as RFC 1952 allows; anything else after them, a truncated
-          member, or a CRC-32 that does not match, fails the body with
-          [`Decompression]. An empty body stays empty. *)
+          A response whose only [Content-Encoding] is [gzip] (or [x-gzip])
+          is decompressed as its body is read. Its headers then lose
+          [Content-Encoding] and [Content-Length], which describe the
+          compressed body. A response with another encoding, such as [br],
+          or [gzip, gzip], comes as it is, and so do 204 and 304 responses.
+          A body may hold several gzip members, one after the other.
+          Anything else after them, a member cut short, or a wrong checksum
+          fails the body with [`Decompression]. An empty body stays
+          empty. *)
   max_decompressed : int;
-      (** The most bytes that a decompressed body may give: past them, the
+      (** The most bytes that a decompressed body may give. Past that, the
           body fails with [`Too_large], and the request ends, as with
-          {!S.Body.abort}. deflate can compress a run of bytes about a
-          thousand times: a megabyte of gzip can decompress to a gigabyte.
-          64 MiB by default, for every request: a larger download needs a
-          client with a larger limit. Bodies that are not decompressed
-          have no limit; {!S.Body.to_string} may give one. Neither limit
-          stops a body that gives nothing, such as gzip data with an
-          endless file name: the caller's timeout or cancellation does. *)
+          {!S.Body.abort}. Compression can shrink repeated bytes about a
+          thousand times, so a megabyte of gzip can become a gigabyte. The
+          limit is the same for every request of a client, so a larger
+          download needs a client with a larger limit. Bodies that are not
+          decompressed have no limit, but {!S.Body.to_string} can set one.
+          Neither limit stops a body that never gives a byte, such as gzip
+          data with an endless file name: a timeout or a cancellation
+          does. *)
   proxy : proxy;
-      (** The proxy that requests go through, if any. [From_env] by
-          default, as libcurl. httpc supports http://, https://, socks5://
-          and socks5h:// proxies ({!Proxy.of_url}); another kind, such as
-          socks4://, fails the requests that would go through it
-          ([`Connect], not sent).
+      (** The proxy that requests go through, if any. httpc supports
+          http://, https://, socks5:// and socks5h:// proxies. A proxy of
+          another kind, such as socks4://, fails the requests that would
+          use it, with [`Connect] and [sent = false].
 
-          Through an http:// or https:// proxy, an http request goes to
-          the proxy, in absolute form ([GET http://host/path]); the
-          connections to a proxy carry the requests of every host, and
-          [max_connections] is the proxy's. An https request goes through
-          a tunnel that the proxy opens (CONNECT), then TLS with the host,
-          and ALPN's choice of HTTP/1.1 or HTTP/2: the tunnels are the
-          host's connections. A proxy that refuses the tunnel, with a
-          status other than 2xx, fails the request ([`Connect], not sent),
-          with the status but not the body. The proxy's URL may give a user
-          and a password: they go to the proxy as [Proxy-Authorization:
-          Basic], with each http request or with the CONNECT request, never
-          to the host; error messages do not give them.
+          Through an http:// or https:// proxy, an http request goes to the
+          proxy with its whole URL ([GET http://host/path]). The connections
+          to a proxy carry the requests for every host, and
+          [max_connections] counts the proxy's connections. An https
+          request asks the proxy to open a tunnel to the host (with
+          CONNECT), then runs TLS with the host through it: the tunnel is
+          the host's connection. If the proxy refuses the tunnel, with a
+          status other than 2xx, the request fails with [`Connect] and
+          [sent = false], and the error gives the status but not the body.
+          A user and a password in the proxy's URL go to the proxy only, as
+          [Proxy-Authorization: Basic], and error messages leave them out.
 
-          To an https:// proxy, the client speaks TLS first, and checks the
-          proxy's certificate as a server's, with [tls], for the proxy's
-          name; ALPN offers [http/1.1] only, and the client's [certificate]
-          is not sent (with OpenSSL, the driver's context serves the proxy
-          too, a certificate in it included). An https request then runs
-          TLS with the host inside that TLS, which needs [Ocaml_tls]: with
-          [Runner_tls], such a request fails ([`Connect], not sent), while
-          http and ws requests go through. [No_tls] fails every request
-          through an https:// proxy.
+          With an https:// proxy, the client first runs TLS with the proxy,
+          checking its certificate with [tls] as it checks a server's, and
+          offering HTTP/1.1 only. The client certificate is not sent to the
+          proxy; with OpenSSL, though, the driver's context serves the
+          proxy too, certificate included. An https request then runs TLS
+          with the host inside the TLS with the proxy. That needs
+          [Ocaml_tls]: with [Runner_tls], such requests fail with
+          [`Connect] and [sent = false], while http and ws requests go
+          through. With [No_tls], every request through an https:// proxy
+          fails.
 
           Through a SOCKS5 proxy (RFC 1928), every request, http or https,
-          goes through a tunnel to its host, which is the host's
-          connection, as with CONNECT; then TLS with the host for https.
-          With socks5://, the client resolves the host's name
-          ({!RUNNER.resolve}) and gives the proxy its first address; with
-          socks5h://, the proxy resolves it. The URL's user and password,
-          if any, go to the proxy as RFC 1929 says. A refusal fails the
-          request ([`Connect], not sent), with the reply's code.
+          goes through a tunnel to its host. With socks5://, the client
+          resolves the host's name and gives the proxy its first address;
+          with socks5h://, the proxy resolves it. A user and a password in
+          the URL go to the proxy (RFC 1929). A refusal fails the request
+          with [`Connect] and [sent = false], and the error gives the
+          proxy's reply code.
 
-          The connect timeout covers the proxy's TLS and tunnel too. *)
+          [connect_timeout] covers the proxy's TLS and tunnel too. *)
   cleartext : cleartext;
-      (** Which hosts http URLs (and ws URLs) may reach, in cleartext:
-          [Cleartext_local] by default, only this machine and those on its
-          link, such as a cloud's metadata server
-          ([http://metadata.google.internal]); so that a URL written
-          [http://] by mistake does not send credentials over the network
-          in the clear. A request refused fails with [`Connect], not sent.
-          An https request through a proxy is not affected: it goes through
-          it encrypted, in a tunnel. *)
+      (** Which hosts http and ws URLs may reach. By default, only this
+          machine and the machines on its local link, such as a cloud's
+          metadata server ([http://metadata.google.internal]), so that a URL
+          written [http://] by mistake does not send credentials across the
+          network unencrypted. A refused request fails with [`Connect] and
+          [sent = false]. An https request through a proxy is not affected,
+          since it travels encrypted, through a tunnel. *)
   sensitive_headers : string list;
-      (** HTTP/2 compresses headers (HPACK): a value sent again is sent as
-          a reference to the first. An attacker who can add text to the
-          requests and watch their size could find a secret that way, a
-          byte at a time (CRIME). A header whose name, in lowercase,
-          contains one of these strings is never indexed, and always sent
-          in full: by default, ["authorization"], ["cookie"], ["key"],
-          ["token"], ["secret"], ["password"] and ["session"], which take
-          in [Proxy-Authorization], [X-Api-Key] or
-          [X-Shopify-Access-Token]. *)
+      (** Headers that HTTP/2's header compression must never remember.
+          HTTP/2 sends a header value that it has sent before as a short
+          reference to it. An attacker who can add text to the requests and
+          watch their size could then guess a secret, one byte at a time. A
+          header is never remembered, and always sent in full, when its
+          name, in lowercase, contains one of these strings. The default
+          list covers [Proxy-Authorization], [X-Api-Key] and
+          [X-Shopify-Access-Token], among others. *)
 }
 
 val default_config : config
-(** 8 connections per host, idle for at most 30 seconds (90 over HTTP/2),
-    20 seconds to connect, HTTP/2 offered, no decompression, no PINGs
-    while busy, proxies from the environment. A configuration of one's own
-    starts from it: [{ default_config with max_connections = 4 }]. New
-    fields may come in later versions. *)
+(** The default configuration. To change a setting, start from it:
+    [{ default_config with max_connections = 4 }]. Later versions may add
+    fields, and code written this way keeps working.
 
-(** {1 Errors} *)
+    - [max_connections = 8]
+    - [idle_timeout = 30.]
+    - [http2_idle_timeout = 90.]
+    - [http2_idle_ping = 20.]
+    - [http2_idle_ping_interval = 30.]
+    - [http2_busy_ping = infinity]: no PINGs while busy
+    - [connect_timeout = 20.]
+    - [http2 = true]
+    - [ping_timeout = 5.]
+    - [max_lifetime = 600.]
+    - [non_idempotent_reuse = 5.]
+    - [queue_timeout = infinity]: no limit
+    - [response_timeout = 60.]
+    - [read_timeout = 60.]
+    - [fail_fast = 0.]: off
+    - [decompress = false]
+    - [max_decompressed]: 64 MiB
+    - [proxy = From_env]
+    - [cleartext = Cleartext_local]
+    - [sensitive_headers]: ["authorization"], ["cookie"], ["key"],
+      ["token"], ["secret"], ["password"] and ["session"] *)
+
+(** {1 Errors}
+
+    A request that fails gives an {!error}. Its [sent] field says whether
+    the server may have processed the request. When it is [false], the
+    server did not process it, whatever its method. *)
 
 type error = {
   sent : bool;
-      (** Whether a byte of the request was written, and the server did not
-          refuse it: when [false], the server did not process it. Over
-          HTTP/2, it may be [true] for a request whose bytes had not
-          left. *)
-  reused : bool;  (** The connection had carried a request before. *)
+      (** [true] when a byte of the request was written, and the server did
+          not refuse it: the server may have processed the request. [false]
+          means it did not. Over HTTP/2, [sent] can be [true] even when no
+          byte of the request left. *)
+  reused : bool;  (** Whether the connection had carried a request before. *)
   reason :
     [ `Url of string
-      (** The URL cannot be used: not http or https, or with characters
-          that a URL does not allow, such as spaces or line breaks, which
-          go percent-encoded. *)
+      (** The URL cannot be used: it is not http or https, or it has
+          characters that a URL does not allow, such as spaces or line
+          breaks. They must be percent-encoded. *)
     | `Invalid_request of string
       (** The method, or a header's name or value, has characters that
-          HTTP does not allow, such as line breaks: written as they are,
-          they would change the request. Or the method is CONNECT, which
-          asks a proxy for a tunnel: httpc opens its own ({!config}'s
-          [proxy]). *)
+          HTTP does not allow, such as line breaks, which would change the
+          request if they were written. Or the method is CONNECT, which
+          httpc sends only itself, for the proxy of {!config}. *)
     | `Connect of string
-      (** TCP or TLS failed, or the proxy: it cannot be used, it cannot be
-          reached, or it did not open the tunnel. *)
+      (** The connection could not be opened: TCP or TLS failed, it took
+          longer than [connect_timeout], or the proxy could not be reached,
+          refused, or would not open the tunnel. *)
     | `Timeout
+      (** A limit passed: [queue_timeout], [response_timeout],
+          [read_timeout], or the request's own [timeout]. *)
     | `Closed_before_response
       (** The connection closed before any byte of the response. *)
     | `Malformed_response of string
+      (** The response breaks HTTP: a bad status line or header, a body
+          shorter than its length, or headers too large, for instance. *)
     | `Failed of string
-      (** The connection failed after it was opened, or (HTTP/2) the
-          request's stream. *)
+      (** The connection failed after it opened, or, over HTTP/2, the
+          request's stream did. *)
     | `Refused
-      (** HTTP/2: the server did not process the request, which can be
-          sent again (REFUSED_STREAM, or GOAWAY before its stream). *)
+      (** An HTTP/2 server declined the request before processing it. It
+          can be sent again. *)
     | `Body of string  (** The request's body failed. *)
     | `Decompression of string
-      (** The response's body is not valid gzip data, or ends inside a gzip
-          member ([decompress]). *)
+      (** The response's body is not valid gzip data, or ends in the middle
+          of it ([decompress]). *)
     | `Too_large of int
-      (** The response's body is larger than the limit, in bytes: that of
-          a decompressed body ([max_decompressed]), or that of
+      (** The response's body is larger than the limit, in bytes: that of a
+          decompressed body ([max_decompressed]), or the one given to
           {!S.Body.to_string}. *)
     ];
 }
-(** Why a request failed. [reason] may gain cases in later versions: a
-    match on it keeps a case for the others. *)
+(** Why a request failed. [reason] may gain cases in later versions, so a
+    match on it should end with a case for the others. *)
 
 val error_to_string : error -> string
 
@@ -550,25 +513,23 @@ type stats = {
           the server broke the protocol or sent a GOAWAY with an error, a
           read or a write failed, or a PING got no answer. A server that
           closes an idle HTTP/1.1 connection does not count, nor does a
-          connection that the client closed, after a timeout for
+          connection that the client closed itself, after a timeout for
           instance. *)
   retired : int;  (** Connections that left the pool past [max_lifetime]. *)
   goaways : int;
       (** HTTP/2 connections that left after a GOAWAY without an error. *)
   requests : int;
-      (** Requests given to a connection, each sending counted, the second
-          one too. *)
+      (** Requests handed to a connection. A request sent twice counts
+          twice. *)
   reused : int;
       (** Of those, the ones on a connection that had carried a request
           before. *)
   sent_again : int;
-      (** Requests sent a second time, at once: refused by an HTTP/2
-          server, or on a reused connection that closed before any byte of
-          the response. *)
+      (** Requests sent a second time, at once (see
+          {{!Httpc.Client.section-retries}When a request is sent twice}). *)
   unanswered_pings : int;
-      (** HTTP/2 connections given up because a PING, sent after a
-          timeout, a cancellation, while idle or while busy, got no answer
-          within [ping_timeout]. *)
+      (** HTTP/2 connections given up because a PING got no answer within
+          [ping_timeout]. *)
   idle_pings : int;  (** PINGs sent to idle HTTP/2 connections. *)
   busy_pings : int;
       (** PINGs sent to HTTP/2 connections with requests in progress
@@ -577,86 +538,77 @@ type stats = {
 
 (** {1 The client} *)
 
+(** What every driver gives, besides its own [create]. *)
 module type S = sig
   type 'a io
-  type scope
 
   type t
-  (** A pool and its configuration, shared by any number of requests. A
-      client is not safe to use from several domains: each domain makes its
-      own. *)
-
-  val create :
-    tls:tls -> ?certificate:certificate -> ?config:config -> scope -> t
-  (** A client whose https connections are secured by [tls], with the
-      client certificate [certificate], if any. The drivers give their
-      own TLS by default. *)
+  (** A client: a pool of connections and its configuration, shared by any
+      number of requests. A client is not safe to use from several domains
+      at once: make one in each domain. *)
 
   (** A request's body. *)
   type body =
     | Empty
     | String of string
     | Stream of { length : int64 option; next : unit -> string option io }
-        (** [next] gives the chunks, then [None]. Without [length], the body
-            is sent chunked. *)
+        (** [next] gives the body's pieces, then [None]. Without [length],
+            the body is sent chunked over HTTP/1.1. *)
 
   type request = {
     meth : meth;
-    url : string;  (** Absolute: http or https. *)
+    url : string;  (** An absolute http or https URL. *)
     headers : (string * string) list;
-        (** Sent as they are, with [Host], [Content-Length] or
-            [Transfer-Encoding] added (see "What is sent" above): no
-            [Content-Length] for an empty body with GET, HEAD, DELETE,
-            OPTIONS or TRACE, whose meaning does not anticipate one. *)
+        (** Sent as they are. httpc adds [Host], the body's length, and with
+            [decompress], [Accept-Encoding] (see
+            {{!Httpc.Client.section-sent}What is sent}). *)
     body : body;
   }
 
+  (** A response's body. *)
   module Body : sig
     type t
     (** A response's body, as it arrives. *)
 
     val next : t -> (string option, error) result io
-    (** The next chunk, or [None] at its end. The connection waits while
-        no chunk is asked for. Each chunk is a new string: {!next_slice}
-        avoids that copy, which counts for a large body. *)
+    (** The next piece of the body, or [None] at its end. The connection
+        waits while no piece is asked for. Each piece is a new string:
+        {!next_slice} avoids that copy, which matters for large bodies. *)
 
     type slice = { buf : Bigstringaf.t; off : int; len : int }
     (** [len] bytes of [buf], from [off]. *)
 
     val next_slice : t -> (slice option, error) result io
-    (** As {!next}, without copying the chunk: the slice is valid until the
-        next call on this body ({!next}, {!next_slice}, {!abort} or
-        {!to_string}). A decompressed body gives slices of at most 16 KiB. *)
+    (** As {!next}, without copying the piece. The slice stays valid until
+        the next call on this body ({!next}, {!next_slice}, {!abort} or
+        {!to_string}). A decompressed body gives slices of at most
+        16 KiB. *)
 
     val abort : t -> unit
-    (** Stops at once: over HTTP/1.1, that closes the connection; over
-        HTTP/2, it resets the request's stream, and the connection goes
-        on. Nothing happens to a body already read to its end. *)
+    (** Stops the body at once. Over HTTP/1.1, that closes the connection.
+        Over HTTP/2, it resets the request's stream, and the connection
+        carries on. A body already read to its end is not affected. *)
 
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
-        fails with [`Too_large], and the request ends, as with {!abort}:
-        a runner that keeps an error's body, for instance, need not keep
-        all that a server sends. *)
+        fails with [`Too_large], and the request ends, as with {!abort}.
+        It is a way, for instance, to keep the body of an error response
+        without reading all that a server sends. *)
 
     val trailers : t -> (string * string) list
-    (** The response's trailers: header fields that the server sends after
-        the body, such as gRPC's [grpc-status]. They are known once
-        {!next}, {!next_slice} or {!to_string} has given the body's end;
-        before that, and after an error or {!abort}, this is [[]], as it
-        is for a response without trailers.
+    (** The response's trailers: headers that the server sends after the
+        body, such as gRPC's [grpc-status]. They are known once {!next},
+        {!next_slice} or {!to_string} has reached the body's end. Before
+        that, after an error or {!abort}, and for a response without
+        trailers, this is [[]].
 
-        Over HTTP/1.1, they are the trailer section of a chunked body. A
-        request says that it takes trailers with [TE: trailers], which
-        gRPC's servers ask for, and which httpc passes on over HTTP/2;
-        over HTTP/1.1, [TE] goes as given.
-
-        Trailers are checked as the response's headers are: a
-        pseudo-header (RFC 9113 §8.1), a name or a value that a header may
-        not have, or a block of trailers larger than a response's head may
-        be (256 KiB; over HTTP/1.1, a trailer section larger than 64 KiB),
-        fails the body with [`Malformed_response]. Over HTTP/1.1, the
-        connection then closes. *)
+        A request says that it accepts trailers with a [TE: trailers]
+        header, which gRPC's servers require. Trailers are checked as
+        headers are. A pseudo-header (a name starting with [:]), a name or
+        a value that a header may not have, or a block of trailers larger
+        than 256 KiB (64 KiB over HTTP/1.1) fails the body with
+        [`Malformed_response]. Over HTTP/1.1, the connection then
+        closes. *)
   end
 
   type response = {
@@ -664,42 +616,8 @@ module type S = sig
     headers : (string * string) list;
     body : Body.t;
   }
-
-  val send :
-    t ->
-    ?timeout:float ->
-    ?response_timeout:float ->
-    ?read_timeout:float ->
-    ?idempotent:bool ->
-    ?decompress:bool ->
-    request ->
-    (response, error) result io
-  (** [send t r] sends [r], and returns once the status and the headers of
-      its response are known. [timeout], in seconds, counts from the moment
-      [r] has a connection to the end of its response's headers. The body
-      must be read to its end, or aborted, to free the connection.
-      [response_timeout] and [read_timeout] replace the configuration's for
-      this request.
-
-      With an [Expect: 100-continue] header and a body, over HTTP/1.1, the
-      body waits for the server's [100 Continue], for a second at most. A
-      response that comes first, such as 401 or 413, means that the body is
-      not sent, and the connection closes after the response. Over HTTP/2,
-      the body goes at once.
-
-      [idempotent] says whether [r] may be sent twice; by default, whether
-      its method is GET, HEAD, PUT, DELETE, OPTIONS or TRACE. A request that
-      may not goes on an HTTP/1.1 connection only if it was used in the
-      last [non_idempotent_reuse] seconds, or else on a new one
-      ({!Httpc.Client.config}).
-
-      [decompress] replaces the configuration's for this request: whether
-      it asks for gzip, and decompresses the body ({!Httpc.Client.config}).
-
-      {!with_response} frees the connection itself. It is also the safe
-      way to race requests: a response that comes as its request is
-      cancelled may still be returned, and a combinator such as [Lwt.pick]
-      or [Eio.Fiber.first] then drops it, with a body that nobody reads. *)
+  (** A response: its status, its headers, and its body, which arrives as
+      it is read. *)
 
   val with_response :
     t ->
@@ -711,46 +629,91 @@ module type S = sig
     request ->
     (response -> 'a io) ->
     ('a, error) result io
-  (** [with_response t r f] sends [r] as {!send} does, and gives its
-      response to [f]. When [f] returns, raises, or is cancelled, a body
-      that [f] has not read to its end is aborted ({!Body.abort}), so that
-      no connection waits for a reader that has gone. The body cannot be
-      read after [f].
+  (** [with_response t r f] sends [r], and gives its response to [f] once
+      the status and the headers have arrived. This is the usual way to
+      make a request. When [f] returns, raises or is cancelled, httpc ends
+      the body if [f] did not read all of it, so that the connection never
+      waits for a reader that has gone. The body cannot be read after [f]
+      returns.
 
       A body read to its end, with {!Body.to_string}, or with {!Body.next}
-      until it gives [None], leaves its connection in the pool. One left
-      unread closes an HTTP/1.1 connection, and resets an HTTP/2 stream. *)
+      until it gives [None], leaves its connection in the pool. So does a
+      short body that has already arrived in full. Any other body left
+      unread closes an HTTP/1.1 connection, and resets the request's
+      stream on an HTTP/2 connection.
 
-  (** A connection handed over after [101 Switching Protocols]: the bytes
-      of the new protocol, both ways, as they are. The connection is the
-      caller's, out of the pool, until {!close}. *)
+      [timeout] limits the whole wait, in seconds, from the moment [r] gets
+      a connection to the end of its response's headers.
+      [response_timeout] and [read_timeout] replace the configuration's
+      for this request: they limit the time without progress, not the
+      total.
+
+      [idempotent] says whether [r] may be sent twice. By default it is
+      [true] for GET, HEAD, PUT, DELETE, OPTIONS and TRACE. A request that
+      may not be sent twice reuses an HTTP/1.1 connection only if that
+      connection was used in the last [non_idempotent_reuse] seconds;
+      otherwise it gets a new one.
+
+      [decompress] replaces the configuration's for this request.
+
+      A request with a body and an [Expect: 100-continue] header waits,
+      over HTTP/1.1, for the server's [100 Continue] before sending its
+      body, for a second at most. If a final response, such as 401 or 413,
+      comes first, the body is not sent, and the connection closes after
+      the response. Over HTTP/2, the body goes at once. *)
+
+  val send :
+    t ->
+    ?timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    request ->
+    (response, error) result io
+  (** [send t r] is like {!with_response}, but returns the response itself,
+      once its status and headers have arrived. Its body must then be read
+      to its end, or aborted with {!Body.abort}, to free the connection.
+      Use it when the body is read after the function that got the
+      response has returned. The optional arguments are those of
+      {!with_response}.
+
+      When requests race, as with [Lwt.pick] or [Eio.Fiber.first], use
+      {!with_response}. A response that arrives just as its request is
+      cancelled may still be returned, and the race then drops it, with a
+      body that nobody will read. *)
+
+  (** A connection handed over after [101 Switching Protocols], for a
+      WebSocket for instance. It carries the bytes of the new protocol,
+      both ways, as they are. The connection is yours, out of the pool,
+      until {!close}. *)
   module Upgraded : sig
     type t
 
     val headers : t -> (string * string) list
-    (** The headers of the 101. A WebSocket client checks
+    (** The headers of the 101 response. A WebSocket client checks
         [Sec-WebSocket-Accept] here. *)
 
     val read : t -> (string option, error) result io
-    (** The next bytes from the server, starting with those that came
-        right after the 101, or [None] once it has closed the connection.
+    (** The next bytes from the server, starting with those that came right
+        after the 101, or [None] once the server has closed the connection.
         The connection waits while no read is asked for. There is no
-        timeout, not even [read_timeout]: a session may be quiet for long,
-        and the protocol's own PINGs, if it has any, tell a server gone
-        silent. A read cancelled leaves the connection open: the bytes it
-        was waiting for go to the next read. *)
+        timeout, not even [read_timeout], since a session may stay quiet
+        for long: the protocol's own pings, if it has any, detect a server
+        that has gone. A cancelled read leaves the connection open, and the
+        bytes it was waiting for go to the next read. *)
 
     val read_slice : t -> (Body.slice option, error) result io
     (** As {!val-read}, without a copy, as {!Body.next_slice}. *)
 
     val write : t -> string -> (unit, error) result io
     (** Sends bytes, and returns once they are handed to the socket. Writes
-        go in the order they are made, from any number of fibers, and
+        go out in the order they are made, from any number of fibers, and
         alongside a read in progress. *)
 
     val close : t -> unit
-    (** Closes the connection at once: what was written and not sent yet is
-        sent first. Over TLS, a [close_notify] goes last. *)
+    (** Closes the connection at once. What was written and not sent yet is
+        sent first, and over TLS, the TLS closing message goes last. *)
   end
 
   val upgrade :
@@ -762,40 +725,171 @@ module type S = sig
     request ->
     ([ `Upgraded of Upgraded.t | `Response of response ], error) result io
   (** [upgrade t ~protocol r] asks the server to switch the connection to
-      [protocol] ([Upgrade], RFC 9110 §7.8), for a WebSocket for instance:
-      [protocol] is ["websocket"], and [r] carries the
-      [Sec-WebSocket-Key] and [Sec-WebSocket-Version] headers. The
-      [Connection] and [Upgrade] headers are httpc's. [r]'s URL may be ws
-      or wss, which are http and https here, and [r] has no body.
+      [protocol] (the [Upgrade] header), for a WebSocket for instance. For
+      a WebSocket, [protocol] is ["websocket"], and [r] carries the
+      [Sec-WebSocket-Key] and [Sec-WebSocket-Version] headers. httpc sets
+      the [Connection] and [Upgrade] headers. [r]'s URL may be ws or wss,
+      which mean http and https here, and [r] has no body.
 
-      The request goes over HTTP/1.1, on the connections kept for such
-      requests, apart from the others. One that switches leaves the pool:
-      a long session takes no place from requests, nor from other
-      upgrades. Through a proxy, it goes through a tunnel
-      (CONNECT), in clear too, as RFC 6455 §4.1 says: a proxy that
-      forwards requests would not pass the switch on. Timeouts are those
-      of {!send}, up to the 101.
+      The request goes over HTTP/1.1, on connections kept apart from the
+      others. A connection that switches leaves the pool, so a long
+      session takes no place from other requests. Through a proxy, the
+      request goes through a tunnel, even for an unencrypted ws:// URL,
+      since a proxy that forwards requests would not pass the switch on.
+      The timeouts are those of {!with_response}, up to the 101.
 
-      [`Upgraded] when the server switched to [protocol]; a 101 that
-      names another protocol, or none, fails with [`Malformed_response].
-      [`Response] when it answered otherwise, such as 401: an ordinary
-      response, whose body is read as {!send}'s, and [read_timeout] is
-      for that body only. *)
+      The result is [`Upgraded] when the server switched to [protocol]. A
+      101 that names another protocol, or none, fails with
+      [`Malformed_response]. The result is [`Response] when the server
+      answered otherwise, such as with a 401: an ordinary response, whose
+      body is read as {!send}'s, and to which [read_timeout] applies. *)
 
   val connections : t -> int
-  (** Connections open or opening, all hosts together. *)
+  (** Connections open or opening, for all hosts. *)
 
   val opened : t -> int
   (** Connections opened so far: [(stats t).opened]. *)
 
   val stats : t -> stats
-  (** What happened so far, all hosts together. *)
+  (** What happened so far, for all hosts. *)
 
   val close : t -> unit
   (** Closes the idle connections, and those that become idle. It returns
-      at once: requests in progress go on, and their connections close
-      when they end. Nothing waits for them; with Eio, the switch's end
-      closes them all. *)
+      at once: requests in progress carry on, and their connections close
+      when they end. Nothing waits for them, but with Eio, the end of the
+      switch closes them all. *)
 end
 
-module Make (R : RUNNER) : S with type 'a io = 'a R.io and type scope = R.scope
+(** {1 Writing your own driver}
+
+    The drivers are built from the parts below. You need them only to run
+    httpc over another concurrency library or another kind of socket. *)
+
+exception Handshake_refused of string
+(** For a driver with its own TLS. With TLS 1.3, the client's side of the
+    handshake ends before the server has checked the client's
+    certificate, which the server may refuse, or want and not get. The
+    server's alert then arrives in place of the first bytes that the
+    client reads, possibly after a request was written. A driver's TLS
+    ({!RUNNER.start_tls}) fails that read with this exception and a
+    message, when the alert is about the handshake and comes before any
+    data. The request then fails with [`Connect], and [sent = false],
+    since the server did not process it. *)
+
+(** What a driver gives the client: concurrency, a clock, sockets and,
+    optionally, its own TLS. This signature may gain functions in any 0.x
+    version. *)
+module type RUNNER = sig
+  type 'a io
+
+  val return : 'a -> 'a io
+  val bind : 'a io -> ('a -> 'b io) -> 'b io
+  val fail : exn -> 'a io
+  val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+
+  val wait : (('a -> unit) -> unit -> unit) -> 'a io
+  (** [wait register] waits for a value. [register k] arranges for [k v]
+      to be called once, from the driver's own thread of control, and
+      returns a function that undoes that. If the wait is cancelled before
+      [k] is called, that function is called. Once [k] has been called,
+      [wait] must return [v], even if it was cancelled meanwhile: [v] may
+      be a place on a connection, which would otherwise be lost. *)
+
+  val now : unit -> float
+  (** Seconds, for timeouts, from a monotonic clock: only differences
+      count, and setting the system's clock must not change them. *)
+
+  val yield : unit -> unit io
+  (** Lets the other tasks that are ready run before this one goes on. A
+      connection calls it after handing a caller its response, or a piece
+      of a body that is still in the read buffer (HTTP/2). The caller then
+      takes it before the connection reads more, and the next piece can be
+      handed over in place too, instead of being copied. *)
+
+  type scope
+  (** What owns the background tasks and the sockets: an Eio switch, or
+      nothing for Lwt and Async. *)
+
+  val spawn : scope -> (unit -> unit io) -> unit
+  (** Runs a task in the background. It must not fail. *)
+
+  val timer : scope -> float -> (unit -> unit) -> unit -> unit
+  (** [timer s d f] calls [f] in [d] seconds. The result cancels it. *)
+
+  type socket
+
+  val connect :
+    scope ->
+    host:string ->
+    port:int ->
+    local_only:bool ->
+    on_cancel:((unit -> unit) -> unit) ->
+    socket io
+  (** A TCP connection. It fails with [Failure] and a message. With
+      [local_only], it connects only to the host's local addresses
+      ({!Httpc.Happy_eyeballs.is_local}), and fails with
+      {!Httpc.Happy_eyeballs.refused_message} if the host has no other.
+      The drivers resolve and connect with
+      {!Httpc.Happy_eyeballs.Make.connect_host}.
+
+      It calls [on_cancel] with a function that stops it, which the client
+      calls when [connect_timeout] passes. The attempts then end, their
+      sockets close, and [connect] fails with [Failure]. A socket that
+      connected all the same may still be returned, and the client closes
+      it. *)
+
+  val resolve : scope -> string -> Ipaddr.t list io
+  (** [resolve scope name] gives the addresses of a host's name: IPv6 ones
+      first, then IPv4 ones, each family in the resolver's order. It gives
+      [[]] if there are none, or fails with [Failure] and a message. The
+      client calls it for a socks5:// proxy, to which it gives the first
+      address. *)
+
+  val start_tls :
+    scope ->
+    socket ->
+    host:string ->
+    port:int ->
+    alpn:string list ->
+    (socket * string option) io
+  (** [start_tls scope socket ~host ~port ~alpn] runs the driver's own TLS,
+      such as OpenSSL, for [Runner_tls], on a socket from {!connect}. The
+      socket leads to [host] and [port], directly or through a proxy's
+      tunnel, or to an https:// proxy, in which case [host] and [port] are
+      the proxy's, and [alpn] is [http/1.1] only. The server's certificate
+      is checked against [host].
+
+      The socket returned reads and writes plain bytes, and closing it
+      closes [socket] too. The result also gives the protocol that the
+      server chose among [alpn], if any. On failure, with [Failure] and a
+      message, [socket] is closed. A driver without its own TLS fails. *)
+
+  val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
+  (** Reads at most [len] bytes, and returns [0] at the end of the input.
+      It fails with [Failure] and a message, or, for a socket from
+      {!start_tls}, with {!Httpc.Client.Handshake_refused} when the server
+      refused a TLS 1.3 handshake that [start_tls] had seen end. *)
+
+  val write : socket -> string list -> unit io
+
+  val write_last : socket -> string list -> unit io
+  (** Writes the last bytes of a connection that httpc closes, a few dozen:
+      TLS's closing message, after HTTP/2's GOAWAY frame, if any. A driver
+      that cancels its background tasks when their scope ends, as Eio
+      does, lets this write finish, within a short time, so that the
+      server sees the connection end properly. Other drivers write as
+      {!val-write} does. *)
+
+  val close : socket -> unit
+end
+
+(** The client, over a driver's runner. *)
+module Make (R : RUNNER) : sig
+  include S with type 'a io = 'a R.io
+
+  val create :
+    tls:tls -> ?certificate:certificate -> ?config:config -> R.scope -> t
+  (** A client whose https connections are secured by [tls], with the
+      client certificate [certificate], if any. Each driver's [create]
+      calls it, with defaults for these arguments. *)
+end

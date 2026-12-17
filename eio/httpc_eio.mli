@@ -1,29 +1,73 @@
-(** httpc with Eio: {!Httpc.Client.S} over Eio's sockets, timers and
-    fibres.
+(** httpc with Eio.
+
+    This program fetches a page and prints it:
 
     {[
-      Eio_main.run @@ fun env ->
-      Eio.Switch.run @@ fun sw ->
-      let client =
-        Httpc_eio.create ~sw ~net:(Eio.Stdenv.net env)
-          ~clock:(Eio.Stdenv.clock env) ()
-      in
-      match
-        Httpc_eio.with_response client
-          { meth = `GET; url = "https://example.com/"; headers = [];
-            body = Empty }
-          (fun resp -> Httpc_eio.Body.to_string resp.body)
-      with
-      | Ok (Ok body) -> print_string body
-      | Ok (Error e) | Error e ->
-          prerr_endline (Httpc.Client.error_to_string e)
+      let () =
+        Eio_main.run @@ fun env ->
+        Eio.Switch.run @@ fun sw ->
+        let client =
+          Httpc_eio.create ~sw ~net:(Eio.Stdenv.net env)
+            ~clock:(Eio.Stdenv.clock env) ()
+        in
+        match
+          Httpc_eio.with_response client
+            { meth = `GET; url = "https://example.com/"; headers = [];
+              body = Empty }
+            (fun resp -> Httpc_eio.Body.to_string resp.body)
+        with
+        | Ok (Ok body) -> print_string body
+        | Ok (Error e) | Error e ->
+            prerr_endline (Httpc.Client.error_to_string e)
     ]}
 
-    The connections belong to the switch: they close when it ends, and
-    they do not keep it open. A request is cancelled with its fibre.
-    [close] only starts closing: with ocaml-tls, a background fibre then
-    sends the TLS close_notify. A switch that ends at once lets it do so,
-    waiting at most a second. *)
+    The result has two layers. {!with_response} returns [Error] if the
+    request fails, and otherwise [Ok] with what the function returned.
+    Here the function returns {!Body.to_string}'s result, which is
+    [Error] if the body fails to arrive. Hence [Ok (Ok body)].
+
+    {1 Sending a body}
+
+    A body given as a string:
+
+    {[
+      let post client json =
+        Httpc_eio.with_response client
+          { meth = `POST; url = "https://example.com/items";
+            headers = [ ("Content-Type", "application/json") ];
+            body = String json }
+          (fun resp -> Httpc_eio.Body.to_string resp.body)
+    ]}
+
+    A large body can be sent as it is read, here from a file. With its
+    length, it goes with a [Content-Length]; without one, it is sent in
+    chunks.
+
+    {[
+      let upload client path =
+        Eio.Path.with_open_in path @@ fun file ->
+        let length = Optint.Int63.to_int64 (Eio.File.size file) in
+        let buf = Cstruct.create 65536 in
+        let next () =
+          match Eio.Flow.single_read file buf with
+          | n -> Some (Cstruct.to_string buf ~len:n)
+          | exception End_of_file -> None
+        in
+        Httpc_eio.with_response client
+          { meth = `PUT; url = "https://example.com/files/data";
+            headers = []; body = Stream { length = Some length; next } }
+          (fun resp -> resp.status)
+    ]}
+
+    {1 Switches and cancellation}
+
+    The client's connections belong to the switch given to {!create}. They
+    close when the switch ends, and they do not keep it from ending. To
+    cancel a request, cancel the fiber that makes it.
+
+    {!close} returns before the connections are closed. With ocaml-tls, a
+    background fiber then sends the TLS closing message, and a switch
+    that ends right after waits up to a second for it. *)
 
 (**/**)
 
@@ -47,9 +91,9 @@ module type TLS = sig
     Eio.Flow.two_way_ty Eio.Resource.t * string option
   (** [connect config ~host ~port ~alpn socket] secures a socket connected
       to [host] and [port], or to a proxy's tunnel to them, checking the
-      server's certificate against [host], and offering [alpn]. It returns the secured flow, and the
-      protocol ALPN chose. It raises on failure: [Failure] with a message,
-      or the TLS library's exception. *)
+      server's certificate against [host], and offering [alpn]. It returns
+      the secured flow, and the protocol ALPN chose. It raises on failure:
+      [Failure] with a message, or the TLS library's exception. *)
 end
 
 module Make_runner (T : TLS) : sig
@@ -70,11 +114,10 @@ module Runner : module type of Make_runner (No_tls)
 
 (**/**)
 
-include Httpc.Client.S with type 'a io = 'a and type scope = Runner.scope
-
-val seed_rng : unit -> unit
-(** Seeds Mirage_crypto_rng's generator, which ocaml-tls needs, from the
-    system, unless it is seeded already. {!create} calls it. *)
+type t
+(** A client: a pool of connections and its configuration, shared by any
+    number of requests. A client is not safe to use from several domains
+    at once: make one in each domain. *)
 
 val create :
   ?tls:Httpc.Client.tls ->
@@ -85,14 +128,24 @@ val create :
   clock:_ Eio.Time.clock ->
   unit ->
   t
-(** A client. [tls] secures https connections: by default ocaml-tls, which checks
-    server certificates against the system's CA certificates (raises
-    [Failure] if they cannot be read). [certificate] is the client
-    certificate shown to servers that ask for one
-    ({!Httpc.Client.certificate}). [config] is
-    {!Httpc.Client.default_config} by default.
+(** [create ~sw ~net ~clock ()] makes a client.
 
-    It connects through [net],
-    but resolves names with the system's [getaddrinfo], in a thread, for
-    IPv6 and IPv4 apart (RFC 8305), which Eio's [getaddrinfo] does not do:
-    a [net] of one's own does not resolve the names. *)
+    - [tls] secures https connections. By default, ocaml-tls checks the
+      servers' certificates against the system's CA certificates, and
+      [create] raises [Failure] if it cannot read them.
+    - [certificate] is the client certificate, for the servers that ask for
+      one.
+    - [config] defaults to {!Httpc.Client.default_config}.
+
+    The client opens its sockets through [net], but resolves names with
+    the system's [getaddrinfo], in a separate thread, asking for IPv6 and
+    IPv4 addresses separately (RFC 8305), which Eio's own resolver does
+    not do. So a [net] that you implement yourself is not asked to resolve
+    names. *)
+
+include Httpc.Client.S with type 'a io = 'a and type t := t
+
+val seed_rng : unit -> unit
+(** Seeds the random number generator that ocaml-tls needs
+    (Mirage_crypto_rng), from the system, unless it is seeded already.
+    {!create} calls it. *)

@@ -76,10 +76,25 @@ is not worth it.
   about half the CPU. With ocaml-tls, it allocates 6.7 bytes a byte, and
   takes 11% fewer instructions. A 1 KiB response allocates 1.1 KB less,
   for the same instructions.
-- **Received HTTP/2 data without a copy.** h2's body reader lets the
-  application read when it likes (`schedule_read`), so h2 copies each
-  DATA frame's payload out of its read buffer. A reader that hands out a
-  view of that buffer, valid only during the callback, as haha does, would
-  avoid the copy, but it changes h2's API: a proposal for upstream, after
-  the copies that need no API change are gone (upstream #270 removes an
-  intermediate one).
+- **Received HTTP/2 data without a copy.** h2 copied each DATA frame's
+  payload out of its read buffer, since its body reader lets the
+  application read when it likes. The fork's `pr/data-view` adds
+  `Body.Reader.schedule_read_in_place`: a frame that comes while a read
+  waits is handed over as a slice of the bytes read, and httpc leaves those
+  bytes where they are until the caller reads again. For the caller to be
+  waiting, the reading task yields (`RUNNER.yield`) after handing a caller
+  its response or a chunk. A 64 MiB download from lighttpd over OpenSSL
+  and HTTP/2 then takes 2.3 user instructions a byte instead of 4.0, with
+  2 major collections instead of 62; with ocaml-tls, 3% fewer. Against
+  Go's server (`bench/run_h2.sh`, 1 MiB downloads), user instructions go
+  from 27% fewer (100 at once, in clear, Eio) to 8% more (one at a time,
+  OpenSSL, Eio), and major collections nearly vanish but with ocaml-tls.
+  To do: propose the branch upstream, then pin its release. Where the
+  runner's read waits anyway (Eio over io_uring, in clear), the yield is
+  not needed and costs 1,000 to 2,000 instructions a chunk; a connection
+  could yield only once it has seen a read come before its caller took
+  the last chunk. Each read that waits also starts a
+  `read_timeout` timer, a fiber with Eio, which a deadline checked by one
+  timer per connection would avoid. A caller that holds a chunk while more
+  comes makes the connection read into a new buffer: a second buffer,
+  reused, would save that allocation.

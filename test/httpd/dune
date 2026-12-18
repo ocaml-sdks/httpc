@@ -2,9 +2,9 @@
 
 (copy_files# ../vrun.ml)
 
-(executable
- (name test_httpd)
- (modules vrun test_httpd)
+(executables
+ (names test_httpd test_httpd_conformance test_httpd_h2_conformance)
+ (modules vrun test_httpd test_httpd_conformance test_httpd_h2_conformance)
  (flags
   (:standard -open Navette_wire))
  (libraries
@@ -13,6 +13,7 @@
   navette-kit
   navette-wire
   httpc_test_support
+  angstrom
   ipaddr
   tls
   x509
@@ -28,4 +29,12 @@
    (with-stdout-to
     test_httpd.output
     (run %{exe:test_httpd.exe}))
-   (diff test_httpd.expected test_httpd.output))))
+   (diff test_httpd.expected test_httpd.output)
+   (with-stdout-to
+    test_httpd_conformance.output
+    (run %{exe:test_httpd_conformance.exe}))
+   (diff test_httpd_conformance.expected test_httpd_conformance.output)
+   (with-stdout-to
+    test_httpd_h2_conformance.output
+    (run %{exe:test_httpd_h2_conformance.exe}))
+   (diff test_httpd_h2_conformance.expected test_httpd_h2_conformance.output))))

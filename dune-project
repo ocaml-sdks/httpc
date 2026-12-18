@@ -107,6 +107,7 @@
    (and
     :with-test
     (= :version)))
+  (angstrom :with-test)
   (x509 :with-test)
   (ipaddr :with-test)
   (ptime :with-test)

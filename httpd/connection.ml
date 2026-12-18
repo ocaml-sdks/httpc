@@ -765,27 +765,33 @@ let rec pump t =
     match t.codec with
     | None -> ()
     | Some c -> (
-        if t.plen > 0 && in_codec t c.next_read_operation = `Read then
-          match t.h1_head with
-          | Some scanned -> (
-              match h1_head_end t (max 0 (scanned - 3)) with
+        if t.plen > 0 then
+          match in_codec t c.next_read_operation with
+          | `Close ->
+              t.plen <- 0;
+              end_reading t
+          | `Yield -> ()
+          | `Read -> (
+              match t.h1_head with
+              | Some scanned -> (
+                  match h1_head_end t (max 0 (scanned - 3)) with
+                  | None ->
+                      if t.plen > max_plain then (
+                        t.plen <- 0;
+                        fail t "the client sent too large a head or frame")
+                      else t.h1_head <- Some t.plen
+                  | Some i when i > max_plain ->
+                      t.plen <- 0;
+                      fail t "the client sent too large a head or frame"
+                  | Some i ->
+                      t.h1_head <- None;
+                      let used = codec_read_into t c i in
+                      if not (h1_body_open t) then t.h1_head <- Some 0;
+                      if used > 0 then pump t)
               | None ->
-                  if t.plen > max_plain then (
-                    t.plen <- 0;
-                    fail t "the client sent too large a head or frame")
-                  else t.h1_head <- Some t.plen
-              | Some i when i > max_plain ->
-                  t.plen <- 0;
-                  fail t "the client sent too large a head or frame"
-              | Some i ->
-                  t.h1_head <- None;
-                  let used = codec_read_into t c i in
-                  if not (h1_body_open t) then t.h1_head <- Some 0;
-                  if used > 0 then pump t)
-          | None ->
-              let used = codec_read_into t c t.plen in
-              if not (h1_body_open t) then maybe_expect_h1_head t;
-              if used > 0 then pump t)
+                  let used = codec_read_into t c t.plen in
+                  if not (h1_body_open t) then maybe_expect_h1_head t;
+                  if used > 0 then pump t))
 
 (* Room for [n] more bytes in clear after those that the codec has not
    taken. *)
@@ -816,7 +822,7 @@ let take_input t =
   pump t;
   look_at_resets t;
   if t.plen > max_plain then fail t "the client sent too large a head or frame";
-  if t.eof && t.failure = None then
+  if t.eof && (not t.reading_ended) && t.failure = None then
     match t.codec with
     | Some c ->
         t.h1_head <- None;

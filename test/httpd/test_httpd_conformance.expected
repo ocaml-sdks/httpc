@@ -1,0 +1,247 @@
+== basic GET and keep-alive
+  RFC 9112 §3.1: valid HTTP/1.1 GET with keep-alive
+  CONFORMS
+  handler: GET /a host=example.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=5] body="ok:/a"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== HTTP/1.1 missing Host
+  RFC 9112 §3.2: HTTP/1.1 request without Host MUST get 400
+  DEVIATION: httpun accepts HTTP/1.1 requests without a Host header instead of responding 400
+  handler: GET / ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=4] body="ok:/"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== HTTP/1.1 duplicate Host
+  RFC 9112 §3.2: HTTP/1.1 request with duplicate Host MUST get 400
+  DEVIATION: httpun accepts duplicate Host headers in HTTP/1.1 requests instead of responding 400
+  handler: GET / host=a.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=4] body="ok:/"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== HTTP/1.0 without Host closes by default
+  RFC 9112 §3.2: HTTP/1.0 without Host is valid and closes
+  CONFORMS
+  handler: GET /v10 ok(0:"")
+  server: HTTP/1.1 200 OK [cl=7] body="ok:/v10"
+== HTTP/1.0 with Connection: keep-alive
+  RFC 9112 §9.3: HTTP/1.0 with Connection: keep-alive stays open
+  CONFORMS
+  handler: GET /v10-ka ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=10] body="ok:/v10-ka"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== HTTP/1.1 Connection: close
+  RFC 9112 §9.6: HTTP/1.1 Connection: close closes connection
+  CONFORMS
+  handler: GET /bye host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=7] body="ok:/bye"
+== HTTP/1.1 Connection: foo, CLOSE, bar
+  RFC 9112 §9.6: Connection option list is case-insensitive comma-separated
+  CONFORMS
+  handler: GET /bye2 host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/bye2"
+== bare LF in request line
+  RFC 9112 §3: bare LF in request line MUST be rejected
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== CTL in request target
+  RFC 9112 §3: control character in request line MUST be rejected
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== NUL in request target
+  RFC 9112 §3: NUL in request target MUST be rejected
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== double space in request line
+  RFC 9112 §3: extra space in request line MUST be rejected
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== OPTIONS * request
+  RFC 9112 §3.2.4: OPTIONS * asterisk-form target
+  CONFORMS
+  handler: OPTIONS * host=example.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=4] body="ok:*"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== absolute-form target
+  RFC 9112 §3.2.2: absolute-form request target
+  CONFORMS
+  handler: GET http://example.test/abs host=example.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=26] body="ok:http://example.test/abs"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== malformed HTTP version
+  RFC 9112 §2.3: invalid HTTP version syntax MUST get 400
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== space before colon in header name
+  RFC 9112 §5.1: whitespace between field name and colon MUST get 400
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== obs-fold in request header
+  RFC 9112 §5.2: obs-fold in request MUST be rejected with 400
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== bare LF in header value
+  RFC 9112 §5.5: bare LF in header value MUST be rejected
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== bare CR in header value
+  RFC 9112 §5.5: bare CR in header value MUST be rejected
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== NUL in header value
+  RFC 9112 §5.5: NUL in header value MUST be rejected
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== empty header name
+  RFC 9112 §5: empty header name MUST be rejected
+  DEVIATION: httpun accepts an empty header field name (": val") instead of responding 400
+  handler: GET / host=example.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=4] body="ok:/"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== Transfer-Encoding and Content-Length together
+  RFC 9112 §6.3: Transfer-Encoding and Content-Length together MUST be rejected or TE wins and connection closes
+  CHOICE: httpun lets Transfer-Encoding override Content-Length and keeps or closes; RFC 9112 §6.3 recommends 400 and closing to prevent request smuggling
+  handler: POST /smug host=example.test ok(3:"abc")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/smug"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== conflicting Content-Length headers
+  RFC 9112 §6.3: conflicting Content-Length headers MUST get 400 and close
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== identical duplicate Content-Length headers
+  RFC 9112 §6.3: identical Content-Length headers may be accepted or rejected
+  CHOICE: httpun accepts identical Content-Length values
+  handler: POST /cl2 host=example.test ok(3:"abc")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=7] body="ok:/cl2"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== signed Content-Length
+  RFC 9112 §6.3: Content-Length with sign (+3) MUST get 400
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== negative Content-Length
+  RFC 9112 §6.3: negative Content-Length MUST get 400
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== hex Content-Length
+  RFC 9112 §6.3: non-decimal Content-Length MUST get 400
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== Transfer-Encoding gzip without chunked
+  RFC 9112 §6.3: request Transfer-Encoding not ending in chunked MUST get 400 and close
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== Transfer-Encoding gzip, chunked
+  RFC 9112 §6.3: Transfer-Encoding gzip, chunked is valid
+  CONFORMS
+  handler: POST /te2 host=example.test ok(4:"data")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=7] body="ok:/te2"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== chunked body with extensions and trailers
+  RFC 9112 §7.1: chunked body with extensions, hex size, and trailers
+  CONFORMS
+  handler: POST /chunk host=example.test ok(5:"hello" trailers=[X-Check=ok])
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=9] body="ok:/chunk"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== malformed chunk size
+  RFC 9112 §7.1: malformed chunk size MUST be rejected
+  CONFORMS
+  handler: POST /badchunk host=example.test err(malformed HTTP/1.1 request)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== chunk missing trailing CRLF
+  RFC 9112 §7.1: chunk missing trailing CRLF MUST be rejected
+  CONFORMS
+  handler: POST /badchunk2 host=example.test err(malformed HTTP/1.1 request)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== truncated Content-Length body at EOF
+  RFC 9112 §6.3: truncated Content-Length body at EOF ends body with error
+  CONFORMS
+  handler: POST /trunc host=example.test err(the client closed the connection during the request's body)
+  server: (no response)
+== truncated chunked body at EOF
+  RFC 9112 §7.1: truncated chunked body at EOF ends body with error
+  CONFORMS
+  handler: POST /trunc-ch host=example.test err(the client closed the connection during the request's body)
+  server: (no response)
+== pipelined GETs
+  RFC 9112 §9.3.2: pipelined GET requests answered in order
+  CONFORMS
+  handler: GET /p1 host=example.test ok(0:"")
+  handler: GET /p2 host=example.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=6] body="ok:/p1"
+  server: HTTP/1.1 200 OK [cl=6] body="ok:/p2"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== pipelined valid then malformed
+  RFC 9112 §9.3.2: valid request followed by malformed pipelined request
+  CONFORMS
+  handler: GET /good host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/good"
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== early response with unread Content-Length body
+  RFC 9112 §9.6: early response with unread Content-Length body keeps framing intact
+  CONFORMS
+  handler: POST /skip (unread)
+  handler: GET /next (unread)
+  server: HTTP/1.1 200 OK [cl=10] body="fast:/skip"
+  server: HTTP/1.1 200 OK [cl=10] body="fast:/next"
+== early response with unread chunked body
+  RFC 9112 §9.6: early response with unread chunked body keeps framing intact
+  CONFORMS
+  handler: POST /skip-ch (unread)
+  handler: GET /next (unread)
+  server: HTTP/1.1 200 OK [cl=13] body="fast:/skip-ch"
+  server: HTTP/1.1 200 OK [cl=10] body="fast:/next"
+== HEAD sends Content-Length without body
+  RFC 9110 §9.3.2: HEAD response includes Content-Length and sends no body
+  CONFORMS
+  handler: HEAD /item
+  handler: GET /next
+  server: HTTP/1.1 200 OK [cl=4] body=""
+  server: HTTP/1.1 200 OK [cl=4] body="body"
+== 204 omits Content-Length and body
+  RFC 9110 §15.3.5: 204 response omits Content-Length and body
+  CONFORMS
+  handler: GET /204
+  handler: GET /next
+  server: HTTP/1.1 204 No Content body=""
+  server: HTTP/1.1 200 OK [cl=4] body="body"
+== 304 omits Content-Length and body
+  RFC 9110 §15.4.5: 304 response omits Content-Length and body
+  CONFORMS
+  handler: GET /304
+  handler: GET /next
+  server: HTTP/1.1 304 Not Modified body=""
+  server: HTTP/1.1 200 OK [cl=4] body="body"
+== incomplete request head at EOF
+  RFC 9112 §3: incomplete request head at EOF produces 400 or close
+  CONFORMS
+  handler: (not called)
+  server: (no response)
+== immediate EOF with no bytes
+  RFC 9112 §3: empty connection closed immediately
+  CONFORMS
+  handler: (not called)
+  server: (no response)

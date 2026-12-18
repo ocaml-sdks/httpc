@@ -39,6 +39,43 @@ is not worth it.
   httpc carries its copies of httpun and h2 (`vendor/README.md`).
   `navette-eio-ssl` waits for eio-ssl's next release (Eio 1.4 and later).
 
+## httpd
+
+- **Graceful shutdown (`drain`).** `Server.close` currently shuts down every
+  connection at once. Add a graceful drain mode that stops accepting new
+  connections, sends `GOAWAY` (HTTP/2) / `Connection: close` (HTTP/1.1), and
+  waits for in-flight requests to finish up to a deadline.
+- **HTTP/2 server DoS / control-frame rate limiting.** Bound rapid stream
+  resets (`RST_STREAM`, CVE-2023-44487), `PING` floods, `SETTINGS` floods, and
+  zero-length `DATA` / `CONTINUATION` floods.
+- **HTTP/2 request trailers.** `Body.trailers` currently returns `[]` over
+  HTTP/2; expose `ocaml-h2`'s received request trailers through `Body.trailers`
+  once delivered cleanly.
+- **HTTP/1.1 `Upgrade` / WebSockets.** Support `101 Switching Protocols` on
+  `httpd` for server-side WebSockets (mirroring `Httpc.Client.upgrade`).
+- **Benchmarks and driver hardening.** Add `httpd` throughput/latency
+  benchmarks and real-socket integration tests for `header_timeout`,
+  `idle_timeout`, `read_timeout`, `write_timeout`, `max_connections`, and
+  `Expect: 100-continue` across all five drivers (including OpenSSL handshake
+  timeouts/limits in `navette-eio-ssl` and `navette-lwt-ssl`).
+- **CI fuzzing findings (run `50380191977` on `4919163`).** Twelve of 14
+  `fuzz_httpd` crashes and 28 of 89 `fuzz_h1_server` crashes are already fixed
+  on `main`; remaining items to address:
+  - `ocaml-h2`: `Reqd.deliver_trailer_headers` (`vendor/ocaml-h2/lib/reqd.ml:602`)
+    hits `assert false` when trailing `HEADERS` arrive before any `DATA` frame
+    (stream still in `Open FullHeaders`) or on a closed/errored stream (28
+    crashes in `fuzz_h2_server`).
+  - `httpd`: `fuzz_httpd` hits `Vrun.run: too much time` (2 crashes, e.g.
+    `id:000010`) when a handler stops reading an HTTP/1.1 body early via
+    `Body.to_string ~max` and malformed trailing bytes follow before EOF.
+  - `fuzz_h1_server`: `on_eof` calls `Reqd.respond_with_string` without
+    guarding against `Failure` after `error_handler` closes the request body
+    (61 crashes).
+  - `fuzz_h2_server`: chunking divergence when multiple malformed frames arrive
+    in one read buffer vs one byte at a time (227 crashes; `parse.ml`
+    processes subsequent frames in the buffer after a connection error before
+    `next_read_operation` is checked).
+
 ## Robustness
 
 - **Limits on what the server sends**: response heads are capped (see

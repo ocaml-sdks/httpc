@@ -335,8 +335,7 @@ let () =
   in
   let show client url =
     match
-      Httpc_eio_ssl.send client
-        { meth = `GET; url; headers = []; body = Empty }
+      Httpc_eio_ssl.send client { meth = `GET; url; headers = []; body = Empty }
     with
     | Error ({ reason = `Connect m; _ } as e) ->
         (* OpenSSL's messages change between versions: the start, and

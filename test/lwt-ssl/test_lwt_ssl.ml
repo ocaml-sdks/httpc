@@ -212,8 +212,7 @@ let main ca_file =
   in
   let show_sent client url =
     let* r =
-      Httpc_lwt_ssl.send client
-        { meth = `GET; url; headers = []; body = Empty }
+      Httpc_lwt_ssl.send client { meth = `GET; url; headers = []; body = Empty }
     in
     match r with
     | Error ({ reason = `Connect m; _ } as e) ->

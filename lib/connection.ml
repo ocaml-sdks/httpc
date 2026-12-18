@@ -197,6 +197,9 @@ and t = {
   mutable shut : bool;
   mutable pass : pass option;
   mutable proxy_tls : proxy_tls option;
+  mutable in_codec : bool; (* in the codec's [read] or [read_eof] *)
+  mutable after_codec : (unit -> unit) list;
+      (* what waits for the codec to return, the last first *)
 }
 
 (* Each stream may hold this many bytes of a response body not read yet;
@@ -284,6 +287,11 @@ let call_flushes r =
 let remove r =
   let t = r.conn in
   if is_active r then Hashtbl.remove t.active r.id
+
+(* [f], once the codec has returned to the connection: h2 calls the
+   callbacks of a response before it updates the state of its stream. *)
+let after_codec t f =
+  if t.in_codec then t.after_codec <- f :: t.after_codec else f ()
 
 (* The connection can take another request once this one has its response
    read to its end and its body closed. *)
@@ -374,19 +382,28 @@ let finish r =
   continue_ r `Final;
   if not r.ended then (
     r.ended <- true;
-    if not r.body_closed then (
+    let open_body = not r.body_closed in
+    if open_body then (
       r.body_closed <- true;
-      call_flushes r;
-      match r.writer with
-      | W2 w -> (
-          match r.conn.proto with
-          | P2 h ->
-              H2.Client_connection.cancel_request h.h2
-                ~error_code:H2.Error_code.NoError w
-          | _ -> ())
-      | W1 _ | W_pass | No_writer ->
+      call_flushes r);
+    (match r.writer with
+    | W2 w -> (
+        (* The request's body may still be in h2, closed by the caller
+           but held back by the server's window: the stream is still open
+           for the server, and counts against its limit, until a reset.
+           h2 does nothing for a stream closed already, which it knows
+           once it has returned: the response may end in the middle of
+           its reading. *)
+        match r.conn.proto with
+        | P2 h ->
+            after_codec r.conn (fun () ->
+                H2.Client_connection.cancel_request h.h2
+                  ~error_code:H2.Error_code.NoError w)
+        | _ -> ())
+    | W1 _ | W_pass | No_writer ->
+        if open_body then (
           remove r;
-          shutdown r.conn);
+          shutdown r.conn));
     release r)
 
 let cut_short r =
@@ -566,6 +583,8 @@ let create
       taken = 0;
       written = 0;
       codec_read = 0;
+      in_codec = false;
+      after_codec = [];
       head = None;
       interim = 0;
       eof = false;
@@ -684,9 +703,19 @@ let fire_pass t =
       k ()
   | _ -> ()
 
+(* A call of the codec's reading, then what waits for it to return. *)
+let in_codec t f =
+  t.in_codec <- true;
+  let result = match f () with v -> Ok v | exception e -> Error e in
+  t.in_codec <- false;
+  let waiting = List.rev t.after_codec in
+  t.after_codec <- [];
+  List.iter (fun f -> f ()) waiting;
+  match result with Ok v -> v | Error e -> raise e
+
 (* The codec takes what it can of the first [len] bytes of [plain]. *)
 let codec_take t c len =
-  match c.read t.plain ~off:t.plain_off ~len with
+  match in_codec t (fun () -> c.read t.plain ~off:t.plain_off ~len) with
   | used ->
       t.plain_off <- t.plain_off + used;
       t.plain_len <- t.plain_len - used;
@@ -903,7 +932,10 @@ let read_eof t =
     compact t;
     (match t.codec with
     | Some c -> (
-        match c.read_eof t.plain ~off:t.plain_off ~len:t.plain_len with
+        match
+          in_codec t (fun () ->
+              c.read_eof t.plain ~off:t.plain_off ~len:t.plain_len)
+        with
         | used -> t.codec_read <- t.codec_read + used
         | exception (Out_of_memory as e) -> raise e
         | exception e -> codec_raised t e)

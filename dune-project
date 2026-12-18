@@ -14,6 +14,15 @@
 (maintainers "Jérôme Vouillon <jerome.vouillon@gmail.com>")
 
 (package
+ (name navette-kit)
+ (synopsis "HTTP's vocabulary: methods, headers and URLs, as plain values")
+ (description
+  "What httpc and httpd share: methods, headers as a list of pairs, and a parser of absolute http and https URLs that keeps the target as written. It depends on nothing but the standard library, and works with js_of_ocaml and wasm_of_ocaml.")
+ (depends
+  (ocaml
+   (>= 4.14))))
+
+(package
  (name httpc)
  (synopsis "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections")
  (license ISC BSD-3-Clause)
@@ -22,6 +31,8 @@
  (depends
   (ocaml
    (>= 4.14))
+  (navette-kit
+   (= :version))
   (angstrom
    (>= 0.15.0))
   (faraday

@@ -117,10 +117,10 @@ type meth =
   | `OPTIONS
   | `TRACE
   | `Other of string ]
-(** A request's method. [`Other] is for any other method, such as
-    WebDAV's, in uppercase: methods are case-sensitive, and "get" is not
-    GET. [`Other "CONNECT"] fails, since httpc opens proxy tunnels
-    itself. *)
+(** A request's method, the same type as {!Navette_kit.Method.t}.
+    [`Other] is for any other method, such as WebDAV's, in uppercase:
+    methods are case-sensitive, and "get" is not GET. [`Other "CONNECT"]
+    fails, since httpc opens proxy tunnels itself. *)
 
 val meth_to_string : meth -> string
 

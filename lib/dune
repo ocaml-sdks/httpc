@@ -4,6 +4,7 @@
  (private_modules h2_tap gunzip syntax)
  (flags (:standard -open Httpc_vendored))
  (libraries
+  navette_kit
   httpc_vendored
   tls
   x509

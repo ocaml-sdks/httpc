@@ -23,6 +23,11 @@ examples:
   same with OpenSSL;
 - {{:../httpc-async/Httpc_async/index.html}[httpc-async]}, for Async.
 
+Each of these pulls in {{!Httpc}[httpc]} and
+{{:../navette-kit/Navette_kit/index.html}[navette-kit]}, which holds
+what httpc will share with a server, httpd, which is to come: methods,
+headers as a list of pairs, and the parser of URLs.
+
 This program fetches a page with Eio and prints it:
 
 {[

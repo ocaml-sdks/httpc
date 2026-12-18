@@ -54,6 +54,20 @@ Two other users need more, which httpc also gives:
 
 ## Layers
 
+### The vocabulary
+
+`navette-kit` holds what a client and a server both need and mean the
+same way: methods, headers as a list of pairs with the checks of their
+names and values, and the parser of absolute http and https URLs. It
+depends on nothing but the standard library, so that it works with
+js_of_ocaml and wasm_of_ocaml too. httpc uses it, and so will httpd, the
+server to come, from the same repository. httpc's own names stay:
+`Client.meth` is the same type as `Navette_kit.Method.t`.
+
+Nothing in it parses a value to print it back: headers stay in their
+order and case, and a URL's target stays as written, since a change of
+a byte breaks a signature made over the request.
+
 ### Connections, without I/O
 
 A connection is a state machine that does no I/O. A driver moves bytes

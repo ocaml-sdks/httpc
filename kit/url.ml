@@ -1,4 +1,22 @@
-(* The parts of an absolute http or https URL that a request needs. *)
+(* A URL's host and port: the characters of RFC 3986's authority, in
+   ASCII. *)
+let is_authority s =
+  s <> ""
+  && String.for_all
+       (function
+         | 'a' .. 'z'
+         | 'A' .. 'Z'
+         | '0' .. '9'
+         | '-' | '.' | '_' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' | '*'
+         | '+' | ',' | ';' | '=' | '%' | ':' | '[' | ']' ->
+             true
+         | _ -> false)
+       s
+
+let is_target s = String.for_all (fun c -> c > ' ' && c <> '\127') s
+
+let is_digits s =
+  s <> "" && String.for_all (function '0' .. '9' -> true | _ -> false) s
 
 type t = {
   https : bool;
@@ -43,11 +61,11 @@ let parse url =
       in
       match authority_host with
       | None -> Error "credentials in the URL are not supported"
-      | Some a when not (Syntax.is_authority a) ->
+      | Some a when not (is_authority a) ->
           Error
             "the URL's host has characters that a URL does not allow there: a \
              host in another script goes in its ASCII form (punycode)"
-      | Some _ when not (Syntax.is_target target) ->
+      | Some _ when not (is_target target) ->
           Error
             "the URL's path or query has spaces or control characters: they go \
              percent-encoded"
@@ -87,7 +105,7 @@ let parse url =
               let port =
                 match port with
                 | None | Some "" -> Some default
-                | Some p when not (Syntax.is_digits p) -> None
+                | Some p when not (is_digits p) -> None
                 | Some p -> (
                     match int_of_string_opt p with
                     | Some p when p > 0 && p < 65536 -> Some p

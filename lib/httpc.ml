@@ -16,4 +16,3 @@ module Happy_eyeballs = Happy_eyeballs
 
 module Connection = Connection
 module Proxy = Proxy
-module Url = Url

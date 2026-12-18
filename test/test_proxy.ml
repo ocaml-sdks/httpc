@@ -68,7 +68,7 @@ let env vars urls =
   let choose = P.resolve ~getenv:(fun n -> List.assoc_opt n vars) From_env in
   List.iter
     (fun url ->
-      match Httpc.Url.parse url with
+      match Navette_kit.Url.parse url with
       | Error m -> print "  %s: bad URL: %s" url m
       | Ok u ->
           print "  %s: %s" url (show_proxy (choose ~https:u.https ~host:u.host)))

@@ -42,38 +42,12 @@ end
 
 exception Handshake_refused of string
 
-type meth =
-  [ `GET
-  | `HEAD
-  | `POST
-  | `PUT
-  | `DELETE
-  | `PATCH
-  | `OPTIONS
-  | `TRACE
-  | `Other of string ]
+module Url = Navette_kit.Url
 
-let meth_to_string : meth -> string = function
-  | `GET -> "GET"
-  | `HEAD -> "HEAD"
-  | `POST -> "POST"
-  | `PUT -> "PUT"
-  | `DELETE -> "DELETE"
-  | `PATCH -> "PATCH"
-  | `OPTIONS -> "OPTIONS"
-  | `TRACE -> "TRACE"
-  | `Other s -> s
+type meth = Navette_kit.Method.t
 
-let meth_of_string : string -> meth = function
-  | "GET" -> `GET
-  | "HEAD" -> `HEAD
-  | "POST" -> `POST
-  | "PUT" -> `PUT
-  | "DELETE" -> `DELETE
-  | "PATCH" -> `PATCH
-  | "OPTIONS" -> `OPTIONS
-  | "TRACE" -> `TRACE
-  | s -> `Other s
+let meth_to_string = Navette_kit.Method.to_string
+let meth_of_string = Navette_kit.Method.of_string
 
 type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
 
@@ -2177,11 +2151,6 @@ module Make (R : RUNNER) = struct
     | Error e, _ -> return (Error e)
     | Ok _, None -> assert false
 
-  (* Methods are case-sensitive (RFC 9110 §9.1): "get" is not GET. *)
-  let idempotent_method = function
-    | "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE" -> true
-    | _ -> false
-
   (* Whether a request that failed so can go again at once: the server did
      not process it ([Refused]), or a connection that had carried requests
      closed before any byte of the response, as servers close idle
@@ -2221,7 +2190,7 @@ module Make (R : RUNNER) = struct
     let idempotent =
       match idempotent with
       | Some i -> i
-      | None -> idempotent_method (meth_to_string req.meth)
+      | None -> Navette_kit.Method.is_idempotent req.meth
     in
     let response_timeout =
       Option.value response_timeout ~default:t.config.response_timeout

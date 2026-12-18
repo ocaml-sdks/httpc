@@ -1,0 +1,42 @@
+== methods
+GET: known, safe true, idempotent true
+HEAD: known, safe true, idempotent true
+POST: known, safe false, idempotent false
+PUT: known, safe false, idempotent true
+DELETE: known, safe false, idempotent true
+PATCH: known, safe false, idempotent false
+OPTIONS: known, safe true, idempotent true
+TRACE: known, safe true, idempotent true
+get: other, safe false, idempotent false
+PROPFIND: other, safe false, idempotent false
+`Other "GET" is idempotent: true
+== headers
+get accept: a
+get_all accept: a, b
+mem x-two: true, mem x-three: false
+set accept: [accept: c; X-One: 1; X-Two: 2]
+set x-three: [Accept: a; X-One: 1; accept: b; X-Two: 2; X-Three: 3]
+add accept: [Accept: a; X-One: 1; accept: b; X-Two: 2; Accept: d]
+remove ACCEPT: [X-One: 1; X-Two: 2]
+is_name "x-api-key": true
+is_name "": false
+is_name "a b": false
+is_name "a:b": false
+is_name "\195\169": false
+is_value "a b\tc": true
+is_value "": true
+is_value "a\r\nb": false
+is_value "a\000": false
+is_value "caf\195\169": true
+is_value "\127": false
+== URLs
+https://Example.TEST: https true, host example.test, port 443, target /, authority Example.TEST
+http://example.test:8080/a%7Cb?q=a|b#frag: https false, host example.test, port 8080, target /a%7Cb?q=a|b, authority example.test:8080
+HTTPS://[::1]:8443?x: https true, host ::1, port 8443, target /?x, authority [::1]:8443
+https://user:secret@example.test/: credentials in the URL are not supported
+ftp://example.test/: not an http or https URL: ftp://
+example.test/path: not an http or https URL
+https://exämple.test/: the URL's host has characters that a URL does not allow there: a host in another script goes in its ASCII form (punycode)
+https://example.test/a b: the URL's path or query has spaces or control characters: they go percent-encoded
+https://example.test:99999/: bad port in the URL
+https://:443/: no host in the URL

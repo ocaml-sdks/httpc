@@ -1,0 +1,31 @@
+(** Absolute http and https URLs, read to send a request, or to read the
+    target of one that came in absolute form. A URL is not printed back
+    from its parts: the target is kept as it was written. *)
+
+type t = {
+  https : bool;
+  host : string;  (** In lowercase, without the brackets of an IPv6 address. *)
+  port : int;  (** As written, or 80 or 443. *)
+  target : string;
+      (** The path and the query, as written, without the fragment: ["/"]
+          at least. *)
+  authority : string;  (** The host and port as written, for [Host]. *)
+}
+
+val parse : string -> (t, string) result
+(** The parts of an http or https URL. The error says what is wrong
+    without quoting the URL, whose query may hold a secret.
+
+    A URL with a user and a password ([user:password@host]) is refused:
+    credentials go in headers. So is a host with characters that a URL
+    does not allow there: a host in another script goes in its ASCII form
+    (punycode). And so is a target with spaces or control characters,
+    which would end a request's first line: they go percent-encoded. *)
+
+val is_authority : string -> bool
+(** The characters of a URL's host and port (RFC 3986's authority), in
+    ASCII. *)
+
+val is_target : string -> bool
+(** No space or control character: what a request's target may hold
+    without ending its line. *)

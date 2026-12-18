@@ -16,6 +16,7 @@
  (flags (:standard -open Httpc_vendored))
  (libraries
   httpc
+  navette-kit
   httpc_test_support
   ipaddr
   httpc_vendored
@@ -178,3 +179,18 @@
     test_wire.output
     (run %{exe:test_wire.exe}))
    (diff test_wire.expected test_wire.output))))
+
+(executable
+ (name test_kit)
+ (modules test_kit)
+ (libraries navette-kit))
+
+(rule
+ (alias runtest)
+ (package navette-kit)
+ (action
+  (progn
+   (with-stdout-to
+    test_kit.output
+    (run %{exe:test_kit.exe}))
+   (diff test_kit.expected test_kit.output))))

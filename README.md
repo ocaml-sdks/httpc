@@ -30,6 +30,10 @@ async_ssl does not build with OpenSSL 4.
 `httpc-eio-ssl` also needs a development version of eio-ssl: see
 [Building](#building).
 
+Each of these pulls in `httpc` and `navette-kit`. `navette-kit` holds
+what httpc will share with a server, httpd, which is to come: methods,
+headers as a list of pairs, and the parser of URLs.
+
 This program fetches a page with Eio and prints it:
 
 ```ocaml
@@ -119,7 +123,7 @@ older than 1.4. Its development version, at the commit recorded in
 build the packages other than `httpc-eio-ssl`:
 
 ```sh
-dune build -p httpc,httpc-eio,httpc-lwt,httpc-lwt-ssl,httpc-async @install @runtest
+dune build -p navette-kit,httpc,httpc-eio,httpc-lwt,httpc-lwt-ssl,httpc-async @install @runtest
 ```
 
 ## License

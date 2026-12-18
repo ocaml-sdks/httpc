@@ -1,0 +1,3 @@
+(library
+ (name navette_kit)
+ (public_name navette-kit))

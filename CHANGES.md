@@ -4,6 +4,12 @@
 
 The first version.
 
+- `navette-kit`, `Navette_kit`: what httpc shares with the server to
+  come, httpd. Methods (`Method`, whose type is httpc's `meth`), headers
+  as a list of pairs (`Headers`), and the parser of absolute http and
+  https URLs (`Url`), which keeps the target as written. It depends on
+  nothing but the standard library, and works with js_of_ocaml and
+  wasm_of_ocaml.
 - `httpc`: the connections, the pool and the client, written once
   without I/O and run by the drivers below.
   - HTTP/1.1 over httpun and HTTP/2 over h2, as ALPN chooses, both

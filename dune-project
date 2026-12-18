@@ -88,6 +88,34 @@
   (fmt :with-test)))
 
 (package
+ (name httpd)
+ (synopsis "An HTTP server: HTTP/1.1 and HTTP/2, without I/O of its own")
+ (description
+  "The connections and the server, written once without I/O, to be run by the drivers of navette-eio, navette-lwt and navette-async. TLS through ocaml-tls; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, or in clear by the client's first bytes, through navette-wire.")
+ (depends
+  (ocaml
+   (>= 4.14))
+  (navette-kit
+   (= :version))
+  (navette-wire
+   (= :version))
+  (bigstringaf
+   (>= 0.9.0))
+  (tls
+   (>= 2.0))
+  (httpc
+   (and
+    :with-test
+    (= :version)))
+  (x509 :with-test)
+  (ipaddr :with-test)
+  (ptime :with-test)
+  (mirage-crypto-rng
+   (and
+    :with-test
+    (>= 1.2.0)))))
+
+(package
  (name navette-eio)
  (synopsis "The HTTP client httpc on Eio, and the server httpd to come")
  (description

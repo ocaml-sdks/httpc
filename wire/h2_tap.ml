@@ -1,16 +1,17 @@
-(* The frame headers of the server's HTTP/2 bytes: the ends of the server's
-   side of its streams (END_STREAM, once the frame is in), the server's SETTINGS (the connection is ready once the first one is in),
-   its SETTINGS_MAX_CONCURRENT_STREAMS (h2 does not limit its streams by
-   it), a RST_STREAM (h2 closes a stream reset with NO_ERROR without
-   telling it), a GOAWAY. Only these frames' payloads are kept. From gcloud's gRPC
-   client (grpc/connection.ml). *)
+(* The frame headers of the peer's HTTP/2 bytes: the ends of the peer's
+   side of its streams (END_STREAM, once the frame is in), the peer's
+   SETTINGS (a client's connection is ready once the first one is in), its
+   SETTINGS_MAX_CONCURRENT_STREAMS (h2's client does not limit its streams
+   by it), a RST_STREAM (h2 closes a stream reset without telling its
+   reader), a GOAWAY. Only these frames' payloads are kept. From gcloud's
+   gRPC client (grpc/connection.ml). *)
 
 type event =
   | Rst_stream of { stream : int; code : int }
   | Goaway of { last : int; code : int; debug : string }
   | Max_concurrent_streams of int
   | End_stream of int
-    (* the stream's last frame from the server, once its last byte is in:
+    (* the stream's last frame from the peer, once its last byte is in:
        for a block of headers, the last byte of its last CONTINUATION *)
   | Settings (* a SETTINGS frame, not an acknowledgement *)
   | Ping (* a PING frame, not an acknowledgement *)
@@ -32,13 +33,13 @@ type t = {
   mutable ends_here : bool; (* that last byte is this frame's last *)
 }
 
-let create ~max_block () =
+let create ?(preface = false) ~max_block () =
   {
     max_block;
     block = -1;
     head = Bytes.create 9;
     hfill = 0;
-    skip = 0;
+    skip = (if preface then 24 else 0);
     keep = None;
     typ = 0;
     flags = 0;

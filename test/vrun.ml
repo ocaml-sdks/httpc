@@ -105,9 +105,21 @@ let after d f = ignore (timer () d f : unit -> unit)
 
 (* Sockets *)
 
+(* One way of a connection in memory, between httpc and httpd: the bytes
+   written and not read yet, at most [pipe_capacity] of them, after which
+   writes wait. *)
+type pipe = {
+  data : Buffer.t;
+  mutable eof : bool; (* the writer closed its socket *)
+  mutable gone : bool; (* the reader closed its socket: writes fail *)
+}
+
+let pipe_capacity = ref 65536
+
 type socket = {
-  server : Server.t;
+  server : Server.t; (* a placeholder for a socket of a pipe *)
   mutable closed : bool; (* closed by the client *)
+  link : (pipe * pipe) option; (* what it reads, and what it writes *)
 }
 
 (* Reads waiting for the server's bytes: checked after each step. *)
@@ -119,6 +131,8 @@ type behaviour =
   | Slow of float * (unit -> Server.t)  (** served after that many seconds *)
   | Refuse
   | Hang
+  | Pipe of (socket -> unit)
+      (** a connection in memory: the function gets the server's end *)
 
 let hosts : (string * int -> behaviour) ref = ref (fun _ -> Refuse)
 let connects = ref 0
@@ -127,7 +141,7 @@ let connects = ref 0
 let sockets : socket list ref = ref []
 
 let served make =
-  let s = { server = make (); closed = false } in
+  let s = { server = make (); closed = false; link = None } in
   sockets := s :: !sockets;
   return s
 
@@ -159,6 +173,15 @@ let connect () ~host ~port ~local_only ~on_cancel =
                  after delay k;
                  ignore))
             (fun () -> served make)
+      | Pipe serve ->
+          let pipe () =
+            { data = Buffer.create 100; eof = false; gone = false }
+          in
+          let up = pipe () and down = pipe () in
+          let placeholder = Server.raw ignore in
+          serve { server = placeholder; closed = false; link = Some (up, down) };
+          return
+            { server = placeholder; closed = false; link = Some (down, up) }
       | Refuse -> fail (Failure "connection refused")
       | Hang ->
           let p = { st = Pending []; cancel = ignore } in
@@ -182,7 +205,35 @@ let start_tls () s ~host ~port ~alpn =
   Server.choose server protocol;
   return (s, Some (if protocol = `Http2 then "h2" else "http/1.1"))
 
-let read s buf ~off ~len =
+let read_pipe s (inbox : pipe) buf ~off ~len =
+  let attempt k =
+    if s.closed then (
+      k (Error (Failure "read on a closed socket"));
+      true)
+    else if Buffer.length inbox.data > 0 then (
+      let data = Buffer.contents inbox.data in
+      let n = min len (String.length data) in
+      Bigstringaf.blit_from_string data ~src_off:0 buf ~dst_off:off ~len:n;
+      Buffer.clear inbox.data;
+      Buffer.add_string inbox.data (String.sub data n (String.length data - n));
+      k (Ok n);
+      true)
+    else if inbox.eof then (
+      k (Ok 0);
+      true)
+    else false
+  in
+  let p = { st = Pending []; cancel = ignore } in
+  if not (attempt (resolve p)) then
+    blocked := (s, fun () -> attempt (resolve p)) :: !blocked;
+  p
+
+let rec read s buf ~off ~len =
+  match s.link with
+  | Some (inbox, _) -> read_pipe s inbox buf ~off ~len
+  | None -> read_server s buf ~off ~len
+
+and read_server s buf ~off ~len =
   let attempt k =
     if s.closed then (
       k (Error (Failure "read on a closed socket"));
@@ -208,7 +259,37 @@ let read s buf ~off ~len =
 let stall_writes = ref false
 let stalled : (socket * ((unit, exn) result -> unit)) list ref = ref []
 
-let write s strings =
+(* Writes to a pipe wait while it holds [pipe_capacity] bytes. *)
+let write_pipe s (outbox : pipe) strings =
+  let rest = ref (String.concat "" strings) in
+  let attempt k =
+    if s.closed then (
+      k (Error (Failure "write on a closed socket"));
+      true)
+    else if outbox.gone then (
+      k (Error (Failure "connection reset by peer"));
+      true)
+    else
+      let room = !pipe_capacity - Buffer.length outbox.data in
+      let n = min room (String.length !rest) in
+      Buffer.add_string outbox.data (String.sub !rest 0 n);
+      rest := String.sub !rest n (String.length !rest - n);
+      if !rest = "" then (
+        k (Ok ());
+        true)
+      else false
+  in
+  let p = { st = Pending []; cancel = ignore } in
+  if not (attempt (resolve p)) then
+    blocked := (s, fun () -> attempt (resolve p)) :: !blocked;
+  p
+
+let rec write s strings =
+  match s.link with
+  | Some (_, outbox) -> write_pipe s outbox strings
+  | None -> write_server s strings
+
+and write_server s strings =
   if s.closed then fail (Failure "write on a closed socket")
   else if !stall_writes then (
     let p = { st = Pending []; cancel = ignore } in
@@ -220,7 +301,17 @@ let write s strings =
 
 let write_last = write
 
-let close s =
+let rec close s =
+  match s.link with
+  | Some (inbox, outbox) ->
+      if not s.closed then (
+        s.closed <- true;
+        outbox.eof <- true;
+        inbox.gone <- true;
+        Buffer.clear inbox.data)
+  | None -> close_server s
+
+and close_server s =
   if not s.closed then (
     s.closed <- true;
     Server.input_eof s.server;

@@ -1,0 +1,35 @@
+; httpd against httpc, on the virtual runner of httpc's tests.
+
+(env
+ (_
+  (env-vars
+   (no_proxy "*"))))
+
+(copy_files# ../vrun.ml)
+
+(executable
+ (name test_httpd)
+ (modules vrun test_httpd)
+ (flags (:standard -open Navette_wire))
+ (libraries
+  httpc
+  httpd
+  navette-kit
+  navette-wire
+  httpc_test_support
+  ipaddr
+  tls
+  x509
+  ptime
+  ptime.clock.os
+  mirage-crypto-rng.unix))
+
+(rule
+ (alias runtest)
+ (package httpd)
+ (action
+  (progn
+   (with-stdout-to
+    test_httpd.output
+    (run %{exe:test_httpd.exe}))
+   (diff test_httpd.expected test_httpd.output))))

@@ -1,0 +1,6 @@
+(library
+ (name httpd)
+ (public_name httpd)
+ (private_modules connection)
+ (flags (:standard -open Navette_wire))
+ (libraries navette_kit navette-wire tls bigstringaf))

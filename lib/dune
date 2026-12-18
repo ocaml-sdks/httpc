@@ -1,7 +1,7 @@
 (library
  (name httpc)
  (public_name httpc)
- (private_modules h2_tap gunzip syntax)
+ (private_modules gunzip syntax)
  (flags (:standard -open Navette_wire))
  (libraries
   navette_kit

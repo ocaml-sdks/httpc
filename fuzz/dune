@@ -23,10 +23,12 @@
 
 (copy_files# ../test/vrun.ml)
 
-(executable
- (name fuzz_client)
- (modules vrun fuzz_client)
- (libraries unix httpc httpc_test_support bigstringaf))
+(executables
+ (names fuzz_client fuzz_streams)
+ (modules vrun fuzz_client fuzz_streams)
+ (flags (:standard -open Httpc_vendored))
+ (libraries unix httpc httpc_test_support httpc_vendored bigstringaf faraday
+  angstrom))
 
 ; httpc's proxy code, which does no I/O.
 
@@ -56,6 +58,7 @@
    (run %{exe:fuzz_h2.exe} corpus/h2)
    (run %{exe:fuzz_hpack.exe} corpus/hpack)
    (run %{exe:fuzz_client.exe} corpus/client)
+   (run %{exe:fuzz_streams.exe} corpus/streams)
    (run %{exe:fuzz_gunzip.exe} corpus/gunzip)
    (run %{exe:fuzz_proxy.exe} corpus/proxy)
    (run %{exe:fuzz_x509.exe} corpus/x509)

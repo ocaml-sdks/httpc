@@ -13,6 +13,14 @@ code, for ocaml-tls and x509, and for the client as a whole:
   and POSTs, over HTTP/1.1 or HTTP/2, against servers that answer each
   request with the bytes the input gives. The comment at the top of
   `fuzz_client.ml` says how the input reads.
+- `fuzz_streams`: the client with many HTTP/2 streams at once, over TLS
+  or in clear, against a server that the input scripts frame by frame. The
+  input mixes the client's steps (up to eight requests, with bodies sent in
+  chunks, read in steps, aborted or cancelled) with the server's (headers,
+  data, trailers, resets, GOAWAY, SETTINGS, window updates, PINGs, frames
+  that break the rules, closing the connection), and with the time that
+  passes. The comment at the top of `fuzz_streams.ml` says how the input
+  reads.
 - `fuzz_gunzip`: httpc's gzip decoder (`lib/gunzip.ml`), and with it
   zlib's deflate decoder, through camlzip. AFL sees the branches of the
   OCaml code only, not those of zlib, which is not instrumented. The
@@ -62,7 +70,16 @@ code, for ocaml-tls and x509, and for the client as a whole:
 Each checks that no exception escapes. `fuzz_client` also checks that
 the run does not hang, that every request ends, that no connection or
 timer is left once idle, that every header the caller gets is well
-formed, and that no POST is written twice over HTTP/1.1. The clients'
+formed, and that no POST is written twice over HTTP/1.1. `fuzz_streams`
+checks what the server sees: that the client keeps to the number of
+streams and to the windows that the server allows, and that a request
+body arrives as given. It checks what the caller gets: the response of
+its own request, with a status the server sent; a body that is a prefix of
+what the server sent, and that ends well only if the server ended it, with
+all the bytes and the trailers; an error that says a request was not sent
+only if the server refused it, or never saw it. And it checks that a
+request goes on two streams at most, a POST is processed once at most, and
+a body given in chunks is sent once at most. The clients'
 harnesses check that the trace is the same whether the bytes come at
 once, in two pieces (cut where the input's first byte says), or one byte
 at a time; `fuzz_h2` also checks that every header the client gives is

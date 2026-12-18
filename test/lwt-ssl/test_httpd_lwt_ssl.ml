@@ -1,0 +1,171 @@
+(* Httpd_lwt_ssl on real sockets against Httpc_lwt_ssl: OpenSSL HTTPS
+   (HTTP/2 and HTTP/1.1, in-memory certificate and PEM files), protocol
+   enforcement, ocaml-tls fallback, cleartext fallback, argument checks, and
+   close stopping listen. *)
+
+open Httpc_test_support
+module C = Httpc.Client
+
+let ( let* ) = Lwt.bind
+let print fmt = Printf.printf (fmt ^^ "\n%!")
+let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
+
+let handler (req : Httpd_lwt_ssl.request) =
+  let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
+  match req.target with
+  | "/echo" -> (
+      let* b = Httpd_lwt_ssl.Body.to_string req.body in
+      match b with
+      | Ok s -> Lwt.return (Httpd_lwt_ssl.response 200 (String (tag ^ " " ^ s)))
+      | Error e ->
+          Lwt.return
+            (Httpd_lwt_ssl.response 500
+               (String (Httpd.Server.error_to_string e))))
+  | target ->
+      Lwt.return (Httpd_lwt_ssl.response 200 (String (tag ^ " " ^ target)))
+
+let fetch ?(meth = `GET) ?(body = Httpc_lwt_ssl.Empty) client url =
+  let* r = Httpc_lwt_ssl.send client { meth; url; headers = []; body } in
+  match r with
+  | Error { reason = `Connect _; _ } ->
+      print "err: connect failed";
+      Lwt.return ()
+  | Error e ->
+      print "err: %s" (C.error_to_string e);
+      Lwt.return ()
+  | Ok resp -> (
+      let* b = Httpc_lwt_ssl.Body.to_string resp.body in
+      match b with
+      | Ok s ->
+          print "%d %s" resp.status s;
+          Lwt.return ()
+      | Error e ->
+          print "body err: %s" (C.error_to_string e);
+          Lwt.return ())
+
+let with_server ?context ?tls ?config f =
+  let server = Httpd_lwt_ssl.create ?context ?tls ?config handler in
+  let sock = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
+  let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
+  Lwt_unix.listen sock 16;
+  let port =
+    match Lwt_unix.getsockname sock with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> assert false
+  in
+  let listening = Httpd_lwt_ssl.listen server sock in
+  Lwt.finalize
+    (fun () ->
+      let* () = f ~port ~server in
+      Httpd_lwt_ssl.close server;
+      let* () = listening in
+      print "listen stopped";
+      Lwt.return ())
+    (fun () ->
+      Lwt.catch (fun () -> Lwt_unix.close sock) (fun _ -> Lwt.return ()))
+
+let main ca_file cert_file key_file =
+  let client_ctx = Httpc_lwt_ssl.context ~ca_file () in
+  print "== argument checks";
+  (match Httpd_lwt_ssl.context () with
+  | _ -> print "unexpected ok"
+  | exception Invalid_argument _ -> print "no cert rejected");
+  (match
+     let context =
+       Httpd_lwt_ssl.context ~certificate:([ Certs.cert ], Certs.key) ()
+     in
+     let tls =
+       Result.get_ok
+         (Tls.Config.server
+            ~certificates:(`Single ([ Certs.cert ], Certs.key))
+            ())
+     in
+     ignore (Httpd_lwt_ssl.create ~context ~tls handler)
+   with
+  | () -> print "unexpected ok"
+  | exception Invalid_argument _ -> print "both context and tls rejected");
+  print "== OpenSSL HTTPS HTTP/2 (in-memory certificate)";
+  let ctx_h2 =
+    Httpd_lwt_ssl.context ~certificate:([ Certs.cert ], Certs.key) ()
+  in
+  let* () =
+    with_server ~context:ctx_h2 (fun ~port ~server:_ ->
+        let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/ssl2" port) in
+        let* () =
+          fetch ~meth:`POST ~body:(Httpc_lwt_ssl.String "openssl") c
+            (Printf.sprintf "https://127.0.0.1:%d/echo" port)
+        in
+        Httpc_lwt_ssl.close c;
+        Lwt.return ())
+  in
+  print "== OpenSSL HTTPS HTTP/1.1 (PEM files)";
+  let ctx_h1 =
+    Httpd_lwt_ssl.context ~protocols:[ `Http1 ] ~cert_file ~key_file ()
+  in
+  let* () =
+    with_server ~context:ctx_h1
+      ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
+      (fun ~port ~server:_ ->
+        let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/ssl1" port) in
+        Httpc_lwt_ssl.close c;
+        Lwt.return ())
+  in
+  print "== OpenSSL HTTP/2-only rejects HTTP/1.1 client";
+  let ctx_h2_only =
+    Httpd_lwt_ssl.context ~protocols:[ `Http2 ]
+      ~certificate:([ Certs.cert ], Certs.key)
+      ()
+  in
+  let* () =
+    with_server ~context:ctx_h2_only
+      ~config:{ Httpd.Server.default_config with protocols = [ `Http2 ] }
+      (fun ~port ~server:_ ->
+        let c =
+          Httpc_lwt_ssl.create ~context:client_ctx
+            ~config:{ C.default_config with protocols = [ `Http1 ] }
+            ()
+        in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/nope" port) in
+        Httpc_lwt_ssl.close c;
+        Lwt.return ())
+  in
+  print "== ocaml-tls fallback";
+  let ocaml_tls =
+    Result.get_ok
+      (Tls.Config.server
+         ~certificates:(`Single ([ Certs.cert ], Certs.key))
+         ~alpn_protocols:[ "h2"; "http/1.1" ] ())
+  in
+  let* () =
+    with_server ~tls:ocaml_tls (fun ~port ~server:_ ->
+        let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/otls" port) in
+        Httpc_lwt_ssl.close c;
+        Lwt.return ())
+  in
+  print "== cleartext fallback";
+  with_server (fun ~port ~server:_ ->
+      let c = Httpc_lwt_ssl.create () in
+      let* () = fetch c (Printf.sprintf "http://127.0.0.1:%d/plain" port) in
+      Httpc_lwt_ssl.close c;
+      Lwt.return ())
+
+let () =
+  let ca_file = Filename.temp_file "httpd_lwt_ssl_ca" ".pem" in
+  let cert_file = Filename.temp_file "httpd_lwt_ssl_cert" ".pem" in
+  let key_file = Filename.temp_file "httpd_lwt_ssl_key" ".pem" in
+  at_exit (fun () ->
+      List.iter
+        (fun f -> try Sys.remove f with _ -> ())
+        [ ca_file; cert_file; key_file ]);
+  Out_channel.with_open_bin ca_file (fun oc ->
+      output_string oc (X509.Certificate.encode_pem Certs.ca));
+  Out_channel.with_open_bin cert_file (fun oc ->
+      output_string oc (X509.Certificate.encode_pem Certs.cert));
+  Out_channel.with_open_bin key_file (fun oc ->
+      output_string oc (X509.Private_key.encode_pem Certs.key));
+  Lwt_main.run (main ca_file cert_file key_file);
+  exit 0

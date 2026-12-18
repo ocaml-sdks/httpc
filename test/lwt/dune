@@ -33,3 +33,29 @@
     test_lwt.output
     (run %{exe:test_lwt.exe}))
    (diff test_lwt.expected test_lwt.output))))
+
+(executable
+ (name test_httpd_lwt)
+ (modules test_httpd_lwt)
+ (libraries
+  httpc
+  httpd
+  navette-lwt.httpc
+  navette-lwt.httpd
+  httpc_test_support
+  tls
+  x509
+  ptime.clock.os
+  lwt
+  lwt.unix
+  unix))
+
+(rule
+ (alias runtest)
+ (package navette-lwt)
+ (action
+  (progn
+   (with-stdout-to
+    test_httpd_lwt.output
+    (run %{exe:test_httpd_lwt.exe}))
+   (diff test_httpd_lwt.expected test_httpd_lwt.output))))

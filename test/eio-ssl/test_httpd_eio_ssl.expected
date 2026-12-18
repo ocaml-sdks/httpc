@@ -1,0 +1,19 @@
+== argument checks
+no cert rejected
+both context and tls rejected
+== OpenSSL HTTPS HTTP/2 (in-memory certificate)
+200 http2 https=true /ssl2
+200 http2 https=true openssl
+listen stopped
+== OpenSSL HTTPS HTTP/1.1 (PEM files)
+200 http1 https=true /ssl1
+listen stopped
+== OpenSSL HTTP/2-only rejects HTTP/1.1 client
+err: the connection closed before the response
+listen stopped
+== ocaml-tls fallback
+200 http2 https=true /otls
+listen stopped
+== cleartext fallback
+200 http1 https=false /plain
+listen stopped

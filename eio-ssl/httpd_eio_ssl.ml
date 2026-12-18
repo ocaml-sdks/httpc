@@ -1,0 +1,283 @@
+(* Httpd_eio with OpenSSL (ocaml-ssl, through eio-ssl). *)
+
+let init =
+  let mutex = Mutex.create () and done_ = ref false in
+  fun () ->
+    if not !done_ then
+      Mutex.protect mutex (fun () ->
+          if not !done_ then (
+            Ssl.init ();
+            done_ := true))
+
+let select_alpn protocols offered =
+  let has_h2 = List.mem `Http2 protocols
+  and has_h1 = List.mem `Http1 protocols in
+  if has_h2 && List.mem "h2" offered then Some "h2"
+  else if has_h1 && List.mem "http/1.1" offered then Some "http/1.1"
+  else None
+
+let configure ?(protocols = Httpd.Server.default_config.protocols) ctx =
+  if protocols = [] then invalid_arg "Httpd_eio_ssl.configure: no protocol";
+  init ();
+  Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
+  Ssl.set_cipher_list ctx "DEFAULT:!kDHE:@SECLEVEL=2";
+  Ssl.set_context_alpn_select_callback ctx (select_alpn protocols)
+
+let use_certificate ctx (chain, key) =
+  let fail m = failwith ("Httpd_eio_ssl: the server certificate: " ^ m) in
+  match chain with
+  | [] -> fail "no certificate"
+  | first :: intermediates -> (
+      try
+        Ssl.use_certificate_from_string ctx
+          (X509.Certificate.encode_pem first)
+          (X509.Private_key.encode_pem key);
+        List.iter
+          (fun i ->
+            Ssl.add_extra_chain_cert ctx (X509.Certificate.encode_pem i))
+          intermediates
+      with
+      | Ssl.Certificate_error m -> fail m
+      | Ssl.Private_key_error m -> fail m
+      | Ssl.Unmatching_keys -> fail "the key is not the certificate's")
+
+let use_certificate_files ctx cert_file key_file =
+  let fail m = failwith ("Httpd_eio_ssl: the server certificate: " ^ m) in
+  try Ssl.use_certificate ctx cert_file key_file with
+  | Ssl.Certificate_error m -> fail m
+  | Ssl.Private_key_error m -> fail m
+  | Ssl.Unmatching_keys -> fail "the key is not the certificate's"
+  | Sys_error m -> fail m
+
+let context ?protocols ?certificate ?cert_file ?key_file () =
+  let load =
+    match (certificate, cert_file, key_file) with
+    | Some c, None, None -> fun ctx -> use_certificate ctx c
+    | None, Some cert, Some key -> fun ctx -> use_certificate_files ctx cert key
+    | None, None, None ->
+        invalid_arg
+          "Httpd_eio_ssl.context: give ~certificate or ~cert_file and ~key_file"
+    | Some _, (Some _ | None), (Some _ | None) ->
+        invalid_arg
+          "Httpd_eio_ssl.context: give either ~certificate or ~cert_file and \
+           ~key_file, not both"
+    | None, Some _, None | None, None, Some _ ->
+        invalid_arg "Httpd_eio_ssl.context: give both ~cert_file and ~key_file"
+  in
+  init ();
+  let ctx =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Server_context
+  in
+  configure ?protocols ctx;
+  load ctx;
+  ctx
+
+module S = Httpd.Server.Make (Httpd_eio.Runner)
+
+type 'a io = 'a
+
+type body = S.body =
+  | Empty
+  | String of string
+  | Stream of { length : int64 option; next : unit -> string option io }
+
+module Body = S.Body
+
+type request = S.request = {
+  meth : Navette_kit.Method.t;
+  target : string;
+  headers : (string * string) list;
+  body : Body.t;
+  protocol : Httpd.Server.protocol;
+  https : bool;
+}
+
+type response = S.response = {
+  status : int;
+  headers : (string * string) list;
+  body : body;
+  trailers : unit -> (string * string) list io;
+}
+
+let response = S.response
+
+type handler = S.handler
+
+type t = {
+  server : S.t;
+  sw : Eio.Switch.t;
+  clock : float Eio.Time.clock_ty Eio.Resource.t;
+  config : Httpd.Server.config;
+  ssl : Ssl.context option;
+  on_error : exn -> unit;
+  mutable stops : (int * (unit -> unit)) list;
+  mutable next_stop : int;
+  mutable closed : bool;
+}
+
+let connections t = S.connections t.server
+
+let close t =
+  if not t.closed then (
+    t.closed <- true;
+    S.close t.server;
+    let stops = t.stops in
+    t.stops <- [];
+    List.iter (fun (_, stop) -> try stop () with _ -> ()) stops)
+
+let register_stop t stop =
+  t.next_stop <- t.next_stop + 1;
+  let id = t.next_stop in
+  t.stops <- (id, stop) :: t.stops;
+  fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
+
+let create ?context ?tls ?(config = Httpd.Server.default_config)
+    ?(on_error = ignore) ~sw ~clock handler =
+  if context <> None && tls <> None then
+    invalid_arg "Httpd_eio_ssl.create: give either ~context or ~tls, not both";
+  if tls <> None then Httpd_eio.seed_rng ();
+  let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
+  let server =
+    S.create ?tls ~config ~on_error { Httpd_eio.Runner.sw; clock } handler
+  in
+  {
+    server;
+    sw;
+    clock;
+    config;
+    ssl = context;
+    on_error;
+    stops = [];
+    next_stop = 0;
+    closed = false;
+  }
+
+let negotiated_protocol protocols ssl =
+  match Ssl.get_negotiated_alpn_protocol ssl with
+  | Some "h2" when List.mem `Http2 protocols -> Some `Http2
+  | Some "h2" -> None
+  | _ when List.mem `Http1 protocols -> Some `Http1
+  | _ -> None
+
+let shutdown_flow flow = try Eio.Flow.shutdown flow `All with _ -> ()
+
+let serve_openssl t ctx socket =
+  let stream =
+    (socket :> Eio_unix.Net.stream_socket_ty Eio.Net.stream_socket)
+  in
+  let tcp = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
+  let stopped = ref false and cancel_ctx = ref None in
+  let stop () =
+    if not !stopped then (
+      stopped := true;
+      shutdown_flow tcp;
+      Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_ctx)
+  in
+  let unregister = register_stop t stop in
+  let accepted =
+    Fun.protect ~finally:unregister (fun () ->
+        if !stopped || t.closed then None
+        else
+          match
+            Eio.Cancel.sub (fun cctx ->
+                cancel_ctx := Some cctx;
+                Fun.protect
+                  ~finally:(fun () -> cancel_ctx := None)
+                  (fun () ->
+                    if !stopped || t.closed then raise Exit;
+                    let c = Eio_ssl.Context.create ~ctx stream in
+                    let ssl = Eio_ssl.Context.ssl_socket c in
+                    let flow = Eio_ssl.accept c in
+                    (flow, ssl)))
+          with
+          | res -> Some res
+          | exception Exit when !stopped -> None
+          | exception Eio.Cancel.Cancelled _ when !stopped ->
+              Eio.Fiber.check ();
+              None
+          | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+          | exception _ -> None)
+  in
+  match accepted with
+  | None -> shutdown_flow tcp
+  | Some (flow, ssl) -> (
+      if t.closed then (
+        shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
+        shutdown_flow tcp)
+      else
+        match negotiated_protocol t.config.protocols ssl with
+        | None ->
+            shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
+            shutdown_flow tcp
+        | Some protocol ->
+            let sock =
+              Httpd_eio.Runner.of_flow ~clock:t.clock ~tcp
+                (flow :> Eio.Flow.two_way_ty Eio.Resource.t)
+            in
+            S.serve_tls t.server ~protocol sock)
+
+let serve t socket =
+  if t.closed then shutdown_flow socket
+  else
+    match t.ssl with
+    | Some ctx -> serve_openssl t ctx socket
+    | None -> S.serve t.server (Httpd_eio.Runner.of_flow ~clock:t.clock socket)
+
+let listen t listening_socket =
+  let listening_socket =
+    (listening_socket
+      :> [ `Generic | `Unix ] Eio.Net.listening_socket_ty Eio.Resource.t)
+  in
+  if t.closed then ()
+  else
+    let stopped = ref false and cancel_ctx = ref None in
+    let stop () =
+      if not !stopped then (
+        stopped := true;
+        Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_ctx)
+    in
+    let unregister = register_stop t stop in
+    Fun.protect ~finally:unregister (fun () ->
+        let rec loop () =
+          if !stopped || t.closed then ()
+          else
+            match
+              Eio.Cancel.sub (fun ctx ->
+                  cancel_ctx := Some ctx;
+                  Fun.protect
+                    ~finally:(fun () -> cancel_ctx := None)
+                    (fun () ->
+                      if !stopped || t.closed then raise Exit
+                      else
+                        Eio.Net.accept_fork ~sw:t.sw listening_socket
+                          ~on_error:(fun e -> try t.on_error e with _ -> ())
+                          (fun flow _addr -> serve t flow)))
+            with
+            | () -> loop ()
+            | exception Exit when !stopped -> ()
+            | exception Eio.Cancel.Cancelled _ when !stopped ->
+                Eio.Fiber.check ()
+            | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+            | exception Eio.Io (Eio.Net.E (Connection_failure _), _) -> loop ()
+            | exception
+                Eio.Io
+                  ( Eio.Exn.X
+                      (Eio_unix.Unix_error
+                         ( ( ECONNABORTED | ECONNRESET | EINTR | EAGAIN
+                           | EWOULDBLOCK ),
+                           _,
+                           _ )),
+                    _ ) ->
+                loop ()
+            | exception
+                Eio.Io
+                  (Eio.Exn.X (Eio_unix.Unix_error ((EMFILE | ENFILE), _, _)), _)
+              ->
+                Eio.Time.sleep t.clock 0.05;
+                loop ()
+            | exception Eio.Io _ -> ()
+            | exception e -> (
+                if not (!stopped || t.closed) then
+                  try t.on_error e with _ -> ())
+        in
+        loop ())

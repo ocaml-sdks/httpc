@@ -1,0 +1,14 @@
+== cleartext HTTP/1.1, POST, stream, and h2c
+200 http1 https=false /hello
+200 http1 https=false payload
+200 one-two-three
+200 http2 https=false /h2c
+200 http2 https=false h2-body
+listen stopped
+== ocaml-tls HTTPS HTTP/1.1
+200 http1 https=true /tls1
+listen stopped
+== ocaml-tls HTTPS HTTP/2
+200 http2 https=true /tls2
+200 http2 https=true sec
+listen stopped

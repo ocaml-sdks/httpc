@@ -20,21 +20,21 @@ opam install navette-eio
 ```
 
 Then pick the package for your concurrency library, and its library
-`httpc` in your dune file:
+`httpc` or `httpd` in your dune file:
 
-| Library | Package | Dune library | Module |
+| Library | Package | Client library / module | Server library / module |
 |---|---|---|---|
-| Eio | `navette-eio` | `navette-eio.httpc` | `Httpc_eio` |
-| Lwt | `navette-lwt` | `navette-lwt.httpc` | `Httpc_lwt` |
-| Async | `navette-async` | `navette-async.httpc` | `Httpc_async` |
+| Eio | `navette-eio` | `navette-eio.httpc` (`Httpc_eio`) | `navette-eio.httpd` (`Httpd_eio`) |
+| Lwt | `navette-lwt` | `navette-lwt.httpc` (`Httpc_lwt`) | `navette-lwt.httpd` (`Httpd_lwt`) |
+| Async | `navette-async` | `navette-async.httpc` (`Httpc_async`) | `navette-async.httpd` (`Httpd_async`) |
 
-Each package will hold the server's library too, `httpd`, once its
-drivers are written (see [The server](#the-server-httpd)). These use ocaml-tls for https. `navette-eio-ssl` and
-`navette-lwt-ssl` use OpenSSL instead, with the libraries
-`navette-eio-ssl.httpc` and `navette-lwt-ssl.httpc`. There is no OpenSSL
-package for Async yet, because async_ssl does not build with OpenSSL 4.
-`navette-eio-ssl` also needs a development version of eio-ssl: see
-[Building](#building).
+These use ocaml-tls for https. `navette-eio-ssl` and `navette-lwt-ssl`
+use OpenSSL instead, with the libraries `navette-eio-ssl.httpc` /
+`navette-eio-ssl.httpd` (`Httpc_eio_ssl` / `Httpd_eio_ssl`) and
+`navette-lwt-ssl.httpc` / `navette-lwt-ssl.httpd` (`Httpc_lwt_ssl` /
+`Httpd_lwt_ssl`). There is no OpenSSL package for Async yet, because
+async_ssl does not build with OpenSSL 4. `navette-eio-ssl` also needs a
+development version of eio-ssl: see [Building](#building).
 
 Each of these pulls in `httpc`, `navette-kit` and `navette-wire`, which
 httpc shares with the server, httpd. `navette-kit` holds methods,
@@ -102,10 +102,10 @@ WebSockets.
 `httpd`, in this repository too, is an HTTP server for HTTP/1.1 and
 HTTP/2, over TLS or in clear, written as httpc is: once, without I/O, in
 a functor over the driver's runner. A handler takes a request and
-returns its response; both bodies stream, and wait for their reader. Its
-drivers, one in each of the packages above, are not written yet: for
-now, `Httpd.Server.Make` runs on the virtual runner of the tests, which
-check it against httpc.
+returns its response; both bodies stream, and wait for their reader.
+Each runtime package above provides its driver (`Httpd_eio`, `Httpd_lwt`,
+`Httpd_async`, `Httpd_eio_ssl`, `Httpd_lwt_ssl`) with `create`, `serve`,
+and `listen` on a listening socket.
 
 ## Testing
 

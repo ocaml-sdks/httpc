@@ -1,0 +1,259 @@
+module Deferred = Async_kernel.Deferred
+module Ivar = Async_kernel.Ivar
+module Fd = Async_unix.Fd
+module Socket = Async_unix.Unix.Socket
+
+let ( >>= ) d f = Deferred.bind d ~f
+
+let message = function
+  | Failure m -> m
+  | End_of_file -> "the connection closed"
+  | Unix.Unix_error (e, f, _) -> f ^ ": " ^ Unix.error_message e
+  | e -> Printexc.to_string e
+
+let catch f h =
+  Deferred.bind (Async_kernel.Monitor.try_with ~extract_exn:true f) ~f:(function
+    | Ok v -> Deferred.return v
+    | Error e -> h e)
+
+let protect f ~finally =
+  Async_kernel.Monitor.try_with ~extract_exn:true f >>= fun res ->
+  finally ();
+  match res with Ok v -> Deferred.return v | Error e -> raise e
+
+let rec plain_read fd buf ~off ~len =
+  match
+    Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+        Bigstring_unix.read_assume_fd_is_nonblocking ufd ~pos:off ~len buf)
+  with
+  | `Already_closed -> Deferred.return 0
+  | `Error e -> failwith (message e)
+  | `Ok r -> (
+      let module R = Core_unix.Syscall_result.Int in
+      if R.is_ok r then Deferred.return (R.ok_exn r)
+      else
+        match R.error_exn r with
+        | EAGAIN | EWOULDBLOCK | EINTR -> (
+            Fd.ready_to fd `Read >>= function
+            | `Ready -> plain_read fd buf ~off ~len
+            | `Closed -> Deferred.return 0
+            | `Bad_fd -> failwith "read: bad file descriptor")
+        | e -> failwith ("read: " ^ Unix.error_message e))
+
+let rec plain_write fd s off =
+  if off >= String.length s then Deferred.return ()
+  else
+    match
+      Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+          Unix.single_write_substring ufd s off (String.length s - off))
+    with
+    | `Ok n -> plain_write fd s (off + n)
+    | `Already_closed -> failwith "the connection closed"
+    | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
+        Fd.ready_to fd `Write >>= function
+        | `Ready -> plain_write fd s off
+        | `Closed -> failwith "the connection closed"
+        | `Bad_fd -> failwith "write: bad file descriptor")
+    | `Error e -> failwith (message e)
+
+let shutdown_fd fd =
+  ignore
+    (Fd.with_file_descr fd (fun ufd ->
+         try Unix.shutdown ufd Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ()));
+  ()
+
+let close_fd fd =
+  Deferred.don't_wait_for
+    (Deferred.ignore_m
+       (Async_kernel.Monitor.try_with (fun () ->
+            Fd.close
+              ~file_descriptor_handling:
+                (Close_file_descriptor Do_not_shutdown_socket) fd)))
+
+module Runner = struct
+  type 'a io = 'a Deferred.t
+
+  let return = Deferred.return
+  let bind d f = Deferred.bind d ~f
+  let fail = raise
+  let catch = catch
+  let protect = protect
+
+  let wait register =
+    Deferred.create (fun result ->
+        ignore (register (Ivar.fill_if_empty result) : unit -> unit))
+
+  let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
+  let yield = Async_kernel.Async_kernel_scheduler.yield
+
+  type scope = unit
+
+  let spawn () f = Deferred.don't_wait_for (f ())
+
+  let timer () d f =
+    if not (d < 1e9) then ignore
+    else
+      let event =
+        Async_kernel.Clock_ns.Event.run_after
+          (Core.Time_ns.Span.of_sec (Float.max 0. d))
+          f ()
+      in
+      fun () -> Async_kernel.Clock_ns.Event.abort_if_possible event ()
+
+  type socket = { fd : Fd.t; mutable closed : bool }
+
+  let of_fd fd =
+    ignore
+      (Fd.with_file_descr fd (fun ufd ->
+           try Unix.setsockopt ufd Unix.TCP_NODELAY true
+           with Unix.Unix_error _ -> ()));
+    { fd; closed = false }
+
+  let read s buf ~off ~len =
+    if s.closed then return 0 else plain_read s.fd buf ~off ~len
+
+  let write s strings =
+    let rec go = function
+      | [] -> return ()
+      | x :: rest -> plain_write s.fd x 0 >>= fun () -> go rest
+    in
+    let total = List.fold_left (fun n x -> n + String.length x) 0 strings in
+    if total <= 65536 then plain_write s.fd (String.concat "" strings) 0
+    else go strings
+
+  let write_last = write
+
+  let close s =
+    if not s.closed then (
+      s.closed <- true;
+      shutdown_fd s.fd;
+      close_fd s.fd)
+end
+
+module S = Httpd.Server.Make (Runner)
+
+type 'a io = 'a Deferred.t
+
+type body = S.body =
+  | Empty
+  | String of string
+  | Stream of { length : int64 option; next : unit -> string option io }
+
+module Body = S.Body
+
+type request = S.request = {
+  meth : Navette_kit.Method.t;
+  target : string;
+  headers : (string * string) list;
+  body : Body.t;
+  protocol : Httpd.Server.protocol;
+  https : bool;
+}
+
+type response = S.response = {
+  status : int;
+  headers : (string * string) list;
+  body : body;
+  trailers : unit -> (string * string) list io;
+}
+
+let response = S.response
+
+type handler = S.handler
+
+type t = {
+  server : S.t;
+  on_error : exn -> unit;
+  mutable stops : (int * (unit -> unit)) list;
+  mutable next_stop : int;
+  mutable closed : bool;
+}
+
+let connections t = S.connections t.server
+
+let close t =
+  if not t.closed then (
+    t.closed <- true;
+    S.close t.server;
+    let stops = t.stops in
+    t.stops <- [];
+    List.iter (fun (_, stop) -> try stop () with _ -> ()) stops)
+
+let register_stop t stop =
+  t.next_stop <- t.next_stop + 1;
+  let id = t.next_stop in
+  t.stops <- (id, stop) :: t.stops;
+  fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
+
+let seed_rng =
+  let state = Atomic.make 0 in
+  fun () ->
+    let rec loop () =
+      match Atomic.get state with
+      | 2 -> ()
+      | 0 ->
+          if Atomic.compare_and_set state 0 1 then (
+            match
+              match Mirage_crypto_rng.generate 1 with
+              | _ -> ()
+              | exception _ -> Mirage_crypto_rng_unix.use_default ()
+            with
+            | () -> Atomic.set state 2
+            | exception e ->
+                Atomic.set state 0;
+                raise e)
+          else loop ()
+      | _ -> loop ()
+    in
+    loop ()
+
+let create ?tls ?config ?(on_error = ignore) handler =
+  if tls <> None then seed_rng ();
+  let server = S.create ?tls ?config ~on_error () handler in
+  { server; on_error; stops = []; next_stop = 0; closed = false }
+
+let serve t fd = S.serve t.server (Runner.of_fd fd)
+
+let listen t sock =
+  if t.closed then Deferred.return ()
+  else
+    let stop_ivar = Ivar.create () in
+    let interrupt = Ivar.read stop_ivar in
+    let unregister =
+      register_stop t (fun () -> Ivar.fill_if_empty stop_ivar ())
+    in
+    protect
+      (fun () ->
+        let rec loop () =
+          if t.closed || Ivar.is_full stop_ivar then Deferred.return ()
+          else
+            catch
+              (fun () ->
+                Socket.accept_interruptible sock ~interrupt >>= function
+                | `Socket_closed | `Interrupted -> Deferred.return ()
+                | `Ok (client, _) ->
+                    let fd = Socket.fd client in
+                    if t.closed || Ivar.is_full stop_ivar then (
+                      close_fd fd;
+                      Deferred.return ())
+                    else (
+                      Deferred.don't_wait_for (serve t fd);
+                      loop ()))
+              (function
+                | Unix.Unix_error
+                    ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
+                      _,
+                      _ ) ->
+                    loop ()
+                | Unix.Unix_error ((EMFILE | ENFILE), _, _) ->
+                    Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.05)
+                    >>= loop
+                | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _) ->
+                    Deferred.return ()
+                | e ->
+                    (if not (t.closed || Ivar.is_full stop_ivar) then
+                       try t.on_error e with _ -> ());
+                    Deferred.return ())
+        in
+        loop ())
+      ~finally:unregister

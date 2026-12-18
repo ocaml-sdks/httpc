@@ -40,3 +40,29 @@
     test_async.output
     (run %{exe:test_async.exe}))
    (diff test_async.expected test_async.output))))
+
+(executable
+ (name test_httpd_async)
+ (modules test_httpd_async)
+ (libraries
+  httpc
+  httpd
+  navette-async.httpc
+  navette-async.httpd
+  httpc_test_support
+  tls
+  x509
+  ptime.clock.os
+  async_kernel
+  async_unix
+  core))
+
+(rule
+ (alias runtest)
+ (package navette-async)
+ (action
+  (progn
+   (with-stdout-to
+    test_httpd_async.output
+    (run %{exe:test_httpd_async.exe}))
+   (diff test_httpd_async.expected test_httpd_async.output))))

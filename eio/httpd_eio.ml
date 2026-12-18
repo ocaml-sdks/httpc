@@ -1,0 +1,275 @@
+module Runner = struct
+  type 'a io = 'a
+
+  let return x = x
+  let bind x f = f x
+  let fail = raise
+
+  let catch f h =
+    match f () with
+    | v -> v
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+    | exception e -> h e
+
+  let protect f ~finally = Fun.protect ~finally f
+
+  let wait register =
+    let p, r = Eio.Promise.create () in
+    let undo =
+      register (fun v -> ignore (Eio.Promise.try_resolve r v : bool))
+    in
+    match Eio.Promise.await p with
+    | v -> v
+    | exception (Eio.Cancel.Cancelled _ as e) -> (
+        match Eio.Promise.peek p with
+        | Some v -> v
+        | None ->
+            undo ();
+            raise e)
+
+  type scope = {
+    sw : Eio.Switch.t;
+    clock : float Eio.Time.clock_ty Eio.Resource.t;
+  }
+
+  let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
+  let yield = Eio.Fiber.yield
+
+  let spawn { sw; _ } f =
+    Eio.Fiber.fork_daemon ~sw (fun () ->
+        f ();
+        `Stop_daemon)
+
+  let timer { sw; clock } d f =
+    if not (Float.is_finite d) then ignore
+    else
+      let cancelled = ref false in
+      let context = ref None in
+      Eio.Fiber.fork_daemon ~sw (fun () ->
+          (try
+             Eio.Cancel.sub (fun c ->
+                 context := Some c;
+                 Fun.protect
+                   ~finally:(fun () -> context := None)
+                   (fun () ->
+                     if not !cancelled then
+                       Eio.Time.sleep clock (Float.max 0. d)))
+           with Eio.Cancel.Cancelled _ when !cancelled -> Eio.Fiber.check ());
+          if not !cancelled then f ();
+          `Stop_daemon);
+      fun () ->
+        if not !cancelled then (
+          cancelled := true;
+          Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context)
+
+  type socket = {
+    clock : float Eio.Time.clock_ty Eio.Resource.t;
+    flow : Eio.Flow.two_way_ty Eio.Resource.t;
+    tcp : Eio.Flow.two_way_ty Eio.Resource.t;
+    mutable closed : bool;
+  }
+
+  let set_nodelay flow =
+    match Eio_unix.Resource.fd_opt flow with
+    | Some fd -> (
+        try
+          Eio_unix.Fd.use_exn "TCP_NODELAY" fd (fun fd ->
+              Unix.setsockopt fd Unix.TCP_NODELAY true)
+        with Unix.Unix_error _ -> ())
+    | None -> ()
+
+  let of_flow ~clock ?tcp flow =
+    let flow = (flow :> Eio.Flow.two_way_ty Eio.Resource.t) in
+    let tcp =
+      match tcp with
+      | Some t -> (t :> Eio.Flow.two_way_ty Eio.Resource.t)
+      | None -> flow
+    in
+    set_nodelay tcp;
+    {
+      clock :> float Eio.Time.clock_ty Eio.Resource.t;
+      flow;
+      tcp;
+      closed = false;
+    }
+
+  let message = function
+    | Failure m -> m
+    | End_of_file -> "the connection closed"
+    | Eio.Io _ as e -> Fmt.str "%a" Eio.Exn.pp e
+    | e -> Printexc.to_string e
+
+  let read s buf ~off ~len =
+    if s.closed then 0
+    else
+      match Eio.Flow.single_read s.flow (Cstruct.of_bigarray buf ~off ~len) with
+      | n -> n
+      | exception End_of_file -> 0
+      | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+      | exception _ when s.closed -> 0
+      | exception e -> failwith (message e)
+
+  let write s strings =
+    let buffers =
+      match strings with
+      | [ _ ] | [] -> List.map Cstruct.of_string strings
+      | _ ->
+          let length =
+            List.fold_left (fun n s -> n + String.length s) 0 strings
+          in
+          if length <= 65536 then
+            [ Cstruct.of_string (String.concat "" strings) ]
+          else List.map Cstruct.of_string strings
+    in
+    match Eio.Flow.write s.flow buffers with
+    | () -> ()
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+    | exception e -> failwith (message e)
+
+  let write_last s strings =
+    Eio.Cancel.protect (fun () ->
+        match
+          Eio.Time.with_timeout s.clock 1. (fun () -> Ok (write s strings))
+        with
+        | Ok () -> ()
+        | Error `Timeout -> failwith "the client took nothing for a second")
+
+  let close s =
+    if not s.closed then (
+      s.closed <- true;
+      Eio.Cancel.protect (fun () ->
+          let shutdown flow = try Eio.Flow.shutdown flow `All with _ -> () in
+          shutdown s.flow;
+          if s.tcp != s.flow then shutdown s.tcp))
+end
+
+module S = Httpd.Server.Make (Runner)
+
+type 'a io = 'a
+
+type body = S.body =
+  | Empty
+  | String of string
+  | Stream of { length : int64 option; next : unit -> string option io }
+
+module Body = S.Body
+
+type request = S.request = {
+  meth : Navette_kit.Method.t;
+  target : string;
+  headers : (string * string) list;
+  body : Body.t;
+  protocol : Httpd.Server.protocol;
+  https : bool;
+}
+
+type response = S.response = {
+  status : int;
+  headers : (string * string) list;
+  body : body;
+  trailers : unit -> (string * string) list io;
+}
+
+let response = S.response
+
+type handler = S.handler
+
+type t = {
+  server : S.t;
+  sw : Eio.Switch.t;
+  clock : float Eio.Time.clock_ty Eio.Resource.t;
+  on_error : exn -> unit;
+  mutable stops : (int * (unit -> unit)) list;
+  mutable next_stop : int;
+  mutable closed : bool;
+}
+
+let connections t = S.connections t.server
+
+let close t =
+  if not t.closed then (
+    t.closed <- true;
+    S.close t.server;
+    let stops = t.stops in
+    t.stops <- [];
+    List.iter (fun (_, stop) -> try stop () with _ -> ()) stops)
+
+let register_stop t stop =
+  t.next_stop <- t.next_stop + 1;
+  let id = t.next_stop in
+  t.stops <- (id, stop) :: t.stops;
+  fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
+
+let seed_rng =
+  let mutex = Mutex.create () and seeded = ref false in
+  fun () ->
+    if not !seeded then
+      Mutex.protect mutex (fun () ->
+          if not !seeded then (
+            (match Mirage_crypto_rng.generate 1 with
+            | _ -> ()
+            | exception _ -> Mirage_crypto_rng_unix.use_default ());
+            seeded := true))
+
+let create ?tls ?config ?(on_error = ignore) ~sw ~clock handler =
+  if tls <> None then seed_rng ();
+  let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
+  let server = S.create ?tls ?config ~on_error { Runner.sw; clock } handler in
+  { server; sw; clock; on_error; stops = []; next_stop = 0; closed = false }
+
+let serve t flow = S.serve t.server (Runner.of_flow ~clock:t.clock flow)
+
+let listen t listening_socket =
+  if t.closed then ()
+  else
+    let stopped = ref false and cancel_ctx = ref None in
+    let stop () =
+      if not !stopped then (
+        stopped := true;
+        Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_ctx)
+    in
+    let unregister = register_stop t stop in
+    Fun.protect ~finally:unregister (fun () ->
+        let rec loop () =
+          if !stopped || t.closed then ()
+          else
+            match
+              Eio.Cancel.sub (fun ctx ->
+                  cancel_ctx := Some ctx;
+                  Fun.protect
+                    ~finally:(fun () -> cancel_ctx := None)
+                    (fun () ->
+                      if !stopped || t.closed then raise Exit
+                      else
+                        Eio.Net.accept_fork ~sw:t.sw listening_socket
+                          ~on_error:(fun e -> try t.on_error e with _ -> ())
+                          (fun flow _addr -> serve t flow)))
+            with
+            | () -> loop ()
+            | exception Exit when !stopped -> ()
+            | exception Eio.Cancel.Cancelled _ when !stopped ->
+                Eio.Fiber.check ()
+            | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+            | exception Eio.Io (Eio.Net.E (Connection_failure _), _) -> loop ()
+            | exception
+                Eio.Io
+                  ( Eio.Exn.X
+                      (Eio_unix.Unix_error
+                         ( ( ECONNABORTED | ECONNRESET | EINTR | EAGAIN
+                           | EWOULDBLOCK ),
+                           _,
+                           _ )),
+                    _ ) ->
+                loop ()
+            | exception
+                Eio.Io
+                  (Eio.Exn.X (Eio_unix.Unix_error ((EMFILE | ENFILE), _, _)), _)
+              ->
+                Eio.Time.sleep t.clock 0.05;
+                loop ()
+            | exception Eio.Io _ -> ()
+            | exception e -> (
+                if not (!stopped || t.closed) then
+                  try t.on_error e with _ -> ())
+        in
+        loop ())

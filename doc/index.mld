@@ -15,22 +15,24 @@ opam install navette-eio
 ]}
 
 Then pick the package for your concurrency library, and its library
-[httpc] in your dune file ([navette-eio.httpc] for instance). Each module
-has a page with examples:
+[httpc] or [httpd] in your dune file ([navette-eio.httpc] or
+[navette-eio.httpd] for instance). Each module has a page with examples:
 
-- {{:../navette-eio/Httpc_eio/index.html}[Httpc_eio]}, in [navette-eio],
+- {{:../navette-eio/Httpc_eio/index.html}[Httpc_eio]} and
+  {{:../navette-eio/Httpd_eio/index.html}[Httpd_eio]}, in [navette-eio],
   for Eio (OCaml 5.1+), and
-  {{:../navette-eio-ssl/Httpc_eio_ssl/index.html}[Httpc_eio_ssl]}, in
+  {{:../navette-eio-ssl/Httpc_eio_ssl/index.html}[Httpc_eio_ssl]} and
+  {{:../navette-eio-ssl/Httpd_eio_ssl/index.html}[Httpd_eio_ssl]}, in
   [navette-eio-ssl], the same with OpenSSL (requires a development pin of
   [eio-ssl]; see the README);
-- {{:../navette-lwt/Httpc_lwt/index.html}[Httpc_lwt]}, in [navette-lwt],
-  for Lwt, and {{:../navette-lwt-ssl/Httpc_lwt_ssl/index.html}[Httpc_lwt_ssl]},
+- {{:../navette-lwt/Httpc_lwt/index.html}[Httpc_lwt]} and
+  {{:../navette-lwt/Httpd_lwt/index.html}[Httpd_lwt]}, in [navette-lwt],
+  for Lwt, and {{:../navette-lwt-ssl/Httpc_lwt_ssl/index.html}[Httpc_lwt_ssl]}
+  and {{:../navette-lwt-ssl/Httpd_lwt_ssl/index.html}[Httpd_lwt_ssl]},
   in [navette-lwt-ssl], the same with OpenSSL;
-- {{:../navette-async/Httpc_async/index.html}[Httpc_async]}, in
+- {{:../navette-async/Httpc_async/index.html}[Httpc_async]} and
+  {{:../navette-async/Httpd_async/index.html}[Httpd_async]}, in
   [navette-async], for Async.
-
-Each package will hold the server's library too, [httpd], once its
-drivers are written.
 
 Each of these pulls in {{!Httpc}[httpc]},
 {{:../navette-kit/Navette_kit/index.html}[navette-kit]} and

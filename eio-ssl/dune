@@ -1,4 +1,11 @@
 (library
  (name httpc_eio_ssl)
  (public_name navette-eio-ssl.httpc)
+ (modules httpc_eio_ssl)
  (libraries httpc navette-eio.httpc eio eio-ssl ssl x509 unix))
+
+(library
+ (name httpd_eio_ssl)
+ (public_name navette-eio-ssl.httpd)
+ (modules httpd_eio_ssl)
+ (libraries httpd navette-eio.httpd tls eio eio.unix eio-ssl ssl x509 unix))

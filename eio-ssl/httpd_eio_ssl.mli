@@ -1,0 +1,99 @@
+(** httpd with Eio and OpenSSL.
+
+    This driver is
+    {{:../../navette-eio/Httpd_eio/index.html}[Httpd_eio]} with OpenSSL,
+    through [eio-ssl], for TLS. This program serves a greeting over HTTPS
+    (HTTP/1.1 and HTTP/2):
+
+    {[
+      let () =
+        Eio_main.run @@ fun env ->
+        Eio.Switch.run @@ fun sw ->
+        let context =
+          Httpd_eio_ssl.context ~cert_file:"cert.pem" ~key_file:"key.pem" ()
+        in
+        let server =
+          Httpd_eio_ssl.create ~context ~sw ~clock:(Eio.Stdenv.clock env)
+            (fun req ->
+              Httpd_eio_ssl.response 200 (String ("hello " ^ req.target)))
+        in
+        let socket =
+          Eio.Net.listen ~sw ~backlog:128 ~reuse_addr:true
+            (Eio.Stdenv.net env) (`Tcp (Eio.Net.Ipaddr.V4.loopback, 8443))
+        in
+        Httpd_eio_ssl.listen server socket
+    ]}
+
+    Pass [~context] for OpenSSL, [~tls] for ocaml-tls, or neither for
+    cleartext HTTP. *)
+
+val configure : ?protocols:Httpd.Server.protocol list -> Ssl.context -> unit
+(** Gives a server context that you made yourself the settings that
+    {!context} gives, leaving its certificate alone:
+
+    - TLS 1.2 or later;
+    - OpenSSL's security level 2, whatever the system's configuration says:
+      RSA keys of at least 2048 bits, and no SHA-1 signatures;
+    - no finite-field Diffie-Hellman key exchange before TLS 1.3;
+    - ALPN selection matching [protocols] ([Httpd.Server.default_config.protocols]
+      by default, preferring ["h2"] over ["http/1.1"] when both are listed).
+
+    Raises [Invalid_argument] if [protocols] is empty. *)
+
+val context :
+  ?protocols:Httpd.Server.protocol list ->
+  ?certificate:X509.Certificate.t list * X509.Private_key.t ->
+  ?cert_file:string ->
+  ?key_file:string ->
+  unit ->
+  Ssl.context
+(** An OpenSSL context set up for a server with {!configure} and a
+    certificate: pass either [~certificate:(chain, key)] or both
+    [~cert_file] and [~key_file] (PEM files, loaded with
+    [Ssl.use_certificate]). Raises [Invalid_argument] if neither or both are
+    given, or if only one of [cert_file] and [key_file] is given; raises
+    [Failure] if OpenSSL rejects the certificate or key.
+
+    To do more (such as loading a password-protected key with
+    [Ssl.set_password_callback] or requiring client certificates), make a
+    context yourself, pass it to {!configure}, and hand it to {!create}. *)
+
+type t
+(** A server: a handler, its connections, and any active {!listen} loops.
+    Not safe to use from several domains at once. *)
+
+include Httpd.Server.S with type 'a io = 'a and type t := t
+
+val create :
+  ?context:Ssl.context ->
+  ?tls:Tls.Config.server ->
+  ?config:Httpd.Server.config ->
+  ?on_error:(exn -> unit) ->
+  sw:Eio.Switch.t ->
+  clock:_ Eio.Time.clock ->
+  handler ->
+  t
+(** [create ~sw ~clock handler] makes a server that runs [handler] for each
+    request, in [sw].
+
+    - [context] secures connections with OpenSSL (e.g. from {!context}).
+    - [tls] secures connections with ocaml-tls (and seeds
+      Mirage_crypto_rng).
+    - Neither serves cleartext HTTP.
+    - [config] defaults to {!Httpd.Server.default_config}.
+    - [on_error], if given, is called when [handler], a response stream, or
+      a connection fibre raises.
+
+    Raises [Invalid_argument] if both [context] and [tls] are given. *)
+
+val serve : t -> _ Eio_unix.Net.stream_socket -> unit
+(** Serves a single connection on an already-accepted socket (which must be
+    backed by a Unix file descriptor, such as one from [Eio_main]'s
+    network), running the OpenSSL handshake when [~context] was given, until
+    it closes, then shuts it down. Does not fail. *)
+
+val listen : t -> _ Eio_unix.Net.listening_socket -> unit
+(** Accepts connections from a listening socket (such as one from
+    [Eio.Net.listen] on [Eio_main]'s network) and serves each in its own
+    fibre of the server's switch, until {!close} is called or the listening
+    socket closes. Does not close the listening socket. *)

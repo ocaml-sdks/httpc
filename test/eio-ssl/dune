@@ -1,5 +1,6 @@
 (executable
  (name test_eio_ssl)
+ (modules test_eio_ssl)
  (flags
   (:standard -open Navette_wire))
  (libraries
@@ -29,3 +30,27 @@
     test_eio_ssl.output
     (run %{exe:test_eio_ssl.exe}))
    (diff test_eio_ssl.expected test_eio_ssl.output))))
+
+(executable
+ (name test_httpd_eio_ssl)
+ (modules test_httpd_eio_ssl)
+ (libraries
+  httpc
+  httpd
+  navette-eio-ssl.httpc
+  navette-eio-ssl.httpd
+  httpc_test_support
+  tls
+  x509
+  eio
+  eio_main))
+
+(rule
+ (alias runtest)
+ (package navette-eio-ssl)
+ (action
+  (progn
+   (with-stdout-to
+    test_httpd_eio_ssl.output
+    (run %{exe:test_httpd_eio_ssl.exe}))
+   (diff test_httpd_eio_ssl.expected test_httpd_eio_ssl.output))))

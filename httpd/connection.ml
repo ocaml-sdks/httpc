@@ -8,6 +8,7 @@ type protocol = [ `Http1 | `Http2 ]
 
 type tls =
   | No_tls
+  | External_tls
   | Tls of { mutable st : Tls.Engine.state; mutable shaken : bool }
   | Tls_closed
 
@@ -176,7 +177,9 @@ let headers r = r.headers
 let request_protocol r = match r.q with Q1 _ -> `Http1 | Q2 _ -> `Http2
 
 let https r =
-  match r.conn.tls with No_tls -> false | Tls _ | Tls_closed -> true
+  match r.conn.tls with
+  | No_tls -> false
+  | External_tls | Tls _ | Tls_closed -> true
 
 let read_body r ~on_chunk ~on_eof =
   let once = ref false in
@@ -748,7 +751,7 @@ let read_done t n =
     (if n = 0 then t.eof <- true
      else
        match t.tls with
-       | No_tls ->
+       | No_tls | External_tls ->
            let at = t.poff + t.plen in
            t.plen <- t.plen + n;
            tap_bytes t ~off:at ~len:n
@@ -795,7 +798,7 @@ let next_read t =
   else
     let read_from_socket () =
       match t.tls with
-      | No_tls ->
+      | No_tls | External_tls ->
           make_room t read_size;
           `Read (t.plain, t.poff + t.plen, read_size)
       | Tls _ -> `Read (t.raw, 0, Bigstringaf.length t.raw)
@@ -836,7 +839,7 @@ let encrypt t strings =
           tls.st <- st;
           [ record ]
       | None -> [])
-  | No_tls -> strings
+  | No_tls | External_tls -> strings
   | Tls_closed -> []
 
 let rec next_write t =
@@ -887,8 +890,11 @@ let rec next_write t =
                 t.tls_close_sent <- true;
                 t.codec_bytes <- 0;
                 `Write [ alert ]
-            | Tls _ | No_tls | Tls_closed ->
-                t.tls <- (match t.tls with No_tls -> No_tls | _ -> Tls_closed);
+            | Tls _ | No_tls | External_tls | Tls_closed ->
+                t.tls <-
+                  (match t.tls with
+                  | (No_tls | External_tls) as tls -> tls
+                  | _ -> Tls_closed);
                 end_writing t;
                 `Close))
 
@@ -920,9 +926,15 @@ let on_writable t k =
             wake_writer t)
     | _ -> ()
 
-let create ?tls ?(protocols = [ `Http1; `Http2 ]) ?(max_concurrent = 100)
-    ?(window = 1024 * 1024) ~on_request () =
+let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
+    ?(max_concurrent = 100) ?(window = 1024 * 1024) ~on_request () =
+  if tls <> None && external_tls <> None then
+    invalid_arg "Httpd.Connection.create: both tls and external_tls";
   if protocols = [] then invalid_arg "Httpd.Connection.create: no protocol";
+  (match external_tls with
+  | Some p when not (List.mem p protocols) ->
+      invalid_arg "Httpd.Connection.create: external_tls protocol not allowed"
+  | _ -> ());
   let max_i32 =
     if Sys.int_size > 32 then Int32.to_int Int32.max_int else max_int
   in
@@ -930,46 +942,53 @@ let create ?tls ?(protocols = [ `Http1; `Http2 ]) ?(max_concurrent = 100)
     invalid_arg "Httpd.Connection.create: invalid max_concurrent_streams";
   if window < 65535 || window > max_i32 then
     invalid_arg "Httpd.Connection.create: stream_window must be >= 65535";
-  {
-    tls =
-      (match tls with
-      | None -> No_tls
-      | Some c -> Tls { st = Tls.Engine.server c; shaken = false });
-    protocols;
-    h2_config =
-      {
-        H2.Config.default with
-        max_concurrent_streams = Int32.of_int max_concurrent;
-        initial_window_size = Int32.of_int window;
-        (* One unread stream must not stall the others on the connection. *)
-        initial_connection_window_size = Some Int32.max_int;
-        enable_server_push = false;
-      };
-    on_request;
-    protocol = None;
-    codec = None;
-    tap = None;
-    rsts = false;
-    active = [];
-    plain = Bigstringaf.create read_size;
-    poff = 0;
-    plen = 0;
-    raw =
-      (if tls = None then Bigstringaf.empty else Bigstringaf.create read_size);
-    tls_out = [];
-    codec_bytes = 0;
-    eof = false;
-    reading_ended = false;
-    writing_ended = false;
-    failure = None;
-    read_waiter = None;
-    write_waiter = None;
-    in_codec = false;
-    after_codec = [];
-    reader_yielded = false;
-    writer_yielded = false;
-    eof_shut = false;
-    shut = false;
-    tls_close_sent = false;
-    h1_head = None;
-  }
+  let t =
+    {
+      tls =
+        (match (tls, external_tls) with
+        | Some c, None -> Tls { st = Tls.Engine.server c; shaken = false }
+        | None, Some _ -> External_tls
+        | None, None -> No_tls
+        | Some _, Some _ -> assert false);
+      protocols =
+        (match external_tls with Some p -> [ p ] | None -> protocols);
+      h2_config =
+        {
+          H2.Config.default with
+          max_concurrent_streams = Int32.of_int max_concurrent;
+          initial_window_size = Int32.of_int window;
+          (* One unread stream must not stall the others on the connection. *)
+          initial_connection_window_size = Some Int32.max_int;
+          enable_server_push = false;
+        };
+      on_request;
+      protocol = None;
+      codec = None;
+      tap = None;
+      rsts = false;
+      active = [];
+      plain = Bigstringaf.create read_size;
+      poff = 0;
+      plen = 0;
+      raw =
+        (if tls = None then Bigstringaf.empty else Bigstringaf.create read_size);
+      tls_out = [];
+      codec_bytes = 0;
+      eof = false;
+      reading_ended = false;
+      writing_ended = false;
+      failure = None;
+      read_waiter = None;
+      write_waiter = None;
+      in_codec = false;
+      after_codec = [];
+      reader_yielded = false;
+      writer_yielded = false;
+      eof_shut = false;
+      shut = false;
+      tls_close_sent = false;
+      h1_head = None;
+    }
+  in
+  Option.iter (start t) external_tls;
+  t

@@ -1,6 +1,7 @@
 (library
  (name httpc_lwt)
  (public_name navette-lwt.httpc)
+ (modules httpc_lwt)
  (libraries
   httpc
   ipaddr
@@ -12,5 +13,21 @@
   mtime
   mtime.clock.os
   ca-certs
+  mirage-crypto-rng
+  mirage-crypto-rng.unix))
+
+(library
+ (name httpd_lwt)
+ (public_name navette-lwt.httpd)
+ (modules httpd_lwt)
+ (libraries
+  httpd
+  tls
+  lwt
+  lwt.unix
+  bigstringaf
+  unix
+  mtime
+  mtime.clock.os
   mirage-crypto-rng
   mirage-crypto-rng.unix))

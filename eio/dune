@@ -1,6 +1,7 @@
 (library
  (name httpc_eio)
  (public_name navette-eio.httpc)
+ (modules httpc_eio)
  (libraries
   httpc
   ipaddr
@@ -12,5 +13,23 @@
   mtime
   mtime.clock.os
   ca-certs
+  mirage-crypto-rng
+  mirage-crypto-rng.unix))
+
+(library
+ (name httpd_eio)
+ (public_name navette-eio.httpd)
+ (modules httpd_eio)
+ (libraries
+  httpd
+  tls
+  bigstringaf
+  eio
+  eio.unix
+  cstruct
+  fmt
+  unix
+  mtime
+  mtime.clock.os
   mirage-crypto-rng
   mirage-crypto-rng.unix))

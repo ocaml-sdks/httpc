@@ -1,0 +1,334 @@
+(* Httpd_lwt with OpenSSL (ocaml-ssl, through lwt_ssl). *)
+
+let init =
+  let state = Atomic.make 0 in
+  fun () ->
+    let rec loop () =
+      match Atomic.get state with
+      | 2 -> ()
+      | 0 ->
+          if Atomic.compare_and_set state 0 1 then (
+            match Ssl.init () with
+            | () -> Atomic.set state 2
+            | exception e ->
+                Atomic.set state 0;
+                raise e)
+          else loop ()
+      | _ -> loop ()
+    in
+    loop ()
+
+let drain_errors () =
+  let first = Ssl.Error.get_error () in
+  let rec loop n =
+    if n < 64 then
+      let e = Ssl.Error.get_error () in
+      if e.library_number <> 0 || e.reason_code <> 0 then loop (n + 1)
+  in
+  if first.library_number <> 0 || first.reason_code <> 0 then loop 0
+
+let select_alpn protocols offered =
+  let has_h2 = List.mem `Http2 protocols
+  and has_h1 = List.mem `Http1 protocols in
+  if has_h2 && List.mem "h2" offered then Some "h2"
+  else if has_h1 && List.mem "http/1.1" offered then Some "http/1.1"
+  else None
+
+let configure ?(protocols = Httpd.Server.default_config.protocols) ctx =
+  if protocols = [] then invalid_arg "Httpd_lwt_ssl.configure: no protocol";
+  init ();
+  Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
+  Ssl.set_cipher_list ctx "DEFAULT:!kDHE:@SECLEVEL=2";
+  Ssl.set_context_alpn_select_callback ctx (select_alpn protocols)
+
+let use_certificate ctx (chain, key) =
+  let fail m = failwith ("Httpd_lwt_ssl: the server certificate: " ^ m) in
+  match chain with
+  | [] -> fail "no certificate"
+  | first :: intermediates -> (
+      try
+        Ssl.use_certificate_from_string ctx
+          (X509.Certificate.encode_pem first)
+          (X509.Private_key.encode_pem key);
+        List.iter
+          (fun i ->
+            Ssl.add_extra_chain_cert ctx (X509.Certificate.encode_pem i))
+          intermediates
+      with
+      | Ssl.Certificate_error m -> fail m
+      | Ssl.Private_key_error m -> fail m
+      | Ssl.Unmatching_keys -> fail "the key is not the certificate's")
+
+let use_certificate_files ctx cert_file key_file =
+  let fail m = failwith ("Httpd_lwt_ssl: the server certificate: " ^ m) in
+  try Ssl.use_certificate ctx cert_file key_file with
+  | Ssl.Certificate_error m -> fail m
+  | Ssl.Private_key_error m -> fail m
+  | Ssl.Unmatching_keys -> fail "the key is not the certificate's"
+  | Sys_error m -> fail m
+
+let context ?protocols ?certificate ?cert_file ?key_file () =
+  let load =
+    match (certificate, cert_file, key_file) with
+    | Some c, None, None -> fun ctx -> use_certificate ctx c
+    | None, Some cert, Some key -> fun ctx -> use_certificate_files ctx cert key
+    | None, None, None ->
+        invalid_arg
+          "Httpd_lwt_ssl.context: give ~certificate or ~cert_file and ~key_file"
+    | Some _, (Some _ | None), (Some _ | None) ->
+        invalid_arg
+          "Httpd_lwt_ssl.context: give either ~certificate or ~cert_file and \
+           ~key_file, not both"
+    | None, Some _, None | None, None, Some _ ->
+        invalid_arg "Httpd_lwt_ssl.context: give both ~cert_file and ~key_file"
+  in
+  init ();
+  let ctx =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Server_context
+  in
+  configure ?protocols ctx;
+  load ctx;
+  ctx
+
+module S = Httpd.Server.Make (Httpd_lwt.Runner)
+
+type 'a io = 'a Lwt.t
+
+type body = S.body =
+  | Empty
+  | String of string
+  | Stream of { length : int64 option; next : unit -> string option io }
+
+module Body = S.Body
+
+type request = S.request = {
+  meth : Navette_kit.Method.t;
+  target : string;
+  headers : (string * string) list;
+  body : Body.t;
+  protocol : Httpd.Server.protocol;
+  https : bool;
+}
+
+type response = S.response = {
+  status : int;
+  headers : (string * string) list;
+  body : body;
+  trailers : unit -> (string * string) list io;
+}
+
+let response = S.response
+
+type handler = S.handler
+
+type t = {
+  server : S.t;
+  config : Httpd.Server.config;
+  ssl : Ssl.context option;
+  on_error : exn -> unit;
+  mutable stops : (int * (unit -> unit)) list;
+  mutable next_stop : int;
+  mutable closed : bool;
+}
+
+let connections t = S.connections t.server
+
+let close t =
+  if not t.closed then (
+    t.closed <- true;
+    S.close t.server;
+    let stops = t.stops in
+    t.stops <- [];
+    List.iter (fun (_, stop) -> try stop () with _ -> ()) stops)
+
+let register_stop t stop =
+  t.next_stop <- t.next_stop + 1;
+  let id = t.next_stop in
+  t.stops <- (id, stop) :: t.stops;
+  fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
+
+let close_fd fd =
+  Lwt.async (fun () ->
+      Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
+
+let create ?context ?tls ?(config = Httpd.Server.default_config)
+    ?(on_error = ignore) handler =
+  if context <> None && tls <> None then
+    invalid_arg "Httpd_lwt_ssl.create: give either ~context or ~tls, not both";
+  Httpd_lwt.ignore_sigpipe ();
+  if tls <> None then Httpd_lwt.seed_rng ();
+  let server = S.create ?tls ~config ~on_error () handler in
+  {
+    server;
+    config;
+    ssl = context;
+    on_error;
+    stops = [];
+    next_stop = 0;
+    closed = false;
+  }
+
+let negotiated_protocol protocols ssl =
+  match Ssl.get_negotiated_alpn_protocol ssl with
+  | Some "h2" when List.mem `Http2 protocols -> Some `Http2
+  | Some "h2" -> None
+  | _ when List.mem `Http1 protocols -> Some `Http1
+  | _ -> None
+
+let ssl_flow s ssl =
+  let fatal = ref false in
+  let rec write b off len =
+    if len = 0 then Lwt.return ()
+    else
+      Lwt.catch
+        (fun () ->
+          drain_errors ();
+          Lwt.bind (Lwt_ssl.write s b off len) (fun n ->
+              write b (off + n) (len - n)))
+        (fun exn ->
+          (match exn with
+          | Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) ->
+              fatal := true;
+              drain_errors ()
+          | _ -> ());
+          Lwt.fail exn)
+  in
+  let read buf ~off ~len =
+    Lwt.catch
+      (fun () ->
+        drain_errors ();
+        Lwt_ssl.read_bytes s buf off len)
+      (function
+        | Ssl.Read_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn ->
+            fatal := true;
+            drain_errors ();
+            Lwt.fail exn
+        | exn -> Lwt.fail exn)
+  in
+  {
+    Httpd_lwt.read;
+    write =
+      (fun str -> write (Bytes.unsafe_of_string str) 0 (String.length str));
+    shutdown =
+      (fun () ->
+        if not !fatal then
+          try ignore (Ssl.close_notify ssl : bool) with _ -> ());
+  }
+
+let serve_openssl t ctx fd =
+  let stopped = ref false and cancel_hs = ref ignore in
+  let stop () =
+    if not !stopped then (
+      stopped := true;
+      (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ());
+      !cancel_hs ())
+  in
+  let unregister = register_stop t stop in
+  let hs =
+    Lwt.finalize
+      (fun () ->
+        if !stopped || t.closed then Lwt.return None
+        else
+          Lwt.catch
+            (fun () ->
+              let u = Lwt_ssl.embed_uninitialized_socket fd ctx in
+              let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
+              drain_errors ();
+              let p = Lwt_ssl.ssl_accept_handshake u in
+              (cancel_hs := fun () -> Lwt.cancel p);
+              Lwt.map (fun s -> Some (s, ssl)) p)
+            (function
+              | Lwt.Canceled when !stopped -> Lwt.return None
+              | Lwt.Canceled as e -> Lwt.fail e
+              | _ ->
+                  drain_errors ();
+                  Lwt.return None))
+      (fun () ->
+        cancel_hs := ignore;
+        unregister ();
+        Lwt.return ())
+  in
+  Lwt.bind hs (function
+    | None ->
+        (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+         with Unix.Unix_error _ -> ());
+        close_fd fd;
+        Lwt.return ()
+    | Some (s, ssl) -> (
+        if t.closed then (
+          (try ignore (Ssl.close_notify ssl : bool) with _ -> ());
+          (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+           with Unix.Unix_error _ -> ());
+          close_fd fd;
+          Lwt.return ())
+        else
+          match negotiated_protocol t.config.protocols ssl with
+          | None ->
+              (try ignore (Ssl.close_notify ssl : bool) with _ -> ());
+              (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+               with Unix.Unix_error _ -> ());
+              close_fd fd;
+              Lwt.return ()
+          | Some protocol ->
+              let sock = Httpd_lwt.Runner.of_fd ~flow:(ssl_flow s ssl) fd in
+              S.serve_tls t.server ~protocol sock))
+
+let serve t fd =
+  if t.closed then (
+    close_fd fd;
+    Lwt.return ())
+  else
+    match t.ssl with
+    | Some ctx -> serve_openssl t ctx fd
+    | None -> S.serve t.server (Httpd_lwt.Runner.of_fd fd)
+
+let listen t sock =
+  if t.closed then Lwt.return ()
+  else
+    let stopped = ref false and cancel_accept = ref ignore in
+    let stop () =
+      if not !stopped then (
+        stopped := true;
+        !cancel_accept ())
+    in
+    let unregister = register_stop t stop in
+    Lwt.finalize
+      (fun () ->
+        let rec loop () =
+          if !stopped || t.closed then Lwt.return ()
+          else
+            Lwt.catch
+              (fun () ->
+                let p = Lwt_unix.accept ~cloexec:true sock in
+                (cancel_accept := fun () -> Lwt.cancel p);
+                Lwt.bind p (fun (fd, _) ->
+                    cancel_accept := ignore;
+                    if !stopped || t.closed then (
+                      close_fd fd;
+                      Lwt.return ())
+                    else (
+                      Lwt.async (fun () -> serve t fd);
+                      loop ())))
+              (function
+                | Lwt.Canceled when !stopped -> Lwt.return ()
+                | Lwt.Canceled as e -> Lwt.fail e
+                | Unix.Unix_error
+                    ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
+                      _,
+                      _ ) ->
+                    loop ()
+                | Unix.Unix_error ((EMFILE | ENFILE), _, _) ->
+                    Lwt.bind (Lwt_unix.sleep 0.05) loop
+                | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
+                | Invalid_argument _ ->
+                    Lwt.return ()
+                | e ->
+                    (if not (!stopped || t.closed) then
+                       try t.on_error e with _ -> ());
+                    Lwt.return ())
+        in
+        loop ())
+      (fun () ->
+        cancel_accept := ignore;
+        unregister ();
+        Lwt.return ())

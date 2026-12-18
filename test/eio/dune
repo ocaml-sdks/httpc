@@ -35,3 +35,28 @@
     test_eio.output
     (run %{exe:test_eio.exe}))
    (diff test_eio.expected test_eio.output))))
+
+(executable
+ (name test_httpd_eio)
+ (modules test_httpd_eio)
+ (libraries
+  httpc
+  httpd
+  navette-eio.httpc
+  navette-eio.httpd
+  httpc_test_support
+  tls
+  x509
+  ptime.clock.os
+  eio
+  eio_main))
+
+(rule
+ (alias runtest)
+ (package navette-eio)
+ (action
+  (progn
+   (with-stdout-to
+    test_httpd_eio.output
+    (run %{exe:test_httpd_eio.exe}))
+   (diff test_httpd_eio.expected test_httpd_eio.output))))

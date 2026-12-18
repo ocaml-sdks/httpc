@@ -440,13 +440,13 @@ module Make (R : RUNNER) = struct
         in
         write_loop c socket ~close
 
-  let serve t socket =
+  let serve_connection ?external_tls t socket =
     if t.closed then (
       R.close socket;
       return ())
     else
       let c =
-        Connection.create ?tls:t.tls ~protocols:t.config.protocols
+        Connection.create ?tls:t.tls ?external_tls ~protocols:t.config.protocols
           ~max_concurrent:t.config.max_concurrent_streams
           ~window:t.config.stream_window
           ~on_request:(fun r -> R.spawn t.scope (fun () -> handle t r))
@@ -492,4 +492,13 @@ module Make (R : RUNNER) = struct
         (fun e ->
           (try t.on_error e with _ -> ());
           return ())
+
+  let serve t socket = serve_connection t socket
+
+  let serve_tls t ~protocol socket =
+    if t.tls <> None then
+      invalid_arg "Httpd.Server.serve_tls: server already has ocaml-tls";
+    if not (List.mem protocol t.config.protocols) then
+      invalid_arg "Httpd.Server.serve_tls: protocol not allowed";
+    serve_connection ~external_tls:protocol t socket
 end

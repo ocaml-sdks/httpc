@@ -201,4 +201,11 @@ module Make (R : RUNNER) : sig
   val serve : t -> R.socket -> unit R.io
   (** Serves a connection that the driver accepted, until it closes, and
       then closes the socket. It does not fail. *)
+
+  val serve_tls : t -> protocol:protocol -> R.socket -> unit R.io
+  (** Serves a connection whose TLS handshake was already performed by the
+      driver (such as with OpenSSL), with the negotiated [protocol]. The
+      socket reads and writes bytes in clear, and {!S.request}'s [https] is
+      [true]. Raises [Invalid_argument] if [t] was created with [~tls], or
+      if [protocol] is not in [config.protocols]. *)
 end

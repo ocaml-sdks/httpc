@@ -1,0 +1,254 @@
+type flow = {
+  read : Bigstringaf.t -> off:int -> len:int -> int Lwt.t;
+  write : string -> unit Lwt.t;
+  shutdown : unit -> unit;
+}
+
+let message = function
+  | Failure m -> m
+  | End_of_file -> "the connection closed"
+  | Unix.Unix_error (e, f, _) -> f ^ ": " ^ Unix.error_message e
+  | e -> Printexc.to_string e
+
+let plain fd =
+  let rec write s off =
+    if off >= String.length s then Lwt.return ()
+    else
+      Lwt.bind
+        (Lwt_unix.write_string fd s off (String.length s - off))
+        (fun n -> write s (off + n))
+  in
+  {
+    read = (fun buf ~off ~len -> Lwt_bytes.read fd buf off len);
+    write = (fun s -> write s 0);
+    shutdown =
+      (fun () ->
+        try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+        with Unix.Unix_error _ -> ());
+  }
+
+let close_fd fd =
+  Lwt.async (fun () ->
+      Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
+
+module Runner = struct
+  type 'a io = 'a Lwt.t
+
+  let return = Lwt.return
+  let bind = Lwt.bind
+  let fail = Lwt.fail
+
+  let catch f h =
+    Lwt.catch f (function Lwt.Canceled as e -> Lwt.fail e | e -> h e)
+
+  let protect f ~finally =
+    Lwt.finalize f (fun () ->
+        finally ();
+        Lwt.return ())
+
+  let wait register =
+    let p, r = Lwt.task () in
+    let undo =
+      register (fun v -> if Lwt.is_sleeping p then Lwt.wakeup_later r v)
+    in
+    if Lwt.is_sleeping p then Lwt.on_cancel p undo;
+    p
+
+  let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
+  let yield = Lwt.pause
+
+  type scope = unit
+
+  let spawn () f = Lwt.async f
+
+  let timer () d f =
+    if not (Float.is_finite d) then ignore
+    else
+      let p = Lwt_unix.sleep (Float.max 0. d) in
+      Lwt.on_success p f;
+      fun () -> Lwt.cancel p
+
+  type socket = { fd : Lwt_unix.file_descr; flow : flow; mutable closed : bool }
+
+  let of_fd ?flow fd =
+    (try Lwt_unix.setsockopt fd Unix.TCP_NODELAY true
+     with Unix.Unix_error _ -> ());
+    let flow = match flow with Some f -> f | None -> plain fd in
+    { fd; flow; closed = false }
+
+  let read s buf ~off ~len =
+    if s.closed then Lwt.return 0
+    else
+      Lwt.catch
+        (fun () -> s.flow.read buf ~off ~len)
+        (function
+          | Lwt.Canceled as e -> Lwt.fail e
+          | End_of_file -> Lwt.return 0
+          | _ when s.closed -> Lwt.return 0
+          | e -> Lwt.fail (Failure (message e)))
+
+  let write s strings =
+    let rec go = function
+      | [] -> Lwt.return ()
+      | x :: rest -> Lwt.bind (s.flow.write x) (fun () -> go rest)
+    in
+    let total = List.fold_left (fun n x -> n + String.length x) 0 strings in
+    Lwt.catch
+      (fun () ->
+        if total <= 65536 then s.flow.write (String.concat "" strings)
+        else go strings)
+      (function
+        | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
+
+  let write_last = write
+
+  let close s =
+    if not s.closed then (
+      s.closed <- true;
+      (try s.flow.shutdown () with _ -> ());
+      (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_ALL
+       with Unix.Unix_error _ -> ());
+      close_fd s.fd)
+end
+
+module S = Httpd.Server.Make (Runner)
+
+type 'a io = 'a Lwt.t
+
+type body = S.body =
+  | Empty
+  | String of string
+  | Stream of { length : int64 option; next : unit -> string option io }
+
+module Body = S.Body
+
+type request = S.request = {
+  meth : Navette_kit.Method.t;
+  target : string;
+  headers : (string * string) list;
+  body : Body.t;
+  protocol : Httpd.Server.protocol;
+  https : bool;
+}
+
+type response = S.response = {
+  status : int;
+  headers : (string * string) list;
+  body : body;
+  trailers : unit -> (string * string) list io;
+}
+
+let response = S.response
+
+type handler = S.handler
+
+type t = {
+  server : S.t;
+  on_error : exn -> unit;
+  mutable stops : (int * (unit -> unit)) list;
+  mutable next_stop : int;
+  mutable closed : bool;
+}
+
+let connections t = S.connections t.server
+
+let close t =
+  if not t.closed then (
+    t.closed <- true;
+    S.close t.server;
+    let stops = t.stops in
+    t.stops <- [];
+    List.iter (fun (_, stop) -> try stop () with _ -> ()) stops)
+
+let register_stop t stop =
+  t.next_stop <- t.next_stop + 1;
+  let id = t.next_stop in
+  t.stops <- (id, stop) :: t.stops;
+  fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
+
+let run_once f =
+  let state = Atomic.make 0 in
+  fun () ->
+    let rec loop () =
+      match Atomic.get state with
+      | 2 -> ()
+      | 0 ->
+          if Atomic.compare_and_set state 0 1 then (
+            match f () with
+            | () -> Atomic.set state 2
+            | exception e ->
+                Atomic.set state 0;
+                raise e)
+          else loop ()
+      | _ -> loop ()
+    in
+    loop ()
+
+let ignore_sigpipe =
+  run_once (fun () ->
+      if not Sys.win32 then Sys.set_signal Sys.sigpipe Sys.Signal_ignore)
+
+let seed_rng =
+  run_once (fun () ->
+      match Mirage_crypto_rng.generate 1 with
+      | _ -> ()
+      | exception _ -> Mirage_crypto_rng_unix.use_default ())
+
+let create ?tls ?config ?(on_error = ignore) handler =
+  ignore_sigpipe ();
+  if tls <> None then seed_rng ();
+  let server = S.create ?tls ?config ~on_error () handler in
+  { server; on_error; stops = []; next_stop = 0; closed = false }
+
+let serve t fd = S.serve t.server (Runner.of_fd fd)
+
+let listen t sock =
+  if t.closed then Lwt.return ()
+  else
+    let stopped = ref false and cancel_accept = ref ignore in
+    let stop () =
+      if not !stopped then (
+        stopped := true;
+        !cancel_accept ())
+    in
+    let unregister = register_stop t stop in
+    Lwt.finalize
+      (fun () ->
+        let rec loop () =
+          if !stopped || t.closed then Lwt.return ()
+          else
+            Lwt.catch
+              (fun () ->
+                let p = Lwt_unix.accept ~cloexec:true sock in
+                (cancel_accept := fun () -> Lwt.cancel p);
+                Lwt.bind p (fun (fd, _) ->
+                    cancel_accept := ignore;
+                    if !stopped || t.closed then (
+                      close_fd fd;
+                      Lwt.return ())
+                    else (
+                      Lwt.async (fun () -> serve t fd);
+                      loop ())))
+              (function
+                | Lwt.Canceled when !stopped -> Lwt.return ()
+                | Lwt.Canceled as e -> Lwt.fail e
+                | Unix.Unix_error
+                    ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
+                      _,
+                      _ ) ->
+                    loop ()
+                | Unix.Unix_error ((EMFILE | ENFILE), _, _) ->
+                    Lwt.bind (Lwt_unix.sleep 0.05) loop
+                | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
+                | Invalid_argument _ ->
+                    Lwt.return ()
+                | e ->
+                    (if not (!stopped || t.closed) then
+                       try t.on_error e with _ -> ());
+                    Lwt.return ())
+        in
+        loop ())
+      (fun () ->
+        cancel_accept := ignore;
+        unregister ();
+        Lwt.return ())

@@ -5,7 +5,8 @@
 (executables
  (names fuzz_h1 fuzz_h2 fuzz_hpack)
  (modules fuzz_h1 fuzz_h2 fuzz_hpack)
- (flags (:standard -open Navette_wire))
+ (flags
+  (:standard -open Navette_wire))
  (libraries unix navette-wire angstrom faraday bigstringaf))
 
 ; httpc's gzip decoder, private to the library: its source is copied
@@ -26,8 +27,15 @@
 (executables
  (names fuzz_client fuzz_streams)
  (modules vrun fuzz_client fuzz_streams)
- (flags (:standard -open Navette_wire))
- (libraries unix httpc httpc_test_support navette-wire bigstringaf faraday
+ (flags
+  (:standard -open Navette_wire))
+ (libraries
+  unix
+  httpc
+  httpc_test_support
+  navette-wire
+  bigstringaf
+  faraday
   angstrom))
 
 ; httpc's proxy code, which does no I/O.
@@ -44,8 +52,16 @@
 (executables
  (names fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
  (modules tls_fixed fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
- (libraries unix tls x509 mirage-crypto-rng mirage-crypto-ec ptime
-  domain-name ipaddr fmt))
+ (libraries
+  unix
+  tls
+  x509
+  mirage-crypto-rng
+  mirage-crypto-ec
+  ptime
+  domain-name
+  ipaddr
+  fmt))
 
 (rule
  (alias runtest)

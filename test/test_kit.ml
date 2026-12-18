@@ -69,4 +69,6 @@ let () =
       "https://example.test/a b";
       "https://example.test:99999/";
       "https://:443/";
+      "http://example.test:/";
+      "http://[foo!bar]/";
     ]

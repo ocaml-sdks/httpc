@@ -255,6 +255,10 @@ val flush : request -> (unit -> unit) -> unit
 val close_body : request -> unit
 (** The request's body is complete. *)
 
+val body_closed : request -> bool
+(** Whether the request's body has been closed, or the server stopped
+    reading it (HTTP/2 [RST_STREAM] with [NO_ERROR]). *)
+
 val on_continue : request -> ([ `Continue | `Final ] -> unit) -> unit
 (** For a request sent with [Expect: 100-continue]: calls the function
     once the server said whether to send the body. [`Continue] when it

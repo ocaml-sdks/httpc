@@ -35,3 +35,7 @@ val input : t -> Bigstringaf.t -> off:int -> len:int -> unit
 
 val finish : t -> unit
 (** After [`Await]: the input ends here. *)
+
+val close : t -> unit
+(** Frees the underlying zlib stream and drops any reference to the last
+    input buffer. *)

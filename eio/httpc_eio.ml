@@ -32,6 +32,8 @@ module Make_runner (T : TLS) = struct
     | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> h e
 
+  let protect f ~finally = Fun.protect ~finally f
+
   let wait register =
     let p, r = Eio.Promise.create () in
     let undo =
@@ -70,22 +72,24 @@ module Make_runner (T : TLS) = struct
      context that has finished, and [f] runs outside it, so that cancelling
      the timer from [f] does not cancel [f]. *)
   let timer { sw; clock; _ } d f =
-    let cancelled = ref false in
-    let context = ref None in
-    Eio.Fiber.fork_daemon ~sw (fun () ->
-        (try
-           Eio.Cancel.sub (fun c ->
-               context := Some c;
-               Fun.protect
-                 ~finally:(fun () -> context := None)
-                 (fun () -> if not !cancelled then Eio.Time.sleep clock d))
-         with Eio.Cancel.Cancelled _ when !cancelled -> ());
-        if not !cancelled then f ();
-        `Stop_daemon);
-    fun () ->
-      if not !cancelled then (
-        cancelled := true;
-        Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context)
+    if not (Float.is_finite d) then ignore
+    else
+      let cancelled = ref false in
+      let context = ref None in
+      Eio.Fiber.fork_daemon ~sw (fun () ->
+          (try
+             Eio.Cancel.sub (fun c ->
+                 context := Some c;
+                 Fun.protect
+                   ~finally:(fun () -> context := None)
+                   (fun () -> if not !cancelled then Eio.Time.sleep clock d))
+           with Eio.Cancel.Cancelled _ when !cancelled -> Eio.Fiber.check ());
+          if not !cancelled then f ();
+          `Stop_daemon);
+      fun () ->
+        if not !cancelled then (
+          cancelled := true;
+          Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context)
 
   type socket = {
     clock : float Eio.Time.clock_ty Eio.Resource.t;
@@ -95,6 +99,8 @@ module Make_runner (T : TLS) = struct
     stream : T.tag Eio.Net.stream_socket_ty Eio.Resource.t;
         (* The same, for [T.connect]. *)
     release : unit Eio.Promise.u;
+    in_last : int ref;
+    last_done : Eio.Condition.t;
     mutable closed : bool;
   }
 
@@ -108,9 +114,10 @@ module Make_runner (T : TLS) = struct
      switch, released when the socket is closed or the scope's switch
      ends. The function given to [on_cancel] stops the connection while it
      is being made. *)
-  let connect_one { sw; net; _ } addr ~on_cancel =
+  let connect_one { sw; net; clock; _ } addr ~on_cancel =
     let ready, set_ready = Eio.Promise.create () in
     let released, release = Eio.Promise.create () in
+    let in_last = ref 0 and last_done = Eio.Condition.create () in
     let stopped = ref false and context = ref None in
     on_cancel (fun () ->
         if not !stopped then (
@@ -129,6 +136,7 @@ module Make_runner (T : TLS) = struct
                          Eio.Net.connect ~sw net addr))
                with
                | exception Eio.Cancel.Cancelled _ when !stopped ->
+                   Eio.Fiber.check ();
                    Eio.Promise.resolve set_ready (Error (Failure "cancelled"))
                | flow ->
                    (* Requests are written whole: Nagle's algorithm would
@@ -142,7 +150,18 @@ module Make_runner (T : TLS) = struct
                        with Unix.Unix_error _ -> ())
                    | None -> ());
                    Eio.Promise.resolve set_ready (Ok flow);
-                   Eio.Promise.await released
+                   Fun.protect
+                     ~finally:(fun () ->
+                       if !in_last > 0 then
+                         Eio.Cancel.protect (fun () ->
+                             ignore
+                               (Eio.Time.with_timeout clock 1.5 (fun () ->
+                                    while !in_last > 0 do
+                                      Eio.Condition.await_no_mutex last_done
+                                    done;
+                                    Ok ())
+                                 : (unit, [ `Timeout ]) result)))
+                     (fun () -> Eio.Promise.await released)
                | exception (Eio.Cancel.Cancelled _ as e) -> raise e
                | exception e -> Eio.Promise.resolve set_ready (Error e))
          with
@@ -152,7 +171,7 @@ module Make_runner (T : TLS) = struct
         | e -> ignore (Eio.Promise.try_resolve set_ready (Error e) : bool));
         `Stop_daemon);
     match Eio.Promise.await ready with
-    | Ok flow -> (flow, release)
+    | Ok flow -> (flow, release, in_last, last_done)
     | Error (Eio.Cancel.Cancelled _ as e) -> raise e
     | Error e -> failwith (message e)
 
@@ -189,7 +208,7 @@ module Make_runner (T : TLS) = struct
     match
       Race.connect_host scope ~resolve:(resolve ~host ~port) ~ip ~local_only
         ~attempt:(connect_one scope)
-        ~close:(fun (_, release) ->
+        ~close:(fun (_, release, _, _) ->
           ignore (Eio.Promise.try_resolve release () : bool))
         ~message host
     with
@@ -200,7 +219,7 @@ module Make_runner (T : TLS) = struct
      ends the attempts. A connection that comes all the same is given. *)
   let connect scope ~host ~port ~local_only ~on_cancel =
     let stopped = ref false and finished = ref false in
-    let stream, release =
+    let stream, release, in_last, last_done =
       try
         Eio.Cancel.sub (fun ctx ->
             on_cancel (fun () ->
@@ -217,15 +236,28 @@ module Make_runner (T : TLS) = struct
         failwith "the connection attempt was stopped"
     in
     let flow = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
-    { clock = scope.clock; flow; tcp = flow; stream; release; closed = false }
+    {
+      clock = scope.clock;
+      flow;
+      tcp = flow;
+      stream;
+      release;
+      in_last;
+      last_done;
+      closed = false;
+    }
 
-  (* For SOCKS5: IPv6 addresses first, then IPv4 ones. *)
+  (* For SOCKS5: IPv6 addresses first, then IPv4 ones, resolved concurrently. *)
   let resolve _ host =
     let ips family = List.filter_map ip (resolve ~host ~port:0 family) in
+    let v6, v4 =
+      try Eio.Fiber.pair (fun () -> ips `V6) (fun () -> ips `V4) with
+      | Eio.Cancel.Cancelled _ as e -> raise e
+      | e -> failwith (message e)
+    in
     List.fold_left
       (fun l a -> if List.mem a l then l else l @ [ a ])
-      []
-      (ips `V6 @ ips `V4)
+      [] (v6 @ v4)
 
   let read s buf ~off ~len =
     if s.closed then 0
@@ -261,31 +293,41 @@ module Make_runner (T : TLS) = struct
      without TLS's close_notify, but given a second, in case the server no
      longer reads. *)
   let write_last s strings =
-    Eio.Cancel.protect (fun () ->
-        match
-          Eio.Time.with_timeout s.clock 1. (fun () -> Ok (write s strings))
-        with
-        | Ok () -> ()
-        | Error `Timeout -> failwith "the server took nothing for a second")
+    incr s.in_last;
+    Fun.protect
+      ~finally:(fun () ->
+        decr s.in_last;
+        if !(s.in_last) = 0 then Eio.Condition.broadcast s.last_done)
+      (fun () ->
+        Eio.Cancel.protect (fun () ->
+            match
+              Eio.Time.with_timeout s.clock 1. (fun () -> Ok (write s strings))
+            with
+            | Ok () -> ()
+            | Error `Timeout -> failwith "the server took nothing for a second"))
 
   (* TLS's close, then TCP's, which also wakes a read in progress. The
      socket's switch may have ended already. *)
   let close s =
     if not s.closed then (
       s.closed <- true;
-      let shutdown flow =
-        try Eio.Flow.shutdown flow `All with
-        | Eio.Cancel.Cancelled _ as e -> raise e
-        | _ -> ()
-      in
-      shutdown s.flow;
-      if s.tcp != s.flow then shutdown s.tcp;
-      ignore (Eio.Promise.try_resolve s.release () : bool))
+      Eio.Cancel.protect (fun () ->
+          Fun.protect
+            ~finally:(fun () ->
+              ignore (Eio.Promise.try_resolve s.release () : bool))
+            (fun () ->
+              let shutdown flow =
+                try Eio.Flow.shutdown flow `All with _ -> ()
+              in
+              shutdown s.flow;
+              if s.tcp != s.flow then shutdown s.tcp)))
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls scope s ~host ~port ~alpn =
     match T.connect scope.tls ~host ~port ~alpn s.stream with
-    | tls, chosen -> ({ s with flow = tls; closed = false }, chosen)
+    | tls, chosen ->
+        if s.closed then failwith "the connection closed"
+        else ({ s with flow = tls; closed = false }, chosen)
     | exception e ->
         s.closed <- true;
         ignore (Eio.Promise.try_resolve s.release () : bool);
@@ -297,13 +339,15 @@ include Httpc.Client.Make (Runner)
 
 (* ocaml-tls needs Mirage_crypto_rng's generator. *)
 let seed_rng =
-  let seeded = ref false in
+  let mutex = Mutex.create () and seeded = ref false in
   fun () ->
-    if not !seeded then (
-      seeded := true;
-      match Mirage_crypto_rng.generate 1 with
-      | _ -> ()
-      | exception _ -> Mirage_crypto_rng_unix.use_default ())
+    if not !seeded then
+      Mutex.protect mutex (fun () ->
+          if not !seeded then (
+            (match Mirage_crypto_rng.generate 1 with
+            | _ -> ()
+            | exception _ -> Mirage_crypto_rng_unix.use_default ());
+            seeded := true))
 
 (* ocaml-tls, with the system's CA certificates. *)
 let system_tls () =

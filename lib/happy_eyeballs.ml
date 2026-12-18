@@ -25,6 +25,7 @@ let is_local_name host =
   let host = String.lowercase_ascii host in
   host = "localhost"
   || String.ends_with ~suffix:".localhost" host
+     && String.length host > String.length ".localhost"
   ||
   let host =
     (* [::1] *)
@@ -76,7 +77,7 @@ struct
           cancel_timer := ignore;
           let l = Hashtbl.fold (fun _ c l -> c :: l) cancels [] in
           Hashtbl.reset cancels;
-          List.iter (fun c -> c ()) l
+          List.iter (fun c -> try c () with _ -> ()) l
         in
         let finish r =
           if not !finished then (
@@ -148,7 +149,7 @@ struct
           cancel_timer ();
           let l = Hashtbl.fold (fun _ c l -> c :: l) cancels [] in
           Hashtbl.reset cancels;
-          List.iter (fun c -> c ()) l
+          List.iter (fun c -> try c () with _ -> ()) l
         in
         let finish r =
           if not !finished then (

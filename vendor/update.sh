@@ -38,11 +38,16 @@ rename() {
   mv "$1/$2.mli" "$1/$3.mli"
 }
 
-# references FILES: to the renamed libraries.
+# references FILES: to the renamed libraries (POSIX-portable: no sed -i or \b).
 references() {
   for f in "$@"; do
-    sed -i -e 's/\bHttpun_types\b/Navette_httpun_types/g' \
-      -e 's/\bHpack\b/Navette_hpack/g' "$f"
+    sed -E \
+      -e 's/(^|[^A-Za-z0-9_])Httpun_types([^A-Za-z0-9_]|$)/\1Navette_httpun_types\2/g' \
+      -e 's/(^|[^A-Za-z0-9_])Httpun_types([^A-Za-z0-9_]|$)/\1Navette_httpun_types\2/g' \
+      -e 's/(^|[^A-Za-z0-9_])Hpack([^A-Za-z0-9_]|$)/\1Navette_hpack\2/g' \
+      -e 's/(^|[^A-Za-z0-9_])Hpack([^A-Za-z0-9_]|$)/\1Navette_hpack\2/g' \
+      "$f" > "$tmp/ref"
+    mv "$tmp/ref" "$f"
   done
 }
 
@@ -57,8 +62,18 @@ h2_from() {
 }
 
 if [ "$1" = --h2-tree ]; then
-  h2_from "$(realpath "$2")"
+  if [ "$#" -ne 2 ]; then
+    echo "usage: $0 --h2-tree OCAML_H2_CHECKOUT" >&2
+    exit 2
+  fi
+  h2_dir=$(cd "$2" && pwd)
+  h2_from "$h2_dir"
   exit 0
+fi
+
+if [ "$#" -ne 2 ]; then
+  echo "usage: $0 HTTPUN_CLONE OCAML_H2_CLONE" >&2
+  exit 2
 fi
 
 mkdir "$tmp/httpun" "$tmp/h2"

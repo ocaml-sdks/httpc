@@ -116,7 +116,8 @@ and h2 = {
   tap : H2_tap.t;
   mutable settings : bool; (* the server's first SETTINGS arrived *)
   mutable max_concurrent : int option;
-  mutable next_stream : int;
+  mutable next_stream : int32;
+  mutable streams_exhausted : bool;
   mutable goaway_received : bool;
       (* the server sent GOAWAY: h2 then ends the streams itself, refusing
          those it did not process *)
@@ -206,7 +207,7 @@ and t = {
    the connection's window, shared by its streams, is the largest, so that
    streams whose bodies are not read do not hold back the others. *)
 let stream_window = 4 * 1024 * 1024
-let connection_window = 0x7FFF_FFFF
+let connection_window = Int32.max_int
 
 (* The largest response head, status line and headers, or HTTP/2 block of
    headers; and the most interim responses (1xx) before the response. *)
@@ -257,7 +258,7 @@ let capacity t =
     | Pending -> 0
     | P1 _ -> if Hashtbl.length t.active = 0 then 1 else 0
     | P2 h ->
-        if H2.Client_connection.is_going_away h.h2 then 0
+        if h.streams_exhausted || H2.Client_connection.is_going_away h.h2 then 0
         else
           max 0
             (Option.value h.max_concurrent ~default:default_max_concurrent
@@ -276,7 +277,8 @@ let on_writable t k = t.writer_waiter <- Some k
 
 (* Requests *)
 
-let sent r = (not r.refused) && r.conn.written > r.start_taken
+let sent r = (not r.refused) && r.conn.taken > r.start_taken
+let body_closed r = r.body_closed
 let trailers r = r.trailers
 
 let call_flushes r =
@@ -350,7 +352,9 @@ let fail t msg =
    connection closes first. *)
 let ping t k =
   match t.proto with
-  | P2 h2 when t.failure = None && (not t.shut) && not t.reading_ended ->
+  | P2 h2
+    when t.failure = None && t.write_failure = None && (not t.shut)
+         && not t.reading_ended ->
       H2.Client_connection.ping h2.h2 (fun r -> k (Result.is_ok r));
       wake_writer t;
       true
@@ -509,8 +513,7 @@ let start_codec t protocol =
             {
               H2.Config.default with
               initial_window_size = Int32.of_int stream_window;
-              initial_connection_window_size =
-                Some (Int32.of_int connection_window);
+              initial_connection_window_size = Some connection_window;
             }
           in
           (* A connection's error. After the server's GOAWAY, h2 fails each
@@ -537,7 +540,8 @@ let start_codec t protocol =
                 tap = H2_tap.create ~max_block:max_head ();
                 settings = false;
                 max_concurrent = None;
-                next_stream = 1;
+                next_stream = 1l;
+                streams_exhausted = false;
                 goaway_received = false;
                 to_ack = 0;
               };
@@ -613,16 +617,24 @@ let create
 (* The bytes waiting move to the start of [plain], to make room for [room]
    bytes more after them. While a caller holds a slice of [plain], they go
    to a new buffer instead, and the old one is left to the caller. *)
+let default_buf_size = 0x4000
+
 let compact ?(room = 0) t =
   if t.pins > 0 then (
     let fresh =
-      Bigstringaf.create (max (Bigstringaf.length t.plain) (t.plain_len + room))
+      Bigstringaf.create (max default_buf_size (t.plain_len + room))
     in
     Bigstringaf.blit t.plain ~src_off:t.plain_off fresh ~dst_off:0
       ~len:t.plain_len;
     t.plain <- fresh;
     t.plain_off <- 0;
     t.pins <- 0)
+  else if
+    t.plain_len = 0 && room <= default_buf_size
+    && Bigstringaf.length t.plain > default_buf_size
+  then (
+    t.plain <- Bigstringaf.create default_buf_size;
+    t.plain_off <- 0)
   else if t.plain_off > 0 then (
     Bigstringaf.blit t.plain ~src_off:t.plain_off t.plain ~dst_off:0
       ~len:t.plain_len;
@@ -663,7 +675,9 @@ let append_plain t data =
 let fail_malformed t m =
   if t.failure = None then t.failure <- Some ("malformed response: " ^ m);
   t.head <- None;
-  List.iter (fun r -> request_error r (`Malformed_response m)) (in_order t);
+  List.iter
+    (fun r -> if not (whole_h2 r) then request_error r (`Malformed_response m))
+    (in_order t);
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
   wake_writer t;
   t.on_change ()
@@ -754,7 +768,7 @@ let tap_events t h events =
           h.max_concurrent <- Some n;
           t.on_change ()
       | H2_tap.Goaway _ -> t.on_change ()
-      | H2_tap.Rst_stream { stream; code = 0 } -> (
+      | H2_tap.Rst_stream { stream; code = 0l } -> (
           (* NO_ERROR: the server needs no more of the request, after a
              complete response; before it, the response is cut short. *)
           match Hashtbl.find_opt t.active stream with
@@ -772,12 +786,14 @@ let tap_events t h events =
   (* A server that sends PINGs or SETTINGS and does not read what the
      client writes makes h2's queue of acknowledgements grow for as long as
      the connection lives: it stops at Go's limit (maxQueuedControlFrames). *)
-  if h.to_ack > max_to_ack then
+  if h.to_ack > max_to_ack then (
     fail t
       (Printf.sprintf
          "the server sent %d PING or SETTINGS frames without reading their \
           acknowledgements"
-         h.to_ack)
+         h.to_ack);
+    Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+    wake_writer t)
 
 (* What the frames say before h2 reads them: whether a reset with NO_ERROR
    comes before the end of the response. *)
@@ -788,7 +804,7 @@ let scan t events =
           match Hashtbl.find_opt t.active stream with
           | Some r -> r.server_ended <- true
           | None -> ())
-      | H2_tap.Rst_stream { stream; code = 0 } -> (
+      | H2_tap.Rst_stream { stream; code = 0l } -> (
           match Hashtbl.find_opt t.active stream with
           | Some r when not r.server_ended -> r.cut <- true
           | _ -> ())
@@ -837,6 +853,8 @@ let head_end t from =
 let is_interim s =
   String.length s >= 13
   && String.sub s 0 7 = "HTTP/1."
+  && s.[7] >= '0'
+  && s.[7] <= '9'
   && s.[8] = ' '
   && s.[9] = '1'
   && (s.[12] = ' ' || s.[12] = '\r')
@@ -917,8 +935,9 @@ let feed t data =
           append_plain t data;
           pump t)
   | Pending ->
-      append_plain t data;
-      pump t
+      if t.failure = None then (
+        append_plain t data;
+        pump t)
 
 let read_eof t =
   if not t.eof then (
@@ -950,9 +969,25 @@ let handed_over t =
   t.handed <- false;
   handed
 
+let close_tls t =
+  match t.tls with
+  | Established st | Handshaking st ->
+      let _, alert = Tls.Engine.send_close_notify st in
+      Queue.push alert t.out;
+      t.tls <- Tls_closed
+  | No_tls | Tls_closed -> ()
+
 let rec next_read t =
   if t.reading_ended then `Close
-  else if t.eof then (
+  else if
+    t.eof
+    || t.codec = None
+       && (t.failure <> None || t.shut || t.tls = Tls_closed
+          ||
+          match t.proxy_tls with
+          | Some { state = None; _ } -> true
+          | _ -> false)
+  then (
     end_reading t;
     `Close)
   else
@@ -1059,13 +1094,17 @@ let received t data =
               in
               if chosen = Some "h2" then start_codec t `Http2
               else if t.http1 then start_codec t `Http1
-              else fail t (not_http2 chosen);
+              else (
+                close_tls t;
+                fail t (not_http2 chosen);
+                end_reading t);
               t.on_change ()));
-          Option.iter
-            (fun d ->
-              t.heard <- true;
-              feed t (Str d))
-            data;
+          if t.failure = None then
+            Option.iter
+              (fun d ->
+                t.heard <- true;
+                feed t (Str d))
+              data;
           wake_writer t;
           if eof <> None then read_eof t)
 
@@ -1107,9 +1146,11 @@ let read_failed t msg =
   read_eof t
 
 let handshake_refused_by_runner t msg =
-  if (not t.heard) && t.failure = None then t.handshake_refused <- true;
-  fail t msg;
-  read_eof t
+  if (not t.heard) && t.failure = None then (
+    t.handshake_refused <- true;
+    fail t msg;
+    read_eof t)
+  else read_failed t msg
 
 (* Writing *)
 
@@ -1127,21 +1168,16 @@ let wait_codec t c =
         t.codec_writer_waiting <- false;
         wake_writer t))
 
-let close_tls t =
-  match t.tls with
-  | Established st | Handshaking st ->
-      let _, alert = Tls.Engine.send_close_notify st in
-      Queue.push alert t.out;
-      t.tls <- Tls_closed
-  | No_tls | Tls_closed -> ()
-
 let next_write_inner t =
   if not (Queue.is_empty t.out) then take_out t 0
   else
     match (t.tls, t.codec) with
-    | Handshaking _, _ -> if t.failure = None then `Yield else `Close
+    | Handshaking _, _ ->
+        if t.failure = None && t.write_failure = None then `Yield else `Close
     | Tls_closed, _ -> `Close
-    | (No_tls | Established _), None -> if t.shut then `Close else `Yield
+    | (No_tls | Established _), None ->
+        if t.shut || t.failure <> None || t.write_failure <> None then `Close
+        else `Yield
     | (No_tls | Established _), Some c -> (
         match c.next_write_operation () with
         | `Write data -> (
@@ -1163,7 +1199,7 @@ let next_write_inner t =
             wait_codec t c;
             `Yield
         | `Close ->
-            close_tls t;
+            if t.write_failure = None then close_tls t;
             if Queue.is_empty t.out then `Close else take_out t 0)
 
 (* Under the proxy's TLS: what the connection writes, encrypted, after the
@@ -1185,13 +1221,22 @@ let next_write t =
               p.state <- Some st;
               `Write [ record ]
           | None ->
+              (match t.writing with
+              | Some n ->
+                  t.taken <- t.taken - n;
+                  t.writing <- None
+              | None -> ());
               proxy_tls_failed t p "cannot send";
               `Close)
       | (`Write _ | `Yield) as w -> w
       | `Close ->
-          let _, alert = Tls.Engine.send_close_notify st in
-          p.state <- None;
-          `Write [ alert ])
+          if t.write_failure <> None then (
+            p.state <- None;
+            `Close)
+          else
+            let _, alert = Tls.Engine.send_close_notify st in
+            p.state <- None;
+            `Write [ alert ])
 
 let write_done t =
   match t.writing with
@@ -1237,11 +1282,23 @@ let h2_headers ~sensitive headers ~length =
       (fun (n, v) -> if String.lowercase_ascii n = "host" then Some v else None)
       headers
   in
+  let nominated =
+    List.concat_map
+      (fun (n, v) ->
+        if String.lowercase_ascii n = "connection" then
+          List.filter_map
+            (fun s ->
+              let s = String.lowercase_ascii (String.trim s) in
+              if s = "" then None else Some s)
+            (String.split_on_char ',' v)
+        else [])
+      headers
+  in
   let headers =
     List.filter_map
       (fun (n, v) ->
         let n = String.lowercase_ascii n in
-        if List.mem n h2_forbidden then None
+        if List.mem n h2_forbidden || List.mem n nominated then None
         else if n = "te" && String.lowercase_ascii v <> "trailers" then None
         else Some (n, v))
       headers
@@ -1365,6 +1422,7 @@ let switch t r =
   r.reader <- Some R_pass;
   r.writer <- W_pass;
   r.body_closed <- false;
+  call_flushes r;
   wake_writer t
 
 let write_failure t = t.write_failure
@@ -1379,8 +1437,10 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
     match t.proto with
     | P2 h ->
         let id = h.next_stream in
-        h.next_stream <- id + 2;
-        id
+        if Int32.compare id (Int32.sub Int32.max_int 1l) >= 0 then
+          h.streams_exhausted <- true
+        else h.next_stream <- Int32.add id 2l;
+        Int32.to_int id
     | Pending | P1 _ -> 0
   in
   let r =
@@ -1486,8 +1546,10 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
           (match e with
           | `Protocol_error (H2.Error_code.RefusedStream, _) -> `Refused
           | `Malformed_response "unexpected eof"
-            when (not r.responded) && t.failure = None ->
-              `Closed_before_response
+            when (not r.responded) && t.failure = None -> (
+              match t.write_failure with
+              | Some m -> `Failed m
+              | None -> `Closed_before_response)
           | `Malformed_response m -> `Malformed_response m
           | `Invalid_response_body_length _ ->
               `Malformed_response "invalid body length"
@@ -1496,34 +1558,31 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
               | Some m -> `Failed m
               | None -> `Failed (h2_error_to_string e)))
       in
+      let cancel_h2_error msg =
+        r.body_closed <- true;
+        (match r.writer with
+        | W2 w ->
+            after_codec t (fun () ->
+                H2.Client_connection.cancel_request h.h2 w;
+                wake_writer t)
+        | W1 _ | W_pass | No_writer -> ());
+        request_error r (`Malformed_response msg)
+      in
       let response_handler (resp : H2.Response.t) body =
         if r.ended then H2.Body.Reader.close body
         else if headers_size (H2.Headers.to_list resp.headers) > max_head then (
           (* A small block may stand for large headers: each byte may
              repeat an entry of HPACK's table, up to 4 KiB. *)
           H2.Body.Reader.close body;
-          request_error r
-            (`Malformed_response
-               (Printf.sprintf "headers larger than %d KiB" (max_head / 1024)));
-          r.body_closed <- true;
-          match r.writer with
-          | W2 w ->
-              H2.Client_connection.cancel_request h.h2 w;
-              wake_writer t
-          | W1 _ | W_pass | No_writer -> ())
+          cancel_h2_error
+            (Printf.sprintf "headers larger than %d KiB" (max_head / 1024)))
         else
           let headers = H2.Headers.to_list resp.headers in
           let status = H2.Status.to_code resp.status in
           match Syntax.bad_header headers with
-          | Some m -> (
+          | Some m ->
               H2.Body.Reader.close body;
-              request_error r (`Malformed_response m);
-              r.body_closed <- true;
-              match r.writer with
-              | W2 w ->
-                  H2.Client_connection.cancel_request h.h2 w;
-                  wake_writer t
-              | W1 _ | W_pass | No_writer -> ())
+              cancel_h2_error m
           | None ->
               (* A body shorter than its Content-Length is malformed (RFC
                  9113, 8.1.1), but for HEAD, 204 and 304, which have
@@ -1551,14 +1610,7 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
           let trailers = H2.Headers.to_list trailers in
           match bad_trailers trailers with
           | None -> r.trailers <- trailers
-          | Some m -> (
-              request_error r (`Malformed_response m);
-              r.body_closed <- true;
-              match r.writer with
-              | W2 w ->
-                  H2.Client_connection.cancel_request h.h2 w;
-                  wake_writer t
-              | W1 _ | W_pass | No_writer -> ())
+          | Some m -> cancel_h2_error m
       in
       (* A request without a body ends with its HEADERS frame, not with an
          empty DATA frame, which some servers, such as lighttpd, take for a
@@ -1626,7 +1678,15 @@ let close_body r =
     (match r.writer with
     | W1 w -> H.Body.Writer.close w
     | W2 w -> H2.Body.Writer.close w
-    | W_pass | No_writer -> ());
+    | W_pass -> (
+        match r.conn.pass with
+        | Some p when not p.closed ->
+            p.closed <- true;
+            let w = p.writer_waiting in
+            p.writer_waiting <- None;
+            wake w
+        | _ -> ())
+    | No_writer -> ());
     wake_writer r.conn;
     release r)
 
@@ -1668,13 +1728,26 @@ let read_body_slice r ~on_chunk ~on_eof =
           r.received <- Int64.add r.received (Int64.of_int len);
           on_chunk buf ~off ~len)
       in
+      let reset_if_uploading () =
+        if not r.body_closed then (
+          r.body_closed <- true;
+          match (r.writer, r.conn.proto) with
+          | W2 w, P2 h ->
+              after_codec r.conn (fun () ->
+                  H2.Client_connection.cancel_request h.h2 w;
+                  wake_writer r.conn)
+          | _ -> ())
+      in
       let on_eof () =
         if once () then (
           (match (r.expected, reader) with
-          | _ when r.cut -> request_error r (cut_short r)
+          | _ when r.cut ->
+              reset_if_uploading ();
+              request_error r (cut_short r)
           | _, R2 _ when not r.server_ended ->
               (* A body that ends without the server's END_STREAM is cut
                  short, whether or not h2 has reported an error for it. *)
+              reset_if_uploading ();
               request_error r
                 (match r.conn.failure with
                 | Some m -> `Failed m
@@ -1682,6 +1755,7 @@ let read_body_slice r ~on_chunk ~on_eof =
                     `Malformed_response
                       "the stream ended before the end of the response")
           | Some n, _ when r.received < n ->
+              reset_if_uploading ();
               request_error r
                 (`Malformed_response
                    (Printf.sprintf
@@ -1737,10 +1811,11 @@ let abort r =
   if not r.ended then
     match (r.writer, r.conn.proto) with
     | W2 w, P2 h ->
-        request_error r `Aborted;
         r.body_closed <- true;
-        H2.Client_connection.cancel_request h.h2 w;
-        wake_writer r.conn
+        after_codec r.conn (fun () ->
+            H2.Client_connection.cancel_request h.h2 w;
+            wake_writer r.conn);
+        request_error r `Aborted
     | _ ->
         request_error r `Aborted;
         shutdown r.conn

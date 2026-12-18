@@ -8,7 +8,14 @@ module type S = sig
   val return : 'a -> 'a io
   val bind : 'a io -> ('a -> 'b io) -> 'b io
   val fail : exn -> 'a io
+
   val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+  (** Runs [f ()], calling the handler on failure. Lets the runner's own
+      cancellation through without calling the handler. *)
+
+  val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
+  (** Runs [f ()], and calls [finally ()] once whether [f ()] returns,
+      fails, or is cancelled (or interrupted). *)
 
   val wait : (('a -> unit) -> unit -> unit) -> 'a io
   (** [wait register] waits for a value. [register k] arranges for [k v]

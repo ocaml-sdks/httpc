@@ -57,6 +57,11 @@ module Make_runner (T : TLS) = struct
   let catch f h =
     Lwt.catch f (function Lwt.Canceled as e -> Lwt.fail e | e -> h e)
 
+  let protect f ~finally =
+    Lwt.finalize f (fun () ->
+        finally ();
+        Lwt.return ())
+
   let wait register =
     let p, r = Lwt.task () in
     let undo =
@@ -74,9 +79,11 @@ module Make_runner (T : TLS) = struct
   let spawn _ f = Lwt.async f
 
   let timer _ d f =
-    let p = Lwt_unix.sleep d in
-    Lwt.on_success p f;
-    fun () -> Lwt.cancel p
+    if not (Float.is_finite d) then ignore
+    else
+      let p = Lwt_unix.sleep (Float.max 0. d) in
+      Lwt.on_success p f;
+      fun () -> Lwt.cancel p
 
   type socket = { fd : Lwt_unix.file_descr; flow : flow; mutable closed : bool }
 
@@ -85,7 +92,9 @@ module Make_runner (T : TLS) = struct
      last. *)
   let connect_one addr =
     let fd =
-      Lwt_unix.socket (Unix.domain_of_sockaddr addr) Unix.SOCK_STREAM 0
+      Lwt_unix.socket ~cloexec:true
+        (Unix.domain_of_sockaddr addr)
+        Unix.SOCK_STREAM 0
     in
     Lwt.catch
       (fun () ->
@@ -153,37 +162,45 @@ module Make_runner (T : TLS) = struct
   (* Stopped by the client: the attempts are cancelled. A connection that
      comes all the same is given. *)
   let connect scope ~host ~port ~local_only ~on_cancel =
+    let stopped = ref false in
     let p = connect_raw scope ~host ~port ~local_only in
-    on_cancel (fun () -> Lwt.cancel p);
+    on_cancel (fun () ->
+        stopped := true;
+        Lwt.cancel p);
     Lwt.map
       (fun fd -> { fd; flow = plain fd; closed = false })
       (Lwt.catch
          (fun () -> p)
          (function
-           | Lwt.Canceled ->
+           | Lwt.Canceled when !stopped ->
                Lwt.fail (Failure "the connection attempt was stopped")
            | e -> Lwt.fail e))
 
-  (* For SOCKS5: IPv6 addresses first, then IPv4 ones. *)
+  (* For SOCKS5: IPv6 addresses first, then IPv4 ones, resolved concurrently. *)
   let resolve _ host =
     let ips family =
       Lwt.map (List.filter_map ip) (resolve ~host ~port:0 family)
     in
-    Lwt.bind (ips `V6) (fun v6 ->
-        Lwt.map
-          (fun v4 ->
-            List.fold_left
-              (fun l a -> if List.mem a l then l else l @ [ a ])
-              [] (v6 @ v4))
-          (ips `V4))
+    Lwt.catch
+      (fun () ->
+        let p6 = ips `V6 and p4 = ips `V4 in
+        Lwt.bind p6 (fun v6 ->
+            Lwt.map
+              (fun v4 ->
+                List.fold_left
+                  (fun l a -> if List.mem a l then l else l @ [ a ])
+                  [] (v6 @ v4))
+              p4))
+      (function
+        | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls { tls } s ~host ~port ~alpn =
     Lwt.catch
       (fun () ->
-        Lwt.map
-          (fun (flow, chosen) -> ({ s with flow; closed = false }, chosen))
-          (T.connect tls ~host ~port ~alpn s.fd))
+        Lwt.bind (T.connect tls ~host ~port ~alpn s.fd) (fun (flow, chosen) ->
+            if s.closed then Lwt.fail (Failure "the connection closed")
+            else Lwt.return ({ s with flow; closed = false }, chosen)))
       (fun e ->
         if not s.closed then (
           s.closed <- true;
@@ -232,19 +249,34 @@ end
 module Runner = Make_runner (No_tls)
 include Httpc.Client.Make (Runner)
 
+(* Runs [f] once across domains without requiring [threads] on OCaml 4.14. *)
+let run_once f =
+  let state = Atomic.make 0 in
+  fun () ->
+    let rec loop () =
+      match Atomic.get state with
+      | 2 -> ()
+      | 0 ->
+          if Atomic.compare_and_set state 0 1 then (
+            match f () with
+            | () -> Atomic.set state 2
+            | exception e ->
+                Atomic.set state 0;
+                raise e)
+          else loop ()
+      | _ -> loop ()
+    in
+    loop ()
+
 (* A write to a connection that the server closed raises EPIPE, rather
    than kill the program. *)
 let ignore_sigpipe =
-  lazy (if not Sys.win32 then Sys.set_signal Sys.sigpipe Sys.Signal_ignore)
-
-let ignore_sigpipe () = Lazy.force ignore_sigpipe
+  run_once (fun () ->
+      if not Sys.win32 then Sys.set_signal Sys.sigpipe Sys.Signal_ignore)
 
 (* ocaml-tls needs Mirage_crypto_rng's generator. *)
 let seed_rng =
-  let seeded = ref false in
-  fun () ->
-    if not !seeded then (
-      seeded := true;
+  run_once (fun () ->
       match Mirage_crypto_rng.generate 1 with
       | _ -> ()
       | exception _ -> Mirage_crypto_rng_unix.use_default ())

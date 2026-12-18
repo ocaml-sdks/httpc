@@ -183,12 +183,12 @@ val certificate_of_files :
 (** {1 Configuration} *)
 
 type protocol =
-  [ `Http1_1  (** HTTP/1.1, for http and https URLs. *)
+  [ `Http1  (** HTTP/1.1, for http and https URLs. *)
   | `Http2
     (** HTTP/2 over TLS, for https URLs. The server chooses it through
         ALPN. *)
   | `Http2_cleartext
-    (** HTTP/2 without TLS, for http URLs, when [`Http1_1] is not in the
+    (** HTTP/2 without TLS, for http URLs, when [`Http1] is not in the
         list. The client speaks HTTP/2 from the first byte, as gRPC's local
         emulators expect: the server must speak it too. Through an http://
         or https:// proxy, the request goes through a tunnel. *)
@@ -197,14 +197,14 @@ type protocol =
     {!config}. This type may gain cases in later versions, such as
     HTTP/3.
 
-    The default, [[`Http1_1; `Http2]], speaks HTTP/1.1 over http, and over
+    The default, [[`Http1; `Http2]], speaks HTTP/1.1 over http, and over
     https whichever of the two the server prefers. A gRPC client, which
     needs HTTP/2, uses [[`Http2; `Http2_cleartext]]: an https server that
     does not choose HTTP/2 then fails the request with [`Connect], and
     http URLs use HTTP/2 too.
 
     A request whose scheme none of the protocols carries fails with
-    [`Url]; so does {!S.upgrade} without [`Http1_1]. A {!config} without
+    [`Url]; so does {!S.upgrade} without [`Http1]. A {!config} without
     any protocol makes a driver's [create] raise [Invalid_argument]. *)
 
 (** Which hosts http:// and ws:// URLs may reach, since their bytes travel
@@ -454,7 +454,7 @@ val default_config : config
     - [http2_idle_ping_interval = 30.]
     - [http2_busy_ping = infinity]: no PINGs while busy
     - [connect_timeout = 20.]
-    - [protocols = [`Http1_1; `Http2]]
+    - [protocols = [`Http1; `Http2]]
     - [ping_timeout = 5.]
     - [max_lifetime = 600.]
     - [non_idempotent_reuse = 5.]

@@ -1,6 +1,15 @@
 ; What the tests share: a server without I/O, and certificates.
+
 (library
  (name httpc_test_support)
- (flags (:standard -open Navette_wire))
- (libraries httpc navette-wire tls x509 ipaddr ptime ptime.clock.os
+ (flags
+  (:standard -open Navette_wire))
+ (libraries
+  httpc
+  navette-wire
+  tls
+  x509
+  ipaddr
+  ptime
+  ptime.clock.os
   mirage-crypto-rng.unix))

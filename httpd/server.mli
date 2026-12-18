@@ -46,12 +46,13 @@
 
     {1 Not yet}
 
-    The server does not limit yet how long a request's head may take to
-    come, or how long a connection may stay idle; nor does it limit the
-    rate of HTTP/2's resets, PINGs and SETTINGS. [close] closes the
-    connections at once, without letting the requests in progress end.
-    Over HTTP/1.1, response trailers are dropped, and there is no
-    [Upgrade] yet. *)
+    The server does not limit yet how long a request's head, TLS handshake,
+    or body read/write may take, how many connections may be open at once,
+    or how long a connection may stay idle; nor does it limit the rate of
+    HTTP/2's resets, PINGs and SETTINGS. [close] closes the connections at
+    once, without letting the requests in progress end. Over HTTP/1.1,
+    response trailers are dropped, and there is no [Upgrade] or
+    [Expect: 100-continue] yet. *)
 
 (** {1 Configuration} *)
 
@@ -113,8 +114,12 @@ module type S = sig
         waits while no piece is asked for. *)
 
     val next_slice : t -> (slice option, error) result io
-    (** As {!next}, without a copy. The slice stays valid until the next
-        call on this body. *)
+    (** As {!next}, without the bigstring-to-string copy. The slice stays
+        valid until the next call on this body. *)
+
+    val abort : t -> unit
+    (** Aborts the request and its response early: closes the connection
+        over HTTP/1.1, or resets the stream over HTTP/2. *)
 
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
@@ -129,7 +134,10 @@ module type S = sig
   type request = {
     meth : Navette_kit.Method.t;
     target : string;  (** The path and the query, as the client sent them. *)
-    headers : (string * string) list;  (** As the client sent them. *)
+    headers : (string * string) list;
+        (** As the client sent them: HTTP/1.1 preserves the case, while
+            HTTP/2 lowercases names. Use {!Navette_kit.Headers.get} to look
+            up headers without regard to case. *)
     body : Body.t;
     protocol : protocol;
     https : bool;  (** Whether the connection is over TLS. *)
@@ -142,9 +150,10 @@ module type S = sig
             [Transfer-Encoding], which the server sets from the body. *)
     body : body;
     trailers : unit -> (string * string) list io;
-        (** Called once a stream has given its last piece: headers sent
-            after the body, such as gRPC's [grpc-status]. Over HTTP/2
-            only. *)
+        (** Called once a body has been sent: headers sent after the body,
+            such as gRPC's [grpc-status]. Over HTTP/2 only (including for
+            [Empty] and [String] bodies when provided); not called over
+            HTTP/1.1. *)
   }
 
   val response :
@@ -175,11 +184,19 @@ module Make (R : RUNNER) : sig
   include S with type 'a io = 'a R.io
 
   val create :
-    ?tls:Tls.Config.server -> ?config:config -> R.scope -> handler -> t
+    ?tls:Tls.Config.server ->
+    ?config:config ->
+    ?on_error:(exn -> unit) ->
+    R.scope ->
+    handler ->
+    t
   (** A server that runs [handler] for each request, in [scope]. With
       [tls], its connections are over TLS: list ["h2"] in its
-      [alpn_protocols] for HTTP/2. Raises [Invalid_argument] if
-      [config.protocols] is empty. *)
+      [alpn_protocols] for HTTP/2. [on_error], if given, is called when a
+      handler or response stream raises. Raises [Invalid_argument] if
+      [config.protocols] is empty, [config.max_concurrent_streams] is
+      negative or exceeds [Int32.max_int], or [config.stream_window] is
+      less than 65535 or exceeds [Int32.max_int]. *)
 
   val serve : t -> R.socket -> unit R.io
   (** Serves a connection that the driver accepted, until it closes, and

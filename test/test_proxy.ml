@@ -1527,4 +1527,32 @@ let () =
       let* () = fetch client "http://localhost/" in
       fetch client "https://example.test/")
 
+let () =
+  print "== stricter URL, no_proxy, CONNECT and SOCKS5 checks";
+  List.iter
+    (fun u -> check ("reject " ^ u) (Result.is_error (P.of_url u)))
+    [
+      "http://[::1]8080";
+      "http://a:b:8080";
+      "http://[foo[bar]:8080";
+      "http://foo]bar:8080";
+    ];
+  check "no_proxy dot on dot" (not (P.no_proxy "." ~host:"."));
+  check "no_proxy dot on trailing dots"
+    (not (P.no_proxy "." ~host:"example.com.."));
+  check "authority does not double-bracket"
+    (P.authority ~host:"[::1]" ~port:443 = "[::1]:443");
+  let feed_malformed s =
+    let r = P.reader () in
+    match P.feed r s with `Malformed _ -> true | _ -> false
+  in
+  check "CONNECT rejects HTTP/1.X" (feed_malformed "HTTP/1.X 200 OK\r\n\r\n");
+  check "CONNECT rejects bare CR in status"
+    (feed_malformed "HTTP/1.1 200\rgarbage\n\n");
+  let p = Result.get_ok (P.of_url "socks5://proxy.test:1080") in
+  check "SOCKS5 rejects negative port"
+    (Result.is_error (P.socks_start p ~host:"example.test" ~port:(-1) ()));
+  check "SOCKS5 rejects port > 65535"
+    (Result.is_error (P.socks_start p ~host:"example.test" ~port:65536 ()))
+
 let () = print "== %d failed checks" !failed

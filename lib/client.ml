@@ -62,13 +62,6 @@ let certificate_of_pem ~chain ~key =
       match X509.Private_key.decode_pem key with
       | Ok key -> check_certificate { chain; key }
       | Error _ ->
-          let contains s sub =
-            let n = String.length sub in
-            let rec go i =
-              i + n <= String.length s && (String.sub s i n = sub || go (i + 1))
-            in
-            go 0
-          in
           Error
             (`Msg
                (if contains key "ENCRYPTED" then
@@ -95,7 +88,7 @@ type proxy = Proxy.config =
   | Proxy of { url : string; no_proxy : string }
 
 type cleartext = Cleartext_anywhere | Cleartext_local | No_cleartext
-type protocol = [ `Http1_1 | `Http2 | `Http2_cleartext ]
+type protocol = [ `Http1 | `Http2 | `Http2_cleartext ]
 
 type config = {
   max_connections : int;
@@ -129,7 +122,7 @@ let default_config =
     http2_idle_ping_interval = 30.;
     http2_busy_ping = infinity;
     connect_timeout = 20.;
-    protocols = [ `Http1_1; `Http2 ];
+    protocols = [ `Http1; `Http2 ];
     ping_timeout = 5.;
     max_lifetime = 600.;
     non_idempotent_reuse = 5.;
@@ -370,10 +363,13 @@ module Make (R : RUNNER) = struct
            sooner (HTTP/1.1's [Keep-Alive: timeout=N]) *)
     mutable last_used : float; (* when it was last given or freed *)
     mutable lifetime_timer : unit -> unit; (* cancels it *)
+    mutable connect_timer : unit -> unit; (* cancels the connect timeout *)
+    mutable stop_connect : unit -> unit; (* stops R.connect in progress *)
     mutable failure_counted : bool;
     mutable close_soon : unit -> unit;
         (* closes the socket in a second, once: a write may wait for a peer
            that reads nothing *)
+    mutable close_soon_timer : unit -> unit; (* cancels close_soon's timer *)
   }
 
   type waiter = {
@@ -382,7 +378,7 @@ module Make (R : RUNNER) = struct
     unused_only : bool;
         (* sent again after a reused connection closed: over HTTP/1.1, only
            a connection that has carried no request *)
-    give : (conn, error) result -> unit;
+    mutable give : (conn, error) result -> unit;
   }
 
   type channel = {
@@ -437,10 +433,12 @@ module Make (R : RUNNER) = struct
     queue : deadline Queue.t;
     mutable cancelled : int; (* in the queue *)
     mutable armed : bool; (* the timer is set *)
+    mutable cancel_timer : unit -> unit; (* cancels the timer *)
   }
 
   type t = {
     config : config;
+    sensitive : string list; (* [config.sensitive_headers] in lowercase *)
     tls : tls;
     certificate : certificate option;
     proxy : https:bool -> host:string -> (Proxy.t option, string) result;
@@ -454,8 +452,17 @@ module Make (R : RUNNER) = struct
   let create ~tls ?certificate ?(config = default_config) scope =
     if config.protocols = [] then
       invalid_arg "Httpc.Client.create: no protocol in config.protocols";
+    if config.max_connections <= 0 then
+      invalid_arg "Httpc.Client.create: max_connections must be positive";
+    if
+      Float.is_finite config.http2_idle_ping_interval
+      && config.http2_idle_ping_interval <= 0.
+    then
+      invalid_arg
+        "Httpc.Client.create: http2_idle_ping_interval must be positive";
     {
       config;
+      sensitive = List.map String.lowercase_ascii config.sensitive_headers;
       tls;
       certificate;
       proxy = Proxy.resolve config.proxy;
@@ -471,15 +478,15 @@ module Make (R : RUNNER) = struct
   (* Why the client cannot send a request with that scheme, if it cannot:
      none of its protocols carries it. *)
   let unspoken t ~https ~upgrade =
-    if upgrade && not (allows t `Http1_1) then
+    if upgrade && not (allows t `Http1) then
       Some
         "an upgrade needs HTTP/1.1, which the client does not speak \
          (config.protocols)"
-    else if https && not (allows t `Http1_1 || allows t `Http2) then
+    else if https && not (allows t `Http1 || allows t `Http2) then
       Some
         "https needs HTTP/1.1 or HTTP/2, which the client does not speak \
          (config.protocols)"
-    else if (not https) && not (allows t `Http1_1 || allows t `Http2_cleartext)
+    else if (not https) && not (allows t `Http1 || allows t `Http2_cleartext)
     then
       Some
         "http needs HTTP/1.1 or HTTP/2 in clear, which the client does not \
@@ -501,16 +508,17 @@ module Make (R : RUNNER) = struct
         (* Empty: out of the table, which keeps a few durations only, so
            that durations used once do not take their places. *)
         q.armed <- false;
+        q.cancel_timer ();
+        q.cancel_timer <- ignore;
         match Hashtbl.find_opt t.deadlines q.duration with
         | Some q' when q' == q -> Hashtbl.remove t.deadlines q.duration
         | _ -> ())
     | Some d ->
         q.armed <- true;
-        ignore
-          (R.timer t.scope
-             (Float.max 0. (d.at -. R.now ()))
-             (fun () -> expire t q)
-            : unit -> unit)
+        q.cancel_timer <-
+          R.timer t.scope
+            (Float.max 0. (d.at -. R.now ()))
+            (fun () -> expire t q)
 
   and expire t q =
     let now = R.now () in
@@ -530,41 +538,51 @@ module Make (R : RUNNER) = struct
   (* As [R.timer t.scope]. Durations of all sorts, which a caller may give,
      would make as many queues: past a few, they get a timer each. *)
   let deadline t duration on_expiry =
-    match Hashtbl.find_opt t.deadlines duration with
-    | None when Hashtbl.length t.deadlines >= 8 ->
-        R.timer t.scope duration on_expiry
-    | found ->
-        let q =
-          match found with
-          | Some q -> q
-          | None ->
-              let q =
-                {
-                  duration;
-                  queue = Queue.create ();
-                  cancelled = 0;
-                  armed = false;
-                }
-              in
-              Hashtbl.replace t.deadlines duration q;
-              q
-        in
-        let d = { at = R.now () +. duration; on_expiry; live = true } in
-        Queue.push d q.queue;
-        if not q.armed then arm t q;
-        fun () ->
-          if d.live then (
-            d.live <- false;
-            d.on_expiry <- ignore;
-            q.cancelled <- q.cancelled + 1;
-            drop_cancelled q;
-            let n = Queue.length q.queue in
-            if q.cancelled > 64 && 2 * q.cancelled > n then (
-              let live = Queue.create () in
-              Queue.iter (fun d -> if d.live then Queue.push d live) q.queue;
-              Queue.clear q.queue;
-              Queue.transfer live q.queue;
-              q.cancelled <- 0))
+    if not (Float.is_finite duration) then ignore
+    else
+      match Hashtbl.find_opt t.deadlines duration with
+      | None when Hashtbl.length t.deadlines >= 8 ->
+          R.timer t.scope duration on_expiry
+      | found ->
+          let q =
+            match found with
+            | Some q -> q
+            | None ->
+                let q =
+                  {
+                    duration;
+                    queue = Queue.create ();
+                    cancelled = 0;
+                    armed = false;
+                    cancel_timer = ignore;
+                  }
+                in
+                Hashtbl.replace t.deadlines duration q;
+                q
+          in
+          let d = { at = R.now () +. duration; on_expiry; live = true } in
+          Queue.push d q.queue;
+          if not q.armed then arm t q;
+          fun () ->
+            if d.live then (
+              d.live <- false;
+              d.on_expiry <- ignore;
+              q.cancelled <- q.cancelled + 1;
+              drop_cancelled q;
+              let n = Queue.length q.queue in
+              if n = 0 then (
+                q.armed <- false;
+                q.cancel_timer ();
+                q.cancel_timer <- ignore;
+                match Hashtbl.find_opt t.deadlines q.duration with
+                | Some q' when q' == q -> Hashtbl.remove t.deadlines q.duration
+                | _ -> ())
+              else if q.cancelled > 64 && 2 * q.cancelled > n then (
+                let live = Queue.create () in
+                Queue.iter (fun d -> if d.live then Queue.push d live) q.queue;
+                Queue.clear q.queue;
+                Queue.transfer live q.queue;
+                q.cancelled <- 0))
 
   let connections t =
     Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
@@ -595,13 +613,26 @@ module Make (R : RUNNER) = struct
         cancel ()
     | None -> ()
 
+  let cancel_suspect conn =
+    match conn.suspect with
+    | Some cancel ->
+        conn.suspect <- None;
+        cancel ()
+    | None -> ()
+
   (* The end of a connection, however it ends: its timers go too, or they
      would keep it for up to its lifetime. *)
   let close_socket conn =
     cancel_idle_timer conn;
     cancel_busy_timer conn;
+    cancel_suspect conn;
     conn.lifetime_timer ();
     conn.lifetime_timer <- ignore;
+    conn.connect_timer ();
+    conn.connect_timer <- ignore;
+    conn.close_soon_timer ();
+    conn.close_soon_timer <- ignore;
+    conn.close_soon <- ignore;
     match conn.socket with
     | Some s when not conn.socket_closed ->
         conn.socket_closed <- true;
@@ -625,7 +656,14 @@ module Make (R : RUNNER) = struct
       conn.shut <- true;
       cancel_idle_timer conn;
       cancel_busy_timer conn;
+      cancel_suspect conn;
       conn.lifetime_timer ();
+      conn.lifetime_timer <- ignore;
+      conn.connect_timer ();
+      conn.connect_timer <- ignore;
+      let stop = conn.stop_connect in
+      conn.stop_connect <- ignore;
+      stop ();
       Connection.shutdown conn.c;
       maybe_close_socket conn)
 
@@ -640,6 +678,31 @@ module Make (R : RUNNER) = struct
 
   let live_waiters h =
     Queue.fold (fun n w -> if w.done_ then n else n + 1) 0 h.waiters
+
+  let compact_waiters h =
+    let n = Queue.length h.waiters in
+    if n > 64 && 2 * live_waiters h < n then (
+      let live = Queue.create () in
+      Queue.iter (fun w -> if not w.done_ then Queue.push w live) h.waiters;
+      Queue.clear h.waiters;
+      Queue.transfer live h.waiters)
+
+  let max_hosts = 256
+
+  let prune_hosts t =
+    if Hashtbl.length t.hosts > max_hosts then
+      let now = R.now () in
+      let dead =
+        Hashtbl.fold
+          (fun k h acc ->
+            let down =
+              match h.down with Some (until, _) -> now < until | None -> false
+            in
+            if h.conns = [] && live_waiters h = 0 && not down then k :: acc
+            else acc)
+          t.hosts []
+      in
+      List.iter (Hashtbl.remove t.hosts) dead
 
   (* Connections open while waiters have none: over HTTP/1.1, one for each
      waiter; over HTTP/2, or before the protocol is known, one at a time,
@@ -686,7 +749,7 @@ module Make (R : RUNNER) = struct
         h.tickets <- List.filter (fun x -> x != ticket && valid x) h.tickets;
         Some ticket
 
-  let rec dispatch t h =
+  let rec dispatch ?(may_open = true) t h =
     match first_waiter h with
     | None -> ()
     | Some _ -> (
@@ -703,7 +766,7 @@ module Make (R : RUNNER) = struct
         let fresh_enough w conn =
           Connection.protocol conn.c <> Some `Http1
           || ((not w.unused_only) || conn.served = 0)
-             && (w.idempotent
+             && (w.idempotent || conn.served = 0
                 || R.now () -. conn.last_used <= t.config.non_idempotent_reuse)
         in
         (* The connection used last: the others, if not needed, close once
@@ -736,8 +799,10 @@ module Make (R : RUNNER) = struct
             conn.reserved <- conn.reserved + 1;
             conn.last_used <- R.now ();
             cancel_idle_timer conn;
-            w.give (Ok conn);
-            dispatch t h
+            let give = w.give in
+            w.give <- ignore;
+            give (Ok conn);
+            dispatch ~may_open t h
         | None -> (
             (* A suspect connection counts as one opening: its PING's
                answer comes before a new connection would be ready. *)
@@ -752,7 +817,7 @@ module Make (R : RUNNER) = struct
               | `Http1 -> opening < live_waiters h
               | `Http2 | `Unknown -> opening = 0
             in
-            if wanted then
+            if wanted && may_open then
               if List.length h.conns < t.config.max_connections then (
                 open_connection t h;
                 dispatch t h)
@@ -780,13 +845,14 @@ module Make (R : RUNNER) = struct
       conn.gone <- true;
       cancel_idle_timer conn;
       h.conns <- List.filter (fun c -> c != conn) h.conns;
-      dispatch t h)
+      dispatch t h;
+      prune_hosts t)
 
   (* A connection that failed before it was ready fails the first request
      waiting, or all of them when it was the host's only connection and
      they were all waiting for it (HTTP/2, or a protocol not known yet). *)
   and connect_failed t h conn msg =
-    if not conn.ready_once then (
+    if (not conn.ready_once) && not conn.shut then (
       conn.ready_once <- true;
       conn.failure_counted <- true;
       count t (fun s -> { s with connect_failures = s.connect_failures + 1 });
@@ -794,7 +860,9 @@ module Make (R : RUNNER) = struct
         h.down <- Some (R.now () +. t.config.fail_fast, msg);
       let fail_one w =
         w.done_ <- true;
-        w.give (Error { sent = false; reused = false; reason = `Connect msg })
+        let give = w.give in
+        w.give <- ignore;
+        give (Error { sent = false; reused = false; reason = `Connect msg })
       in
       let all =
         h.protocol <> `Http1 && List.for_all (fun c -> c == conn) h.conns
@@ -831,22 +899,25 @@ module Make (R : RUNNER) = struct
         | None -> ()
       in
       if Connection.ping conn.c answered then
-        conn.suspect <-
-          Some
-            (R.timer t.scope t.config.ping_timeout (fun () ->
-                 (* A GOAWAY that came since is an answer too: the
-                    connection finishes its requests. *)
-                 if conn.suspect <> None then (
-                   conn.suspect <- None;
-                   if going_away || not (Connection.is_going_away conn.c) then (
-                     count t (fun s ->
-                         { s with unanswered_pings = s.unanswered_pings + 1 });
-                     Connection.fail conn.c
-                       (Printf.sprintf "no answer to a PING within %g s"
-                          t.config.ping_timeout);
-                     shutdown conn;
-                     (* Its writes may wait for a peer that is gone. *)
-                     close_socket conn))))
+        let cancel =
+          if Float.is_finite t.config.ping_timeout then
+            R.timer t.scope t.config.ping_timeout (fun () ->
+                (* A GOAWAY that came since is an answer too: the
+                   connection finishes its requests. *)
+                if conn.suspect <> None then (
+                  conn.suspect <- None;
+                  if going_away || not (Connection.is_going_away conn.c) then (
+                    count t (fun s ->
+                        { s with unanswered_pings = s.unanswered_pings + 1 });
+                    Connection.fail conn.c
+                      (Printf.sprintf "no answer to a PING within %g s"
+                         t.config.ping_timeout);
+                    shutdown conn;
+                    (* Its writes may wait for a peer that is gone. *)
+                    close_socket conn)))
+          else ignore
+        in
+        conn.suspect <- Some cancel
 
   and idle t h conn =
     cancel_busy_timer conn;
@@ -854,13 +925,17 @@ module Make (R : RUNNER) = struct
     else if conn.idle_timer = None then (
       conn.last_used <- R.now ();
       let http2 = Connection.protocol conn.c = Some `Http2 in
-      conn.idle_timer <-
-        Some
-          (R.timer t.scope
-             (if http2 then t.config.http2_idle_timeout else conn.idle_timeout)
-             (fun () ->
-               conn.idle_timer <- None;
-               if unused conn then shutdown conn));
+      let timeout =
+        if http2 then t.config.http2_idle_timeout else conn.idle_timeout
+      in
+      let cancel =
+        if Float.is_finite timeout then
+          R.timer t.scope timeout (fun () ->
+              conn.idle_timer <- None;
+              if unused conn then shutdown conn)
+        else ignore
+      in
+      conn.idle_timer <- Some cancel;
       if http2 then idle_ping_later t h conn t.config.http2_idle_ping)
 
   (* An idle HTTP/2 connection is checked with a PING, after
@@ -874,8 +949,10 @@ module Make (R : RUNNER) = struct
         R.timer t.scope d (fun () ->
             conn.idle_ping <- ignore;
             if conn.idle_timer <> None && unused conn then (
-              count t (fun s -> { s with idle_pings = s.idle_pings + 1 });
-              check_alive t h conn;
+              if conn.suspect = None then (
+                check_alive t h conn;
+                if conn.suspect <> None then
+                  count t (fun s -> { s with idle_pings = s.idle_pings + 1 }));
               idle_ping_later t h conn t.config.http2_idle_ping_interval))
 
   (* An HTTP/2 connection with requests in progress, such as long streams,
@@ -894,9 +971,9 @@ module Make (R : RUNNER) = struct
              (* A time, not a duration since the last byte: the
                 difference may round to a timer that comes at once. *)
              let due = conn.last_heard +. interval in
+             let now = R.now () in
              if conn.socket_closed || Connection.active conn.c = 0 then ()
-             else if R.now () < due then
-               busy_ping_later t h conn (due -. R.now ())
+             else if now < due then busy_ping_later t h conn (due -. now)
              else (
                if conn.suspect = None then (
                  check_alive ~busy:true t h conn;
@@ -919,16 +996,17 @@ module Make (R : RUNNER) = struct
      so that busy connections follow the server's changes too (its
      address, its machines). *)
   and retire_later t h conn =
-    (* Spread over 90% to 110% of [max_lifetime], by the golden ratio's
-       sequence: evenly, and the same from one run to the next. *)
-    let spread = Float.rem (float t.stats.opened *. 0.6180339887) 1. in
-    let d = t.config.max_lifetime *. (0.9 +. (0.2 *. spread)) in
-    conn.lifetime_timer <-
-      R.timer t.scope d (fun () ->
-          if not conn.gone then (
-            count t (fun s -> { s with retired = s.retired + 1 });
-            leave t h conn;
-            if unused conn then shutdown conn))
+    if Float.is_finite t.config.max_lifetime then
+      (* Spread over 90% to 110% of [max_lifetime], by the golden ratio's
+         sequence: evenly, and the same from one run to the next. *)
+      let spread = Float.rem (float t.stats.opened *. 0.6180339887) 1. in
+      let d = t.config.max_lifetime *. (0.9 +. (0.2 *. spread)) in
+      conn.lifetime_timer <-
+        R.timer t.scope d (fun () ->
+            if not conn.gone then (
+              count t (fun s -> { s with retired = s.retired + 1 });
+              leave t h conn;
+              if unused conn then shutdown conn))
 
   and changed t h conn =
     let c = conn.c in
@@ -975,6 +1053,8 @@ module Make (R : RUNNER) = struct
            else if conn.connected && Connection.is_ready c then (
              if not conn.ready_once then (
                conn.ready_once <- true;
+               conn.connect_timer ();
+               conn.connect_timer <- ignore;
                h.down <- None;
                conn.last_used <- R.now ();
                retire_later t h conn;
@@ -1020,7 +1100,7 @@ module Make (R : RUNNER) = struct
 
   and open_connection t h =
     let http2 = allows t `Http2 && not h.http1_only in
-    let http1 = allows t `Http1_1 || h.http1_only in
+    let http1 = allows t `Http1 || h.http1_only in
     let alpn =
       (if http2 then [ "h2" ] else []) @ if http1 then [ "http/1.1" ] else []
     in
@@ -1051,7 +1131,7 @@ module Make (R : RUNNER) = struct
     let runner_tls =
       h.https && match t.tls with Runner_tls -> true | _ -> false
     in
-    let sensitive n = List.exists (contains n) t.config.sensitive_headers in
+    let sensitive n = List.exists (contains n) t.sensitive in
     (* An https connection whose TLS cannot be configured fails before it
        connects: it never goes in clear. *)
     let c, tls_error =
@@ -1087,14 +1167,18 @@ module Make (R : RUNNER) = struct
         idle_timeout = t.config.idle_timeout;
         last_used = R.now ();
         lifetime_timer = ignore;
+        connect_timer = ignore;
+        stop_connect = ignore;
         failure_counted = false;
         close_soon = ignore;
+        close_soon_timer = ignore;
       }
     in
     conn.close_soon <-
       (fun () ->
         conn.close_soon <- ignore;
-        ignore (R.timer t.scope 1. (fun () -> close_socket conn) : unit -> unit));
+        conn.close_soon_timer <-
+          R.timer t.scope 1. (fun () -> close_socket conn));
     h.conns <- conn :: h.conns;
     count t (fun s -> { s with opened = s.opened + 1 });
     Connection.set_on_change c (fun () -> changed t h conn);
@@ -1150,14 +1234,16 @@ module Make (R : RUNNER) = struct
     in
     (* At the timeout, the attempt to connect stops too: its sockets would
        stay until the system gives up. *)
-    let stop_connect = ref ignore in
-    let cancel_connect_timer =
-      R.timer t.scope t.config.connect_timeout (fun () ->
-          if not conn.ready_once then (
-            connect_failed t h conn (failure "timeout");
-            shutdown conn;
-            !stop_connect ()))
+    let cancel_connect_timer () =
+      conn.connect_timer ();
+      conn.connect_timer <- ignore
     in
+    if Float.is_finite t.config.connect_timeout then
+      conn.connect_timer <-
+        R.timer t.scope t.config.connect_timeout (fun () ->
+            if not conn.ready_once then (
+              connect_failed t h conn (failure "timeout");
+              shutdown conn));
     (* The connect timeout, or [close], ended the connection meanwhile: its
        socket, if any, is closed. *)
     let stopped () = conn.shut || conn.gone in
@@ -1214,11 +1300,15 @@ module Make (R : RUNNER) = struct
                   | Error m -> R.fail (Failure m))
               | _ -> return None
             in
+            let* () =
+              if stopped () then R.fail (Failure "cancelled") else return ()
+            in
             let* socket =
               R.connect t.scope ~host:dial_host ~port:dial_port ~local_only
-                ~on_cancel:(fun stop -> stop_connect := stop)
+                ~on_cancel:(fun stop ->
+                  if stopped () then stop () else conn.stop_connect <- stop)
             in
-            stop_connect := ignore;
+            conn.stop_connect <- ignore;
             conn.socket <- Some socket;
             let* () =
               if stopped () then return ()
@@ -1341,12 +1431,12 @@ module Make (R : RUNNER) = struct
         | Some bytes -> (
             let* data, eof = handle bytes in
             match data with
-            | Some _ ->
+            | Some d when d <> "" ->
                 R.fail (Failure "it sent data before the client's request")
-            | None when eof ->
+            | _ when eof ->
                 R.fail
                   (Failure "it closed the connection during the TLS handshake")
-            | None -> handshake ())
+            | _ -> handshake ())
     in
     let* () = handshake () in
     let eof = ref false in
@@ -1500,7 +1590,7 @@ module Make (R : RUNNER) = struct
       | Socks p ->
           Printf.sprintf "%b/%s/%d/socks/%s" u.https u.host u.port p.key
     in
-    let key = if http1_only then key ^ "/http1" else key in
+    let key = if http1_only then "http1/" ^ key else key in
     match Hashtbl.find_opt t.hosts key with
     | Some h -> h
     | None ->
@@ -1524,9 +1614,9 @@ module Make (R : RUNNER) = struct
               (if http1_only then `Http1
                else if u.https then
                  if not (allows t `Http2) then `Http1
-                 else if not (allows t `Http1_1) then `Http2
+                 else if not (allows t `Http1) then `Http2
                  else `Unknown
-               else if allows t `Http1_1 then `Http1
+               else if allows t `Http1 then `Http1
                else `Http2);
           }
         in
@@ -1537,7 +1627,12 @@ module Make (R : RUNNER) = struct
     t.closing <- true;
     Hashtbl.iter
       (fun _ h ->
-        List.iter (fun conn -> if unused conn then shutdown conn) h.conns)
+        let waiting = live_waiters h > 0 in
+        List.iter
+          (fun conn ->
+            if unused conn && (conn.ready_once || not waiting) then
+              shutdown conn)
+          h.conns)
       t.hosts
 
   (* Requests *)
@@ -1587,6 +1682,7 @@ module Make (R : RUNNER) = struct
     let abort b =
       if not b.ended then (
         b.ended <- true;
+        Option.iter Gunzip.close b.gunzip;
         (* Over HTTP/1.1, the connection closes with the request. *)
         if Connection.protocol b.conn.c <> Some `Http2 then b.conn.shut <- true;
         Connection.abort b.r;
@@ -1710,9 +1806,7 @@ module Make (R : RUNNER) = struct
         | Ok (Some { len; _ }) when len > max - Buffer.length buf ->
             fail b (`Too_large max)
         | Ok (Some { buf = s; off; len }) ->
-            for i = off to off + len - 1 do
-              Buffer.add_char buf (Bigstringaf.unsafe_get s i)
-            done;
+            Buffer.add_string buf (Bigstringaf.substring s ~off ~len);
             go ()
         | Ok None -> return (Ok (Buffer.contents buf))
         | Error e -> return (Error e)
@@ -1786,6 +1880,9 @@ module Make (R : RUNNER) = struct
       Some (Printf.sprintf "a method %S" (meth_to_string req.meth))
     else if meth_to_string req.meth = "CONNECT" then
       Some "CONNECT, which asks a proxy for a tunnel: httpc opens its own"
+    else if
+      match req.body with Stream { length = Some n; _ } -> n < 0L | _ -> false
+    then Some "a negative body length"
     else
       List.find_map
         (fun (n, v) ->
@@ -1819,7 +1916,7 @@ module Make (R : RUNNER) = struct
      range of the compressed body. As Go's client. *)
   let asks_gzip ~decompress (req : request) =
     decompress
-    && String.uppercase_ascii (meth_to_string req.meth) <> "HEAD"
+    && meth_to_string req.meth <> "HEAD"
     && not
          (List.exists
             (fun (n, _) ->
@@ -1889,20 +1986,18 @@ module Make (R : RUNNER) = struct
               k v)
           in
           let r =
-            lazy
-              (Connection.request conn.c ~upgrade:(upgrade <> None)
-                 ~meth:(meth_to_string req.meth) ~target ~headers ~length
-                 ~on_response:(fun (resp : Connection.response) ->
-                   keep_alive t conn resp.headers;
-                   settle (Ok resp))
-                 ~on_error:(fun e ->
-                   let e = of_connection_error ~reused e in
-                   (match !body_ref with
-                   | Some (b : Body.t) when b.error = None -> b.error <- Some e
-                   | _ -> ());
-                   settle (Error e)))
+            Connection.request conn.c ~upgrade:(upgrade <> None)
+              ~meth:(meth_to_string req.meth) ~target ~headers ~length
+              ~on_response:(fun (resp : Connection.response) ->
+                keep_alive t conn resp.headers;
+                settle (Ok resp))
+              ~on_error:(fun e ->
+                let e = of_connection_error ~reused e in
+                (match !body_ref with
+                | Some (b : Body.t) when b.error = None -> b.error <- Some e
+                | _ -> ());
+                settle (Error e))
           in
-          let r = Lazy.force r in
           busy t h conn;
           let b =
             {
@@ -1947,14 +2042,14 @@ module Make (R : RUNNER) = struct
           in
           progress ();
           (match timeout with
-          | Some d ->
+          | Some d when Float.is_finite d ->
               cancel_timer :=
                 deadline t d (fun () ->
                     if not !settled then (
                       fail_with
                         { sent = Connection.sent r; reused; reason = `Timeout };
                       check_alive t h conn))
-          | None -> ());
+          | _ -> ());
           let send_body () =
             match req.body with
             | Empty -> Connection.close_body r
@@ -1964,10 +2059,15 @@ module Make (R : RUNNER) = struct
             | String s ->
                 (* In pieces, each one progress once written. *)
                 let n = String.length s in
+                let stop_sending () =
+                  b.ended || Connection.body_closed r
+                  || (!settled && b.error <> None)
+                in
                 let rec pump off =
                   if off >= n then (
                     Connection.close_body r;
                     return ())
+                  else if stop_sending () then return ()
                   else
                     let len = min body_piece (n - off) in
                     Connection.write r (String.sub s off len);
@@ -1977,8 +2077,7 @@ module Make (R : RUNNER) = struct
                           ignore)
                     in
                     progress ();
-                    if b.ended || (!settled && b.error <> None) then return ()
-                    else pump (off + len)
+                    if stop_sending () then return () else pump (off + len)
                 in
                 R.spawn t.scope (fun () -> pump 0)
             | Stream { next; length } ->
@@ -1987,63 +2086,72 @@ module Make (R : RUNNER) = struct
                   fail_with
                     { sent = Connection.sent r; reused; reason = `Body m }
                 in
+                let stop_sending () =
+                  b.ended || Connection.body_closed r
+                  || (!settled && b.error <> None)
+                in
                 let rec pump () =
-                  let* chunk =
-                    R.catch
-                      (fun () ->
-                        let* c = next () in
-                        return (Ok c))
-                      (fun e -> return (Error e))
-                  in
-                  match chunk with
-                  | Error e ->
-                      fail_with
-                        {
-                          sent = Connection.sent r;
-                          reused;
-                          reason =
-                            `Body
-                              (match e with
-                              | Failure m -> m
-                              | e -> Printexc.to_string e);
-                        };
-                      return ()
-                  | Ok None -> (
-                      match length with
-                      | Some n when !written < n ->
-                          body_error
-                            (Printf.sprintf
-                               "shorter than its length (%Ld of %Ld bytes)"
-                               !written n);
+                  if stop_sending () then return ()
+                  else
+                    let* chunk =
+                      R.catch
+                        (fun () ->
+                          let* c = next () in
+                          return (Ok c))
+                        (fun e -> return (Error e))
+                    in
+                    if stop_sending () then return ()
+                    else
+                      match chunk with
+                      | Error e ->
+                          fail_with
+                            {
+                              sent = Connection.sent r;
+                              reused;
+                              reason =
+                                `Body
+                                  (match e with
+                                  | Failure m -> m
+                                  | e -> Printexc.to_string e);
+                            };
                           return ()
-                      | _ ->
-                          Connection.close_body r;
-                          return ())
-                  | Ok (Some "") ->
-                      (* Nothing to send. *)
-                      pump ()
-                  | Ok (Some s)
-                    when match length with
-                         | Some n ->
-                             Int64.add !written (Int64.of_int (String.length s))
-                             > n
-                         | None -> false ->
-                      body_error
-                        (Printf.sprintf "longer than its length (%Ld bytes)"
-                           (Option.get length));
-                      return ()
-                  | Ok (Some s) ->
-                      written :=
-                        Int64.add !written (Int64.of_int (String.length s));
-                      Connection.write r s;
-                      let* () =
-                        R.wait (fun k ->
-                            Connection.flush r k;
-                            ignore)
-                      in
-                      progress ();
-                      if b.ended || (!settled && b.error <> None) then return ()
-                      else pump ()
+                      | Ok None -> (
+                          match length with
+                          | Some n when !written < n ->
+                              body_error
+                                (Printf.sprintf
+                                   "shorter than its length (%Ld of %Ld bytes)"
+                                   !written n);
+                              return ()
+                          | _ ->
+                              Connection.close_body r;
+                              return ())
+                      | Ok (Some "") ->
+                          (* Nothing to send; yield so a producer cannot starve
+                             other tasks. *)
+                          let* () = R.yield () in
+                          pump ()
+                      | Ok (Some s)
+                        when match length with
+                             | Some n ->
+                                 Int64.of_int (String.length s)
+                                 > Int64.sub n !written
+                             | None -> false ->
+                          body_error
+                            (Printf.sprintf "longer than its length (%Ld bytes)"
+                               (Option.get length));
+                          return ()
+                      | Ok (Some s) ->
+                          written :=
+                            Int64.add !written (Int64.of_int (String.length s));
+                          Connection.write r s;
+                          let* () =
+                            R.wait (fun k ->
+                                Connection.flush r k;
+                                ignore)
+                          in
+                          progress ();
+                          pump ()
                 in
                 R.spawn t.scope pump
           in
@@ -2089,7 +2197,11 @@ module Make (R : RUNNER) = struct
           List.concat_map
             (fun (n, v) ->
               if String.lowercase_ascii n = "upgrade" then
-                List.map String.trim (String.split_on_char ',' v)
+                List.filter_map
+                  (fun s ->
+                    let s = String.trim s in
+                    if s = "" then None else Some s)
+                  (String.split_on_char ',' v)
               else [])
             headers
         in
@@ -2204,8 +2316,8 @@ module Make (R : RUNNER) = struct
         | Ok _ -> return r)
     | r -> return r
 
-  and attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~upgrade
-      ~queued_until ~idempotent ~unused_only (req : request) =
+  and attempt ?(check_down = true) t ?timeout ~response_timeout ~read_timeout
+      ~gzip ~upgrade ~queued_until ~idempotent ~unused_only (req : request) =
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -2249,7 +2361,7 @@ module Make (R : RUNNER) = struct
               | None -> Direct
               | Some ({ kind = Socks5 | Socks5h; _ } as p) -> Socks p
               | Some p ->
-                  if u.https || upgrade <> None || not (allows t `Http1_1) then
+                  if u.https || upgrade <> None || not (allows t `Http1) then
                     Tunnel p
                   else Forward p
             in
@@ -2271,7 +2383,7 @@ module Make (R : RUNNER) = struct
             | None -> (
                 let h = host ~http1_only:(upgrade <> None) t u route in
                 match h.down with
-                | Some (until, msg) when R.now () < until ->
+                | Some (until, msg) when check_down && R.now () < until ->
                     return
                       (Error
                          {
@@ -2285,7 +2397,7 @@ module Make (R : RUNNER) = struct
                     in
                     let left = queued_until -. R.now () in
                     let* acquired =
-                      if left <= 0. then return (Error not_placed)
+                      if left < 0. then return (Error not_placed)
                       else
                         R.wait (fun k ->
                             let cancel_timer = ref ignore in
@@ -2297,17 +2409,27 @@ module Make (R : RUNNER) = struct
                               { done_ = false; idempotent; unused_only; give }
                             in
                             Queue.push w h.waiters;
-                            if Float.is_finite left then
-                              cancel_timer :=
-                                R.timer t.scope left (fun () ->
-                                    if not w.done_ then (
-                                      w.done_ <- true;
-                                      k (Error not_placed);
-                                      dispatch t h));
-                            dispatch t h;
+                            dispatch ~may_open:(left > 0.) t h;
+                            if not w.done_ then
+                              if left = 0. then (
+                                w.done_ <- true;
+                                w.give <- ignore;
+                                k (Error not_placed);
+                                compact_waiters h)
+                              else if Float.is_finite left then
+                                cancel_timer :=
+                                  R.timer t.scope left (fun () ->
+                                      if not w.done_ then (
+                                        w.done_ <- true;
+                                        w.give <- ignore;
+                                        k (Error not_placed);
+                                        compact_waiters h;
+                                        dispatch t h));
                             fun () ->
                               w.done_ <- true;
-                              !cancel_timer ())
+                              w.give <- ignore;
+                              !cancel_timer ();
+                              compact_waiters h)
                     in
                     match acquired with
                     | Error e -> return (Error e)
@@ -2319,9 +2441,9 @@ module Make (R : RUNNER) = struct
                         else (
                           (* It went away, or closed, since it was given. *)
                           changed t h conn;
-                          attempt t ?timeout ~response_timeout ~read_timeout
-                            ~gzip ~upgrade ~queued_until ~idempotent
-                            ~unused_only req)))))
+                          attempt ~check_down:false t ?timeout ~response_timeout
+                            ~read_timeout ~gzip ~upgrade ~queued_until
+                            ~idempotent ~unused_only req)))))
 
   let send t = send_ ~upgrade:None t
 
@@ -2334,14 +2456,11 @@ module Make (R : RUNNER) = struct
     match r with
     | Error e -> return (Error e)
     | Ok resp ->
-        R.catch
+        R.protect
           (fun () ->
             let* v = f resp in
-            Body.release resp.body;
             return (Ok v))
-          (fun exn ->
-            Body.release resp.body;
-            R.fail exn)
+          ~finally:(fun () -> Body.release resp.body)
 
   module Upgraded = struct
     type t = {
@@ -2368,6 +2487,8 @@ module Make (R : RUNNER) = struct
           return (Ok (Some s))
       | None, Some v -> return v
       | None, None ->
+          if u.waiter <> None then
+            invalid_arg "Httpc.Client.Upgraded.read: already reading";
           R.wait (fun k ->
               u.waiter <- Some k;
               let give v =

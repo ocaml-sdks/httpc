@@ -141,94 +141,113 @@ let of_url url =
               String.sub authority (i + 1) (String.length authority - i - 1) )
         | None -> (None, authority)
       in
-      let host, port =
+      let is_ipv6_literal s =
+        s <> "" && String.contains s ':'
+        && String.for_all
+             (function
+               | '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' | ':' | '.' -> true
+               | _ -> false)
+             s
+      in
+      let host_port =
         if String.length hostport > 0 && hostport.[0] = '[' then
           match String.index_opt hostport ']' with
-          | None -> ("", None)
+          | None -> None
           | Some j ->
+              let host = String.sub hostport 1 (j - 1) in
               let rest =
                 String.sub hostport (j + 1) (String.length hostport - j - 1)
               in
-              ( String.sub hostport 1 (j - 1),
-                if rest = "" then None
-                else if rest.[0] = ':' then
-                  Some (String.sub rest 1 (String.length rest - 1))
-                else Some rest )
+              if not (is_ipv6_literal host) then None
+              else if rest = "" then Some (host, None)
+              else if rest.[0] = ':' then
+                Some (host, Some (String.sub rest 1 (String.length rest - 1)))
+              else None
         else
-          match String.rindex_opt hostport ':' with
-          | Some j ->
-              ( String.sub hostport 0 j,
-                Some
-                  (String.sub hostport (j + 1) (String.length hostport - j - 1))
-              )
-          | None -> (hostport, None)
-      in
-      let port =
-        match port with
-        | None | Some "" -> Some (default_port kind)
-        | Some p when not (Syntax.is_digits p) -> None
-        | Some p -> (
-            match int_of_string_opt p with
-            | Some p when p > 0 && p < 65536 -> Some p
-            | _ -> None)
-      in
-      match port with
-      | _ when host = "" -> Error "the proxy's URL has no host"
-      | _ when not (Syntax.is_authority host) ->
-          Error
-            "the proxy's host has characters that a URL does not allow there"
-      | None -> Error "the proxy's URL has a bad port"
-      | Some port -> (
-          let host = String.lowercase_ascii host in
-          let credentials =
-            match userinfo with
-            | None | Some "" -> None
-            | Some u ->
-                let user, password =
-                  match String.index_opt u ':' with
-                  | Some i ->
-                      ( String.sub u 0 i,
-                        String.sub u (i + 1) (String.length u - i - 1) )
-                  | None -> (u, "")
-                in
-                Some (percent_decode user, percent_decode password)
+          let host, port =
+            match String.rindex_opt hostport ':' with
+            | Some j ->
+                ( String.sub hostport 0 j,
+                  Some
+                    (String.sub hostport (j + 1)
+                       (String.length hostport - j - 1)) )
+            | None -> (hostport, None)
           in
-          match (kind, credentials) with
-          | (Socks5 | Socks5h), Some (user, password)
-            when String.length user > 255 || String.length password > 255 ->
-              (* RFC 1929: a byte gives each one's length. *)
+          if String.exists (fun c -> c = ':' || c = '[' || c = ']') host then
+            None
+          else Some (host, port)
+      in
+      match host_port with
+      | None -> Error "the proxy's URL has a bad host"
+      | Some (host, port) -> (
+          let port =
+            match port with
+            | None | Some "" -> Some (default_port kind)
+            | Some p when not (Syntax.is_digits p) -> None
+            | Some p -> (
+                match int_of_string_opt p with
+                | Some p when p > 0 && p < 65536 -> Some p
+                | _ -> None)
+          in
+          match port with
+          | _ when host = "" -> Error "the proxy's URL has no host"
+          | _ when not (Syntax.is_authority host) ->
               Error
-                "the SOCKS5 proxy's user or password is longer than 255 bytes"
-          | (Socks5 | Socks5h), Some ("", _) ->
-              Error "the SOCKS5 proxy's URL has a password but no user"
-          | _ ->
-              let authorization =
-                match (kind, credentials) with
-                | (Http | Https), Some (user, password) ->
-                    Some ("Basic " ^ base64 (user ^ ":" ^ password))
-                | _ -> None
-              in
+                "the proxy's host has characters that a URL does not allow \
+                 there"
+          | None -> Error "the proxy's URL has a bad port"
+          | Some port -> (
+              let host = String.lowercase_ascii host in
               let credentials =
-                match kind with
-                | Socks5 | Socks5h -> credentials
-                | Http | Https -> None
+                match userinfo with
+                | None | Some "" -> None
+                | Some u ->
+                    let user, password =
+                      match String.index_opt u ':' with
+                      | Some i ->
+                          ( String.sub u 0 i,
+                            String.sub u (i + 1) (String.length u - i - 1) )
+                      | None -> (u, "")
+                    in
+                    Some (percent_decode user, percent_decode password)
               in
-              Ok
-                {
-                  kind;
-                  host;
-                  port;
-                  authorization;
-                  credentials;
-                  key =
-                    String.concat "/"
-                      ([ scheme_name kind; host; string_of_int port ]
-                      @
-                      match (authorization, credentials) with
-                      | Some a, _ -> [ a ]
-                      | None, Some (u, p) -> [ base64 u ^ ":" ^ base64 p ]
-                      | None, None -> [ "" ]);
-                }))
+              match (kind, credentials) with
+              | (Socks5 | Socks5h), Some (user, password)
+                when String.length user > 255 || String.length password > 255 ->
+                  (* RFC 1929: a byte gives each one's length. *)
+                  Error
+                    "the SOCKS5 proxy's user or password is longer than 255 \
+                     bytes"
+              | (Socks5 | Socks5h), Some ("", _) ->
+                  Error "the SOCKS5 proxy's URL has a password but no user"
+              | _ ->
+                  let authorization =
+                    match (kind, credentials) with
+                    | (Http | Https), Some (user, password) ->
+                        Some ("Basic " ^ base64 (user ^ ":" ^ password))
+                    | _ -> None
+                  in
+                  let credentials =
+                    match kind with
+                    | Socks5 | Socks5h -> credentials
+                    | Http | Https -> None
+                  in
+                  Ok
+                    {
+                      kind;
+                      host;
+                      port;
+                      authorization;
+                      credentials;
+                      key =
+                        String.concat "/"
+                          ([ scheme_name kind; host; string_of_int port ]
+                          @
+                          match (authorization, credentials) with
+                          | Some a, _ -> [ a ]
+                          | None, Some (u, p) -> [ base64 u ^ ":" ^ base64 p ]
+                          | None, None -> [ "" ]);
+                    })))
 
 (* noproxy.c *)
 
@@ -246,7 +265,8 @@ let match_host token name =
     if n > 0 && token.[0] = '.' then String.sub token 1 (n - 1) else token
   in
   let t = String.length token and n = String.length name in
-  if t = n then String.lowercase_ascii token = String.lowercase_ascii name
+  if t = 0 then false
+  else if t = n then String.lowercase_ascii token = String.lowercase_ascii name
   else if t < n then
     name.[n - t - 1] = '.'
     && String.lowercase_ascii token
@@ -374,10 +394,15 @@ let resolve ?(getenv = Sys.getenv_opt) config =
 (* The CONNECT exchange *)
 
 let authority ~host ~port =
-  if String.contains host ':' then Printf.sprintf "[%s]:%d" host port
+  let n = String.length host in
+  if n >= 2 && host.[0] = '[' && host.[n - 1] = ']' then
+    Printf.sprintf "%s:%d" host port
+  else if String.contains host ':' then Printf.sprintf "[%s]:%d" host port
   else Printf.sprintf "%s:%d" host port
 
 let connect_request p ~host ~port =
+  if host = "" || String.exists (fun c -> c <= ' ' || c = '\127') host then
+    invalid_arg "Httpc.Proxy.connect_request: invalid host";
   let a = authority ~host ~port in
   String.concat ""
     ([ "CONNECT "; a; " HTTP/1.1\r\nHost: "; a; "\r\n" ]
@@ -400,8 +425,10 @@ let status line =
   if
     n >= 12
     && String.sub line 0 7 = "HTTP/1."
+    && line.[7] >= '0'
+    && line.[7] <= '9'
     && line.[8] = ' '
-    && (n = 12 || line.[12] = ' ' || line.[12] = '\r')
+    && (n = 12 || line.[12] = ' ' || (n = 13 && line.[12] = '\r'))
   then
     match (line.[9], line.[10], line.[11]) with
     | ('1' .. '9' as a), ('0' .. '9' as b), ('0' .. '9' as c) ->
@@ -484,25 +511,27 @@ let socks_address ?address host =
           else Ok (byte 3 ^ byte n ^ host))
 
 let socks_start (p : t) ?address ~host ~port () =
-  match socks_address ?address host with
-  | Error m -> Error m
-  | Ok address ->
-      let greeting =
-        (* VER, NMETHODS, METHODS: none, and a user and a password if the
+  if port < 0 || port > 65535 then Error "SOCKS5: bad port"
+  else
+    match socks_address ?address host with
+    | Error m -> Error m
+    | Ok address ->
+        let greeting =
+          (* VER, NMETHODS, METHODS: none, and a user and a password if the
            URL gives them. *)
-        match p.credentials with
-        | None -> "\005\001\000"
-        | Some _ -> "\005\002\000\002"
-      in
-      Ok
-        ( {
-            credentials = p.credentials;
-            (* VER, CMD (CONNECT), RSV, ATYP and DST.ADDR, DST.PORT *)
-            request = "\005\001\000" ^ address ^ port_bytes port;
-            input = Buffer.create 32;
-            phase = Method;
-          },
-          greeting )
+          match p.credentials with
+          | None -> "\005\001\000"
+          | Some _ -> "\005\002\000\002"
+        in
+        Ok
+          ( {
+              credentials = p.credentials;
+              (* VER, CMD (CONNECT), RSV, ATYP and DST.ADDR, DST.PORT *)
+              request = "\005\001\000" ^ address ^ port_bytes port;
+              input = Buffer.create 32;
+              phase = Method;
+            },
+            greeting )
 
 let socks_auth (user, password) =
   String.concat ""

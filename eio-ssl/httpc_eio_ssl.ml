@@ -1,7 +1,14 @@
 (* Httpc_eio with OpenSSL (ocaml-ssl, through eio-ssl) as the runner's own
    TLS: Runner_tls. *)
 
-let init = lazy (Ssl.init ())
+let init =
+  let mutex = Mutex.create () and done_ = ref false in
+  fun () ->
+    if not !done_ then
+      Mutex.protect mutex (fun () ->
+          if not !done_ then (
+            Ssl.init ();
+            done_ := true))
 
 (* The client certificate: the first of the chain, its key, and the
    intermediates, which OpenSSL sends after it. OpenSSL's messages do not
@@ -27,7 +34,7 @@ let use_certificate ctx (c : Httpc.Client.certificate) =
       )
 
 let configure ?ca_file ctx =
-  Lazy.force init;
+  init ();
   Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
   (* Security level 2 whatever the system's configuration (RSA keys of
      2048 bits, no SHA-1), and no finite-field Diffie-Hellman before TLS
@@ -42,7 +49,7 @@ let configure ?ca_file ctx =
   Ssl.set_verify ctx [ Ssl.Verify_peer ] None
 
 let context ?ca_file ?certificate () =
-  Lazy.force init;
+  init ();
   let ctx =
     Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
   in
@@ -102,7 +109,7 @@ module Checked = struct
   let single_read t buf =
     match Eio.Flow.single_read t.flow buf with
     | n ->
-        t.heard <- true;
+        if n > 0 then t.heard <- true;
         n
     | exception (Eio_ssl.Exn.Ssl_exception e as exn) -> (
         match refusal t.ssl ~heard:t.heard e with
@@ -124,21 +131,22 @@ module Openssl = struct
   type config = { ctx : Ssl.context Lazy.t }
 
   let connect { ctx } ~host ~port:_ ~alpn socket =
-    let c = Eio_ssl.Context.create ~ctx:(Lazy.force ctx) socket in
-    let ssl = Eio_ssl.Context.ssl_socket c in
-    (match Unix.inet_addr_of_string host with
-    | _ -> Ssl.set_ip ssl host
-    | exception Failure _ ->
-        Ssl.set_client_SNI_hostname ssl host;
-        Ssl.set_host ssl host);
-    if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
-    match Eio_ssl.connect c with
-    | flow -> (
-        match check_peer ssl with
-        | () ->
-            ( checked (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl,
-              Ssl.get_negotiated_alpn_protocol ssl )
-        | exception Failure m -> failwith ("TLS: " ^ m))
+    match
+      let c = Eio_ssl.Context.create ~ctx:(Lazy.force ctx) socket in
+      let ssl = Eio_ssl.Context.ssl_socket c in
+      (match Unix.inet_addr_of_string host with
+      | _ -> Ssl.set_ip ssl host
+      | exception Failure _ ->
+          Ssl.set_client_SNI_hostname ssl host;
+          Ssl.set_hostflags ssl [ Ssl.No_partial_wildcards ];
+          Ssl.set_host ssl host);
+      if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
+      let flow = Eio_ssl.connect c in
+      check_peer ssl;
+      ( checked (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl,
+        Ssl.get_negotiated_alpn_protocol ssl )
+    with
+    | res -> res
     | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> failwith ("TLS: " ^ message e)
 end

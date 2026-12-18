@@ -2,9 +2,10 @@
  (name httpc)
  (public_name httpc)
  (private_modules gunzip syntax)
- (flags (:standard -open Navette_wire))
+ (flags
+  (:standard -open Navette_wire))
  (libraries
-  navette_kit
+  navette-kit
   navette-wire
   tls
   x509

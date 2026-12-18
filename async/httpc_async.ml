@@ -52,6 +52,8 @@ type context = {
   waits : (int, context -> unit) Hashtbl.t;
       (** The waits in progress under it, nested contexts included, with
           the function that stops each. *)
+  cleanups : (int, unit -> unit) Hashtbl.t;
+      (** Finalizers registered by [protect] under this context. *)
   stopped : unit Ivar.t;
       (** A wait was stopped: the result is [`Interrupted]. *)
   parent : context option;
@@ -64,6 +66,11 @@ let key : context Core.Type_equal.Id.t =
 let current () = Async_kernel.Async_kernel_scheduler.find_local key
 let outside f = Async_kernel.Async_kernel_scheduler.with_local key None ~f
 
+let run_cleanups ctx =
+  let fs = Hashtbl.fold (fun _ f l -> f :: l) ctx.cleanups [] in
+  Hashtbl.clear ctx.cleanups;
+  List.iter (fun f -> try f () with _ -> ()) fs
+
 let fire ctx =
   ctx.fired <- true;
   let stops = Hashtbl.fold (fun _ stop l -> stop :: l) ctx.waits [] in
@@ -74,12 +81,14 @@ let with_interrupt ~interrupt f =
     {
       fired = false;
       waits = Hashtbl.create 1;
+      cleanups = Hashtbl.create 1;
       stopped = Ivar.create ();
       parent = current ();
     }
   in
   let result =
-    Async_kernel.Async_kernel_scheduler.with_local key (Some ctx) ~f
+    Async_kernel.Monitor.try_with ~extract_exn:true (fun () ->
+        Async_kernel.Async_kernel_scheduler.with_local key (Some ctx) ~f)
   in
   Deferred.upon
     (Deferred.choose
@@ -94,7 +103,7 @@ let with_interrupt ~interrupt f =
   Deferred.choose
     [
       Deferred.choice (Ivar.read ctx.stopped) (fun () -> `Interrupted);
-      Deferred.choice result (fun v -> `Ok v);
+      Deferred.choice result (function Ok v -> `Ok v | Error e -> raise e);
     ]
 
 let next_wait = ref 0
@@ -126,6 +135,7 @@ let wait_under chain register =
         | [] -> ()
         | c :: rest ->
             Ivar.fill_if_empty c.stopped ();
+            run_cleanups c;
             if c != upto then signal rest
       in
       signal chain)
@@ -138,16 +148,32 @@ let wait_under chain register =
      | [] -> List.iter (fun c -> Hashtbl.replace c.waits id stop) chain);
   Ivar.read result
 
+let chain_of ctx =
+  let rec go c = c :: (match c.parent with Some p -> go p | None -> []) in
+  go ctx
+
 let wait register =
   match current () with
   | None ->
       Deferred.create (fun result ->
           ignore (register (Ivar.fill_if_empty result) : unit -> unit))
-  | Some ctx ->
-      let rec chain c =
-        c :: (match c.parent with Some p -> chain p | None -> [])
-      in
-      wait_under (chain ctx) register
+  | Some ctx -> wait_under (chain_of ctx) register
+
+let protect f ~finally =
+  let once = ref false in
+  let chain = match current () with None -> [] | Some ctx -> chain_of ctx in
+  incr next_wait;
+  let id = !next_wait in
+  let run_finally () =
+    if not !once then (
+      once := true;
+      List.iter (fun c -> Hashtbl.remove c.cleanups id) chain;
+      finally ())
+  in
+  List.iter (fun c -> Hashtbl.replace c.cleanups id run_finally) chain;
+  Async_kernel.Monitor.try_with ~extract_exn:true f >>= fun res ->
+  run_finally ();
+  match res with Ok v -> Deferred.return v | Error e -> raise e
 
 (* The socket's own flow, without TLS. The file descriptor is
    non-blocking: a read or a write that would block waits for the
@@ -216,6 +242,7 @@ module Make_runner (T : TLS) = struct
   let bind d f = Deferred.bind d ~f
   let fail = raise
   let catch = catch
+  let protect = protect
   let wait = wait
 
   (* A monotonic clock: setting the system's clock moves no deadline. *)
@@ -337,25 +364,29 @@ module Make_runner (T : TLS) = struct
         Option.iter (fun d -> Deferred.upon d close_fd) !attempt;
         failwith "the connection attempt was stopped"
 
-  (* For SOCKS5: IPv6 addresses first, then IPv4 ones. *)
+  (* For SOCKS5: IPv6 addresses first, then IPv4 ones, resolved concurrently. *)
   let resolve _ host =
     let ips family =
       Deferred.map (resolve ~host ~port:0 family) ~f:(List.filter_map ip)
     in
-    ips `V6 >>= fun v6 ->
-    ips `V4 >>= fun v4 ->
-    return
-      (List.fold_left
-         (fun l a -> if List.mem a l then l else l @ [ a ])
-         [] (v6 @ v4))
+    catch
+      (fun () ->
+        let d6 = ips `V6 and d4 = ips `V4 in
+        d6 >>= fun v6 ->
+        d4 >>= fun v4 ->
+        return
+          (List.fold_left
+             (fun l a -> if List.mem a l then l else l @ [ a ])
+             [] (v6 @ v4)))
+      (fun e -> failwith (message e))
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls { tls } s ~host ~port ~alpn =
     catch
       (fun () ->
-        Deferred.map (T.connect tls ~host ~port ~alpn s.fd)
-          ~f:(fun (flow, chosen) ->
-            ({ s with flow; plain = false; closed = false }, chosen)))
+        T.connect tls ~host ~port ~alpn s.fd >>= fun (flow, chosen) ->
+        if s.closed then failwith "the connection closed"
+        else return ({ s with flow; plain = false; closed = false }, chosen))
       (fun e ->
         if not s.closed then (
           s.closed <- true;
@@ -406,13 +437,26 @@ include Httpc.Client.Make (Runner)
 
 (* ocaml-tls needs Mirage_crypto_rng's generator. *)
 let seed_rng =
-  let seeded = ref false in
+  let state = Atomic.make 0 in
   fun () ->
-    if not !seeded then (
-      seeded := true;
-      match Mirage_crypto_rng.generate 1 with
-      | _ -> ()
-      | exception _ -> Mirage_crypto_rng_unix.use_default ())
+    let rec loop () =
+      match Atomic.get state with
+      | 2 -> ()
+      | 0 ->
+          if Atomic.compare_and_set state 0 1 then (
+            match
+              match Mirage_crypto_rng.generate 1 with
+              | _ -> ()
+              | exception _ -> Mirage_crypto_rng_unix.use_default ()
+            with
+            | () -> Atomic.set state 2
+            | exception e ->
+                Atomic.set state 0;
+                raise e)
+          else loop ()
+      | _ -> loop ()
+    in
+    loop ()
 
 (* ocaml-tls, with the system's CA certificates. *)
 let system_tls () =

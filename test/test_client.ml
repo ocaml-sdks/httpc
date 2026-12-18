@@ -1018,7 +1018,7 @@ let () =
 
 let () =
   test "HTTP/2 not offered: HTTP/1.1" ~tls:C.Runner_tls
-    ~config:{ C.default_config with protocols = [ `Http1_1 ] } (fun client ->
+    ~config:{ C.default_config with protocols = [ `Http1 ] } (fun client ->
       serve2
         ~h1:(fun reqd -> respond reqd `OK "HTTP/1.1")
         (fun _ _ reqd -> respond2 reqd `OK "HTTP/2");
@@ -2082,3 +2082,119 @@ let () =
           let* b = Client.Body.to_string resp.body in
           Vrun.return
             (match b with Ok b -> b | Error e -> C.error_to_string e)))
+
+let () =
+  print "== invalid config rejected";
+  List.iter
+    (fun (label, cfg) ->
+      match Client.create ~tls:C.No_tls ~config:cfg () with
+      | _ -> print "%s: accepted?" label
+      | exception Invalid_argument m -> print "%s: %s" label m)
+    [
+      ("max_connections = 0", { C.default_config with max_connections = 0 });
+      ( "http2_idle_ping_interval = 0",
+        { C.default_config with http2_idle_ping_interval = 0. } );
+    ]
+
+let () =
+  test "non_idempotent_reuse = 0 does not loop on a new connection"
+    ~config:{ C.default_config with non_idempotent_reuse = 0. } (fun client ->
+      serve (fun _ conn reqd ->
+          respond reqd `OK (Printf.sprintf "conn %d" conn));
+      let post () =
+        let* r =
+          Client.with_response client
+            {
+              meth = `POST;
+              url = "http://example.test/";
+              headers = [];
+              body = Empty;
+            } (fun resp -> Client.Body.to_string resp.body)
+        in
+        (match r with
+        | Ok (Ok b) -> print "%s" b
+        | Ok (Error e) | Error e -> print "%s" (C.error_to_string e));
+        Vrun.return ()
+      in
+      let* () = post () in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 0.001 k;
+            ignore)
+      in
+      post ())
+
+let () =
+  test "non-finite per-request timeout and negative stream length"
+    (fun client ->
+      serve (fun _ _ reqd -> respond reqd `OK "ok");
+      let req ~timeout =
+        let* r =
+          Client.with_response client ~timeout
+            {
+              meth = `GET;
+              url = "http://example.test/";
+              headers = [];
+              body = Empty;
+            } (fun resp -> Client.Body.to_string resp.body)
+        in
+        print "timeout %g: %s" timeout
+          (match r with
+          | Ok (Ok b) -> b
+          | Ok (Error e) | Error e -> C.error_to_string e);
+        Vrun.return ()
+      in
+      let* () = req ~timeout:infinity in
+      let* () = req ~timeout:nan in
+      let* r =
+        Client.send client
+          {
+            meth = `POST;
+            url = "http://example.test/";
+            headers = [];
+            body =
+              Client.Stream
+                { length = Some (-1L); next = (fun () -> Vrun.return None) };
+          }
+      in
+      print "negative stream: %s"
+        (match r with Ok _ -> "ok?" | Error e -> C.error_to_string e);
+      Vrun.return ())
+
+let () =
+  test "with_response cancelled outside httpc wait releases connection"
+    ~config:{ C.default_config with max_connections = 1 } (fun client ->
+      serve (fun _ _ reqd -> respond reqd `OK "hello");
+      let p =
+        Client.with_response client
+          {
+            meth = `GET;
+            url = "http://example.test/";
+            headers = [];
+            body = Empty;
+          } (fun _resp ->
+            Vrun.wait (fun k ->
+                let cancel = Vrun.timer () 10. k in
+                cancel))
+      in
+      let* () = tick () in
+      let* () = tick () in
+      Vrun.cancel p;
+      let* () = tick () in
+      fetch client "http://example.test/after")
+
+let () =
+  test "close during in-flight connect completes waiting request" (fun client ->
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Slow
+             (1., fun () -> Server.create (fun reqd -> respond reqd `OK "done")));
+      let p = fetch client "http://example.test/" in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 0.2 k;
+            ignore)
+      in
+      Client.close client;
+      let* () = p in
+      tick ())

@@ -40,3 +40,5 @@ https://exämple.test/: the URL's host has characters that a URL does not allow 
 https://example.test/a b: the URL's path or query has spaces or control characters: they go percent-encoded
 https://example.test:99999/: bad port in the URL
 https://:443/: no host in the URL
+http://example.test:/: https false, host example.test, port 80, target /, authority example.test
+http://[foo!bar]/: bad host in the URL

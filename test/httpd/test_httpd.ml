@@ -123,7 +123,7 @@ let echo (r : S.request) =
           (Printf.sprintf "%s %s %s, %d bytes%s"
              (Navette_kit.Method.to_string r.meth)
              r.target
-             (match List.assoc_opt "host" r.headers with
+             (match Navette_kit.Headers.get r.headers "host" with
              | Some h -> "to " ^ h
              | None -> "no host")
              (String.length body)
@@ -149,7 +149,7 @@ let () =
     ~server_tls:(server_tls [ "http/1.1" ]) echo (fun client _ ->
       fetch client (request "https://example.test/"));
   test "TLS, without ALPN" ~tls:(C.Ocaml_tls authenticator)
-    ~protocols:[ `Http1_1 ] ~server_tls:(server_tls []) echo (fun client _ ->
+    ~protocols:[ `Http1 ] ~server_tls:(server_tls []) echo (fun client _ ->
       fetch client (request "https://example.test/"))
 
 (* Large bodies both ways, through buffers of 64 KiB. *)
@@ -492,3 +492,149 @@ let () =
   test "the server closes, over HTTP/1.1" handler close;
   test "the server closes, over HTTP/2" ~protocols:[ `Http2_cleartext ] handler
     close
+
+let () =
+  print "== invalid server config";
+  List.iter
+    (fun (label, config) ->
+      match S.create ~config () echo with
+      | _ -> print "%s: accepted?" label
+      | exception Invalid_argument m -> print "%s: %s" label m)
+    [
+      ("empty protocols", { Httpd.Server.default_config with protocols = [] });
+      ( "negative max_concurrent_streams",
+        { Httpd.Server.default_config with max_concurrent_streams = -1 } );
+      ( "small stream_window",
+        { Httpd.Server.default_config with stream_window = 100 } );
+    ]
+
+let () =
+  test "TLS enforces protocols = [Http2]" ~tls:(C.Ocaml_tls authenticator)
+    ~protocols:[ `Http1 ] ~server_tls:(server_tls [ "http/1.1" ])
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http2 ] } echo
+    (fun client _ -> fetch client (request "https://example.test/"));
+  test "204 suppresses body"
+    (fun _ -> return (S.response 204 (String "must not be sent")))
+    (fun client _ ->
+      let* () = fetch client (request "http://example.test/") in
+      fetch client (request "http://example.test/"));
+  test "invalid status code over HTTP/2 aborts instead of hanging"
+    ~protocols:[ `Http2_cleartext ]
+    (fun _ -> return (S.response 0 Empty))
+    (fun client _ -> fetch client (request "http://example.test/"));
+  test "CRLF in response header is rejected"
+    (fun _ ->
+      return (S.response ~headers:[ ("x-bad", "a\r\nb: c") ] 200 (String "no")))
+    (fun client _ -> fetch client (request "http://example.test/"));
+  test "Empty response with trailers over HTTP/2"
+    ~protocols:[ `Http2_cleartext ]
+    (fun _ ->
+      return
+        (S.response
+           ~trailers:(fun () -> return [ ("grpc-status", "3") ])
+           200 Empty))
+    (fun client _ -> fetch client (request "http://example.test/"));
+  test "mismatched stream length is aborted"
+    (fun _ ->
+      let sent = ref false in
+      return
+        (S.response 200
+           (Stream
+              {
+                length = Some 10L;
+                next =
+                  (fun () ->
+                    if !sent then return None
+                    else (
+                      sent := true;
+                      return (Some "short")));
+              })))
+    (fun client _ -> fetch client (request "http://example.test/"));
+  test "HTTP/1.1 GET with client half-close still gets response"
+    (fun _ ->
+      let* () = ticks 5 in
+      return (S.response 200 (String "after half-close")))
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      in
+      Buffer.add_string up.data "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+      up.eof <- true;
+      let placeholder = Server.raw ignore in
+      let sock : Vrun.socket =
+        { server = placeholder; closed = false; link = Some (up, down) }
+      in
+      let* () = S.serve server sock in
+      let resp = Buffer.contents down.data in
+      print "got 200 and body: %b"
+        (String.starts_with ~prefix:"HTTP/1.1 200" resp
+        && String.length resp > 40);
+      return ());
+  test "HTTP/2 abrupt FIN while reading body fails instead of hanging"
+    (fun r ->
+      let* b = S.Body.to_string r.body in
+      print "h2 read after FIN: %s"
+        (match b with
+        | Ok _ -> "ok?"
+        | Error (`Ended _) -> "ended"
+        | Error `Too_large -> "too large");
+      return (S.response 200 Empty))
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      in
+      (* Client preface + empty SETTINGS + HEADERS stream 1 (no END_STREAM,
+         END_HEADERS): :method=POST (0x83), :path=/ (0x84), :scheme=http
+         (0x86) *)
+      let settings = "\x00\x00\x00\x04\x00\x00\x00\x00\x00" in
+      let headers = "\x83\x84\x86" in
+      let frame = "\x00\x00\x03\x01\x04\x00\x00\x00\x01" ^ headers in
+      Buffer.add_string up.data
+        ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ^ settings ^ frame);
+      let placeholder = Server.raw ignore in
+      let sock : Vrun.socket =
+        { server = placeholder; closed = false; link = Some (up, down) }
+      in
+      Vrun.after 0.1 (fun () -> up.eof <- true);
+      S.serve server sock);
+  test "Body.to_string ?max rejects oversized and negative max"
+    (fun r ->
+      let* b = S.Body.to_string ~max:3 r.body in
+      return
+        (S.response 200
+           (String
+              (match b with
+              | Ok s -> "ok:" ^ s
+              | Error `Too_large -> "too large"
+              | Error (`Ended m) -> "ended:" ^ m))))
+    (fun client _ ->
+      fetch client
+        (request ~meth:`POST ~body:(Client.String "12345")
+           "http://example.test/"));
+  test "HTTP/1.1 oversized head of many short headers is rejected" echo
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 1024; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      in
+      Buffer.add_string up.data "GET / HTTP/1.1\r\nHost: example.test\r\n";
+      let line = "X-Pad: 0123456789abcdef\r\n" in
+      for _ = 1 to 50_000 do
+        Buffer.add_string up.data line
+      done;
+      Buffer.add_string up.data "\r\n";
+      let placeholder = Server.raw ignore in
+      let sock : Vrun.socket =
+        { server = placeholder; closed = false; link = Some (up, down) }
+      in
+      let* () = S.serve server sock in
+      print "closed without 200: %b"
+        (not
+           (String.starts_with ~prefix:"HTTP/1.1 200"
+              (Buffer.contents down.data)));
+      return ())

@@ -1,5 +1,17 @@
 ; httpc with many requests at once, over HTTP/2 or HTTP/1.1: bench/run_h2.sh.
+
 (executable
  (name bench_h2)
- (libraries httpc navette-eio.httpc navette-eio-ssl.httpc navette-lwt.httpc navette-lwt-ssl.httpc x509
-  ptime.clock.os eio eio_main lwt lwt.unix unix))
+ (libraries
+  httpc
+  navette-eio.httpc
+  navette-eio-ssl.httpc
+  navette-lwt.httpc
+  navette-lwt-ssl.httpc
+  x509
+  ptime.clock.os
+  eio
+  eio_main
+  lwt
+  lwt.unix
+  unix))

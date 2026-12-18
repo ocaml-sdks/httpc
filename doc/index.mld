@@ -6,10 +6,12 @@ ocaml-tls, or through OpenSSL with the [-ssl] packages.
 
 {1 Getting started}
 
-httpc is not on opam yet. To use it, pin it from its repository:
+httpc is not on opam yet. To use it, pin the repository without installing
+all packages at once, then install the driver for your runtime:
 
 {[
-opam pin add git+https://github.com/ocaml-sdks/httpc.git
+opam pin add -n git+https://github.com/ocaml-sdks/httpc.git
+opam install navette-eio
 ]}
 
 Then pick the package for your concurrency library, and its library
@@ -17,8 +19,10 @@ Then pick the package for your concurrency library, and its library
 has a page with examples:
 
 - {{:../navette-eio/Httpc_eio/index.html}[Httpc_eio]}, in [navette-eio],
-  for Eio, and {{:../navette-eio-ssl/Httpc_eio_ssl/index.html}[Httpc_eio_ssl]},
-  in [navette-eio-ssl], the same with OpenSSL;
+  for Eio (OCaml 5.1+), and
+  {{:../navette-eio-ssl/Httpc_eio_ssl/index.html}[Httpc_eio_ssl]}, in
+  [navette-eio-ssl], the same with OpenSSL (requires a development pin of
+  [eio-ssl]; see the README);
 - {{:../navette-lwt/Httpc_lwt/index.html}[Httpc_lwt]}, in [navette-lwt],
   for Lwt, and {{:../navette-lwt-ssl/Httpc_lwt_ssl/index.html}[Httpc_lwt_ssl]},
   in [navette-lwt-ssl], the same with OpenSSL;

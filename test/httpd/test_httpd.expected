@@ -1,6 +1,6 @@
 == HTTP/1.1 in clear
-200 GET /a?b=c no host, 0 bytes over HTTP/1.1
-200 POST /post no host, 5 bytes over HTTP/1.1
+200 GET /a?b=c to example.test, 0 bytes over HTTP/1.1
+200 POST /post to example.test, 5 bytes over HTTP/1.1
 client connections: 1, server connections: 1
 == HTTP/2 in clear, by prior knowledge
 200 GET /a?b=c to example.test, 0 bytes over HTTP/2
@@ -10,10 +10,10 @@ client connections: 1, server connections: 1
 200 GET / to example.test, 0 bytes, https over HTTP/2
 client connections: 1, server connections: 1
 == TLS, where ALPN chooses HTTP/1.1
-200 GET / no host, 0 bytes, https over HTTP/1.1
+200 GET / to example.test, 0 bytes, https over HTTP/1.1
 client connections: 1, server connections: 1
 == TLS, without ALPN
-200 GET / no host, 0 bytes, https over HTTP/1.1
+200 GET / to example.test, 0 bytes, https over HTTP/1.1
 client connections: 1, server connections: 1
 == a megabyte back, as it comes, over HTTP/1.1
 200, the same body: true
@@ -95,4 +95,41 @@ client connections: 0, server connections: 0
 == the server closes, over HTTP/2
 closed before the response
 server connections after: 0
+client connections: 0, server connections: 0
+== invalid server config
+empty protocols: Httpd.Server.create: no protocol
+negative max_concurrent_streams: Httpd.Server.create: invalid max_concurrent_streams
+small stream_window: Httpd.Server.create: stream_window must be >= 65535
+== TLS enforces protocols = [Http2]
+closed before the response
+client connections: 0, server connections: 0
+== 204 suppresses body
+204 
+204 
+client connections: 1, server connections: 1
+== invalid status code over HTTP/2 aborts instead of hanging
+500 internal server error
+
+client connections: 1, server connections: 1
+== CRLF in response header is rejected
+500 internal server error
+
+client connections: 0, server connections: 0
+== Empty response with trailers over HTTP/2
+200  trailers: grpc-status=3
+client connections: 1, server connections: 1
+== mismatched stream length is aborted
+body: malformed response
+client connections: 0, server connections: 0
+== HTTP/1.1 GET with client half-close still gets response
+got 200 and body: true
+client connections: 0, server connections: 0
+== HTTP/2 abrupt FIN while reading body fails instead of hanging
+h2 read after FIN: ended
+client connections: 0, server connections: 0
+== Body.to_string ?max rejects oversized and negative max
+200 too large
+client connections: 1, server connections: 1
+== HTTP/1.1 oversized head of many short headers is rejected
+closed without 200: true
 client connections: 0, server connections: 0

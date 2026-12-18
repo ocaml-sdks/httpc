@@ -13,6 +13,13 @@ let is_authority s =
          | _ -> false)
        s
 
+let is_ipv6_literal s =
+  s <> "" && String.contains s ':'
+  && String.for_all
+       (function
+         | '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' | ':' | '.' -> true | _ -> false)
+       s
+
 let is_target s = String.for_all (fun c -> c > ' ' && c <> '\127') s
 
 let is_digits s =
@@ -80,7 +87,7 @@ let parse url =
               | Some j ->
                   let host = String.sub a 1 (j - 1) in
                   let rest = String.sub a (j + 1) (String.length a - j - 1) in
-                  if host = "" || String.contains host '[' then None
+                  if not (is_ipv6_literal host) then None
                   else if rest = "" then Some (host, None)
                   else if rest.[0] = ':' then
                     Some
@@ -115,13 +122,18 @@ let parse url =
               | _ when host = "" -> Error "no host in the URL"
               | None -> Error "bad port in the URL"
               | Some port ->
+                  let authority =
+                    let n = String.length a in
+                    if n > 0 && a.[n - 1] = ':' then String.sub a 0 (n - 1)
+                    else a
+                  in
                   Ok
                     {
                       https;
                       host = String.lowercase_ascii host;
                       port;
                       target;
-                      authority = a;
+                      authority;
                     })))
   (* Not the URL, whose query may hold a secret: its scheme, if it looks
      like one. *)

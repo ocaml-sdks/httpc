@@ -62,6 +62,28 @@ let catch f h =
   | exception e -> handle e);
   q
 
+let protect f ~finally =
+  let once = ref false in
+  let run_finally () =
+    if not !once then (
+      once := true;
+      finally ())
+  in
+  let q = { st = Pending []; cancel = ignore } in
+  (match f () with
+  | p ->
+      q.cancel <-
+        (fun () ->
+          p.cancel ();
+          run_finally ());
+      on_done p (fun r ->
+          run_finally ();
+          resolve q r)
+  | exception e ->
+      run_finally ();
+      resolve q (Error e));
+  q
+
 let wait register =
   let p = { st = Pending []; cancel = ignore } in
   let undo = register (fun v -> resolve p (Ok v)) in

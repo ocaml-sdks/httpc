@@ -1,7 +1,34 @@
 (* Httpc_lwt with OpenSSL (ocaml-ssl, through lwt_ssl) as the runner's own
    TLS: Runner_tls. *)
 
-let init = lazy (Ssl.init ())
+let init =
+  let state = Atomic.make 0 in
+  fun () ->
+    let rec loop () =
+      match Atomic.get state with
+      | 2 -> ()
+      | 0 ->
+          if Atomic.compare_and_set state 0 1 then (
+            match Ssl.init () with
+            | () -> Atomic.set state 2
+            | exception e ->
+                Atomic.set state 0;
+                raise e)
+          else loop ()
+      | _ -> loop ()
+    in
+    loop ()
+
+(* Drains OpenSSL's per-thread error queue and returns its earliest entry. *)
+let drain_errors () =
+  let first = Ssl.Error.get_error () in
+  let rec loop n =
+    if n < 64 then
+      let e = Ssl.Error.get_error () in
+      if e.library_number <> 0 || e.reason_code <> 0 then loop (n + 1)
+  in
+  if first.library_number <> 0 || first.reason_code <> 0 then loop 0;
+  first
 
 (* The client certificate: the first of the chain, its key, and the
    intermediates, which OpenSSL sends after it. OpenSSL's messages do not
@@ -27,7 +54,7 @@ let use_certificate ctx (c : Httpc.Client.certificate) =
       )
 
 let configure ?ca_file ctx =
-  Lazy.force init;
+  init ();
   Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
   (* Security level 2 whatever the system's configuration (RSA keys of
      2048 bits, no SHA-1), and no finite-field Diffie-Hellman before TLS
@@ -42,7 +69,7 @@ let configure ?ca_file ctx =
   Ssl.set_verify ctx [ Ssl.Verify_peer ] None
 
 let context ?ca_file ?certificate () =
-  Lazy.force init;
+  init ();
   let ctx =
     Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
   in
@@ -99,34 +126,51 @@ module Openssl = struct
         | _ -> Ssl.set_ip ssl host
         | exception Failure _ ->
             Ssl.set_client_SNI_hostname ssl host;
+            Ssl.set_hostflags ssl [ Ssl.No_partial_wildcards ];
             Ssl.set_host ssl host);
         if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
+        ignore (drain_errors () : Ssl.Error.t);
         Lwt.map
           (fun s ->
             check_peer ssl;
+            let fatal = ref false in
             let rec write b off len =
               if len = 0 then Lwt.return ()
               else
-                Lwt.bind (Lwt_ssl.write s b off len) (fun n ->
-                    write b (off + n) (len - n))
+                Lwt.catch
+                  (fun () ->
+                    ignore (drain_errors () : Ssl.Error.t);
+                    Lwt.bind (Lwt_ssl.write s b off len) (fun n ->
+                        write b (off + n) (len - n)))
+                  (fun exn ->
+                    (match exn with
+                    | Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) ->
+                        fatal := true;
+                        ignore (drain_errors () : Ssl.Error.t)
+                    | _ -> ());
+                    Lwt.fail exn)
             in
             (* Reads raise [Handshake_refused] for a refusal. *)
             let heard = ref false in
             let read buf ~off ~len =
               Lwt.catch
                 (fun () ->
+                  ignore (drain_errors () : Ssl.Error.t);
                   Lwt.map
                     (fun n ->
-                      heard := true;
+                      if n > 0 then heard := true;
                       n)
                     (Lwt_ssl.read_bytes s buf off len))
                 (function
                   | Ssl.Read_error Ssl.Error_ssl as exn -> (
-                      match
-                        refusal ssl ~heard:!heard (Ssl.Error.get_error ())
-                      with
+                      fatal := true;
+                      match refusal ssl ~heard:!heard (drain_errors ()) with
                       | Some refused -> Lwt.fail refused
                       | None -> Lwt.fail exn)
+                  | Ssl.Read_error Ssl.Error_syscall as exn ->
+                      fatal := true;
+                      ignore (drain_errors () : Ssl.Error.t);
+                      Lwt.fail exn
                   | exn -> Lwt.fail exn)
             in
             ( {
@@ -136,13 +180,16 @@ module Openssl = struct
                     write (Bytes.unsafe_of_string str) 0 (String.length str));
                 shutdown =
                   (fun () ->
-                    try ignore (Ssl.close_notify ssl : bool) with _ -> ());
+                    if not !fatal then
+                      try ignore (Ssl.close_notify ssl : bool) with _ -> ());
               },
               Ssl.get_negotiated_alpn_protocol ssl ))
           (Lwt_ssl.ssl_perform_handshake u))
       (function
         | Lwt.Canceled as e -> Lwt.fail e
-        | e -> Lwt.fail (Failure ("TLS: " ^ message e)))
+        | e ->
+            ignore (drain_errors () : Ssl.Error.t);
+            Lwt.fail (Failure ("TLS: " ^ message e)))
 end
 
 module Runner = Httpc_lwt.Make_runner (Openssl)

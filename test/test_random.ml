@@ -281,8 +281,7 @@ let run_seed seed =
       http2_busy_ping = infinity;
       connect_timeout = 0.5 +. Random.State.float rng 3.;
       protocols =
-        (if Random.State.int rng 4 > 0 then [ `Http1_1; `Http2 ]
-         else [ `Http1_1 ]);
+        (if Random.State.int rng 4 > 0 then [ `Http1; `Http2 ] else [ `Http1 ]);
       ping_timeout = 0.5 +. Random.State.float rng 5.;
       max_lifetime =
         (if Random.State.bool rng then 2. +. Random.State.float rng 20.

@@ -121,7 +121,7 @@ connections opened: 1, open: 0, requests: 1
 the request's body failed: longer than its length (10 bytes)
 connections opened: 1, open: 0, requests: 1
 == an upload to a server that reads nothing
-timeout (the request was not sent) at 1s
+timeout at 1s
 sockets closed: true
 connections opened: 1, open: 0, requests: 1
 == a POST queued behind a long request takes its connection
@@ -422,3 +422,21 @@ a body left unread: 200, open: 1
 a stream left: 200, open: 1
 after: hello, open: 1
 connections opened: 1, open: 1, requests: 4, reused: 3
+== invalid config rejected
+max_connections = 0: Httpc.Client.create: max_connections must be positive
+http2_idle_ping_interval = 0: Httpc.Client.create: http2_idle_ping_interval must be positive
+== non_idempotent_reuse = 0 does not loop on a new connection
+conn 1
+conn 2
+connections opened: 2, open: 2, requests: 2
+== non-finite per-request timeout and negative stream length
+timeout inf: ok
+timeout nan: ok
+negative stream: invalid request: a negative body length (the request was not sent)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== with_response cancelled outside httpc wait releases connection
+200 hello (at 0s)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== close during in-flight connect completes waiting request
+200 done (at 1s)
+connections opened: 1, open: 0, requests: 1

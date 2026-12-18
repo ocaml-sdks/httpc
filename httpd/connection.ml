@@ -1,6 +1,6 @@
 (* One connection from a client, without I/O: TLS (Tls.Engine) under
    HTTP/1.1 (Httpun.Server_connection) or HTTP/2 (H2.Server_connection), or
-   either in clear. See connection.mli. *)
+   either in clear. *)
 
 module H = Httpun
 
@@ -24,7 +24,7 @@ type codec = {
 }
 
 type reqd = Q1 of H.Reqd.t | Q2 of H2.Reqd.t
-type reader = R1 of H.Body.Reader.t | R2 of H2.Body.Reader.t | No_reader
+type reader = R1 of H.Body.Reader.t | R2 of H2.Body.Reader.t
 
 type writer =
   | No_writer
@@ -74,10 +74,13 @@ and t = {
   mutable write_waiter : (unit -> unit) option;
   mutable in_codec : bool;
   mutable after_codec : (unit -> unit) list;
-  mutable handed_over : bool; (* a chunk of a body, in the read buffer *)
   mutable reader_yielded : bool; (* the codec will call back to read *)
   mutable writer_yielded : bool; (* the codec will call back to write *)
   mutable eof_shut : bool; (* shut down after the client's end *)
+  mutable shut : bool; (* [shutdown] was called *)
+  mutable tls_close_sent : bool; (* a TLS close_notify was already queued *)
+  mutable h1_head : int option;
+      (* HTTP/1.1: bytes of the next request's head scanned so far *)
 }
 
 (* The most bytes in clear that the codec may leave untaken: a request's
@@ -88,6 +91,7 @@ let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 let protocol t = t.protocol
 let failure t = t.failure
 let is_closed t = t.reading_ended && t.writing_ended
+let is_closing t = t.shut || t.failure <> None
 
 let wake_reader t =
   match t.read_waiter with
@@ -95,6 +99,9 @@ let wake_reader t =
   | Some k ->
       t.read_waiter <- None;
       k ()
+
+let cancel_readable t = t.read_waiter <- None
+let cancel_writable t = t.write_waiter <- None
 
 let wake_writer t =
   match t.write_waiter with
@@ -108,20 +115,22 @@ let wake_writer t =
 let after_codec t f =
   if t.in_codec then t.after_codec <- f :: t.after_codec else f ()
 
+let drain_after_codec t =
+  let rec drain () =
+    match List.rev t.after_codec with
+    | [] -> ()
+    | l ->
+        t.after_codec <- [];
+        List.iter (fun f -> f ()) l;
+        drain ()
+  in
+  drain ()
+
 let in_codec t f =
   let outer = t.in_codec in
   t.in_codec <- true;
   let v = Fun.protect ~finally:(fun () -> t.in_codec <- outer) f in
-  (if not outer then
-     let rec drain () =
-       match List.rev t.after_codec with
-       | [] -> ()
-       | l ->
-           t.after_codec <- [];
-           List.iter (fun f -> f ()) l;
-           drain ()
-     in
-     drain ());
+  if not outer then drain_after_codec t;
   v
 
 (* {1 Requests} *)
@@ -136,9 +145,14 @@ let forget r = r.conn.active <- List.filter (fun r' -> r' != r) r.conn.active
 (* The response was handed to the codec in full: the request is over,
    unless a read of its body is in progress, which the end of the
    connection must end. *)
+let maybe_expect_h1_head t =
+  if t.protocol = Some `Http1 && t.h1_head = None && t.active = [] && t.plen = 0
+  then t.h1_head <- Some 0
+
 let response_done r =
   r.finished <- true;
-  if r.body_ended || r.pending_eof = None then forget r
+  if r.body_ended || r.pending_eof = None then forget r;
+  maybe_expect_h1_head r.conn
 
 (* The request ends early: the client reset its stream, or the connection
    ended. A read in progress ends, as do the flushes; what is written next
@@ -172,44 +186,83 @@ let read_body r ~on_chunk ~on_eof =
       r.pending_eof <- None;
       if r.ended = None then r.body_ended <- true;
       if r.finished then forget r;
+      maybe_expect_h1_head r.conn;
       on_eof ())
   in
   let chunk buf ~off ~len =
     if not !once then (
       once := true;
       r.pending_eof <- None;
-      r.conn.handed_over <- true;
+      if r.finished then forget r;
       on_chunk buf ~off ~len)
   in
   if r.ended <> None || r.body_ended then on_eof ()
   else (
+    if r.finished && not (List.memq r r.conn.active) then
+      r.conn.active <- r :: r.conn.active;
     r.pending_eof <- Some eof;
     match r.reader with
     | R1 b -> H.Body.Reader.schedule_read b ~on_eof:eof ~on_read:chunk
-    | R2 b -> H2.Body.Reader.schedule_read b ~on_eof:eof ~on_read:chunk
-    | No_reader -> eof ())
+    | R2 b ->
+        (* Defer [on_eof] until after the codec returns so [look_at_resets]
+           can mark a reset stream ended before the reader sees EOF. *)
+        H2.Body.Reader.schedule_read b
+          ~on_eof:(fun () -> after_codec r.conn eof)
+          ~on_read:chunk)
 
 let trailers r =
   match r.reader with
   | R1 b when r.body_ended -> H.Headers.to_list (H.Body.Reader.trailers b)
-  | R1 _ | R2 _ | No_reader -> []
+  | R1 _ | R2 _ -> []
+
+let validate_headers headers =
+  List.iter
+    (fun (n, v) ->
+      if not (Navette_kit.Headers.is_name n) then
+        invalid_arg (Printf.sprintf "Httpd: invalid header name %S" n);
+      if not (Navette_kit.Headers.is_value v) then
+        invalid_arg (Printf.sprintf "Httpd: invalid header value for %s" n))
+    headers
+
+let validate_status status =
+  if status < 100 || status > 599 then
+    invalid_arg (Printf.sprintf "Httpd: invalid status code %d" status)
 
 (* The headers that HTTP/2 does not allow, which a response for HTTP/1.1
    may have (RFC 9113 §8.2.2). *)
 let connection_specific name =
   match String.lowercase_ascii name with
   | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
-  | "upgrade" ->
+  | "upgrade" | "te" ->
       true
   | _ -> false
 
+let is_sensitive_response name =
+  match name with
+  | "set-cookie" | "www-authenticate" | "proxy-authenticate" -> true
+  | _ -> false
+
 let h2_headers headers =
-  H2.Headers.of_list
-    (List.filter_map
-       (fun (n, v) ->
-         if connection_specific n then None
-         else Some (String.lowercase_ascii n, v))
-       headers)
+  let nominated =
+    List.concat_map
+      (fun (n, v) ->
+        if String.lowercase_ascii n = "connection" then
+          List.filter_map
+            (fun s ->
+              let s = String.lowercase_ascii (String.trim s) in
+              if s = "" then None else Some s)
+            (String.split_on_char ',' v)
+        else [])
+      headers
+  in
+  List.fold_left
+    (fun acc (n, v) ->
+      if String.length n > 0 && n.[0] = ':' then acc
+      else
+        let n = String.lowercase_ascii n in
+        if connection_specific n || List.mem n nominated then acc
+        else H2.Headers.add acc ~sensitive:(is_sensitive_response n) n v)
+    H2.Headers.empty headers
 
 let check_respond r =
   if r.responded then invalid_arg "Httpd.Connection: a second response";
@@ -217,42 +270,54 @@ let check_respond r =
 
 (* A response whose body is [body], all of it. *)
 let respond_string r ~status ~headers body =
+  validate_status status;
+  validate_headers headers;
   check_respond r;
   if r.ended = None then (
     (match r.q with
-    | Q1 q ->
-        H.Reqd.respond_with_string q
-          (H.Response.create
-             ~headers:(H.Headers.of_list headers)
-             (H.Status.of_code status))
-          body
+    | Q1 q -> (
+        let resp =
+          H.Response.create
+            ~headers:(H.Headers.of_list headers)
+            (H.Status.of_code status)
+        in
+        try H.Reqd.respond_with_string q resp body with Failure _ -> ())
     | Q2 q -> (
-        try
-          H2.Reqd.respond_with_string q
-            (H2.Response.create ~headers:(h2_headers headers)
-               (H2.Status.of_code status))
-            body
-        with Failure _ -> ()));
+        let resp =
+          H2.Response.create ~headers:(h2_headers headers)
+            (H2.Status.of_code status)
+        in
+        try H2.Reqd.respond_with_string q resp body with Failure _ -> ()));
     response_done r)
 
 let respond r ~status ~headers =
+  validate_status status;
+  validate_headers headers;
   check_respond r;
   if r.ended <> None then r.writer <- Dropped
   else
     r.writer <-
       (match r.q with
-      | Q1 q ->
-          W1
-            (H.Reqd.respond_with_streaming ~flush_headers_immediately:true q
-               (H.Response.create
-                  ~headers:(H.Headers.of_list headers)
-                  (H.Status.of_code status)))
+      | Q1 q -> (
+          let resp =
+            H.Response.create
+              ~headers:(H.Headers.of_list headers)
+              (H.Status.of_code status)
+          in
+          try
+            W1
+              (H.Reqd.respond_with_streaming ~flush_headers_immediately:true q
+                 resp)
+          with Failure _ -> Dropped)
       | Q2 q -> (
+          let resp =
+            H2.Response.create ~headers:(h2_headers headers)
+              (H2.Status.of_code status)
+          in
           try
             W2
               (H2.Reqd.respond_with_streaming q ~flush_headers_immediately:true
-                 (H2.Response.create ~headers:(h2_headers headers)
-                    (H2.Status.of_code status)))
+                 resp)
           with Failure _ -> Dropped))
 
 let write r s =
@@ -265,21 +330,24 @@ let write r s =
 (* [k] is called once: by the codec, or by [end_early], whichever comes
    first. *)
 let flush r k =
-  let once () =
-    if List.memq k r.flushes then (
-      r.flushes <- List.filter (fun k' -> k' != k) r.flushes;
+  let fired = ref false in
+  let rec once () =
+    if not !fired then (
+      fired := true;
+      r.flushes <- List.filter (fun k' -> k' != once) r.flushes;
       k ())
   in
   match r.writer with
   | W1 w when r.ended = None ->
-      r.flushes <- k :: r.flushes;
+      r.flushes <- once :: r.flushes;
       H.Body.Writer.flush w (fun _ -> once ())
   | W2 w when r.ended = None ->
-      r.flushes <- k :: r.flushes;
+      r.flushes <- once :: r.flushes;
       H2.Body.Writer.flush w (fun _ -> once ())
   | _ -> k ()
 
 let close_body ?(trailers = []) r =
+  validate_headers trailers;
   (match r.writer with
   | W1 w -> H.Body.Writer.close w
   | W2 w ->
@@ -335,6 +403,8 @@ let end_writing t =
     end_reading t)
 
 let shutdown t =
+  t.shut <- true;
+  end_requests t;
   (match t.codec with
   | Some c -> after_codec t (fun () -> c.shutdown ())
   | None -> ());
@@ -395,13 +465,18 @@ let request_of_h2 t q =
 
 let h1_codec t =
   let error_handler ?request:_ error start =
-    let status, body =
+    let body =
       match error with
-      | `Bad_request -> (400, "bad request\n")
-      | `Bad_gateway -> (502, "bad gateway\n")
-      | `Internal_server_error | `Exn _ -> (500, "internal server error\n")
+      | `Bad_request -> "bad request\n"
+      | `Bad_gateway -> "bad gateway\n"
+      | `Internal_server_error | `Exn _ -> "internal server error\n"
     in
-    ignore status;
+    List.iter
+      (fun r ->
+        match r.q with
+        | Q1 _ when not r.responded -> end_early r "malformed HTTP/1.1 request"
+        | _ -> ())
+      t.active;
     let w =
       start
         (H.Headers.of_list
@@ -478,22 +553,37 @@ let h2_codec t =
     shutdown = (fun () -> H2.Server_connection.shutdown c);
   }
 
+let handle_tap_events t events =
+  if List.mem H2_tap.Header_block_too_large events then
+    fail t "the client sent too large a head or frame"
+  else if
+    List.exists (function H2_tap.Rst_stream _ -> true | _ -> false) events
+  then t.rsts <- true
+
+let tap_bytes t ~off ~len =
+  match t.tap with
+  | None -> ()
+  | Some tap when t.failure = None && len > 0 ->
+      let events =
+        H2_tap.feed_bigstring tap (Bigstringaf.sub t.plain ~off ~len) ~len
+      in
+      handle_tap_events t events
+  | Some _ -> ()
+
 let start t protocol =
-  if t.codec = None then (
+  if t.codec = None && t.failure = None then (
     t.protocol <- Some protocol;
     (match protocol with
-    | `Http1 -> t.codec <- Some (h1_codec t)
+    | `Http1 ->
+        t.h1_head <- Some 0;
+        t.codec <- Some (h1_codec t)
     | `Http2 ->
         (* The tap sees the bytes from the first: the preface, then the
            frames. *)
         let tap = H2_tap.create ~preface:true ~max_block:max_plain () in
-        ignore
-          (H2_tap.feed_bigstring tap
-             (Bigstringaf.sub t.plain ~off:t.poff ~len:t.plen)
-             ~len:t.plen
-            : H2_tap.event list);
         t.tap <- Some tap;
-        t.codec <- Some (h2_codec t));
+        tap_bytes t ~off:t.poff ~len:t.plen;
+        if t.failure = None then t.codec <- Some (h2_codec t));
     wake_writer t)
 
 (* In clear, with both protocols: HTTP/2 if the client starts with its
@@ -512,8 +602,8 @@ let detect t =
         else if n = String.length preface then start t `Http2
         else if t.eof then start t `Http1
 
-(* Requests whose stream a RST_STREAM ended: h2 closes the stream without
-   telling the request's reader. A closed stream has no body to give. *)
+(* Requests whose stream a RST_STREAM ended. Run before [drain_after_codec]
+   so a scheduled read sees the reset instead of a normal EOF. *)
 let look_at_resets t =
   if t.rsts then (
     t.rsts <- false;
@@ -521,30 +611,85 @@ let look_at_resets t =
       (fun r ->
         match r.q with
         | Q2 q -> (
-            match H2.Reqd.request_body q with
-            | _ -> ()
-            | exception Failure _ ->
-                end_early r "the client reset the request's stream")
+            if (not r.finished) || not r.body_ended then
+              match H2.Reqd.request_body q with
+              | _ -> ()
+              | exception Failure _ ->
+                  end_early r "the client reset the request's stream")
         | Q1 _ -> ())
       t.active)
 
+let h1_head_end t from =
+  let b = t.plain and o = t.poff and n = t.plen in
+  let rec go i =
+    if i + 3 >= n then None
+    else if
+      Bigstringaf.get b (o + i) = '\r'
+      && Bigstringaf.get b (o + i + 1) = '\n'
+      && Bigstringaf.get b (o + i + 2) = '\r'
+      && Bigstringaf.get b (o + i + 3) = '\n'
+    then Some (i + 4)
+    else go (i + 1)
+  in
+  go from
+
+let codec_read_into t c len =
+  let outer = t.in_codec in
+  t.in_codec <- true;
+  let used =
+    Fun.protect
+      ~finally:(fun () -> t.in_codec <- outer)
+      (fun () -> c.read t.plain ~off:t.poff ~len)
+  in
+  t.poff <- t.poff + used;
+  t.plen <- t.plen - used;
+  if t.plen = 0 then t.poff <- 0;
+  if not outer then (
+    look_at_resets t;
+    drain_after_codec t);
+  used
+
 let rec pump t =
-  match t.codec with
-  | None -> ()
-  | Some c ->
-      if t.plen > 0 && c.next_read_operation () = `Read then (
-        let used =
-          in_codec t (fun () -> c.read t.plain ~off:t.poff ~len:t.plen)
-        in
-        t.poff <- t.poff + used;
-        t.plen <- t.plen - used;
-        if t.plen = 0 then t.poff <- 0;
-        if used > 0 then pump t)
+  if t.failure <> None then ()
+  else
+    match t.codec with
+    | None -> ()
+    | Some c -> (
+        if t.plen > 0 && in_codec t c.next_read_operation = `Read then
+          match t.h1_head with
+          | Some scanned -> (
+              match h1_head_end t (max 0 (scanned - 3)) with
+              | None ->
+                  if t.plen > max_plain then (
+                    t.plen <- 0;
+                    fail t "the client sent too large a head or frame")
+                  else t.h1_head <- Some t.plen
+              | Some i when i > max_plain ->
+                  t.plen <- 0;
+                  fail t "the client sent too large a head or frame"
+              | Some i ->
+                  t.h1_head <- None;
+                  let used = codec_read_into t c i in
+                  if
+                    List.for_all
+                      (fun r ->
+                        match r.reader with
+                        | R1 b -> H.Body.Reader.is_closed b
+                        | R2 _ -> true)
+                      t.active
+                  then t.h1_head <- Some 0;
+                  if used > 0 then pump t)
+          | None ->
+              let used = codec_read_into t c t.plen in
+              if used > 0 then pump t)
 
 (* Room for [n] more bytes in clear after those that the codec has not
    taken. *)
 let make_room t n =
-  if t.poff + t.plen + n > Bigstringaf.length t.plain then (
+  if t.plen = 0 && n <= read_size && Bigstringaf.length t.plain > read_size then (
+    t.plain <- Bigstringaf.create read_size;
+    t.poff <- 0)
+  else if t.poff + t.plen + n > Bigstringaf.length t.plain then (
     let size = max (Bigstringaf.length t.plain) (t.plen + n) in
     let b =
       if size > Bigstringaf.length t.plain then Bigstringaf.create (2 * size)
@@ -553,17 +698,6 @@ let make_room t n =
     Bigstringaf.blit t.plain ~src_off:t.poff b ~dst_off:0 ~len:t.plen;
     t.plain <- b;
     t.poff <- 0)
-
-let tap_bytes t ~off ~len =
-  match t.tap with
-  | None -> ()
-  | Some tap ->
-      let events =
-        H2_tap.feed_bigstring tap (Bigstringaf.sub t.plain ~off ~len) ~len
-      in
-      if
-        List.exists (function H2_tap.Rst_stream _ -> true | _ -> false) events
-      then t.rsts <- true
 
 let add_plain t s =
   let n = String.length s in
@@ -578,23 +712,34 @@ let take_input t =
   pump t;
   look_at_resets t;
   if t.plen > max_plain then fail t "the client sent too large a head or frame";
-  if t.eof then
+  if t.eof && t.failure = None then
     match t.codec with
     | Some c ->
+        t.h1_head <- None;
+        let outer = t.in_codec in
+        t.in_codec <- true;
         ignore
-          (in_codec t (fun () -> c.read_eof t.plain ~off:t.poff ~len:t.plen)
+          (Fun.protect
+             ~finally:(fun () -> t.in_codec <- outer)
+             (fun () -> c.read_eof t.plain ~off:t.poff ~len:t.plen)
             : int);
         t.plen <- 0;
-        look_at_resets t;
+        if not outer then (
+          look_at_resets t;
+          drain_after_codec t);
         (* httpun does not end the read of a body that the end of the
-           input cuts short. *)
+           input cuts short, and h2 does not close open streams on TCP EOF. *)
         List.iter
           (fun r ->
-            match r.q with
-            | Q1 _ when not r.body_ended ->
+            match r.reader with
+            | R1 b when (not r.body_ended) && not (H.Body.Reader.is_closed b) ->
                 end_early r
                   "the client closed the connection during the request's body"
-            | _ -> ())
+            | R2 b when (not r.body_ended) && not (H2.Body.Reader.is_closed b)
+              ->
+                end_early r
+                  "the client closed the connection during the request's body"
+            | R1 _ | R2 _ -> ())
           t.active
     | None -> end_writing t
 
@@ -624,49 +769,56 @@ let read_done t n =
                if (not tls.shaken) && not (Tls.Engine.handshake_in_progress st)
                then (
                  tls.shaken <- true;
-                 start t
-                   (match Tls.Engine.epoch st with
-                   | Ok { alpn_protocol = Some "h2"; _ }
-                     when List.mem `Http2 t.protocols ->
-                       `Http2
-                   | _ -> `Http1));
-               Option.iter (add_plain t) data;
-               if eof <> None then t.eof <- true));
+                 match Tls.Engine.epoch st with
+                 | Ok { alpn_protocol = Some "h2"; _ }
+                   when List.mem `Http2 t.protocols ->
+                     start t `Http2
+                 | Ok { alpn_protocol = Some "h2"; _ } ->
+                     fail t
+                       "the client negotiated HTTP/2, which this server does \
+                        not speak"
+                 | _ when List.mem `Http1 t.protocols -> start t `Http1
+                 | _ -> fail t "the client did not negotiate HTTP/2 (ALPN)");
+               if t.failure = None then Option.iter (add_plain t) data;
+               if eof <> None then (
+                 if resp <> None then t.tls_close_sent <- true;
+                 t.eof <- true)));
     if not t.reading_ended then take_input t)
 
 let read_failed t msg = fail t msg
 
-let handed_over t =
-  let h = t.handed_over in
-  t.handed_over <- false;
-  h
-
 let next_read t =
   if t.reading_ended then `Close
-  else if t.eof then (
+  else if t.eof || t.failure <> None then (
     end_reading t;
     `Close)
   else
+    let read_from_socket () =
+      match t.tls with
+      | No_tls ->
+          make_room t read_size;
+          `Read (t.plain, t.poff + t.plen, read_size)
+      | Tls _ -> `Read (t.raw, 0, Bigstringaf.length t.raw)
+      | Tls_closed ->
+          end_reading t;
+          `Close
+    in
     match t.codec with
-    | Some c when c.next_read_operation () = `Close ->
-        end_reading t;
-        `Close
-    | Some c when c.next_read_operation () = `Yield -> `Yield
-    | _ -> (
-        match t.tls with
-        | No_tls ->
-            make_room t read_size;
-            `Read (t.plain, t.poff + t.plen, read_size)
-        | Tls _ -> `Read (t.raw, 0, Bigstringaf.length t.raw)
-        | Tls_closed ->
+    | None -> read_from_socket ()
+    | Some c -> (
+        match in_codec t c.next_read_operation with
+        | `Close ->
             end_reading t;
-            `Close)
+            `Close
+        | `Yield -> `Yield
+        | `Read -> read_from_socket ())
 
 (* The codec takes one callback at a time. *)
 let on_readable t k =
   t.read_waiter <- Some k;
   match t.codec with
-  | Some c when (not t.reader_yielded) && c.next_read_operation () = `Yield ->
+  | Some c
+    when (not t.reader_yielded) && in_codec t c.next_read_operation = `Yield ->
       t.reader_yielded <- true;
       c.yield_reader (fun () ->
           t.reader_yielded <- false;
@@ -694,6 +846,9 @@ let rec next_write t =
     t.tls_out <- [];
     t.codec_bytes <- 0;
     `Write l)
+  else if t.tls = Tls_closed then (
+    end_writing t;
+    `Close)
   else
     match t.codec with
     | None ->
@@ -702,11 +857,17 @@ let rec next_write t =
           `Close)
         else `Yield
     | Some c -> (
-        match c.next_write_operation () with
+        match in_codec t c.next_write_operation with
         | `Write strings ->
-            t.codec_bytes <-
-              List.fold_left (fun n s -> n + String.length s) 0 strings;
-            `Write (encrypt t strings)
+            let n = List.fold_left (fun n s -> n + String.length s) 0 strings in
+            let out = encrypt t strings in
+            if n > 0 && out = [] then (
+              fail t "TLS: cannot send";
+              end_writing t;
+              `Close)
+            else (
+              t.codec_bytes <- n;
+              `Write out)
         | `Yield
           when t.eof && (not t.eof_shut) && t.codec_bytes = 0
                && List.for_all (fun r -> r.finished || r.ended <> None) t.active
@@ -720,12 +881,14 @@ let rec next_write t =
         | `Yield -> `Yield
         | `Close -> (
             match t.tls with
-            | Tls tls ->
+            | Tls tls when not t.tls_close_sent ->
                 let _, alert = Tls.Engine.send_close_notify tls.st in
                 t.tls <- Tls_closed;
+                t.tls_close_sent <- true;
                 t.codec_bytes <- 0;
                 `Write [ alert ]
-            | No_tls | Tls_closed ->
+            | Tls _ | No_tls | Tls_closed ->
+                t.tls <- (match t.tls with No_tls -> No_tls | _ -> Tls_closed);
                 end_writing t;
                 `Close))
 
@@ -742,8 +905,8 @@ let write_failed t msg =
   | Some c -> in_codec t (fun () -> c.report_write_result `Closed)
   | None -> ());
   t.codec_bytes <- 0;
-  end_writing t;
-  fail t msg
+  fail t msg;
+  end_writing t
 
 let on_writable t k =
   t.write_waiter <- Some k;
@@ -760,6 +923,13 @@ let on_writable t k =
 let create ?tls ?(protocols = [ `Http1; `Http2 ]) ?(max_concurrent = 100)
     ?(window = 1024 * 1024) ~on_request () =
   if protocols = [] then invalid_arg "Httpd.Connection.create: no protocol";
+  let max_i32 =
+    if Sys.int_size > 32 then Int32.to_int Int32.max_int else max_int
+  in
+  if max_concurrent < 0 || max_concurrent > max_i32 then
+    invalid_arg "Httpd.Connection.create: invalid max_concurrent_streams";
+  if window < 65535 || window > max_i32 then
+    invalid_arg "Httpd.Connection.create: stream_window must be >= 65535";
   {
     tls =
       (match tls with
@@ -771,6 +941,8 @@ let create ?tls ?(protocols = [ `Http1; `Http2 ]) ?(max_concurrent = 100)
         H2.Config.default with
         max_concurrent_streams = Int32.of_int max_concurrent;
         initial_window_size = Int32.of_int window;
+        (* One unread stream must not stall the others on the connection. *)
+        initial_connection_window_size = Some Int32.max_int;
         enable_server_push = false;
       };
     on_request;
@@ -782,7 +954,8 @@ let create ?tls ?(protocols = [ `Http1; `Http2 ]) ?(max_concurrent = 100)
     plain = Bigstringaf.create read_size;
     poff = 0;
     plen = 0;
-    raw = Bigstringaf.create read_size;
+    raw =
+      (if tls = None then Bigstringaf.empty else Bigstringaf.create read_size);
     tls_out = [];
     codec_bytes = 0;
     eof = false;
@@ -793,8 +966,10 @@ let create ?tls ?(protocols = [ `Http1; `Http2 ]) ?(max_concurrent = 100)
     write_waiter = None;
     in_codec = false;
     after_codec = [];
-    handed_over = false;
     reader_yielded = false;
     writer_yielded = false;
     eof_shut = false;
+    shut = false;
+    tls_close_sent = false;
+    h1_head = None;
   }

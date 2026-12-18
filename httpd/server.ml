@@ -42,6 +42,7 @@ module type S = sig
 
     val next : t -> (string option, error) result io
     val next_slice : t -> (slice option, error) result io
+    val abort : t -> unit
     val to_string : ?max:int -> t -> (string, error) result io
     val trailers : t -> (string * string) list
   end
@@ -87,21 +88,56 @@ module Make (R : RUNNER) = struct
     | Stream of { length : int64 option; next : unit -> string option io }
 
   module Body = struct
-    type t = { r : Connection.request; mutable eof : bool }
     type slice = { buf : Bigstringaf.t; off : int; len : int }
 
+    type t = {
+      r : Connection.request;
+      mutable eof : bool;
+      mutable reading : bool;
+      mutable stash : slice option;
+      mutable final : (slice option, error) result option;
+      mutable waiter : ((slice option, error) result -> unit) option;
+    }
+
+    let abort b = Connection.abort b.r
+
     let next_slice b =
-      if b.eof then return (Ok None)
-      else
-        R.wait (fun k ->
-            Connection.read_body b.r
-              ~on_chunk:(fun buf ~off ~len -> k (Ok (Some { buf; off; len })))
-              ~on_eof:(fun () ->
-                b.eof <- true;
-                match Connection.ended b.r with
-                | None -> k (Ok None)
-                | Some m -> k (Error (`Ended m)));
-            ignore)
+      match (b.stash, b.final) with
+      | Some s, _ ->
+          b.stash <- None;
+          return (Ok (Some s))
+      | None, Some v -> return v
+      | None, None when b.eof -> return (Ok None)
+      | None, None ->
+          if b.waiter <> None then
+            invalid_arg "Httpd.Server.Body.next_slice: already reading";
+          R.wait (fun k ->
+              b.waiter <- Some k;
+              let give v =
+                match b.waiter with
+                | Some k ->
+                    b.waiter <- None;
+                    k v
+                | None -> (
+                    match v with Ok (Some s) -> b.stash <- Some s | _ -> ())
+              in
+              if not b.reading then (
+                b.reading <- true;
+                Connection.read_body b.r
+                  ~on_chunk:(fun buf ~off ~len ->
+                    b.reading <- false;
+                    give (Ok (Some { buf; off; len })))
+                  ~on_eof:(fun () ->
+                    b.reading <- false;
+                    b.eof <- true;
+                    let v =
+                      match Connection.ended b.r with
+                      | None -> Ok None
+                      | Some m -> Error (`Ended m)
+                    in
+                    b.final <- Some v;
+                    give v));
+              fun () -> b.waiter <- None)
 
     let next b =
       let* s = next_slice b in
@@ -112,21 +148,24 @@ module Make (R : RUNNER) = struct
            s)
 
     let to_string ?max b =
-      let buf = Buffer.create 1024 in
-      let rec loop () =
-        let* s = next_slice b in
-        match s with
-        | Error e -> return (Error e)
-        | Ok None -> return (Ok (Buffer.contents buf))
-        | Ok (Some { buf = bs; off; len }) -> (
-            match max with
-            | Some m when Buffer.length buf + len > m ->
-                return (Error `Too_large)
-            | _ ->
-                Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
-                loop ())
-      in
-      loop ()
+      match max with
+      | Some m when m < 0 -> return (Error `Too_large)
+      | _ ->
+          let buf = Buffer.create 1024 in
+          let rec loop () =
+            let* s = next_slice b in
+            match s with
+            | Error e -> return (Error e)
+            | Ok None -> return (Ok (Buffer.contents buf))
+            | Ok (Some { buf = bs; off; len }) -> (
+                match max with
+                | Some m when len > m - Buffer.length buf ->
+                    return (Error `Too_large)
+                | _ ->
+                    Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+                    loop ())
+          in
+          loop ()
 
     let trailers b = Connection.trailers b.r
   end
@@ -154,79 +193,161 @@ module Make (R : RUNNER) = struct
 
   type handler = request -> response io
 
+  type conn_entry = {
+    c : Connection.t;
+    close_socket : unit -> unit;
+    mutable close_timer : unit -> unit;
+  }
+
   type t = {
     handler : handler;
+    on_error : exn -> unit;
     tls : Tls.Config.server option;
     config : config;
     scope : R.scope;
-    mutable conns : Connection.t list;
+    mutable conns : conn_entry list;
     mutable closed : bool;
   }
 
-  let create ?tls ?(config = default_config) scope handler =
+  let create ?tls ?(config = default_config) ?(on_error = ignore) scope handler
+      =
     if config.protocols = [] then invalid_arg "Httpd.Server.create: no protocol";
-    { handler; tls; config; scope; conns = []; closed = false }
+    let max_i32 =
+      if Sys.int_size > 32 then Int32.to_int Int32.max_int else max_int
+    in
+    if
+      config.max_concurrent_streams < 0
+      || config.max_concurrent_streams > max_i32
+    then invalid_arg "Httpd.Server.create: invalid max_concurrent_streams";
+    if config.stream_window < 65535 || config.stream_window > max_i32 then
+      invalid_arg "Httpd.Server.create: stream_window must be >= 65535";
+    { handler; on_error; tls; config; scope; conns = []; closed = false }
 
   let connections t = List.length t.conns
 
   let close t =
     t.closed <- true;
-    List.iter Connection.shutdown t.conns
+    List.iter
+      (fun e ->
+        Connection.shutdown e.c;
+        e.close_timer ();
+        e.close_timer <- R.timer t.scope 1. e.close_socket)
+      t.conns
+
+  let is_bodiless status = status / 100 = 1 || status = 204 || status = 304
 
   (* The response's headers, with the body's length, as the server
      computes it. *)
   let head_of r (resp : response) =
     let headers = List.filter (fun (n, _) -> not (is_framing n)) resp.headers in
-    let bodiless =
-      resp.status / 100 = 1 || resp.status = 204 || resp.status = 304
-    in
+    let bodiless = is_bodiless resp.status in
     let length n = headers @ [ ("content-length", Int64.to_string n) ] in
     match resp.body with
     | _ when bodiless -> headers
     | Empty -> length 0L
     | String s -> length (Int64.of_int (String.length s))
-    | Stream { length = Some n; _ } -> length n
+    | Stream { length = Some n; _ } ->
+        if n < 0L then invalid_arg "Httpd.Server: negative body length";
+        length n
     | Stream { length = None; _ } -> (
         match Connection.request_protocol r with
         | `Http1 -> headers @ [ ("transfer-encoding", "chunked") ]
         | `Http2 -> headers)
 
+  let send_with_trailers r ~status ~headers body trailers_fn =
+    Connection.respond r ~status ~headers;
+    if body <> "" then Connection.write r body;
+    let* trailers =
+      if Connection.request_protocol r = `Http2 && Connection.ended r = None
+      then trailers_fn ()
+      else return []
+    in
+    Connection.close_body ~trailers r;
+    return ()
+
   let send r ~head (resp : response) =
     let headers = head_of r resp in
     let status = resp.status in
+    let suppress = head || is_bodiless status in
+    let has_trailers =
+      resp.trailers != no_trailers && Connection.request_protocol r = `Http2
+    in
     match resp.body with
+    | Empty when has_trailers ->
+        send_with_trailers r ~status ~headers "" resp.trailers
     | Empty -> return (Connection.respond_string r ~status ~headers "")
+    | String s when has_trailers ->
+        send_with_trailers r ~status ~headers
+          (if suppress then "" else s)
+          resp.trailers
     | String s ->
         return
           (Connection.respond_string r ~status ~headers
-             (if head then "" else s))
-    | Stream _ when head ->
+             (if suppress then "" else s))
+    | Stream _ when suppress ->
         return (Connection.respond_string r ~status ~headers "")
-    | Stream { next; _ } ->
+    | Stream { next; length } ->
         Connection.respond r ~status ~headers;
+        let written = ref 0L in
         let rec loop () =
           if Connection.ended r <> None then return ()
           else
             let* piece = next () in
             match piece with
-            | None ->
-                let* trailers = resp.trailers () in
-                Connection.close_body ~trailers r;
-                return ()
-            | Some "" -> loop ()
-            | Some s ->
-                Connection.write r s;
-                let* () =
-                  R.wait (fun k ->
-                      Connection.flush r k;
-                      ignore)
-                in
+            | None -> (
+                match length with
+                | Some n when !written < n ->
+                    failwith
+                      (Printf.sprintf
+                         "Httpd.Server: response body shorter than its length \
+                          (%Ld of %Ld bytes)"
+                         !written n)
+                | _ ->
+                    let* trailers =
+                      if
+                        Connection.request_protocol r = `Http2
+                        && Connection.ended r = None
+                      then resp.trailers ()
+                      else return []
+                    in
+                    Connection.close_body ~trailers r;
+                    return ())
+            | Some "" ->
+                let* () = R.yield () in
                 loop ()
+            | Some s -> (
+                match length with
+                | Some n
+                  when Int64.of_int (String.length s) > Int64.sub n !written ->
+                    failwith
+                      (Printf.sprintf
+                         "Httpd.Server: response body longer than its length \
+                          (%Ld bytes)"
+                         n)
+                | _ ->
+                    written :=
+                      Int64.add !written (Int64.of_int (String.length s));
+                    Connection.write r s;
+                    let* () =
+                      R.wait (fun k ->
+                          Connection.flush r k;
+                          ignore)
+                    in
+                    loop ())
         in
         loop ()
 
   let handle t r =
-    let body = { Body.r; eof = false } in
+    let body =
+      {
+        Body.r;
+        eof = false;
+        reading = false;
+        stash = None;
+        final = None;
+        waiter = None;
+      }
+    in
     let meth = Navette_kit.Method.of_string (Connection.meth r) in
     let request =
       {
@@ -246,16 +367,20 @@ module Make (R : RUNNER) = struct
         (fun e -> return (Error e))
     in
     match result with
-    | Error _ ->
+    | Error e ->
+        (try t.on_error e with _ -> ());
         (* The handler failed before its response. *)
-        Connection.respond_string r ~status:500
-          ~headers:[ ("content-length", "0") ]
-          "";
+        (try
+           Connection.respond_string r ~status:500
+             ~headers:[ ("content-length", "0") ]
+             ""
+         with _ -> Connection.abort r);
         return ()
     | Ok resp ->
         R.catch
           (fun () -> send r ~head:(meth = `HEAD) resp)
-          (fun _ ->
+          (fun e ->
+            (try t.on_error e with _ -> ());
             (* The body failed: the client cannot take it for whole. *)
             Connection.abort r;
             return ())
@@ -267,7 +392,7 @@ module Make (R : RUNNER) = struct
         let* () =
           R.wait (fun k ->
               Connection.on_readable c k;
-              ignore)
+              fun () -> Connection.cancel_readable c)
         in
         read_loop c socket
     | `Read (buf, off, len) ->
@@ -280,10 +405,7 @@ module Make (R : RUNNER) = struct
               return (-1))
         in
         if n >= 0 then Connection.read_done c n;
-        if Connection.handed_over c then
-          let* () = R.yield () in
-          read_loop c socket
-        else read_loop c socket
+        read_loop c socket
 
   let rec write_loop c socket ~close =
     match Connection.next_write c with
@@ -294,14 +416,21 @@ module Make (R : RUNNER) = struct
         let* () =
           R.wait (fun k ->
               Connection.on_writable c k;
-              ignore)
+              fun () -> Connection.cancel_writable c)
         in
         write_loop c socket ~close
     | `Write strings ->
+        let last =
+          Connection.is_closing c
+          && List.fold_left (fun n s -> n + String.length s) 0 strings <= 1024
+        in
         let* () =
           R.catch
             (fun () ->
-              let* () = R.write socket strings in
+              let* () =
+                if last then R.write_last socket strings
+                else R.write socket strings
+              in
               Connection.write_done c;
               return ())
             (fun e ->
@@ -312,38 +441,55 @@ module Make (R : RUNNER) = struct
         write_loop c socket ~close
 
   let serve t socket =
-    let c =
-      Connection.create ?tls:t.tls ~protocols:t.config.protocols
-        ~max_concurrent:t.config.max_concurrent_streams
-        ~window:t.config.stream_window
-        ~on_request:(fun r -> R.spawn t.scope (fun () -> handle t r))
-        ()
-    in
-    if t.closed then Connection.shutdown c;
-    t.conns <- c :: t.conns;
-    (* The socket closes once the writing is over: a read that waits then
-       ends. *)
-    let closed = ref false in
-    let close () =
-      if not !closed then (
-        closed := true;
-        R.close socket)
-    in
-    let writer_done = ref None and writer_ended = ref false in
-    R.spawn t.scope (fun () ->
-        let* () = write_loop c socket ~close in
-        writer_ended := true;
-        Option.iter (fun k -> k ()) !writer_done;
-        return ());
-    let* () = read_loop c socket in
-    let* () =
-      if !writer_ended then return ()
-      else
-        R.wait (fun k ->
-            writer_done := Some k;
-            ignore)
-    in
-    close ();
-    t.conns <- List.filter (fun c' -> c' != c) t.conns;
-    return ()
+    if t.closed then (
+      R.close socket;
+      return ())
+    else
+      let c =
+        Connection.create ?tls:t.tls ~protocols:t.config.protocols
+          ~max_concurrent:t.config.max_concurrent_streams
+          ~window:t.config.stream_window
+          ~on_request:(fun r -> R.spawn t.scope (fun () -> handle t r))
+          ()
+      in
+      (* The socket closes once the writing is over: a read that waits then
+         ends. *)
+      let closed = ref false in
+      let close () =
+        if not !closed then (
+          closed := true;
+          R.close socket)
+      in
+      let entry = { c; close_socket = close; close_timer = ignore } in
+      t.conns <- entry :: t.conns;
+      let writer_done = ref None and writer_ended = ref false in
+      R.spawn t.scope (fun () ->
+          R.catch
+            (fun () ->
+              R.protect
+                (fun () -> write_loop c socket ~close)
+                ~finally:(fun () ->
+                  writer_ended := true;
+                  Option.iter (fun k -> k ()) !writer_done))
+            (fun e ->
+              (try t.on_error e with _ -> ());
+              return ()));
+      R.catch
+        (fun () ->
+          R.protect
+            (fun () ->
+              let* () = read_loop c socket in
+              if !writer_ended then return ()
+              else
+                R.wait (fun k ->
+                    writer_done := Some k;
+                    fun () -> writer_done := None))
+            ~finally:(fun () ->
+              entry.close_timer ();
+              entry.close_timer <- ignore;
+              close ();
+              t.conns <- List.filter (fun e' -> e' != entry) t.conns))
+        (fun e ->
+          (try t.on_error e with _ -> ());
+          return ())
 end

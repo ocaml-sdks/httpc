@@ -1,8 +1,8 @@
 (** The frames of the peer's HTTP/2 bytes that h2 does not report. *)
 
 type event =
-  | Rst_stream of { stream : int; code : int }
-  | Goaway of { last : int; code : int; debug : string }
+  | Rst_stream of { stream : int; code : int32 }
+  | Goaway of { last : int; code : int32; debug : string }
   | Max_concurrent_streams of int
   | End_stream of int
     (* the stream's last frame from the peer, once its last byte is in:
@@ -20,8 +20,10 @@ val create : ?preface:bool -> max_block:int -> unit -> t
     which a server reads before the frames. *)
 
 val feed : t -> string -> event list
-(** The events of the frames that end in these bytes, the peer's next
-    ones. *)
+(** The events of the frames in these bytes, the peer's next ones. Most
+    events are emitted when a frame's payload ends; [Ping] and
+    [Header_block_too_large] are emitted as soon as the 9-byte frame header
+    is read. *)
 
 val feed_bigstring : t -> Bigstringaf.t -> len:int -> event list
 (** The same, for the first [len] bytes of a bigstring. *)

@@ -76,7 +76,7 @@ let () =
           let config =
             {
               C.default_config with
-              protocols = (if http2 then [ `Http1_1; `Http2 ] else [ `Http1_1 ]);
+              protocols = (if http2 then [ `Http1; `Http2 ] else [ `Http1 ]);
             }
           in
           let client () =

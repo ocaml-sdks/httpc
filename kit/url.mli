@@ -27,5 +27,6 @@ val is_authority : string -> bool
     ASCII. *)
 
 val is_target : string -> bool
-(** No space or control character: what a request's target may hold
-    without ending its line. *)
+(** No space or ASCII control character (bytes [<= 0x20] or [0x7F]): what a
+    request's target may hold without ending its line. Bytes from [0x80] are
+    allowed, matching {!Headers.is_value}. *)

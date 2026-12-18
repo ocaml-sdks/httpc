@@ -1,15 +1,28 @@
 (library
  (name lwt_listener)
  (modules lwt_listener)
- (flags (:standard -open Navette_wire))
+ (flags
+  (:standard -open Navette_wire))
  (libraries httpc_test_support navette-wire tls lwt lwt.unix unix ipaddr))
 
 (executable
  (name test_lwt)
  (modules test_lwt)
- (flags (:standard -open Navette_wire))
- (libraries httpc navette-lwt.httpc httpc_test_support lwt_listener navette-wire tls
-  x509 ptime ptime.clock.os lwt lwt.unix ipaddr))
+ (flags
+  (:standard -open Navette_wire))
+ (libraries
+  httpc
+  navette-lwt.httpc
+  httpc_test_support
+  lwt_listener
+  navette-wire
+  tls
+  x509
+  ptime
+  ptime.clock.os
+  lwt
+  lwt.unix
+  ipaddr))
 
 (rule
  (alias runtest)

@@ -116,7 +116,8 @@ val with_interrupt :
 (** [with_interrupt ~interrupt f] runs [f ()], and stops its waits on
     httpc once [interrupt] is determined. These are the waits of
     {!with_response}, {!send}, {!upgrade}, {!Body.next}, {!Body.next_slice},
-    {!Body.to_string} and {!Upgraded.read}, made by [f] or by the
+    {!Body.to_string}, {!Upgraded.read}, {!Upgraded.read_slice} and
+    {!Upgraded.write}, made by [f] or by the
     continuations that it binds. A stopped wait ends as a cancelled
     promise does with Lwt:
 

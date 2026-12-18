@@ -10,10 +10,13 @@ The documentation is at <https://ocaml-sdks.github.io/httpc/>.
 
 ## Getting started
 
-httpc is not on opam yet. To use it, pin it from this repository:
+httpc is not on opam yet. To use it, pin the repository without installing
+all packages at once, then install the driver for your runtime (e.g.
+`navette-eio`, `navette-lwt`, or `navette-async`):
 
 ```sh
-opam pin add git+https://github.com/ocaml-sdks/httpc.git
+opam pin add -n git+https://github.com/ocaml-sdks/httpc.git
+opam install navette-eio
 ```
 
 Then pick the package for your concurrency library, and its library
@@ -134,8 +137,10 @@ dune runtest
 
 The eio-ssl pin is there because the released eio-ssl requires an Eio
 older than 1.4. Its development version, at the commit recorded in
-`vendor/EIO_SSL_VERSION`, works with later versions. Without the pin,
-build the packages other than `navette-eio-ssl`:
+`vendor/EIO_SSL_VERSION`, works with later versions. `navette-eio` and
+`navette-eio-ssl` also require OCaml 5.1 or later. Without the pin, omit
+`./navette-eio-ssl.opam` from `opam install` (and `./navette-eio.opam` on
+OCaml 4.14) and build the remaining packages:
 
 ```sh
 dune build -p navette-kit,navette-wire,httpc,httpd,navette-eio,navette-lwt,navette-lwt-ssl,navette-async @install @runtest
@@ -143,4 +148,5 @@ dune build -p navette-kit,navette-wire,httpc,httpd,navette-eio,navette-lwt,navet
 
 ## License
 
-ISC.
+ISC, with BSD-3-Clause in `navette-wire` for the vendored copies of httpun
+and h2 (see their `LICENSE` files under `vendor/`).

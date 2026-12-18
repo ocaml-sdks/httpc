@@ -555,4 +555,5 @@
   200 HTTP/1.1 /
   the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\001\187"
   connections opened: 2
+== stricter URL, no_proxy, CONNECT and SOCKS5 checks
 == 0 failed checks

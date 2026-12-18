@@ -43,6 +43,8 @@ type t = {
 }
 
 let create ?(buffer_size = 16384) () =
+  if buffer_size <= 0 then
+    invalid_arg "Gunzip.create: buffer_size must be positive";
   {
     state = Member;
     members = 0;
@@ -75,8 +77,19 @@ let finish t = t.eof <- true
 let end_deflate t =
   match t.state with Deflate z -> Zlib.inflate_end z | _ -> ()
 
+let drop_input t =
+  t.input <- Bigstringaf.empty;
+  t.pos <- 0;
+  t.stop <- 0
+
+let close t =
+  end_deflate t;
+  drop_input t;
+  match t.state with Failed _ -> () | _ -> t.state <- Ended
+
 let fail t m =
   end_deflate t;
+  drop_input t;
   t.state <- Failed m;
   `Error m
 
@@ -86,19 +99,21 @@ let byte t =
   t.pos <- t.pos + 1;
   Char.code c
 
-(* One byte of a header, counted in its CRC. *)
-let header_byte t =
+(* One byte of a header, counted in its CRC when FHCRC may be checked. *)
+let header_byte ?(crc = true) t =
   let c = byte t in
-  t.header_crc <-
-    Zlib.update_crc_string t.header_crc (String.make 1 (Char.chr c)) 0 1;
+  if crc then
+    t.header_crc <-
+      Zlib.update_crc_string t.header_crc (String.make 1 (Char.chr c)) 0 1;
   c
 
 (* [n] bytes of a header, from [input]. *)
 let header_bytes t n =
-  t.header_crc <-
-    Zlib.update_crc_string t.header_crc
-      (Bigstringaf.substring t.input ~off:t.pos ~len:n)
-      0 n;
+  if t.flags land fhcrc <> 0 then
+    t.header_crc <-
+      Zlib.update_crc_string t.header_crc
+        (Bigstringaf.substring t.input ~off:t.pos ~len:n)
+        0 n;
   t.pos <- t.pos + n
 
 let rec next t =
@@ -112,12 +127,19 @@ let rec next t =
         t.state <- Fixed 0;
         next t)
       else if t.eof then (
+        drop_input t;
         t.state <- Ended;
         `End)
-      else `Await
-  | _ when t.pos = t.stop -> if t.eof then fail t "truncated" else `Await
+      else (
+        drop_input t;
+        `Await)
+  | _ when t.pos = t.stop ->
+      if t.eof then fail t "truncated"
+      else (
+        drop_input t;
+        `Await)
   | Fixed n -> (
-      let c = header_byte t in
+      let c = header_byte ~crc:(n < 4 || t.flags land fhcrc <> 0) t in
       let not_gzip () =
         fail t
           (if t.members = 0 then "not gzip data" else "data after the gzip data")
@@ -133,7 +155,9 @@ let rec next t =
           if n = 9 then field t `Extra else t.state <- Fixed (n + 1);
           next t)
   | Extra_length (n, v) ->
-      let v = v lor (header_byte t lsl (8 * n)) in
+      let v =
+        v lor (header_byte ~crc:(t.flags land fhcrc <> 0) t lsl (8 * n))
+      in
       if n = 0 then t.state <- Extra_length (1, v)
       else if v = 0 then field t `Name
       else t.state <- Extra v;
@@ -210,7 +234,10 @@ and inflate t z =
     t.zpos <- 0;
     t.zstop <- n);
   if t.zpos = t.zstop && not t.pending then
-    if t.eof then fail t "truncated" else `Await
+    if t.eof then fail t "truncated"
+    else (
+      drop_input t;
+      `Await)
   else
     match
       Zlib.inflate z t.zin t.zpos (t.zstop - t.zpos) t.zout 0

@@ -1,16 +1,12 @@
 ; httpd against httpc, on the virtual runner of httpc's tests.
 
-(env
- (_
-  (env-vars
-   (no_proxy "*"))))
-
 (copy_files# ../vrun.ml)
 
 (executable
  (name test_httpd)
  (modules vrun test_httpd)
- (flags (:standard -open Navette_wire))
+ (flags
+  (:standard -open Navette_wire))
  (libraries
   httpc
   httpd

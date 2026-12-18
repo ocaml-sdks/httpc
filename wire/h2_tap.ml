@@ -7,8 +7,8 @@
    gRPC client (grpc/connection.ml). *)
 
 type event =
-  | Rst_stream of { stream : int; code : int }
-  | Goaway of { last : int; code : int; debug : string }
+  | Rst_stream of { stream : int; code : int32 }
+  | Goaway of { last : int; code : int32; debug : string }
   | Max_concurrent_streams of int
   | End_stream of int
     (* the stream's last frame from the peer, once its last byte is in:
@@ -55,18 +55,28 @@ let frame_done t events =
     t.ending <- -1;
     t.ends_here <- false)
 
-let u32 s off = Int32.to_int (String.get_int32_be s off) land 0x7FFF_FFFF
+let u32_to_int v =
+  if Sys.int_size > 32 then
+    let lo = Int32.to_int (Int32.logand v 0xFFFFl) in
+    let hi = Int32.to_int (Int32.shift_right_logical v 16) in
+    (hi lsl 16) lor lo
+  else if Int32.compare v 0l < 0 || Int32.compare v (Int32.of_int max_int) > 0
+  then max_int
+  else Int32.to_int v
+
+let u31 s off =
+  u32_to_int (Int32.logand (String.get_int32_be s off) 0x7FFF_FFFFl)
 
 let event t payload =
   match t.typ with
   | 3 when String.length payload >= 4 ->
-      [ Rst_stream { stream = t.stream; code = u32 payload 0 } ]
+      [ Rst_stream { stream = t.stream; code = String.get_int32_be payload 0 } ]
   | 7 when String.length payload >= 8 ->
       [
         Goaway
           {
-            last = u32 payload 0;
-            code = u32 payload 4;
+            last = u31 payload 0;
+            code = String.get_int32_be payload 4;
             debug = String.sub payload 8 (String.length payload - 8);
           };
       ]
@@ -75,10 +85,7 @@ let event t payload =
         if off + 6 > String.length payload then List.rev acc
         else
           let id = String.get_uint16_be payload off in
-          let v =
-            Int32.to_int (String.get_int32_be payload (off + 2))
-            land 0xFFFF_FFFF
-          in
+          let v = u32_to_int (String.get_int32_be payload (off + 2)) in
           settings (off + 6)
             (if id = 3 then Max_concurrent_streams v :: acc else acc)
       in
@@ -115,16 +122,19 @@ let feed_from t n ~blit ~add =
         in
         t.typ <- Bytes.get_uint8 t.head 3;
         t.flags <- Bytes.get_uint8 t.head 4;
-        t.stream <- Int32.to_int (Bytes.get_int32_be t.head 5) land 0x7FFF_FFFF;
+        t.stream <-
+          u32_to_int (Int32.logand (Bytes.get_int32_be t.head 5) 0x7FFF_FFFFl);
         t.skip <- len;
         (* DATA or HEADERS with END_STREAM: the stream ends at the end of
            this frame, or for a block of headers, at the end of the frame
-           with END_HEADERS. *)
-        if (t.typ = 0 || t.typ = 1) && t.flags land 1 <> 0 then
+           with END_HEADERS. Ignore interleaved frames of other streams while
+           a header block is open. *)
+        if t.block < 0 && (t.typ = 0 || t.typ = 1) && t.flags land 1 <> 0 then
           t.ending <- t.stream;
         t.ends_here <-
-          t.ending >= 0
-          && (t.typ = 0 || ((t.typ = 1 || t.typ = 9) && t.flags land 4 <> 0));
+          t.ending >= 0 && t.stream = t.ending
+          && ((t.block < 0 && (t.typ = 0 || (t.typ = 1 && t.flags land 4 <> 0)))
+             || (t.block >= 0 && t.typ = 9 && t.flags land 4 <> 0));
         (* Blocks of headers: HEADERS or PUSH_PROMISE, then CONTINUATION
            frames until END_HEADERS. *)
         if t.typ = 1 || t.typ = 5 then t.block <- len
@@ -135,7 +145,10 @@ let feed_from t n ~blit ~add =
             t.block <- -1)
           else if t.flags land 4 <> 0 then t.block <- -1;
         if t.typ = 6 && t.flags land 1 = 0 then events := Ping :: !events;
-        if (t.typ = 3 || t.typ = 7 || t.typ = 4) && len > 0 then
+        if
+          (t.typ = 3 || t.typ = 7 || (t.typ = 4 && t.flags land 1 = 0))
+          && len > 0
+        then
           (* [len] comes from the server, up to 16 MiB, before h2 refuses
              a frame that large: the buffer grows with the bytes that come. *)
           t.keep <- Some (Buffer.create (min len 16384));

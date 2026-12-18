@@ -43,6 +43,12 @@ jobs:
           opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
           opam exec -- dune build @install
           opam exec -- dune runtest
+      # Formatting and generated .opam files.
+      - if: matrix.ocaml != '4.14'
+        run: |
+          opam install ocamlformat
+          opam exec -- dune build @fmt
+          git diff --exit-code -- '*.opam'
       # The API documentation, with no odoc warning outside vendor/: the
       # copies of httpun and h2 are not edited by hand.
       - if: matrix.ocaml != '4.14'

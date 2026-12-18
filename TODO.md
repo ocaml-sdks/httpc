@@ -41,23 +41,14 @@ is not worth it.
 
 ## httpd
 
-- **Graceful shutdown (`drain`).** `Server.close` currently shuts down every
-  connection at once. Add a graceful drain mode that stops accepting new
-  connections, sends `GOAWAY` (HTTP/2) / `Connection: close` (HTTP/1.1), and
-  waits for in-flight requests to finish up to a deadline.
-- **HTTP/2 server DoS / control-frame rate limiting.** Bound rapid stream
-  resets (`RST_STREAM`, CVE-2023-44487), `PING` floods, `SETTINGS` floods, and
-  zero-length `DATA` / `CONTINUATION` floods.
-- **HTTP/2 request trailers.** `Body.trailers` currently returns `[]` over
-  HTTP/2; expose `ocaml-h2`'s received request trailers through `Body.trailers`
-  once delivered cleanly.
 - **HTTP/1.1 `Upgrade` / WebSockets.** Support `101 Switching Protocols` on
   `httpd` for server-side WebSockets (mirroring `Httpc.Client.upgrade`).
 - **Benchmarks and driver hardening.** Add `httpd` throughput/latency
   benchmarks and real-socket integration tests for `header_timeout`,
-  `idle_timeout`, `read_timeout`, `write_timeout`, `max_connections`, and
-  `Expect: 100-continue` across all five drivers (including OpenSSL handshake
-  timeouts/limits in `navette-eio-ssl` and `navette-lwt-ssl`).
+  `idle_timeout`, `read_timeout`, `write_timeout`, `max_connections`,
+  `drain`, and `Expect: 100-continue` across all five drivers (including
+  OpenSSL handshake timeouts/limits in `navette-eio-ssl` and
+  `navette-lwt-ssl`).
 
 ## Robustness
 

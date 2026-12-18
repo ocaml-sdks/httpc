@@ -172,18 +172,33 @@ type t = {
   on_error : exn -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
+  mutable draining : bool;
   mutable closed : bool;
 }
 
 let connections t = S.connections t.server
 
+let stop_listeners t =
+  let stops = t.stops in
+  t.stops <- [];
+  List.iter (fun (_, stop) -> try stop () with _ -> ()) stops
+
+let drain ?timeout t =
+  (match timeout with
+  | Some d when Float.is_nan d || d < 0. ->
+      invalid_arg "Httpd.Server.drain: invalid timeout"
+  | _ -> ());
+  if not t.draining then (
+    t.draining <- true;
+    stop_listeners t);
+  S.drain ?timeout t.server
+
 let close t =
   if not t.closed then (
     t.closed <- true;
+    t.draining <- true;
     S.close t.server;
-    let stops = t.stops in
-    t.stops <- [];
-    List.iter (fun (_, stop) -> try stop () with _ -> ()) stops)
+    stop_listeners t)
 
 let register_stop t stop =
   t.next_stop <- t.next_stop + 1;
@@ -216,12 +231,19 @@ let seed_rng =
 let create ?tls ?config ?(on_error = ignore) handler =
   if tls <> None then seed_rng ();
   let server = S.create ?tls ?config ~on_error () handler in
-  { server; on_error; stops = []; next_stop = 0; closed = false }
+  {
+    server;
+    on_error;
+    stops = [];
+    next_stop = 0;
+    draining = false;
+    closed = false;
+  }
 
 let serve t fd = S.serve t.server (Runner.of_fd fd)
 
 let listen t sock =
-  if t.closed then Deferred.return ()
+  if t.closed || t.draining then Deferred.return ()
   else
     let stop_ivar = Ivar.create () in
     let interrupt = Ivar.read stop_ivar in
@@ -231,7 +253,8 @@ let listen t sock =
     protect
       (fun () ->
         let rec loop () =
-          if t.closed || Ivar.is_full stop_ivar then Deferred.return ()
+          if t.closed || t.draining || Ivar.is_full stop_ivar then
+            Deferred.return ()
           else
             catch
               (fun () ->
@@ -239,7 +262,7 @@ let listen t sock =
                 | `Socket_closed | `Interrupted -> Deferred.return ()
                 | `Ok (client, _) ->
                     let fd = Socket.fd client in
-                    if t.closed || Ivar.is_full stop_ivar then (
+                    if t.closed || t.draining || Ivar.is_full stop_ivar then (
                       close_fd fd;
                       Deferred.return ())
                     else (
@@ -257,8 +280,8 @@ let listen t sock =
                 | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _) ->
                     Deferred.return ()
                 | e ->
-                    (if not (t.closed || Ivar.is_full stop_ivar) then
-                       try t.on_error e with _ -> ());
+                    (if not (t.closed || t.draining || Ivar.is_full stop_ivar)
+                     then try t.on_error e with _ -> ());
                     Deferred.return ())
         in
         loop ())

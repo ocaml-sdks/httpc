@@ -97,6 +97,6 @@ val serve : t -> Lwt_unix.file_descr -> unit Lwt.t
 
 val listen : t -> Lwt_unix.file_descr -> unit Lwt.t
 (** Accepts connections from a listening socket (already bound and
-    listening) and serves each asynchronously, until {!close} is called, the
-    promise is cancelled, or the listening socket closes. Does not close the
-    listening socket. *)
+    listening) and serves each asynchronously, until {!drain} or {!close} is
+    called, the promise is cancelled, or the listening socket closes. Does
+    not close the listening socket. *)

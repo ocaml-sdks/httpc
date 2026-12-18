@@ -21,8 +21,29 @@ type codec = {
   next_write_operation : unit -> [ `Write of string list | `Yield | `Close ];
   report_write_result : [ `Ok of int | `Closed ] -> unit;
   yield_writer : (unit -> unit) -> unit;
+  goaway : ?error:H2.Error_code.t -> ?reason:string -> unit -> unit;
   shutdown : unit -> unit;
 }
+
+type bucket = {
+  burst : float;
+  rate : float;
+  mutable tokens : float;
+  mutable last : float;
+}
+
+let make_bucket ~now ~burst ~rate =
+  { burst; rate; tokens = burst; last = now () }
+
+let take_token b ~now =
+  let t = now () in
+  let dt = max 0. (t -. b.last) in
+  if t > b.last then b.last <- t;
+  b.tokens <- min b.burst (b.tokens +. (dt *. b.rate));
+  if b.tokens >= 1. then (
+    b.tokens <- b.tokens -. 1.;
+    true)
+  else false
 
 type reqd = Q1 of H.Reqd.t | Q2 of H2.Reqd.t
 type reader = R1 of H.Body.Reader.t | R2 of H2.Body.Reader.t
@@ -47,6 +68,7 @@ type request = {
   mutable continued : bool;
   mutable no_drain : bool;
   mutable body_ended : bool; (* the request's body was read to its end *)
+  mutable h2_trailers : (string * string) list;
   mutable pending_eof : (unit -> unit) option; (* of the read in progress *)
   mutable writer : writer;
   mutable responded : bool;
@@ -59,6 +81,9 @@ and t = {
   mutable tls : tls;
   protocols : protocol list; (* in clear: those the client may speak *)
   h2_config : H2.Config.t;
+  now : unit -> float;
+  rst_bucket : bucket;
+  ctrl_bucket : bucket;
   on_request : request -> unit;
   mutable protocol : protocol option;
   mutable codec : codec option;
@@ -84,6 +109,7 @@ and t = {
   mutable reader_yielded : bool; (* the codec will call back to read *)
   mutable writer_yielded : bool; (* the codec will call back to write *)
   mutable eof_shut : bool; (* shut down after the client's end *)
+  mutable draining : bool; (* [drain] was called *)
   mutable shut : bool; (* [shutdown] was called *)
   mutable tls_close_sent : bool; (* a TLS close_notify was already queued *)
   mutable h1_head : int option;
@@ -219,6 +245,28 @@ let shutdown t =
   end_reading t;
   wake_writer t
 
+let drain t =
+  if not t.draining then (
+    t.draining <- true;
+    if t.protocol = Some `Http2 && t.failure = None && not t.shut then
+      match t.codec with
+      | Some c ->
+          after_codec t (fun () -> c.goaway ~error:H2.Error_code.NoError ());
+          wake_writer t
+      | None -> ())
+
+let enhance_your_calm t msg =
+  if t.failure = None && not (is_closed t) then (
+    t.failure <- Some msg;
+    end_requests t;
+    (match t.codec with
+    | Some c ->
+        after_codec t (fun () ->
+            c.goaway ~error:H2.Error_code.EnhanceYourCalm ~reason:msg ())
+    | None -> shutdown t);
+    end_reading t;
+    wake_writer t)
+
 let fail t msg =
   if t.failure = None && not (is_closed t) then (
     t.failure <- Some msg;
@@ -307,7 +355,14 @@ let read_body r ~on_chunk ~on_eof =
     if not !once then (
       once := true;
       r.pending_eof <- None;
-      if r.ended = None then r.body_ended <- true;
+      if r.ended = None then (
+        r.body_ended <- true;
+        match r.q with
+        | Q2 q -> (
+            match H2.Reqd.request_trailers q with
+            | Some ts -> r.h2_trailers <- H2.Headers.to_list ts
+            | None -> ())
+        | Q1 _ -> ());
       if r.finished then forget r;
       maybe_expect_h1_head r.conn;
       on_eof ())
@@ -337,6 +392,7 @@ let read_body r ~on_chunk ~on_eof =
 let trailers r =
   match r.reader with
   | R1 b when r.body_ended -> H.Headers.to_list (H.Body.Reader.trailers b)
+  | R2 _ when r.body_ended -> r.h2_trailers
   | R1 _ | R2 _ -> []
 
 let validate_headers headers =
@@ -431,11 +487,11 @@ let respond_string r ~status ~headers body =
     let closing_h1 = ref false in
     (match r.q with
     | Q1 q -> (
+        let close_h1 = h1_should_close_without_drain r in
+        if close_h1 then closing_h1 := true;
         let headers =
-          if h1_should_close_without_drain r then (
-            closing_h1 := true;
-            if has_connection_close headers then headers
-            else headers @ [ ("connection", "close") ])
+          if (close_h1 || r.conn.draining) && not (has_connection_close headers)
+          then headers @ [ ("connection", "close") ]
           else headers
         in
         let resp =
@@ -477,11 +533,13 @@ let respond r ~status ~headers =
     r.writer <-
       (match r.q with
       | Q1 q -> (
+          let close_h1 = h1_should_close_without_drain r in
+          if close_h1 then r.no_drain <- true;
           let headers =
-            if h1_should_close_without_drain r then (
-              r.no_drain <- true;
-              if has_connection_close headers then headers
-              else headers @ [ ("connection", "close") ])
+            if
+              (close_h1 || r.conn.draining)
+              && not (has_connection_close headers)
+            then headers @ [ ("connection", "close") ]
             else headers
           in
           let resp =
@@ -601,6 +659,7 @@ let request_of_h1 t q =
     continued = false;
     no_drain = false;
     body_ended = false;
+    h2_trailers = [];
     pending_eof = None;
     writer = No_writer;
     responded = false;
@@ -634,6 +693,7 @@ let request_of_h2 t q =
     continued = false;
     no_drain = false;
     body_ended = false;
+    h2_trailers = [];
     pending_eof = None;
     writer = No_writer;
     responded = false;
@@ -687,6 +747,7 @@ let h1_codec t =
         | `Close _ -> `Close);
     report_write_result = H.Server_connection.report_write_result c;
     yield_writer = H.Server_connection.yield_writer c;
+    goaway = (fun ?error:_ ?reason:_ () -> ());
     shutdown = (fun () -> H.Server_connection.shutdown c);
   }
 
@@ -743,15 +804,29 @@ let h2_codec t =
         | `Close _ -> `Close);
     report_write_result = H2.Server_connection.report_write_result c;
     yield_writer = H2.Server_connection.yield_writer c;
+    goaway =
+      (fun ?error ?reason () -> H2.Server_connection.goaway ?error ?reason c);
     shutdown = (fun () -> H2.Server_connection.shutdown c);
   }
 
 let handle_tap_events t events =
-  if List.mem H2_tap.Header_block_too_large events then
-    fail t "the client sent too large a head or frame"
-  else if
-    List.exists (function H2_tap.Rst_stream _ -> true | _ -> false) events
-  then t.rsts <- true
+  List.iter
+    (fun ev ->
+      if t.failure = None then
+        match ev with
+        | H2_tap.Header_block_too_large ->
+            fail t "the client sent too large a head or frame"
+        | H2_tap.Rst_stream _ ->
+            t.rsts <- true;
+            if not (take_token t.rst_bucket ~now:t.now) then
+              enhance_your_calm t "too many HTTP/2 stream resets"
+        | H2_tap.Ping | H2_tap.Settings | H2_tap.Control_frame ->
+            if not (take_token t.ctrl_bucket ~now:t.now) then
+              enhance_your_calm t "too many HTTP/2 control frames"
+        | H2_tap.Goaway _ | H2_tap.Max_concurrent_streams _
+        | H2_tap.End_stream _ ->
+            ())
+    events
 
 let tap_bytes t ~off ~len =
   match t.tap with
@@ -772,11 +847,15 @@ let start t protocol =
         t.codec <- Some (h1_codec t)
     | `Http2 ->
         (* The tap sees the bytes from the first: the preface, then the
-           frames. *)
+           frames. Create the codec first so rate-limit violations in the
+           initial read can emit GOAWAY(ENHANCE_YOUR_CALM). *)
         let tap = H2_tap.create ~preface:true ~max_block:max_plain () in
         t.tap <- Some tap;
+        let c = h2_codec t in
+        t.codec <- Some c;
         tap_bytes t ~off:t.poff ~len:t.plen;
-        if t.failure = None then t.codec <- Some (h2_codec t));
+        if t.draining && t.failure = None && not t.shut then
+          after_codec t (fun () -> c.goaway ~error:H2.Error_code.NoError ()));
     wake_writer t)
 
 (* In clear, with both protocols: HTTP/2 if the client starts with its
@@ -1130,7 +1209,8 @@ let on_writable t k =
     | _ -> ()
 
 let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
-    ?(max_concurrent = 100) ?(window = 1024 * 1024) ~on_request () =
+    ?(max_concurrent = 100) ?(window = 1024 * 1024) ?(now = fun () -> 0.)
+    ~on_request () =
   if tls <> None && external_tls <> None then
     invalid_arg "Httpd.Connection.create: both tls and external_tls";
   if protocols = [] then invalid_arg "Httpd.Connection.create: no protocol";
@@ -1164,6 +1244,9 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
           initial_connection_window_size = Some Int32.max_int;
           enable_server_push = false;
         };
+      now;
+      rst_bucket = make_bucket ~now ~burst:200. ~rate:50.;
+      ctrl_bucket = make_bucket ~now ~burst:100. ~rate:20.;
       on_request;
       protocol = None;
       codec = None;
@@ -1188,6 +1271,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       reader_yielded = false;
       writer_yielded = false;
       eof_shut = false;
+      draining = false;
       shut = false;
       tls_close_sent = false;
       h1_head = None;

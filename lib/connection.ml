@@ -787,7 +787,7 @@ let tap_events t h events =
                 call_flushes r);
               release r
           | None -> ())
-      | H2_tap.Rst_stream _ | H2_tap.End_stream _
+      | H2_tap.Rst_stream _ | H2_tap.End_stream _ | H2_tap.Control_frame
       | H2_tap.Header_block_too_large ->
           ())
     events;

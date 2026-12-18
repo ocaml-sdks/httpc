@@ -83,6 +83,7 @@ module type S = sig
   type handler = request -> response io
 
   val connections : t -> int
+  val drain : ?timeout:float -> t -> unit io
   val close : t -> unit
 end
 
@@ -219,6 +220,7 @@ module Make (R : RUNNER) = struct
 
   type conn_entry = {
     c : Connection.t;
+    drain : unit -> unit;
     close_socket : unit -> unit;
     mutable close_timer : unit -> unit;
   }
@@ -230,6 +232,8 @@ module Make (R : RUNNER) = struct
     config : config;
     scope : R.scope;
     mutable conns : conn_entry list;
+    mutable draining : bool;
+    mutable drain_waiters : (unit -> unit) list;
     mutable closed : bool;
   }
 
@@ -255,18 +259,67 @@ module Make (R : RUNNER) = struct
     check_timeout "idle_timeout" config.idle_timeout;
     check_timeout "read_timeout" config.read_timeout;
     check_timeout "write_timeout" config.write_timeout;
-    { handler; on_error; tls; config; scope; conns = []; closed = false }
+    {
+      handler;
+      on_error;
+      tls;
+      config;
+      scope;
+      conns = [];
+      draining = false;
+      drain_waiters = [];
+      closed = false;
+    }
 
   let connections t = List.length t.conns
 
+  let wake_drain t =
+    if t.conns = [] then (
+      let l = List.rev t.drain_waiters in
+      t.drain_waiters <- [];
+      List.iter (fun k -> k ()) l)
+
   let close t =
     t.closed <- true;
+    t.draining <- true;
     List.iter
       (fun e ->
         Connection.shutdown e.c;
         e.close_timer ();
         e.close_timer <- R.timer t.scope 1. e.close_socket)
       t.conns
+
+  let drain ?(timeout = 30.) t =
+    if Float.is_nan timeout || timeout < 0. then
+      invalid_arg "Httpd.Server.drain: invalid timeout";
+    t.draining <- true;
+    if timeout = 0. then close t
+    else if not t.closed then List.iter (fun e -> e.drain ()) t.conns;
+    if t.conns = [] then return ()
+    else
+      R.wait (fun k ->
+          let fired = ref false in
+          let cancel_timer = ref ignore in
+          let rec done_ () =
+            if not !fired then (
+              fired := true;
+              !cancel_timer ();
+              cancel_timer := ignore;
+              t.drain_waiters <-
+                List.filter (fun k' -> k' != done_) t.drain_waiters;
+              k ())
+          in
+          t.drain_waiters <- done_ :: t.drain_waiters;
+          if Float.is_finite timeout && timeout > 0. then
+            cancel_timer :=
+              R.timer t.scope timeout (fun () ->
+                  cancel_timer := ignore;
+                  close t);
+          fun () ->
+            !cancel_timer ();
+            cancel_timer := ignore;
+            t.drain_waiters <-
+              List.filter (fun k' -> k' != done_) t.drain_waiters)
 
   let is_bodiless status = status / 100 = 1 || status = 204 || status = 304
 
@@ -507,21 +560,24 @@ module Make (R : RUNNER) = struct
   type timer_mode = None_ | Initial | Partial_head | Idle
 
   let serve_connection ?external_tls t socket =
-    if t.closed || List.length t.conns >= t.config.max_connections then (
+    if t.closed || t.draining || List.length t.conns >= t.config.max_connections
+    then (
       R.close socket;
       return ())
     else
       let requests_seen = ref 0 in
       let in_flight = ref 0 in
       let writing = ref false in
+      let conn_draining = ref false in
       let closing = ref false in
       let conn_mode = ref None_ in
       let conn_timer = ref ignore in
       let update_conn_timer_ref = ref (fun ~activity:_ () -> ()) in
+      let maybe_finish_drain_ref = ref (fun () -> ()) in
       let c =
         Connection.create ?tls:t.tls ?external_tls ~protocols:t.config.protocols
           ~max_concurrent:t.config.max_concurrent_streams
-          ~window:t.config.stream_window
+          ~window:t.config.stream_window ~now:R.now
           ~on_request:(fun r ->
             requests_seen := !requests_seen + 1;
             in_flight := !in_flight + 1;
@@ -531,7 +587,8 @@ module Make (R : RUNNER) = struct
                   (fun () -> handle t r)
                   ~finally:(fun () ->
                     in_flight := !in_flight - 1;
-                    !update_conn_timer_ref ~activity:false ())))
+                    !update_conn_timer_ref ~activity:false ();
+                    !maybe_finish_drain_ref ())))
           ()
       in
       (* The socket closes once the writing is over: a read that waits then
@@ -546,7 +603,15 @@ module Make (R : RUNNER) = struct
           conn_mode := None_;
           R.close socket)
       in
-      let entry = { c; close_socket = close; close_timer = ignore } in
+      let drain_conn_ref = ref ignore in
+      let entry =
+        {
+          c;
+          drain = (fun () -> !drain_conn_ref ());
+          close_socket = close;
+          close_timer = ignore;
+        }
+      in
       let timer_armed = ref false in
       let arm_close_timer () =
         if not !timer_armed then (
@@ -555,8 +620,24 @@ module Make (R : RUNNER) = struct
           entry.close_timer <-
             R.timer t.scope (Float.min 1. t.config.write_timeout) close)
       in
+      let maybe_finish_drain () =
+        if
+          !conn_draining && (not !closing) && !in_flight = 0 && (not !writing)
+          && Connection.protocol c <> Some `Http2
+        then (
+          Connection.shutdown c;
+          arm_close_timer ())
+      in
+      maybe_finish_drain_ref := maybe_finish_drain;
+      (drain_conn_ref :=
+         fun () ->
+           if not !conn_draining then (
+             conn_draining := true;
+             Connection.drain c;
+             !update_conn_timer_ref ~activity:false ();
+             maybe_finish_drain ()));
       let desired_mode () =
-        if !closing || !in_flight > 0 then None_
+        if !closing || !conn_draining || !in_flight > 0 then None_
         else if !requests_seen = 0 then Initial
         else if Connection.has_partial_head c then Partial_head
         else if !writing then None_
@@ -591,7 +672,8 @@ module Make (R : RUNNER) = struct
       let set_writing w =
         if !writing <> w then (
           writing := w;
-          update_conn_timer ~activity:false ())
+          update_conn_timer ~activity:false ();
+          if not w then maybe_finish_drain ())
       in
       t.conns <- entry :: t.conns;
       update_conn_timer ~activity:false ();
@@ -630,7 +712,8 @@ module Make (R : RUNNER) = struct
               entry.close_timer ();
               entry.close_timer <- ignore;
               close ();
-              t.conns <- List.filter (fun e' -> e' != entry) t.conns))
+              t.conns <- List.filter (fun e' -> e' != entry) t.conns;
+              wake_drain t))
         (fun e ->
           (try t.on_error e with _ -> ());
           return ())

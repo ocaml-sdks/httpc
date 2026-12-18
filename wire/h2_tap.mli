@@ -9,6 +9,9 @@ type event =
        for a block of headers, the last byte of its last CONTINUATION *)
   | Settings  (** a SETTINGS frame, not an acknowledgement *)
   | Ping  (** a PING frame, not an acknowledgement *)
+  | Control_frame
+      (** a [PRIORITY] frame, a zero-length [DATA] frame without [END_STREAM],
+          or a [CONTINUATION] frame without [END_HEADERS] *)
   | Header_block_too_large
       (** a block of headers (HEADERS or PUSH_PROMISE, and its CONTINUATION
           frames) larger than [max_block] bytes, seen before h2 reads it *)
@@ -21,9 +24,9 @@ val create : ?preface:bool -> max_block:int -> unit -> t
 
 val feed : t -> string -> event list
 (** The events of the frames in these bytes, the peer's next ones. Most
-    events are emitted when a frame's payload ends; [Ping] and
-    [Header_block_too_large] are emitted as soon as the 9-byte frame header
-    is read. *)
+    events are emitted when a frame's payload ends; [Ping], [Control_frame],
+    and [Header_block_too_large] are emitted as soon as the 9-byte frame
+    header is read. *)
 
 val feed_bigstring : t -> Bigstringaf.t -> len:int -> event list
 (** The same, for the first [len] bytes of a bigstring. *)

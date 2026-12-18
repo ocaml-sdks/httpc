@@ -26,6 +26,7 @@ let show_event = function
   | End_stream s -> Printf.sprintf "end(%d)" s
   | Settings -> "settings"
   | Ping -> "ping"
+  | Control_frame -> "ctrl"
   | Header_block_too_large -> "hbtl"
 
 let show_events es = String.concat ";" (List.map show_event es)

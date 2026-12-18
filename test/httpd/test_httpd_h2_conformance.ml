@@ -300,10 +300,18 @@ let make_handler calls = function
           | Some (_, v) -> " host=" ^ v
           | None -> ""
         in
+        let tr =
+          match S.Body.trailers r.body with
+          | [] -> ""
+          | ts ->
+              " trailers=["
+              ^ String.concat "," (List.map (fun (k, v) -> k ^ "=" ^ v) ts)
+              ^ "]"
+        in
         calls :=
-          Printf.sprintf "%s %s%s %s"
+          Printf.sprintf "%s %s%s %s%s"
             (Navette_kit.Method.to_string r.meth)
-            r.target host bstr
+            r.target host bstr tr
           :: !calls;
         Vrun.return (S.response 200 (String ("ok:" ^ r.target)))
   | No_read_204 ->

@@ -113,18 +113,33 @@ type t = {
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable handshaking : int;
+  mutable draining : bool;
   mutable closed : bool;
 }
 
 let connections t = S.connections t.server + t.handshaking
 
+let stop_listeners t =
+  let stops = t.stops in
+  t.stops <- [];
+  List.iter (fun (_, stop) -> try stop () with _ -> ()) stops
+
+let drain ?timeout t =
+  (match timeout with
+  | Some d when Float.is_nan d || d < 0. ->
+      invalid_arg "Httpd.Server.drain: invalid timeout"
+  | _ -> ());
+  if not t.draining then (
+    t.draining <- true;
+    stop_listeners t);
+  S.drain ?timeout t.server
+
 let close t =
   if not t.closed then (
     t.closed <- true;
+    t.draining <- true;
     S.close t.server;
-    let stops = t.stops in
-    t.stops <- [];
-    List.iter (fun (_, stop) -> try stop () with _ -> ()) stops)
+    stop_listeners t)
 
 let register_stop t stop =
   t.next_stop <- t.next_stop + 1;
@@ -151,6 +166,7 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     stops = [];
     next_stop = 0;
     handshaking = 0;
+    draining = false;
     closed = false;
   }
 
@@ -168,7 +184,7 @@ let serve_openssl t ctx socket =
     (socket :> Eio_unix.Net.stream_socket_ty Eio.Net.stream_socket)
   in
   let tcp = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
-  if t.closed || connections t >= t.config.max_connections then
+  if t.closed || t.draining || connections t >= t.config.max_connections then
     shutdown_flow tcp
   else (
     t.handshaking <- t.handshaking + 1;
@@ -186,7 +202,7 @@ let serve_openssl t ctx socket =
           t.handshaking <- t.handshaking - 1;
           unregister ())
         (fun () ->
-          if !stopped || t.closed then None
+          if !stopped || t.closed || t.draining then None
           else
             let run_accept () =
               let c = Eio_ssl.Context.create ~ctx stream in
@@ -200,7 +216,7 @@ let serve_openssl t ctx socket =
                   Fun.protect
                     ~finally:(fun () -> cancel_ctx := None)
                     (fun () ->
-                      if !stopped || t.closed then raise Exit;
+                      if !stopped || t.closed || t.draining then raise Exit;
                       if Float.is_finite t.config.header_timeout then
                         match
                           Eio.Time.with_timeout t.clock t.config.header_timeout
@@ -223,7 +239,7 @@ let serve_openssl t ctx socket =
     match accepted with
     | None -> shutdown_flow tcp
     | Some (flow, ssl) -> (
-        if t.closed then (
+        if t.closed || t.draining then (
           shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
           shutdown_flow tcp)
         else
@@ -239,7 +255,7 @@ let serve_openssl t ctx socket =
               S.serve_tls t.server ~protocol sock))
 
 let serve t socket =
-  if t.closed then shutdown_flow socket
+  if t.closed || t.draining then shutdown_flow socket
   else
     match t.ssl with
     | Some ctx -> serve_openssl t ctx socket
@@ -250,7 +266,7 @@ let listen t listening_socket =
     (listening_socket
       :> [ `Generic | `Unix ] Eio.Net.listening_socket_ty Eio.Resource.t)
   in
-  if t.closed then ()
+  if t.closed || t.draining then ()
   else
     let stopped = ref false and cancel_ctx = ref None in
     let stop () =
@@ -261,7 +277,7 @@ let listen t listening_socket =
     let unregister = register_stop t stop in
     Fun.protect ~finally:unregister (fun () ->
         let rec loop () =
-          if !stopped || t.closed then ()
+          if !stopped || t.closed || t.draining then ()
           else
             match
               Eio.Cancel.sub (fun ctx ->
@@ -269,7 +285,7 @@ let listen t listening_socket =
                   Fun.protect
                     ~finally:(fun () -> cancel_ctx := None)
                     (fun () ->
-                      if !stopped || t.closed then raise Exit
+                      if !stopped || t.closed || t.draining then raise Exit
                       else
                         Eio.Net.accept_fork ~sw:t.sw listening_socket
                           ~on_error:(fun e -> try t.on_error e with _ -> ())
@@ -299,7 +315,7 @@ let listen t listening_socket =
                 loop ()
             | exception Eio.Io _ -> ()
             | exception e -> (
-                if not (!stopped || t.closed) then
+                if not (!stopped || t.closed || t.draining) then
                   try t.on_error e with _ -> ())
         in
         loop ())

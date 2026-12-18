@@ -12,3 +12,7 @@ listen stopped
 200 http2 https=true /tls2
 200 http2 https=true sec
 listen stopped
+== graceful drain
+200 http1 https=false slow-ok
+drained: conns=0
+listen stopped

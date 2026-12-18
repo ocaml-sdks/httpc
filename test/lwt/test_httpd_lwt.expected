@@ -15,3 +15,7 @@ listen stopped
 == pipelined HTTP/1.1 synchronous responses
 got both pipelined responses: true
 listen stopped
+== graceful drain
+200 http1 https=false slow-ok
+drained: conns=0
+listen stopped

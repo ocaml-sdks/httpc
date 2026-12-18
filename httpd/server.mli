@@ -44,19 +44,23 @@
     response's stream that raises ends the response: over HTTP/1.1, that
     closes the connection, and over HTTP/2, it resets the stream.
 
-    {1 Clients that leave}
+    {1 Clients that leave and abuse}
 
     A client may leave in the middle of a request: it closes the
     connection, or resets the request's stream over HTTP/2. A read of the
     request's body then fails with [`Ended], and the server stops asking
     the response's stream for more.
 
+    Over HTTP/2, per-connection token buckets rate-limit stream resets
+    ([RST_STREAM]) and control frames ([PING], [SETTINGS], [PRIORITY],
+    zero-length non-[END_STREAM] [DATA], and non-[END_HEADERS]
+    [CONTINUATION]). A client that exceeds these limits receives
+    [GOAWAY(ENHANCE_YOUR_CALM)] and is disconnected.
+
     {1 Not yet}
 
-    The server does not limit yet the rate of HTTP/2's resets, PINGs and
-    SETTINGS. [close] closes the connections at once, without letting the
-    requests in progress end. Over HTTP/1.1, response trailers are dropped,
-    and there is no [Upgrade] yet. *)
+    Over HTTP/1.1, response trailers are dropped, and there is no [Upgrade]
+    yet. *)
 
 (** {1 Configuration} *)
 
@@ -150,9 +154,9 @@ module type S = sig
         fails with [`Too_large]. *)
 
     val trailers : t -> (string * string) list
-    (** The request's trailers, once its body has been read to its end:
-        over HTTP/1.1, those of a chunked body. [[]] before, and over
-        HTTP/2 for now. *)
+    (** The request's trailers, once its body has been read to its end
+        (chunked trailers over HTTP/1.1, trailing [HEADERS] over HTTP/2).
+        [[]] before the body has ended. *)
   end
 
   type request = {
@@ -192,6 +196,17 @@ module type S = sig
 
   val connections : t -> int
   (** The connections being served. *)
+
+  val drain : ?timeout:float -> t -> unit io
+  (** Stops accepting new connections and waits for active requests to
+      finish. Idle connections close immediately; over HTTP/2, active
+      connections send [GOAWAY(NO_ERROR)], refuse new streams with
+      [REFUSED_STREAM], and close once active streams finish; over HTTP/1.1,
+      active responses that have not yet started include [Connection: close]
+      and connections close once the current response finishes. If
+      connections remain after [timeout] seconds (30 by default; [infinity]
+      waits without limit; [0.] closes immediately), calls {!close}. Raises
+      [Invalid_argument] if [timeout] is negative or [nan]. *)
 
   val close : t -> unit
   (** Closes the connections at once, and those that come after. The

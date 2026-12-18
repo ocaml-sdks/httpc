@@ -129,18 +129,33 @@ type t = {
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable handshaking : int;
+  mutable draining : bool;
   mutable closed : bool;
 }
 
 let connections t = S.connections t.server + t.handshaking
 
+let stop_listeners t =
+  let stops = t.stops in
+  t.stops <- [];
+  List.iter (fun (_, stop) -> try stop () with _ -> ()) stops
+
+let drain ?timeout t =
+  (match timeout with
+  | Some d when Float.is_nan d || d < 0. ->
+      invalid_arg "Httpd.Server.drain: invalid timeout"
+  | _ -> ());
+  if not t.draining then (
+    t.draining <- true;
+    stop_listeners t);
+  S.drain ?timeout t.server
+
 let close t =
   if not t.closed then (
     t.closed <- true;
+    t.draining <- true;
     S.close t.server;
-    let stops = t.stops in
-    t.stops <- [];
-    List.iter (fun (_, stop) -> try stop () with _ -> ()) stops)
+    stop_listeners t)
 
 let register_stop t stop =
   t.next_stop <- t.next_stop + 1;
@@ -167,6 +182,7 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     stops = [];
     next_stop = 0;
     handshaking = 0;
+    draining = false;
     closed = false;
   }
 
@@ -219,7 +235,7 @@ let ssl_flow s ssl =
   }
 
 let serve_openssl t ctx fd =
-  if t.closed || connections t >= t.config.max_connections then (
+  if t.closed || t.draining || connections t >= t.config.max_connections then (
     close_fd fd;
     Lwt.return ())
   else (
@@ -243,7 +259,7 @@ let serve_openssl t ctx fd =
     let hs =
       Lwt.finalize
         (fun () ->
-          if !stopped || t.closed then Lwt.return None
+          if !stopped || t.closed || t.draining then Lwt.return None
           else
             Lwt.catch
               (fun () ->
@@ -277,7 +293,7 @@ let serve_openssl t ctx fd =
           close_fd fd;
           Lwt.return ()
       | Some (s, ssl) -> (
-          if t.closed then (
+          if t.closed || t.draining then (
             (try ignore (Ssl.close_notify ssl : bool)
              with _ -> drain_errors ());
             (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
@@ -298,7 +314,7 @@ let serve_openssl t ctx fd =
                 S.serve_tls t.server ~protocol sock)))
 
 let serve t fd =
-  if t.closed then (
+  if t.closed || t.draining then (
     close_fd fd;
     Lwt.return ())
   else
@@ -307,7 +323,7 @@ let serve t fd =
     | None -> S.serve t.server (Httpd_lwt.Runner.of_fd fd)
 
 let listen t sock =
-  if t.closed then Lwt.return ()
+  if t.closed || t.draining then Lwt.return ()
   else
     let stopped = ref false and cancel_accept = ref ignore in
     let stop () =
@@ -319,7 +335,7 @@ let listen t sock =
     Lwt.finalize
       (fun () ->
         let rec loop () =
-          if !stopped || t.closed then Lwt.return ()
+          if !stopped || t.closed || t.draining then Lwt.return ()
           else
             Lwt.catch
               (fun () ->
@@ -327,7 +343,7 @@ let listen t sock =
                 (cancel_accept := fun () -> Lwt.cancel p);
                 Lwt.bind p (fun (fd, _) ->
                     cancel_accept := ignore;
-                    if !stopped || t.closed then (
+                    if !stopped || t.closed || t.draining then (
                       close_fd fd;
                       Lwt.return ())
                     else (
@@ -347,7 +363,7 @@ let listen t sock =
                 | Invalid_argument _ ->
                     Lwt.return ()
                 | e ->
-                    (if not (!stopped || t.closed) then
+                    (if not (!stopped || t.closed || t.draining) then
                        try t.on_error e with _ -> ());
                     Lwt.return ())
         in

@@ -15,6 +15,8 @@ type event =
        for a block of headers, the last byte of its last CONTINUATION *)
   | Settings (* a SETTINGS frame, not an acknowledgement *)
   | Ping (* a PING frame, not an acknowledgement *)
+  | Control_frame
+    (* a PRIORITY frame, empty non-END_STREAM DATA, or non-END_HEADERS CONTINUATION *)
   | Header_block_too_large
 (* a block of headers larger than the limit given to [create] *)
 
@@ -145,6 +147,11 @@ let feed_from t n ~blit ~add =
             t.block <- -1)
           else if t.flags land 4 <> 0 then t.block <- -1;
         if t.typ = 6 && t.flags land 1 = 0 then events := Ping :: !events;
+        if
+          t.typ = 2
+          || (t.typ = 0 && len = 0 && t.flags land 1 = 0)
+          || (t.typ = 9 && t.flags land 4 = 0)
+        then events := Control_frame :: !events;
         if
           (t.typ = 3 || t.typ = 7 || (t.typ = 4 && t.flags land 1 = 0))
           && len > 0

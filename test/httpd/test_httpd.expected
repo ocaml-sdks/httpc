@@ -229,3 +229,48 @@ idle_timeout=0: rejected
 read_timeout=-1: rejected
 write_timeout=nan: rejected
 infinity timeouts: accepted
+== HTTP/2 request trailers
+h2 trailers before=[] body=payload after=[x-checksum=abc,x-sig=def]
+client connections: 0, server connections: 0
+== HTTP/2 DoS: rapid RST_STREAM flood
+goaways: (0,code=11,"too many HTTP/2 stream resets"), conns=0
+client connections: 0, server connections: 0
+== HTTP/2 DoS: PING flood
+goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
+client connections: 0, server connections: 0
+== HTTP/2 DoS: SETTINGS flood
+goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
+client connections: 0, server connections: 0
+== HTTP/2 DoS: empty DATA flood
+goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
+client connections: 0, server connections: 0
+== HTTP/2 DoS: PRIORITY flood
+goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
+client connections: 0, server connections: 0
+== HTTP/2 DoS: CONTINUATION flood
+goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
+client connections: 0, server connections: 0
+== HTTP/2 DoS: token bucket refills over time
+goaways=0 conns=0
+client connections: 0, server connections: 0
+== drain HTTP/1.1: finishes in-flight with Connection: close, drops idle
+idle: 200 fast-done
+before drain: conns=2
+during drain (idle closed): conns=1
+new: closed before the response
+slow: 200 conn=close body=slow-done
+after drain: conns=0
+client connections: 0, server connections: 0
+== drain HTTP/2: sends GOAWAY, refuses new stream, finishes large in-flight
+h2 slow: 200 len=100000
+raw goaways=(1,0) rsts=(3,7) conns=0
+client connections: 0, server connections: 0
+== drain timeout forces close on stuck handler
+drain finished in 1.0s, conns=0
+stuck: closed before the response
+client connections: 0, server connections: 0
+== drain on empty server and invalid timeout
+drain(-1): rejected
+drain(nan): rejected
+empty drain(0): ok, conns=0
+client connections: 0, server connections: 0

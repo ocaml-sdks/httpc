@@ -9,9 +9,13 @@ let ( let* ) = Lwt.bind
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
-let handler (req : Httpd_lwt.request) =
+let handler ~on_slow (req : Httpd_lwt.request) =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
   match req.target with
+  | "/slow" ->
+      on_slow ();
+      let* () = Lwt_unix.sleep 0.05 in
+      Lwt.return (Httpd_lwt.response 200 (String (tag ^ " slow-ok")))
   | "/echo" -> (
       let* b = Httpd_lwt.Body.to_string req.body in
       match b with
@@ -47,8 +51,8 @@ let fetch ?(meth = `GET) ?(body = Httpc_lwt.Empty) client url =
           print "body err: %s" (C.error_to_string e);
           Lwt.return ())
 
-let with_server ?tls ?config f =
-  let server = Httpd_lwt.create ?tls ?config handler in
+let with_server ?tls ?config ?(on_slow = ignore) f =
+  let server = Httpd_lwt.create ?tls ?config (handler ~on_slow) in
   let sock = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
   let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
@@ -128,37 +132,54 @@ let main () =
         Lwt.return ())
   in
   print "== pipelined HTTP/1.1 synchronous responses";
-  with_server (fun ~port ~server:_ ->
-      let fd = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
-      let* () =
-        Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
-      in
-      let reqs =
-        "GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        ^ "GET /p2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-      in
-      let* _ = Lwt_unix.write_string fd reqs 0 (String.length reqs) in
-      let buf = Buffer.create 256 in
-      let tmp = Bytes.create 1024 in
-      let rec read_all () =
-        let* n = Lwt_unix.read fd tmp 0 (Bytes.length tmp) in
-        if n = 0 then Lwt.return (Buffer.contents buf)
-        else (
-          Buffer.add_subbytes buf tmp 0 n;
-          read_all ())
-      in
-      let* resp = read_all () in
-      let* () = Lwt_unix.close fd in
-      let has needle =
-        let n = String.length needle in
-        let rec find i =
-          if i + n > String.length resp then false
-          else if String.sub resp i n = needle then true
-          else find (i + 1)
+  let* () =
+    with_server (fun ~port ~server:_ ->
+        let fd =
+          Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0
         in
-        find 0
-      in
-      print "got both pipelined responses: %b" (has "/p1" && has "/p2");
+        let* () =
+          Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+        in
+        let reqs =
+          "GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+          ^ "GET /p2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        in
+        let* _ = Lwt_unix.write_string fd reqs 0 (String.length reqs) in
+        let buf = Buffer.create 256 in
+        let tmp = Bytes.create 1024 in
+        let rec read_all () =
+          let* n = Lwt_unix.read fd tmp 0 (Bytes.length tmp) in
+          if n = 0 then Lwt.return (Buffer.contents buf)
+          else (
+            Buffer.add_subbytes buf tmp 0 n;
+            read_all ())
+        in
+        let* resp = read_all () in
+        let* () = Lwt_unix.close fd in
+        let has needle =
+          let n = String.length needle in
+          let rec find i =
+            if i + n > String.length resp then false
+            else if String.sub resp i n = needle then true
+            else find (i + 1)
+          in
+          find 0
+        in
+        print "got both pipelined responses: %b" (has "/p1" && has "/p2");
+        Lwt.return ())
+  in
+  print "== graceful drain";
+  let started, set_started = Lwt.wait () in
+  with_server
+    ~on_slow:(fun () -> Lwt.wakeup_later set_started ())
+    (fun ~port ~server ->
+      let c = Httpc_lwt.create () in
+      let req = fetch c (Printf.sprintf "http://127.0.0.1:%d/slow" port) in
+      let* () = started in
+      let* () = Httpd_lwt.drain ~timeout:2. server in
+      let* () = req in
+      print "drained: conns=%d" (Httpd_lwt.connections server);
+      Httpc_lwt.close c;
       Lwt.return ())
 
 let () =

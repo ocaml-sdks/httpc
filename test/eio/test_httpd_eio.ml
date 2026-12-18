@@ -8,9 +8,13 @@ module C = Httpc.Client
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
-let handler (req : Httpd_eio.request) =
+let handler ~clock ~on_slow (req : Httpd_eio.request) =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
   match req.target with
+  | "/slow" ->
+      on_slow ();
+      Eio.Time.sleep clock 0.05;
+      Httpd_eio.response 200 (String (tag ^ " slow-ok"))
   | "/echo" -> (
       match Httpd_eio.Body.to_string req.body with
       | Ok b -> Httpd_eio.response 200 (String (tag ^ " " ^ b))
@@ -36,9 +40,11 @@ let fetch ?(meth = `GET) ?(body = Httpc_eio.Empty) client url =
       | Ok b -> print "%d %s" resp.status b
       | Error e -> print "body err: %s" (C.error_to_string e))
 
-let with_server ~net ~clock ?tls ?config f =
+let with_server ~net ~clock ?tls ?config ?(on_slow = ignore) f =
   Eio.Switch.run @@ fun sw ->
-  let server = Httpd_eio.create ?tls ?config ~sw ~clock handler in
+  let server =
+    Httpd_eio.create ?tls ?config ~sw ~clock (handler ~clock ~on_slow)
+  in
   let sock =
     Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
       (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
@@ -102,4 +108,19 @@ let () =
       fetch c (Printf.sprintf "https://127.0.0.1:%d/tls2" port);
       fetch ~meth:`POST ~body:(Httpc_eio.String "sec") c
         (Printf.sprintf "https://127.0.0.1:%d/echo" port);
+      Httpc_eio.close c);
+  print "== graceful drain";
+  let started, set_started = Eio.Promise.create () in
+  with_server ~net ~clock
+    ~on_slow:(fun () -> Eio.Promise.resolve set_started ())
+    (fun ~sw ~port ~server ->
+      let c = Httpc_eio.create ~sw ~net ~clock () in
+      let done_, set_done = Eio.Promise.create () in
+      Eio.Fiber.fork ~sw (fun () ->
+          fetch c (Printf.sprintf "http://127.0.0.1:%d/slow" port);
+          Eio.Promise.resolve set_done ());
+      Eio.Promise.await started;
+      Httpd_eio.drain ~timeout:2. server;
+      Eio.Promise.await done_;
+      print "drained: conns=%d" (Httpd_eio.connections server);
       Httpc_eio.close c)

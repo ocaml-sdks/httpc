@@ -95,5 +95,5 @@ val serve : t -> _ Eio_unix.Net.stream_socket -> unit
 val listen : t -> _ Eio_unix.Net.listening_socket -> unit
 (** Accepts connections from a listening socket (such as one from
     [Eio.Net.listen] on [Eio_main]'s network) and serves each in its own
-    fibre of the server's switch, until {!close} is called or the listening
-    socket closes. Does not close the listening socket. *)
+    fibre of the server's switch, until {!drain} or {!close} is called or
+    the listening socket closes. Does not close the listening socket. *)

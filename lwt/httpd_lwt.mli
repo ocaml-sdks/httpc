@@ -33,8 +33,9 @@
 
     {1 Shutdown}
 
-    Calling {!close} stops any {!listen} loop and closes every open
-    connection. *)
+    Calling {!drain} stops any {!listen} loop and lets active requests
+    finish before closing; calling {!close} stops any {!listen} loop and
+    closes every open connection at once. *)
 
 (**/**)
 
@@ -93,9 +94,9 @@ val serve : t -> Lwt_unix.file_descr -> unit Lwt.t
 
 val listen : t -> Lwt_unix.file_descr -> unit Lwt.t
 (** Accepts connections from a listening socket (already bound and
-    listening) and serves each asynchronously, until {!close} is called, the
-    promise is cancelled, or the listening socket closes. Does not close the
-    listening socket. *)
+    listening) and serves each asynchronously, until {!drain} or {!close} is
+    called, the promise is cancelled, or the listening socket closes. Does
+    not close the listening socket. *)
 
 val ignore_sigpipe : unit -> unit
 (** Ignores the signal [SIGPIPE], except on Windows, so that a write to a

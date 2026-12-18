@@ -500,6 +500,12 @@ module Reqd : sig
 
   val request : t -> Request.t
   val request_body : t -> Body.Reader.t
+
+  val request_trailers : t -> Headers.t option
+  (** [request_trailers reqd] returns the request's trailing headers once they
+      have been received, or [None] if none were received (or before they
+      arrive). *)
+
   val response : t -> Response.t option
   val response_exn : t -> Response.t
 
@@ -827,6 +833,16 @@ module Server_connection : sig
   (**/**)
 
   val shutdown : t -> unit
+
+  val goaway : ?error:Error_code.t -> ?reason:string -> t -> unit
+  (** [goaway ?error ?reason t] sends a GOAWAY frame to the client.
+      When [error] is [Error_code.NoError] (the default), this initiates a
+      graceful shutdown: streams already opened continue to completion, new
+      streams initiated by the client are refused with [REFUSED_STREAM], and
+      the connection shuts down once all active streams and buffered frames
+      have been flushed. When [error] is any other error code, this reports a
+      connection error and closes the connection once the GOAWAY frame is
+      flushed. *)
 
   (**/**)
 end

@@ -34,8 +34,10 @@
 
     {1 Shutdown}
 
-    Calling {!close} stops any {!listen} loop and closes every open
-    connection. Async's scheduler ignores [SIGPIPE] once it runs. *)
+    Calling {!drain} stops any {!listen} loop and lets active requests
+    finish before closing; calling {!close} stops any {!listen} loop and
+    closes every open connection at once. Async's scheduler ignores
+    [SIGPIPE] once it runs. *)
 
 (**/**)
 
@@ -89,8 +91,8 @@ val listen :
   unit Async_kernel.Deferred.t
 (** Accepts connections from a listening socket (from
     [Async_unix.Unix.Socket.listen]) and serves each asynchronously, until
-    {!close} is called or the listening socket closes. Does not close the
-    listening socket. *)
+    {!drain} or {!close} is called or the listening socket closes. Does not
+    close the listening socket. *)
 
 val seed_rng : unit -> unit
 (** Seeds the random number generator that ocaml-tls needs

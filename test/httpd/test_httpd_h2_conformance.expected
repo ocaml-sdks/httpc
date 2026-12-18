@@ -174,7 +174,7 @@
 == request trailers before response
   RFC 9113 §8.1: request trailers with END_STREAM keep stream half-closed until server responds
   CONFORMS
-  handler: POST / ok(4:"body")
+  handler: POST / ok(4:"body") trailers=[x-trailer=ok]
   handler: GET /next ok(0:"")
   server: HEADERS(s=1 [content-length=4, :status=200])
   server: DATA(s=1 END_STREAM "ok:/")
@@ -183,7 +183,7 @@
 == request trailers split across CONTINUATION
   RFC 9113 §6.10: request trailers split across CONTINUATION
   CONFORMS
-  handler: POST / ok(2:"hi")
+  handler: POST / ok(2:"hi") trailers=[x-trailer=split]
   handler: GET /next ok(0:"")
   server: HEADERS(s=1 [content-length=4, :status=200])
   server: DATA(s=1 END_STREAM "ok:/")

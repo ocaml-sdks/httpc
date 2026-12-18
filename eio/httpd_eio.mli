@@ -28,8 +28,9 @@
 
     Each connection runs in a fibre of the switch given to {!create}, with
     its socket owned by a sub-switch created by [Eio.Net.accept_fork] when
-    using {!listen}. Calling {!close} stops any {!listen} loop and closes
-    every open connection. *)
+    using {!listen}. Calling {!drain} stops any {!listen} loop and lets
+    active requests finish before closing; calling {!close} stops any
+    {!listen} loop and closes every open connection at once. *)
 
 (**/**)
 
@@ -92,8 +93,8 @@ val serve : t -> _ Eio.Flow.two_way -> unit
 val listen : t -> _ Eio.Net.listening_socket -> unit
 (** Accepts connections from a listening socket (such as one from
     [Eio.Net.listen]) and serves each in its own fibre of the server's
-    switch, until {!close} is called or the listening socket closes. Does
-    not close the listening socket. *)
+    switch, until {!drain} or {!close} is called or the listening socket
+    closes. Does not close the listening socket. *)
 
 val seed_rng : unit -> unit
 (** Seeds the random number generator that ocaml-tls needs

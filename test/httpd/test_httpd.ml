@@ -1313,4 +1313,384 @@ let () =
            read_timeout = Float.infinity;
            write_timeout = Float.infinity;
          } () (fun _ -> return (S.response 200 Empty)));
-  print "infinity timeouts: accepted"
+  print "infinity timeouts: accepted";
+  let h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" in
+  let h2_frame ~typ ~flags ~stream payload =
+    let len = String.length payload in
+    let b = Bytes.create (9 + len) in
+    Bytes.set_uint8 b 0 ((len lsr 16) land 0xff);
+    Bytes.set_uint16_be b 1 (len land 0xffff);
+    Bytes.set_uint8 b 3 typ;
+    Bytes.set_uint8 b 4 flags;
+    Bytes.set_int32_be b 5 (Int32.of_int (stream land 0x7fffffff));
+    Bytes.blit_string payload 0 b 9 len;
+    Bytes.unsafe_to_string b
+  in
+  let h2_encode_headers hs =
+    let enc = Hpack.Encoder.create 4096 in
+    let f = Faraday.create 256 in
+    List.iter
+      (fun (name, value) ->
+        Hpack.Encoder.encode_header enc f
+          { Hpack.name; value; sensitive = false })
+      hs;
+    Faraday.serialize_to_string f
+  in
+  let h2_find_goaway raw =
+    let len = String.length raw in
+    let rec go pos acc =
+      if pos + 9 > len then List.rev acc
+      else
+        let flen =
+          (Char.code raw.[pos] lsl 16)
+          lor (Char.code raw.[pos + 1] lsl 8)
+          lor Char.code raw.[pos + 2]
+        in
+        if pos + 9 + flen > len then List.rev acc
+        else
+          let typ = Char.code raw.[pos + 3] in
+          let acc =
+            if typ = 7 && flen >= 8 then
+              let last =
+                Int32.to_int (String.get_int32_be raw (pos + 9)) land 0x7fffffff
+              in
+              let code = Int32.to_int (String.get_int32_be raw (pos + 13)) in
+              let debug = String.sub raw (pos + 17) (flen - 8) in
+              (last, code, debug) :: acc
+            else acc
+          in
+          go (pos + 9 + flen) acc
+    in
+    go 0 []
+  in
+  let h2_find_rst raw =
+    let len = String.length raw in
+    let rec go pos acc =
+      if pos + 9 > len then List.rev acc
+      else
+        let flen =
+          (Char.code raw.[pos] lsl 16)
+          lor (Char.code raw.[pos + 1] lsl 8)
+          lor Char.code raw.[pos + 2]
+        in
+        if pos + 9 + flen > len then List.rev acc
+        else
+          let typ = Char.code raw.[pos + 3] in
+          let stream =
+            Int32.to_int (String.get_int32_be raw (pos + 5)) land 0x7fffffff
+          in
+          let acc =
+            if typ = 3 && flen = 4 then
+              let code = Int32.to_int (String.get_int32_be raw (pos + 9)) in
+              (stream, code) :: acc
+            else acc
+          in
+          go (pos + 9 + flen) acc
+    in
+    go 0 []
+  in
+  test "HTTP/2 request trailers"
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http2 ] }
+    (fun r ->
+      let before = S.Body.trailers r.body in
+      let* body = S.Body.to_string r.body in
+      let after = S.Body.trailers r.body in
+      let fmt ts =
+        String.concat "," (List.map (fun (k, v) -> k ^ "=" ^ v) ts)
+      in
+      print "h2 trailers before=[%s] body=%s after=[%s]" (fmt before)
+        (match body with Ok s -> s | Error _ -> "err")
+        (fmt after);
+      return (S.response 200 (String (fmt after))))
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      in
+      let req_hdrs =
+        h2_encode_headers
+          [
+            (":method", "POST");
+            (":scheme", "http");
+            (":path", "/tr");
+            (":authority", "example.test");
+          ]
+      in
+      let trailers =
+        h2_encode_headers [ ("x-checksum", "abc"); ("x-sig", "def") ]
+      in
+      Buffer.add_string up.data h2_preface;
+      Buffer.add_string up.data (h2_frame ~typ:4 ~flags:0 ~stream:0 "");
+      Buffer.add_string up.data (h2_frame ~typ:1 ~flags:4 ~stream:1 req_hdrs);
+      Buffer.add_string up.data (h2_frame ~typ:0 ~flags:0 ~stream:1 "payload");
+      Buffer.add_string up.data (h2_frame ~typ:1 ~flags:5 ~stream:1 trailers);
+      up.eof <- true;
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      S.serve server sock);
+  let test_h2_flood label frames =
+    test ("HTTP/2 DoS: " ^ label)
+      ~config:{ Httpd.Server.default_config with protocols = [ `Http2 ] }
+      (fun _ -> return (S.response 200 (String "ok")))
+      (fun _ server ->
+        let up : Vrun.pipe =
+          { data = Buffer.create 4096; eof = false; gone = false }
+        and down : Vrun.pipe =
+          { data = Buffer.create 4096; eof = false; gone = false }
+        in
+        Buffer.add_string up.data h2_preface;
+        Buffer.add_string up.data (h2_frame ~typ:4 ~flags:0 ~stream:0 "");
+        Buffer.add_string up.data frames;
+        let sock : Vrun.socket =
+          { server = Server.raw ignore; closed = false; link = Some (up, down) }
+        in
+        let* () = S.serve server sock in
+        let goaways = h2_find_goaway (Buffer.contents down.data) in
+        print "goaways: %s, conns=%d"
+          (String.concat "; "
+             (List.map
+                (fun (last, code, dbg) ->
+                  Printf.sprintf "(%d,code=%d,%S)" last code dbg)
+                goaways))
+          (S.connections server);
+        return ())
+  in
+  let repeat n s = String.concat "" (List.init n (fun _ -> s)) in
+  test_h2_flood "rapid RST_STREAM flood"
+    (String.concat ""
+       (List.init 201 (fun i ->
+            h2_frame ~typ:3 ~flags:0 ~stream:((2 * i) + 1) "\x00\x00\x00\x08")));
+  test_h2_flood "PING flood"
+    (repeat 101 (h2_frame ~typ:6 ~flags:0 ~stream:0 "12345678"));
+  test_h2_flood "SETTINGS flood"
+    (repeat 101 (h2_frame ~typ:4 ~flags:0 ~stream:0 ""));
+  test_h2_flood "empty DATA flood"
+    (let hdrs =
+       h2_encode_headers
+         [ (":method", "POST"); (":scheme", "http"); (":path", "/") ]
+     in
+     h2_frame ~typ:1 ~flags:4 ~stream:1 hdrs
+     ^ repeat 101 (h2_frame ~typ:0 ~flags:0 ~stream:1 ""));
+  test_h2_flood "PRIORITY flood"
+    (repeat 101 (h2_frame ~typ:2 ~flags:0 ~stream:1 "\x00\x00\x00\x00\x10"));
+  test_h2_flood "CONTINUATION flood"
+    (let hdrs =
+       h2_encode_headers
+         [ (":method", "GET"); (":scheme", "http"); (":path", "/") ]
+     in
+     h2_frame ~typ:1 ~flags:1 ~stream:1 hdrs
+     ^ repeat 101 (h2_frame ~typ:9 ~flags:0 ~stream:1 ""));
+  test "HTTP/2 DoS: token bucket refills over time"
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http2 ] }
+    (fun _ -> return (S.response 200 (String "ok")))
+    (fun _ server ->
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      let up : Vrun.pipe =
+        { data = Buffer.create 4096; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 4096; eof = false; gone = false }
+      in
+      Buffer.add_string up.data h2_preface;
+      Buffer.add_string up.data (h2_frame ~typ:4 ~flags:0 ~stream:0 "");
+      Buffer.add_string up.data
+        (repeat 80 (h2_frame ~typ:6 ~flags:0 ~stream:0 "12345678"));
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      let p = S.serve server sock in
+      let* () = sleep 5. in
+      Buffer.add_string up.data
+        (repeat 80 (h2_frame ~typ:6 ~flags:0 ~stream:0 "12345678"));
+      let hdrs =
+        h2_encode_headers
+          [ (":method", "GET"); (":scheme", "http"); (":path", "/alive") ]
+      in
+      Buffer.add_string up.data (h2_frame ~typ:1 ~flags:5 ~stream:1 hdrs);
+      up.eof <- true;
+      let* () = p in
+      let goaways = h2_find_goaway (Buffer.contents down.data) in
+      print "goaways=%d conns=%d" (List.length goaways) (S.connections server);
+      return ());
+  test "drain HTTP/1.1: finishes in-flight with Connection: close, drops idle"
+    ~protocols:[ `Http1 ]
+    (fun r ->
+      if r.target = "/slow" then
+        let* () =
+          Vrun.wait (fun k ->
+              Vrun.after 1. k;
+              ignore)
+        in
+        return (S.response 200 (String "slow-done"))
+      else return (S.response 200 (String "fast-done")))
+    (fun client server ->
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      (* Establish an idle keep-alive connection. *)
+      let* () =
+        fetch ~label:"idle: " client (request "http://example.test/1")
+      in
+      (* Start an in-flight request on a second connection. *)
+      let c2 =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      in
+      let p_slow =
+        let* r = Client.send c2 (request "http://example.test/slow") in
+        match r with
+        | Error e ->
+            print "slow: error %s" (C.error_to_string e);
+            return ()
+        | Ok resp ->
+            let conn_hdr =
+              Option.value ~default:"<none>"
+                (Navette_kit.Headers.get resp.headers "connection")
+            in
+            let* body = Client.Body.to_string resp.body in
+            print "slow: %d conn=%s body=%s" resp.status conn_hdr
+              (match body with Ok s -> s | Error _ -> "err");
+            return ()
+      in
+      let* () = ticks 3 in
+      print "before drain: conns=%d" (S.connections server);
+      let p_drain = S.drain ~timeout:5. server in
+      let* () = ticks 3 in
+      print "during drain (idle closed): conns=%d" (S.connections server);
+      (* New connection during drain is rejected immediately. *)
+      let c3 =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      in
+      let* () = fetch ~label:"new: " c3 (request "http://example.test/new") in
+      let* () = sleep 1.2 in
+      let* () = p_slow in
+      let* () = p_drain in
+      print "after drain: conns=%d" (S.connections server);
+      return ());
+  test
+    "drain HTTP/2: sends GOAWAY, refuses new stream, finishes large in-flight"
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http2 ] }
+    (fun r ->
+      if r.target = "/slow" then
+        let* () =
+          Vrun.wait (fun k ->
+              Vrun.after 1. k;
+              ignore)
+        in
+        return (S.response 200 (String (String.make 100_000 'z')))
+      else return (S.response 200 (String "ok")))
+    (fun _ server ->
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      (* Use httpc for the in-flight 100 KiB flow-controlled stream, and a raw
+         H2 socket to inspect GOAWAY + REFUSED_STREAM. *)
+      let c =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+          ()
+      in
+      let p_big =
+        let* r = Client.send c (request "http://example.test/slow") in
+        match r with
+        | Error e ->
+            print "h2 slow: error %s" (C.error_to_string e);
+            return ()
+        | Ok resp ->
+            let* body = Client.Body.to_string resp.body in
+            print "h2 slow: %d len=%s" resp.status
+              (match body with
+              | Ok s -> string_of_int (String.length s)
+              | Error _ -> "err");
+            return ()
+      in
+      let up : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 4096; eof = false; gone = false }
+      in
+      let slow_hdrs =
+        h2_encode_headers
+          [ (":method", "GET"); (":scheme", "http"); (":path", "/slow") ]
+      in
+      Buffer.add_string up.data h2_preface;
+      Buffer.add_string up.data (h2_frame ~typ:4 ~flags:0 ~stream:0 "");
+      Buffer.add_string up.data (h2_frame ~typ:1 ~flags:5 ~stream:1 slow_hdrs);
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      let p_raw = S.serve server sock in
+      let* () = ticks 5 in
+      let p_drain = S.drain ~timeout:5. server in
+      let* () = ticks 3 in
+      (* Open stream 3 after GOAWAY: must be refused with REFUSED_STREAM (7). *)
+      let new_hdrs =
+        h2_encode_headers
+          [ (":method", "GET"); (":scheme", "http"); (":path", "/new") ]
+      in
+      Buffer.add_string up.data (h2_frame ~typ:1 ~flags:5 ~stream:3 new_hdrs);
+      (* Grant plenty of flow-control window on stream 1 and conn so the 100 KiB
+         response finishes on the raw socket too. *)
+      Buffer.add_string up.data
+        (h2_frame ~typ:8 ~flags:0 ~stream:0 "\x00\x04\x00\x00");
+      Buffer.add_string up.data
+        (h2_frame ~typ:8 ~flags:0 ~stream:1 "\x00\x04\x00\x00");
+      let* () = sleep 1.5 in
+      let* () = p_big in
+      let* () = p_raw in
+      let* () = p_drain in
+      let raw_out = Buffer.contents down.data in
+      let goaways = h2_find_goaway raw_out in
+      let rsts = h2_find_rst raw_out in
+      print "raw goaways=%s rsts=%s conns=%d"
+        (String.concat ";"
+           (List.map
+              (fun (last, code, _) -> Printf.sprintf "(%d,%d)" last code)
+              goaways))
+        (String.concat ";"
+           (List.map (fun (s, code) -> Printf.sprintf "(%d,%d)" s code) rsts))
+        (S.connections server);
+      return ());
+  test "drain timeout forces close on stuck handler" ~protocols:[ `Http1 ]
+    (fun _ ->
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 10. k;
+            ignore)
+      in
+      return (S.response 200 (String "late")))
+    (fun client server ->
+      let p_req =
+        fetch ~label:"stuck: " client (request "http://example.test/stuck")
+      in
+      let* () = ticks 3 in
+      let t0 = Vrun.now () in
+      let* () = S.drain ~timeout:1. server in
+      let dt = Vrun.now () -. t0 in
+      print "drain finished in %.1fs, conns=%d" dt (S.connections server);
+      p_req);
+  test "drain on empty server and invalid timeout"
+    (fun _ -> return (S.response 200 Empty))
+    (fun _ server ->
+      let check_bad label timeout =
+        match S.drain ~timeout server with
+        | _ -> print "%s: unexpectedly accepted" label
+        | exception Invalid_argument _ -> print "%s: rejected" label
+      in
+      check_bad "drain(-1)" (-1.);
+      check_bad "drain(nan)" Float.nan;
+      let* () = S.drain ~timeout:0. server in
+      print "empty drain(0): ok, conns=%d" (S.connections server);
+      return ())

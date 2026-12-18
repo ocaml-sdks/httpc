@@ -16,18 +16,21 @@ httpc is not on opam yet. To use it, pin it from this repository:
 opam pin add git+https://github.com/ocaml-sdks/httpc.git
 ```
 
-Then pick the package for your concurrency library:
+Then pick the package for your concurrency library, and its library
+`httpc` in your dune file:
 
-| Library | Package | Module |
-|---|---|---|
-| Eio | `httpc-eio` | `Httpc_eio` |
-| Lwt | `httpc-lwt` | `Httpc_lwt` |
-| Async | `httpc-async` | `Httpc_async` |
+| Library | Package | Dune library | Module |
+|---|---|---|---|
+| Eio | `navette-eio` | `navette-eio.httpc` | `Httpc_eio` |
+| Lwt | `navette-lwt` | `navette-lwt.httpc` | `Httpc_lwt` |
+| Async | `navette-async` | `navette-async.httpc` | `Httpc_async` |
 
-These use ocaml-tls for https. `httpc-eio-ssl` and `httpc-lwt-ssl` use
-OpenSSL instead. There is no OpenSSL package for Async yet, because
-async_ssl does not build with OpenSSL 4.
-`httpc-eio-ssl` also needs a development version of eio-ssl: see
+Each package will hold the server's library too, `httpd`, which is to
+come. These use ocaml-tls for https. `navette-eio-ssl` and
+`navette-lwt-ssl` use OpenSSL instead, with the libraries
+`navette-eio-ssl.httpc` and `navette-lwt-ssl.httpc`. There is no OpenSSL
+package for Async yet, because async_ssl does not build with OpenSSL 4.
+`navette-eio-ssl` also needs a development version of eio-ssl: see
 [Building](#building).
 
 Each of these pulls in `httpc`, `navette-kit` and `navette-wire`, which
@@ -121,10 +124,10 @@ dune runtest
 The eio-ssl pin is there because the released eio-ssl requires an Eio
 older than 1.4. Its development version, at the commit recorded in
 `vendor/EIO_SSL_VERSION`, works with later versions. Without the pin,
-build the packages other than `httpc-eio-ssl`:
+build the packages other than `navette-eio-ssl`:
 
 ```sh
-dune build -p navette-kit,navette-wire,httpc,httpc-eio,httpc-lwt,httpc-lwt-ssl,httpc-async @install @runtest
+dune build -p navette-kit,navette-wire,httpc,navette-eio,navette-lwt,navette-lwt-ssl,navette-async @install @runtest
 ```
 
 ## License

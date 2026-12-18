@@ -1,4 +1,4 @@
-(* httpc-lwt-ssl: OpenSSL as the client's TLS, against the test server
+(* Httpc_lwt_ssl: OpenSSL as the client's TLS, against the test server
    behind ocaml-tls. HTTP/1.1 and HTTP/2, chosen by ALPN; the server's
    certificate checked: an unknown CA, and a name that the certificate
    does not give; and what closes a connection: a cancelled request, a

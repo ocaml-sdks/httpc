@@ -62,14 +62,21 @@ The first version.
     WebSocket for instance (`upgrade`).
 - Each driver below has a `create` of its own, and the functions of
   `Httpc.Client.S`, which every driver shares.
-- `httpc-eio`, `Httpc_eio`: the driver for Eio, with ocaml-tls.
-- `httpc-lwt`, `Httpc_lwt`: the driver for Lwt, with ocaml-tls.
-- `httpc-async`, `Httpc_async`: the driver for Async, with ocaml-tls.
-- `httpc-lwt-ssl`, `Httpc_lwt_ssl`: `Httpc_lwt` with OpenSSL, through
+- A package per concurrency library, which will hold httpd's driver too;
+  httpc's is its library `httpc`:
+- `navette-eio`, `navette-eio.httpc`, `Httpc_eio`: the driver for Eio,
+  with ocaml-tls.
+- `navette-lwt`, `navette-lwt.httpc`, `Httpc_lwt`: the driver for Lwt,
+  with ocaml-tls.
+- `navette-async`, `navette-async.httpc`, `Httpc_async`: the driver for
+  Async, with ocaml-tls.
+- `navette-lwt-ssl`, `navette-lwt-ssl.httpc`, `Httpc_lwt_ssl`:
+  `Httpc_lwt` with OpenSSL, through
   ocaml-ssl and lwt_ssl. A context that the caller makes is used as it
   is, but every connection checks that OpenSSL verified the server's
   certificate and name; `configure` gives such a context httpc's
   settings.
-- `httpc-eio-ssl`, `Httpc_eio_ssl`: `Httpc_eio` with OpenSSL, through
+- `navette-eio-ssl`, `navette-eio-ssl.httpc`, `Httpc_eio_ssl`:
+  `Httpc_eio` with OpenSSL, through
   ocaml-ssl and eio-ssl. Not on opam until eio-ssl is released for
   Eio 1.4.

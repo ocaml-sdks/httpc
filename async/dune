@@ -1,6 +1,6 @@
 (library
  (name httpc_async)
- (public_name httpc-async)
+ (public_name navette-async.httpc)
  (libraries httpc ipaddr ipaddr.unix mtime mtime.clock.os async_kernel async_unix core core_unix
   core_unix.bigstring_unix bigstringaf unix ca-certs mirage-crypto-rng
   mirage-crypto-rng.unix))

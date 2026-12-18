@@ -1,12 +1,12 @@
 (executable
  (name test_lwt_ssl)
  (flags (:standard -open Navette_wire))
- (libraries httpc httpc-lwt-ssl httpc_test_support lwt_listener navette-wire tls
+ (libraries httpc navette-lwt-ssl.httpc httpc_test_support lwt_listener navette-wire tls
   x509 lwt lwt.unix str))
 
 (rule
  (alias runtest)
- (package httpc-lwt-ssl)
+ (package navette-lwt-ssl)
  (action
   (progn
    (with-stdout-to

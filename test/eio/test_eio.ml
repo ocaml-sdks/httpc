@@ -1,4 +1,4 @@
-(* httpc-eio on real sockets: the test server (Server) behind a TCP
+(* Httpc_eio on real sockets: the test server (Server) behind a TCP
    listener on 127.0.0.1. Reuse, the cap per host, cancellation of a
    fibre, a timeout, idle connections, ocaml-tls, and HTTP/2. *)
 

@@ -92,7 +92,7 @@ connect failed: TLS:... (sent: false, bad certificate: true)
 from PEM files, with Ssl.use_certificate:
 200 HTTP/1.1
 a key that is not the certificate's:
-httpc-eio-ssl: the client certificate: ...
+Httpc_eio_ssl: the client certificate: ...
 in the configuration, with the default context:
 200 HTTP/1.1
 200 HTTP/2

@@ -8,12 +8,12 @@
  (name test_lwt)
  (modules test_lwt)
  (flags (:standard -open Navette_wire))
- (libraries httpc httpc-lwt httpc_test_support lwt_listener navette-wire tls
+ (libraries httpc navette-lwt.httpc httpc_test_support lwt_listener navette-wire tls
   x509 ptime ptime.clock.os lwt lwt.unix ipaddr))
 
 (rule
  (alias runtest)
- (package httpc-lwt)
+ (package navette-lwt)
  (action
   (progn
    (with-stdout-to

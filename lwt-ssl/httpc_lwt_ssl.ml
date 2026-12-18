@@ -1,4 +1,4 @@
-(* httpc-lwt with OpenSSL (ocaml-ssl, through lwt_ssl) as the runner's own
+(* Httpc_lwt with OpenSSL (ocaml-ssl, through lwt_ssl) as the runner's own
    TLS: Runner_tls. *)
 
 let init = lazy (Ssl.init ())
@@ -7,7 +7,7 @@ let init = lazy (Ssl.init ())
    intermediates, which OpenSSL sends after it. OpenSSL's messages do not
    quote the key. *)
 let use_certificate ctx (c : Httpc.Client.certificate) =
-  let fail m = failwith ("httpc-lwt-ssl: the client certificate: " ^ m) in
+  let fail m = failwith ("Httpc_lwt_ssl: the client certificate: " ^ m) in
   match c.chain with
   | [] -> fail "no certificate"
   | first :: intermediates -> (
@@ -38,7 +38,7 @@ let configure ?ca_file ctx =
   | Some file -> Ssl.load_verify_locations ctx file ""
   | None ->
       if not (Ssl.set_default_verify_paths ctx) then
-        failwith "httpc-lwt-ssl: the system's CA certificates");
+        failwith "Httpc_lwt_ssl: the system's CA certificates");
   Ssl.set_verify ctx [ Ssl.Verify_peer ] None
 
 let context ?ca_file ?certificate () =

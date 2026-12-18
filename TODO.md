@@ -6,7 +6,7 @@ is not worth it.
 
 ## From the design
 
-- **Async** (milestone 3): the OpenSSL package, `httpc-async-ssl`, which
+- **Async** (milestone 3): the OpenSSL package, `navette-async-ssl`, which
   waits for async_ssl to build with OpenSSL 4.
 - **Proxies** (milestone 4): proxy authentication other than Basic
   (Digest, NTLM, Negotiate), which libcurl has when asked, and SOCKS 4.
@@ -37,7 +37,7 @@ is not worth it.
   find more that the client needs.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
   httpc carries its copies of httpun and h2 (`vendor/README.md`).
-  `httpc-eio-ssl` waits for eio-ssl's next release (Eio 1.4 and later).
+  `navette-eio-ssl` waits for eio-ssl's next release (Eio 1.4 and later).
 
 ## Robustness
 

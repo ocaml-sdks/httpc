@@ -1,4 +1,4 @@
-(* httpc's two TLS, ocaml-tls (Ocaml_tls) and OpenSSL (httpc-eio-ssl's
+(* httpc's two TLS, ocaml-tls (Ocaml_tls) and OpenSSL (Httpc_eio_ssl's
    Runner_tls), against a server whose own TLS stays the same:
      bench_tls.exe CA-FILE BASE-URL
    BASE-URL serves /big and /small (bench/run.sh sets one up). Each test

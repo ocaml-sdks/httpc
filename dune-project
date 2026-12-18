@@ -45,7 +45,7 @@
  (name httpc)
  (synopsis "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections")
  (description
-  "The connections, the pool and the client, without I/O of their own: httpc-eio, httpc-lwt and httpc-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with httpc-eio-ssl and httpc-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, through navette-wire.")
+  "The connections, the pool and the client, without I/O of their own: navette-eio, navette-lwt and navette-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with navette-eio-ssl and navette-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, through navette-wire.")
  (depends
   (ocaml
    (>= 4.14))
@@ -88,10 +88,10 @@
   (fmt :with-test)))
 
 (package
- (name httpc-eio)
- (synopsis "Eio runner for httpc")
+ (name navette-eio)
+ (synopsis "The HTTP client httpc on Eio, and the server httpd to come")
  (description
-  "httpc's runner for Eio: the client, its pool and its timeouts on Eio's sockets and clock, with TLS through ocaml-tls.")
+  "The library navette-eio.httpc, module Httpc_eio, runs httpc with Eio: the client, its pool and its timeouts on Eio's sockets and clock, with TLS through ocaml-tls. The server, httpd, will have its library here too.")
  (depends
   (mtime
    (>= 2.0.0))
@@ -110,10 +110,10 @@
   (eio_main :with-test)))
 
 (package
- (name httpc-lwt)
- (synopsis "Lwt runner for httpc")
+ (name navette-lwt)
+ (synopsis "The HTTP client httpc on Lwt, and the server httpd to come")
  (description
-  "httpc's runner for Lwt: the client, its pool and its timeouts on Lwt_unix's sockets and clock, with TLS through ocaml-tls.")
+  "The library navette-lwt.httpc, module Httpc_lwt, runs httpc with Lwt: the client, its pool and its timeouts on Lwt_unix's sockets and clock, with TLS through ocaml-tls. The server, httpd, will have its library here too.")
  (depends
   (mtime
    (>= 2.0.0))
@@ -130,10 +130,10 @@
    (>= 1.2.0))))
 
 (package
- (name httpc-async)
- (synopsis "Async runner for httpc")
+ (name navette-async)
+ (synopsis "The HTTP client httpc on Async, and the server httpd to come")
  (description
-  "httpc's runner for Async: the client, its pool and its timeouts on Async's sockets and clock, with TLS through ocaml-tls.")
+  "The library navette-async.httpc, module Httpc_async, runs httpc with Async: the client, its pool and its timeouts on Async's sockets and clock, with TLS through ocaml-tls. The server, httpd, will have its library here too.")
  (depends
   (mtime
    (>= 2.0.0))
@@ -156,16 +156,16 @@
    (>= 1.2.0))))
 
 (package
- (name httpc-eio-ssl)
- (synopsis "Eio runner for httpc, with OpenSSL")
+ (name navette-eio-ssl)
+ (synopsis "The HTTP client httpc on Eio with OpenSSL, and the server httpd to come")
  (description
-  "httpc-eio's runner with OpenSSL as its TLS, through ocaml-ssl and eio-ssl.")
+  "The library navette-eio-ssl.httpc, module Httpc_eio_ssl: Httpc_eio with OpenSSL as its TLS, through ocaml-ssl and eio-ssl.")
  (depends
   (ocaml
    (>= 5.1))
   (httpc
    (= :version))
-  (httpc-eio
+  (navette-eio
    (= :version))
   (eio
    (>= 1.4))
@@ -177,16 +177,16 @@
   (tls :with-test)))
 
 (package
- (name httpc-lwt-ssl)
- (synopsis "Lwt runner for httpc, with OpenSSL")
+ (name navette-lwt-ssl)
+ (synopsis "The HTTP client httpc on Lwt with OpenSSL, and the server httpd to come")
  (description
-  "httpc-lwt's runner with OpenSSL as its TLS, through ocaml-ssl and lwt_ssl.")
+  "The library navette-lwt-ssl.httpc, module Httpc_lwt_ssl: Httpc_lwt with OpenSSL as its TLS, through ocaml-ssl and lwt_ssl.")
  (depends
   (ocaml
    (>= 4.14))
   (httpc
    (= :version))
-  (httpc-lwt
+  (navette-lwt
    (= :version))
   (lwt
    (>= 5.6))

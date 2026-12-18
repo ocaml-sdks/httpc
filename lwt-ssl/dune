@@ -1,4 +1,4 @@
 (library
  (name httpc_lwt_ssl)
- (public_name httpc-lwt-ssl)
- (libraries httpc httpc-lwt lwt lwt.unix lwt_ssl ssl x509 unix))
+ (public_name navette-lwt-ssl.httpc)
+ (libraries httpc navette-lwt.httpc lwt lwt.unix lwt_ssl ssl x509 unix))

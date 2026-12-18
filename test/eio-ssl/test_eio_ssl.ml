@@ -1,4 +1,4 @@
-(* httpc-eio-ssl: OpenSSL as the client's TLS, against the test server
+(* Httpc_eio_ssl: OpenSSL as the client's TLS, against the test server
    behind ocaml-tls. HTTP/1.1 and HTTP/2, chosen by ALPN; the server's
    certificate checked: an unknown CA, and a name that the certificate
    does not give; and what closes a connection: a cancelled fibre, a
@@ -394,7 +394,7 @@ let () =
   | _ -> print "a context?"
   | exception Failure m ->
       (* Then OpenSSL's message. *)
-      let start = "httpc-eio-ssl: the client certificate: " in
+      let start = "Httpc_eio_ssl: the client certificate: " in
       print "%s..."
         (String.sub m 0 (min (String.length start) (String.length m))));
   print "in the configuration, with the default context:";
@@ -581,7 +581,7 @@ let () =
   | _ -> print "a client?"
   | exception Invalid_argument m -> print "%s" m);
   print "== servers that https must refuse";
-  (* With each TLS: ocaml-tls, through httpc-eio, and OpenSSL. *)
+  (* With each TLS: ocaml-tls, through Httpc_eio, and OpenSSL. *)
   let ocaml_tls =
     Httpc_eio.create
       ~tls:

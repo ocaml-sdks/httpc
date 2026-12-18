@@ -431,7 +431,7 @@ bits, and both taking one with a small subgroup. ECDHE does the same
 job with named curves. `test/eio-ssl` tries servers that both must
 refuse; `checks/badssl` tries badssl.com's, by hand.
 
-`bench/run.sh` measures both from httpc-eio, against lighttpd on the
+`bench/run.sh` measures both from `Httpc_eio`, against lighttpd on the
 same machine, with TLS 1.3, AES-128-GCM and X25519 on both sides. On
 2026-12-15, with OCaml 5.4.0, tls 2.1.5, mirage-crypto 2.4.1, ocaml-ssl
 0.8.1 over OpenSSL 4.0.3, and lighttpd 1.4.85, on an Intel i7-1165G7,
@@ -482,7 +482,7 @@ the busy machine the gain was within the noise.
 The first measures found something else: HTTP/2 lost about 40 ms at a
 time, for at most 1 200 small requests and 20 new connections a second. Nagle's
 algorithm held a write back until the server acknowledged the one
-before, which servers delay. httpc-eio now sets `TCP_NODELAY` on every
+before, which servers delay. `Httpc_eio` now sets `TCP_NODELAY` on every
 connection, as libcurl does.
 
 ### Proxies
@@ -719,17 +719,20 @@ OpenSSL against ocaml-tls.
 
 ### Drivers
 
-`httpc-eio`, `httpc-lwt` and `httpc-async` each give a runner: sockets,
-timers, DNS. `httpc-eio-ssl` and `httpc-lwt-ssl` add OpenSSL, through
-eio-ssl and lwt_ssl. `httpc-eio` makes its runner with a
-functor over a TLS, which `httpc-eio-ssl` applies to eio-ssl, and
-`httpc-lwt` the same, for lwt_ssl. `httpc-async` has the same functor,
-but no `httpc-async-ssl` applies it yet: async_ssl does not build with
+There is a package per concurrency library, `navette-eio`,
+`navette-lwt` and `navette-async`, whose library `httpc` gives a runner:
+sockets, timers, DNS. httpd, the server to come, will have its library
+in the same packages, and share the sockets and TLS with httpc.
+`navette-eio-ssl` and `navette-lwt-ssl` add OpenSSL, through eio-ssl and
+lwt_ssl. `Httpc_eio` makes its runner with a functor over a TLS, which
+`Httpc_eio_ssl` applies to eio-ssl, and `Httpc_lwt` the same, for
+lwt_ssl. `Httpc_async` has the same functor, but no
+`navette-async-ssl` applies it yet: async_ssl does not build with
 OpenSSL 4. eio-ssl's release needs Eio before
 1.4, so httpc pins its development version until the next release.
-`httpc-lwt` works with OCaml 4.14, and ignores `SIGPIPE`, which Eio
+`Httpc_lwt` works with OCaml 4.14, and ignores `SIGPIPE`, which Eio
 ignores itself: a write to a connection that the server closed must fail,
-not kill the program. `httpc-async` works with OCaml 4.14 too, with
+not kill the program. `Httpc_async` works with OCaml 4.14 too, with
 Async v0.16, and with v0.17 on OCaml 5; Async's scheduler handles
 `SIGPIPE` itself. JavaScript keeps `fetch`, which openapi-gen's JS
 backend already uses.

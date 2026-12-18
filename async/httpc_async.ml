@@ -26,7 +26,7 @@ module No_tls = struct
   type config = unit
 
   let connect () ~host:_ ~port:_ ~alpn:_ _ =
-    failwith "httpc-async has no TLS of its own: use Ocaml_tls"
+    failwith "Httpc_async has no TLS of its own: use Ocaml_tls"
 end
 
 let message = function
@@ -58,7 +58,7 @@ type context = {
 }
 
 let key : context Core.Type_equal.Id.t =
-  Core.Type_equal.Id.create ~name:"httpc-async interrupt" (fun _ ->
+  Core.Type_equal.Id.create ~name:"Httpc_async interrupt" (fun _ ->
       Core.Sexp.Atom "<interrupt>")
 
 let current () = Async_kernel.Async_kernel_scheduler.find_local key
@@ -251,7 +251,7 @@ module Make_runner (T : TLS) = struct
         (Unix.socket ~cloexec:true
            (Unix.domain_of_sockaddr addr)
            Unix.SOCK_STREAM 0)
-        (Core.Info.of_string "httpc-async")
+        (Core.Info.of_string "Httpc_async")
     in
     let connected () =
       ignore
@@ -419,7 +419,7 @@ let system_tls () =
   match Ca_certs.authenticator () with
   | Ok a -> Httpc.Client.Ocaml_tls a
   | Error (`Msg m) ->
-      failwith ("httpc-async: the system's CA certificates: " ^ m)
+      failwith ("Httpc_async: the system's CA certificates: " ^ m)
 
 let create ?tls ?certificate ?config () =
   seed_rng ();

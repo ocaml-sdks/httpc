@@ -27,8 +27,8 @@
     [Error] if the body fails to arrive. Hence [Ok (Ok body)].
 
     A body is sent as with the other drivers: see the examples of
-    {{:../../httpc-eio/Httpc_eio/index.html}[Httpc_eio]} and
-    {{:../../httpc-lwt/Httpc_lwt/index.html}[Httpc_lwt]}.
+    {{:../../navette-eio/Httpc_eio/index.html}[Httpc_eio]} and
+    {{:../../navette-lwt/Httpc_lwt/index.html}[Httpc_lwt]}.
 
     {1 Cancellation}
 

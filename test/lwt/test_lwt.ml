@@ -1,4 +1,4 @@
-(* httpc-lwt on real sockets: the test server (Server) behind a TCP
+(* Httpc_lwt on real sockets: the test server (Server) behind a TCP
    listener on 127.0.0.1. Reuse, the cap per host, cancellation, a
    timeout, idle connections, ocaml-tls, HTTP/2, and a PING that gets no
    answer. *)

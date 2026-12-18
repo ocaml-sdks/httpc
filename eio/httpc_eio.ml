@@ -16,7 +16,7 @@ module No_tls = struct
   type config = unit
 
   let connect () ~host:_ ~port:_ ~alpn:_ _ =
-    failwith "httpc-eio has no TLS of its own: use Ocaml_tls"
+    failwith "Httpc_eio has no TLS of its own: use Ocaml_tls"
 end
 
 module Make_runner (T : TLS) = struct
@@ -309,7 +309,7 @@ let seed_rng =
 let system_tls () =
   match Ca_certs.authenticator () with
   | Ok a -> Httpc.Client.Ocaml_tls a
-  | Error (`Msg m) -> failwith ("httpc-eio: the system's CA certificates: " ^ m)
+  | Error (`Msg m) -> failwith ("Httpc_eio: the system's CA certificates: " ^ m)
 
 let create ?tls ?certificate ?config ~sw ~net ~clock () =
   seed_rng ();

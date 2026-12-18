@@ -1,5 +1,5 @@
 ; ocaml-tls against OpenSSL, on the client's side: bench/run.sh.
 (executable
  (name bench_tls)
- (libraries httpc httpc-eio httpc-eio-ssl x509 ptime.clock.os eio eio_main
+ (libraries httpc navette-eio.httpc navette-eio-ssl.httpc x509 ptime.clock.os eio eio_main
   unix))

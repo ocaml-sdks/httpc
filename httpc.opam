@@ -2,7 +2,7 @@
 opam-version: "2.0"
 synopsis: "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections"
 description:
-  "The connections, the pool and the client, without I/O of their own: httpc-eio, httpc-lwt and httpc-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with httpc-eio-ssl and httpc-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, through navette-wire."
+  "The connections, the pool and the client, without I/O of their own: navette-eio, navette-lwt and navette-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with navette-eio-ssl and navette-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, through navette-wire."
 maintainer: ["Jérôme Vouillon <jerome.vouillon@gmail.com>"]
 authors: ["Jérôme Vouillon"]
 license: "ISC"

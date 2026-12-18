@@ -8,12 +8,12 @@
  (name test_eio)
  (modules test_eio)
  (flags (:standard -open Navette_wire))
- (libraries httpc httpc-eio httpc_test_support listener navette-wire tls x509
+ (libraries httpc navette-eio.httpc httpc_test_support listener navette-wire tls x509
   ptime ptime.clock.os eio eio_main cstruct str ipaddr))
 
 (rule
  (alias runtest)
- (package httpc-eio)
+ (package navette-eio)
  (action
   (progn
    (with-stdout-to

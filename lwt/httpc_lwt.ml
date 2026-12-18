@@ -20,7 +20,7 @@ module No_tls = struct
   type config = unit
 
   let connect () ~host:_ ~port:_ ~alpn:_ _ =
-    Lwt.fail (Failure "httpc-lwt has no TLS of its own: use Ocaml_tls")
+    Lwt.fail (Failure "Httpc_lwt has no TLS of its own: use Ocaml_tls")
 end
 
 let message = function
@@ -253,7 +253,7 @@ let seed_rng =
 let system_tls () =
   match Ca_certs.authenticator () with
   | Ok a -> Httpc.Client.Ocaml_tls a
-  | Error (`Msg m) -> failwith ("httpc-lwt: the system's CA certificates: " ^ m)
+  | Error (`Msg m) -> failwith ("Httpc_lwt: the system's CA certificates: " ^ m)
 
 let create ?tls ?certificate ?config () =
   ignore_sigpipe ();

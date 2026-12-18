@@ -196,6 +196,10 @@ and t = {
   mutable codec_writer_waiting : bool;
   mutable on_change : unit -> unit;
   mutable shut : bool;
+  mutable unsent_failed : bool;
+      (* A request on a failing/closing connection was reported [sent = false]
+         while its bytes may still sit in the codec's buffer: do not flush the
+         codec to the socket. *)
   mutable pass : pass option;
   mutable proxy_tls : proxy_tls option;
   mutable in_codec : bool; (* in the codec's [read] or [read_eof] *)
@@ -316,10 +320,13 @@ let request_error r reason =
     (match reason with
     | `Refused | `Handshake_refused _ -> r.refused <- true
     | _ -> ());
+    let was_sent = sent r in
+    if (not was_sent) && (r.conn.failure <> None || r.conn.shut) then
+      r.conn.unsent_failed <- true;
     r.ended <- true;
     remove r;
     call_flushes r;
-    r.on_error { sent = sent r; reason };
+    r.on_error { sent = was_sent; reason };
     (match r.pending_eof with
     | Some k ->
         r.pending_eof <- None;
@@ -603,6 +610,7 @@ let create
       codec_writer_waiting = false;
       on_change = ignore;
       shut = false;
+      unsent_failed = false;
       pass = None;
       proxy_tls = None;
     }
@@ -1178,6 +1186,9 @@ let next_write_inner t =
     | (No_tls | Established _), None ->
         if t.shut || t.failure <> None || t.write_failure <> None then `Close
         else `Yield
+    | (No_tls | Established _), Some _ when t.unsent_failed ->
+        if t.write_failure = None then close_tls t;
+        if Queue.is_empty t.out then `Close else take_out t 0
     | (No_tls | Established _), Some c -> (
         match c.next_write_operation () with
         | `Write data -> (

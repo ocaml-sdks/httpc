@@ -6,8 +6,27 @@ code, for ocaml-tls and x509, and for the client as a whole:
 - `fuzz_h1`: httpun's client reads the server's bytes for a GET.
 - `fuzz_h2`: h2's client reads the server's bytes, after its SETTINGS
   frame, for a GET.
+- `fuzz_h1_server`: httpun's server reads raw client bytes (whole, in two
+  pieces, and one byte at a time), checking identical traces and no
+  exceptions.
+- `fuzz_h2_server`: h2's server reads raw client bytes after the HTTP/2
+  preface and initial SETTINGS frame (whole, in two pieces, and one byte at
+  a time), exercising both early responses and body reads, checking valid
+  request headers, identical traces, and that connection-level
+  `WINDOW_UPDATE`s never exceed `DATA` received.
 - `fuzz_hpack`: HPACK decodes header blocks, and what it decodes encodes
   and decodes back to the same headers.
+- `fuzz_h2_tap`: `Navette_wire.H2_tap` fed frames (whole via `feed` and
+  `feed_bigstring`, in two pieces, and one byte at a time), with varying
+  `preface` and `max_block`, checking exact event-list equivalence.
+- `fuzz_url`: `Navette_kit.Url` and `Navette_kit.Headers`, checking port
+  range, lowercase/unbracketed host, `is_authority`/`is_target`, no
+  trailing `:`, round-trip parsing, case-insensitive header lookup, and
+  that parse errors never leak a secret from the URL.
+- `fuzz_httpd`: `Httpd.Server` over `Vrun`, fed raw cleartext client bytes
+  (HTTP/1.1, HTTP/2 prior knowledge, protocol restrictions, split input,
+  and mid-run `close`), checking no exceptions, protocol enforcement, clean
+  termination, and zero leaked connections.
 - `fuzz_client`: the whole client, over the tests' virtual runner
   (`test/vrun.ml`), with up to four requests, at once or in turn, GETs
   and POSTs, over HTTP/1.1 or HTTP/2, against servers that answer each

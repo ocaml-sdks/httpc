@@ -265,13 +265,18 @@ let rec _next_read_operation t =
     | Complete -> _final_read_operation_for t reqd
 
 and _final_read_operation_for t reqd =
-  if Reader.is_closed t.reader || not (Reqd.persistent_connection reqd)
+  if not (Reqd.persistent_connection reqd)
   then (
     shutdown_reader t;
-    Reader.next t.reader)
+    `Close)
   else
     match Reqd.output_state reqd with
-    | Wait | Ready -> `Yield
+    | Wait | Ready ->
+      if Reader.is_closed t.reader && Reader.next t.reader = `Close
+      then (
+        shutdown_reader t;
+        `Close)
+      else `Yield
     | Complete ->
       (* The "final read" operation for a request descriptor that is *
          `Complete` from both input and output perspectives needs to account *
@@ -281,13 +286,7 @@ and _final_read_operation_for t reqd =
          that a * non-empty `request_queue` has had the request handler called
          on its * head element. *)
       (match Reader.next t.reader with
-      | `Error _ as op ->
-        (* Keep reading when in a "partial" state (`Read). * Don't advance the
-           request queue if in an error state. *)
-        op
       | `Read as op ->
-        (* we just don't advance the request queue in the case of a parser
-           error. *)
         advance_request_queue t;
         op
       | _ ->
@@ -321,7 +320,7 @@ let rec _next_write_operation t =
   then
     match t.error_code with
     | No_error ->
-      if Reader.is_closed t.reader then shutdown t;
+      if Reader.next t.reader = `Close then shutdown t;
       Writer.next t.writer
     | Error { request; response_state } ->
       (match

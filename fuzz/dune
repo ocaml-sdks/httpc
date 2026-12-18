@@ -3,11 +3,24 @@
 ; tests replay the corpus.
 
 (executables
- (names fuzz_h1 fuzz_h2 fuzz_hpack)
- (modules fuzz_h1 fuzz_h2 fuzz_hpack)
+ (names fuzz_h1 fuzz_h2 fuzz_h1_server fuzz_h2_server fuzz_hpack fuzz_h2_tap)
+ (modules
+  fuzz_h1
+  fuzz_h2
+  fuzz_h1_server
+  fuzz_h2_server
+  fuzz_hpack
+  fuzz_h2_tap)
  (flags
   (:standard -open Navette_wire))
  (libraries unix navette-wire angstrom faraday bigstringaf))
+
+; navette-kit's URL parser and header helpers.
+
+(executable
+ (name fuzz_url)
+ (modules fuzz_url)
+ (libraries unix navette-kit))
 
 ; httpc's gzip decoder, private to the library: its source is copied
 ; here.
@@ -20,18 +33,19 @@
  (modules gunzip fuzz_gunzip)
  (libraries unix bigstringaf camlzip))
 
-; The whole client, over the tests' virtual runner.
+; The whole client and server, over the tests' virtual runner.
 
 (copy_files# ../test/vrun.ml)
 
 (executables
- (names fuzz_client fuzz_streams)
- (modules vrun fuzz_client fuzz_streams)
+ (names fuzz_client fuzz_streams fuzz_httpd)
+ (modules vrun fuzz_client fuzz_streams fuzz_httpd)
  (flags
   (:standard -open Navette_wire))
  (libraries
   unix
   httpc
+  httpd
   httpc_test_support
   navette-wire
   bigstringaf
@@ -72,7 +86,11 @@
   (progn
    (run %{exe:fuzz_h1.exe} corpus/h1)
    (run %{exe:fuzz_h2.exe} corpus/h2)
+   (run %{exe:fuzz_h1_server.exe} corpus/h1_server)
+   (run %{exe:fuzz_h2_server.exe} corpus/h2_server)
    (run %{exe:fuzz_hpack.exe} corpus/hpack)
+   (run %{exe:fuzz_h2_tap.exe} corpus/h2_tap)
+   (run %{exe:fuzz_url.exe} corpus/url)
    (run %{exe:fuzz_client.exe} corpus/client)
    (run %{exe:fuzz_streams.exe} corpus/streams)
    (run %{exe:fuzz_gunzip.exe} corpus/gunzip)
@@ -80,3 +98,11 @@
    (run %{exe:fuzz_x509.exe} corpus/x509)
    (run %{exe:fuzz_tls_client.exe} corpus/tls_client)
    (run %{exe:fuzz_tls_reader.exe} corpus/tls_reader))))
+
+(rule
+ (alias runtest)
+ (package httpd)
+ (deps
+  (source_tree corpus/httpd))
+ (action
+  (run %{exe:fuzz_httpd.exe} corpus/httpd)))

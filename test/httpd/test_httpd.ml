@@ -755,4 +755,562 @@ let () =
     (fun r ->
       S.Body.abort r.body;
       return (S.response 200 (String "never")))
-    (fun client _ -> fetch client (request "http://example.test/"))
+    (fun client _ -> fetch client (request "http://example.test/"));
+  (* --- Expect: 100-continue and 417 Expectation Failed --- *)
+  test "Expect: 100-continue accepted over HTTP/1.1" ~protocols:[ `Http1 ] echo
+    (fun client _ ->
+      let pulled_at = ref None in
+      let sent = ref false in
+      let body =
+        Client.Stream
+          {
+            length = Some 5L;
+            next =
+              (fun () ->
+                if !sent then return None
+                else (
+                  sent := true;
+                  pulled_at := Some (Vrun.now ());
+                  return (Some "hello")));
+          }
+      in
+      let* () =
+        fetch ~label:"first: " client
+          (request ~meth:`POST
+             ~headers:[ ("Expect", "100-continue") ]
+             ~body "http://example.test/upload")
+      in
+      print "body pulled immediately: %b"
+        (match !pulled_at with Some t -> t < 0.5 | None -> false);
+      fetch ~label:"second: " client (request "http://example.test/after"));
+  test "Expect: 100-continue early rejection over HTTP/1.1 skips body"
+    ~protocols:[ `Http1 ]
+    (fun r ->
+      if r.target = "/stream" then
+        let sent = ref false in
+        return
+          (S.response 413
+             (Stream
+                {
+                  length = Some 9L;
+                  next =
+                    (fun () ->
+                      if !sent then return None
+                      else (
+                        sent := true;
+                        return (Some "too large")));
+                }))
+      else return (S.response 413 (String "too large")))
+    (fun client _ ->
+      let check label path =
+        let pulled = ref false in
+        let body =
+          Client.Stream
+            {
+              length = Some 100L;
+              next =
+                (fun () ->
+                  pulled := true;
+                  return (Some (String.make 100 'x')));
+            }
+        in
+        let* () =
+          fetch ~label client
+            (request ~meth:`POST
+               ~headers:[ ("Expect", "100-continue") ]
+               ~body
+               ("http://example.test" ^ path))
+        in
+        print "%sbody pulled: %b" label !pulled;
+        return ()
+      in
+      let* () = check "fixed: " "/reject" in
+      check "stream: " "/stream");
+  test "Expect: 100-continue accepted and rejected over HTTP/2"
+    ~protocols:[ `Http2_cleartext ]
+    (fun r ->
+      if r.target = "/reject" then return (S.response 413 (String "too large"))
+      else echo r)
+    (fun client _ ->
+      let* () =
+        fetch ~label:"accepted: " client
+          (request ~meth:`POST
+             ~headers:[ ("expect", "100-continue") ]
+             ~body:(Client.String "hello") "http://example.test/ok")
+      in
+      let* () =
+        fetch ~label:"rejected: " client
+          (request ~meth:`POST
+             ~headers:[ ("expect", "100-continue") ]
+             ~body:(Client.String "giant") "http://example.test/reject")
+      in
+      fetch ~label:"after: " client (request "http://example.test/after"));
+  test "Expect: 100-continue emits 100 HEADERS without END_STREAM over HTTP/2"
+    ~protocols:[ `Http2_cleartext ]
+    (fun r ->
+      let* b = S.Body.to_string r.body in
+      return
+        (S.response 200
+           (String
+              (match b with
+              | Ok s -> "got:" ^ s
+              | Error e -> Httpd.Server.error_to_string e))))
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      in
+      let hpack_block headers =
+        let enc = Navette_wire.Hpack.Encoder.create 4096 in
+        let f = Faraday.create 256 in
+        List.iter
+          (fun (name, value) ->
+            Navette_wire.Hpack.Encoder.encode_header enc f
+              { Navette_wire.Hpack.name; value; sensitive = false })
+          headers;
+        Faraday.serialize_to_string f
+      in
+      let frame ~typ ~flags ~stream payload =
+        let len = String.length payload in
+        let b = Bytes.create (9 + len) in
+        Bytes.set_uint8 b 0 ((len lsr 16) land 0xff);
+        Bytes.set_uint16_be b 1 (len land 0xffff);
+        Bytes.set_uint8 b 3 typ;
+        Bytes.set_uint8 b 4 flags;
+        Bytes.set_int32_be b 5 (Int32.of_int stream);
+        Bytes.blit_string payload 0 b 9 len;
+        Bytes.unsafe_to_string b
+      in
+      let settings = frame ~typ:4 ~flags:0 ~stream:0 "" in
+      let req_hdrs =
+        frame ~typ:1 ~flags:4 ~stream:1
+          (hpack_block
+             [
+               (":method", "POST");
+               (":scheme", "http");
+               (":path", "/c");
+               ("expect", "100-continue");
+               ("content-length", "5");
+             ])
+      in
+      Buffer.add_string up.data
+        ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ^ settings ^ req_hdrs);
+      Vrun.after 0.1 (fun () ->
+          let data = frame ~typ:0 ~flags:1 ~stream:1 "hello" in
+          Buffer.add_string up.data data);
+      Vrun.after 0.2 (fun () -> up.eof <- true);
+      let placeholder = Server.raw ignore in
+      let sock : Vrun.socket =
+        { server = placeholder; closed = false; link = Some (up, down) }
+      in
+      let* () = S.serve server sock in
+      let raw = Buffer.contents down.data in
+      let dec = Navette_wire.Hpack.Decoder.create 4096 in
+      let statuses = ref [] in
+      let data_buf = Buffer.create 16 in
+      let rec parse off =
+        if off + 9 <= String.length raw then (
+          let len =
+            (Char.code raw.[off] lsl 16)
+            lor (Char.code raw.[off + 1] lsl 8)
+            lor Char.code raw.[off + 2]
+          in
+          let typ = Char.code raw.[off + 3] in
+          let flags = Char.code raw.[off + 4] in
+          let stream =
+            Int32.to_int
+              (Int32.logand (String.get_int32_be raw (off + 5)) 0x7FFF_FFFFl)
+          in
+          let payload = String.sub raw (off + 9) len in
+          if stream = 1 && typ = 1 then
+            let hs =
+              match
+                Angstrom.parse_string ~consume:All
+                  (Navette_wire.Hpack.Decoder.decode_headers dec)
+                  payload
+              with
+              | Ok (Ok l) -> l
+              | Ok (Error _) | Error _ -> []
+            in
+            let st =
+              List.find_map
+                (fun (h : Navette_wire.Hpack.header) ->
+                  if h.name = ":status" then Some h.value else None)
+                hs
+            in
+            Option.iter
+              (fun s ->
+                statuses :=
+                  Printf.sprintf "%s(es=%b)" s (flags land 1 <> 0) :: !statuses)
+              st
+          else if stream = 1 && typ = 0 then Buffer.add_string data_buf payload;
+          parse (off + 9 + len))
+      in
+      parse 0;
+      print "h2 statuses: %s, body: %s"
+        (String.concat " -> " (List.rev !statuses))
+        (Buffer.contents data_buf);
+      return ());
+  test "Expect: unsupported returns 417 without calling handler"
+    (fun r ->
+      print "handler unexpectedly called for %s" r.target;
+      return (S.response 200 (String "nope")))
+    (fun _ server ->
+      let run_raw wire =
+        let up : Vrun.pipe =
+          { data = Buffer.create 256; eof = false; gone = false }
+        and down : Vrun.pipe =
+          { data = Buffer.create 256; eof = false; gone = false }
+        in
+        Buffer.add_string up.data wire;
+        Vrun.after 0.1 (fun () -> up.eof <- true);
+        let sock : Vrun.socket =
+          { server = Server.raw ignore; closed = false; link = Some (up, down) }
+        in
+        let* () = S.serve server sock in
+        return (Buffer.contents down.data)
+      in
+      let* h1 =
+        run_raw
+          "POST /bad HTTP/1.1\r\n\
+           Host: example.test\r\n\
+           Expect: bogus\r\n\
+           Content-Length: 5\r\n\
+           \r\n"
+      in
+      let first_line =
+        match String.index_opt h1 '\r' with
+        | Some i -> String.sub h1 0 i
+        | None -> h1
+      in
+      let has_close =
+        let lower = String.lowercase_ascii h1 in
+        let needle = "connection: close" in
+        let n = String.length needle in
+        let rec find i =
+          if i + n > String.length lower then false
+          else if String.sub lower i n = needle then true
+          else find (i + 1)
+        in
+        find 0
+      in
+      print "h1 417: %s (close=%b)" first_line has_close;
+      return ());
+  test "Expect: unsupported over HTTP/2 returns 417 and keeps connection open"
+    ~protocols:[ `Http2_cleartext ]
+    (fun r ->
+      if r.target = "/bad" then (
+        print "handler unexpectedly called for /bad";
+        return (S.response 200 (String "nope")))
+      else return (S.response 200 (String "ok")))
+    (fun client _ ->
+      let* () =
+        fetch ~label:"bad: " client
+          (request ~meth:`POST
+             ~headers:[ ("expect", "bogus") ]
+             ~body:(Client.String "x") "http://example.test/bad")
+      in
+      fetch ~label:"good: " client (request "http://example.test/good"));
+  test "Expect: 100-continue over HTTP/1.0 does not send 100 Continue" echo
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      in
+      Buffer.add_string up.data
+        "POST /v10 HTTP/1.0\r\n\
+         Expect: 100-continue\r\n\
+         Content-Length: 5\r\n\
+         \r\n\
+         hello";
+      up.eof <- true;
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      let* () = S.serve server sock in
+      let raw = Buffer.contents down.data in
+      let first_line =
+        match String.index_opt raw '\r' with
+        | Some i -> String.sub raw 0 i
+        | None -> raw
+      in
+      print "http/1.0 first line: %s" first_line;
+      return ());
+  (* --- Timeouts and connection limits --- *)
+  test "header_timeout closes silent and slowloris connections"
+    ~config:
+      {
+        Httpd.Server.default_config with
+        header_timeout = 1.;
+        idle_timeout = 5.;
+      }
+    (fun _ -> return (S.response 200 (String "ok")))
+    (fun _ server ->
+      let open_raw () =
+        let up : Vrun.pipe =
+          { data = Buffer.create 64; eof = false; gone = false }
+        and down : Vrun.pipe =
+          { data = Buffer.create 64; eof = false; gone = false }
+        in
+        let sock : Vrun.socket =
+          { server = Server.raw ignore; closed = false; link = Some (up, down) }
+        in
+        Vrun.spawn () (fun () -> S.serve server sock);
+        (up, down)
+      in
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      (* 1. Silent connection *)
+      let _up1, _down1 = open_raw () in
+      let* () = sleep 0.5 in
+      print "silent at 0.5s: %d" (S.connections server);
+      let* () = sleep 0.6 in
+      print "silent at 1.1s: %d" (S.connections server);
+      (* 2. Slowloris trickling 1 byte every 0.4s *)
+      let up2, _down2 = open_raw () in
+      Buffer.add_string up2.data "GET ";
+      let* () = sleep 0.4 in
+      Buffer.add_string up2.data "/ ";
+      let* () = sleep 0.4 in
+      Buffer.add_string up2.data "HTTP/1.1";
+      print "slowloris at 0.8s: %d" (S.connections server);
+      let* () = sleep 0.3 in
+      print "slowloris at 1.1s: %d" (S.connections server);
+      (* 3. Slowloris on second request of a keep-alive connection *)
+      let up3, _down3 = open_raw () in
+      Buffer.add_string up3.data "GET /1 HTTP/1.1\r\nHost: x\r\n\r\n";
+      let* () = sleep 0.5 in
+      print "keep-alive idle at 0.5s: %d" (S.connections server);
+      Buffer.add_string up3.data "GET /2 ";
+      let* () = sleep 0.5 in
+      print "second head partial at +0.5s: %d" (S.connections server);
+      let* () = sleep 0.6 in
+      print "second head partial at +1.1s: %d" (S.connections server);
+      return ());
+  test "header_timeout closes stalled TLS handshake"
+    ~server_tls:(server_tls [ "h2"; "http/1.1" ])
+    ~config:{ Httpd.Server.default_config with header_timeout = 1. }
+    (fun _ -> return (S.response 200 (String "ok")))
+    (fun _ server ->
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      let up : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      in
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      Vrun.spawn () (fun () -> S.serve server sock);
+      let* () = sleep 0.5 in
+      print "stalled tls at 0.5s: %d" (S.connections server);
+      let* () = sleep 0.6 in
+      print "stalled tls at 1.1s: %d" (S.connections server);
+      return ());
+  test "header_timeout closes incomplete HTTP/2 HEADERS block"
+    ~config:
+      {
+        Httpd.Server.default_config with
+        header_timeout = 1.;
+        idle_timeout = 5.;
+      }
+    (fun _ -> return (S.response 200 (String "ok")))
+    (fun _ server ->
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      let up : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      in
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      Vrun.spawn () (fun () -> S.serve server sock);
+      (* Complete 1st request so connection enters Idle, then send HEADERS
+         without END_HEADERS (flags = 0x00) *)
+      let settings = "\x00\x00\x00\x04\x00\x00\x00\x00\x00" in
+      let req1 = "\x00\x00\x03\x01\x05\x00\x00\x00\x01\x82\x84\x86" in
+      Buffer.add_string up.data
+        ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ^ settings ^ req1);
+      let* () = sleep 0.5 in
+      print "h2 idle at 0.5s: %d" (S.connections server);
+      (* HEADERS stream 3 without END_HEADERS *)
+      let partial_hdr = "\x00\x00\x01\x01\x00\x00\x00\x00\x03\x82" in
+      Buffer.add_string up.data partial_hdr;
+      let* () = sleep 0.5 in
+      print "h2 partial header at +0.5s: %d" (S.connections server);
+      let* () = sleep 0.6 in
+      print "h2 partial header at +1.1s: %d" (S.connections server);
+      return ());
+  test "idle_timeout closes idle HTTP/1.1 and HTTP/2 connections"
+    ~config:{ Httpd.Server.default_config with idle_timeout = 2. }
+    (fun _ -> return (S.response 200 (String "ok")))
+    (fun _ server ->
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      let c1 =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      and c2 =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+          ()
+      in
+      let* () = fetch ~label:"h1: " c1 (request "http://example.test/1") in
+      let* () = fetch ~label:"h2: " c2 (request "http://example.test/2") in
+      let* () = sleep 1.0 in
+      print "idle at 1.0s: %d" (S.connections server);
+      let* () = sleep 1.2 in
+      print "idle at 2.2s: %d" (S.connections server);
+      return ());
+  test "read_timeout aborts stalled request body (HTTP/1.1)"
+    ~config:{ Httpd.Server.default_config with read_timeout = 1. }
+    (fun r ->
+      let* res = S.Body.to_string r.body in
+      print "h1 body result: %s"
+        (match res with
+        | Ok s -> "ok:" ^ s
+        | Error e -> "error:" ^ Httpd.Server.error_to_string e);
+      return (S.response 200 Empty))
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      in
+      Buffer.add_string up.data
+        "POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhi";
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      S.serve server sock);
+  test "read_timeout aborts only stalled stream over HTTP/2"
+    ~protocols:[ `Http2_cleartext ]
+    ~config:{ Httpd.Server.default_config with read_timeout = 1. }
+    (fun r ->
+      if r.target = "/fast" then return (S.response 200 (String "fast-ok"))
+      else
+        let* res = S.Body.to_string r.body in
+        print "h2 stalled stream: %s"
+          (match res with
+          | Ok s -> "ok:" ^ s
+          | Error e -> "error:" ^ Httpd.Server.error_to_string e);
+        return (S.response 200 Empty))
+    (fun client _ ->
+      let slow_body =
+        Client.Stream
+          {
+            length = Some 10L;
+            next =
+              (fun () ->
+                Vrun.wait (fun k ->
+                    Vrun.after 5. (fun () -> k None);
+                    ignore));
+          }
+      in
+      let p1 =
+        fetch ~label:"slow: " client
+          (request ~meth:`POST ~body:slow_body "http://example.test/slow")
+      in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 1.5 k;
+            ignore)
+      in
+      let* () =
+        fetch ~label:"fast: " client (request "http://example.test/fast")
+      in
+      p1);
+  test "write_timeout closes connection when client stops reading"
+    ~config:{ Httpd.Server.default_config with write_timeout = 1. }
+    (fun _ -> return (S.response 200 (String (String.make (256 * 1024) 'w'))))
+    (fun _ server ->
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      let up : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 64; eof = false; gone = false }
+      in
+      Buffer.add_string up.data "GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      Vrun.spawn () (fun () -> S.serve server sock);
+      let* () = sleep 0.5 in
+      print "stalled writer at 0.5s: %d" (S.connections server);
+      let* () = sleep 0.7 in
+      print "stalled writer at 1.2s: %d" (S.connections server);
+      return ());
+  test "max_connections rejects excess connections immediately"
+    ~protocols:[ `Http1 ]
+    ~config:{ Httpd.Server.default_config with max_connections = 2 }
+    (fun r ->
+      if r.target = "/hold" then
+        let* () =
+          Vrun.wait (fun k ->
+              Vrun.after 1. k;
+              ignore)
+        in
+        return (S.response 200 (String "held"))
+      else return (S.response 200 (String "ok")))
+    (fun client server ->
+      let p1 =
+        fetch ~label:"c1: " client (request "http://example.test/hold")
+      in
+      let p2 =
+        fetch ~label:"c2: " client (request "http://example.test/hold")
+      in
+      let* () = ticks 3 in
+      print "active while 2 held: %d" (S.connections server);
+      let* () =
+        fetch ~label:"c3: " client (request "http://example.test/excess")
+      in
+      let* () = p1 in
+      let* () = p2 in
+      fetch ~label:"c4: " client (request "http://example.test/after"));
+  print "== config validation";
+  let check_invalid label cfg =
+    match S.create ~config:cfg () (fun _ -> return (S.response 200 Empty)) with
+    | _ -> print "%s: unexpectedly accepted" label
+    | exception Invalid_argument _ -> print "%s: rejected" label
+  in
+  let dc = Httpd.Server.default_config in
+  check_invalid "max_connections=0" { dc with max_connections = 0 };
+  check_invalid "header_timeout=0" { dc with header_timeout = 0. };
+  check_invalid "header_timeout=-1" { dc with header_timeout = -1. };
+  check_invalid "header_timeout=nan" { dc with header_timeout = Float.nan };
+  check_invalid "idle_timeout=0" { dc with idle_timeout = 0. };
+  check_invalid "read_timeout=-1" { dc with read_timeout = -1. };
+  check_invalid "write_timeout=nan" { dc with write_timeout = Float.nan };
+  ignore
+    (S.create
+       ~config:
+         {
+           dc with
+           header_timeout = Float.infinity;
+           idle_timeout = Float.infinity;
+           read_timeout = Float.infinity;
+           write_timeout = Float.infinity;
+         } () (fun _ -> return (S.response 200 Empty)));
+  print "infinity timeouts: accepted"

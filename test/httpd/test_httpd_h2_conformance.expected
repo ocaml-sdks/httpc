@@ -336,3 +336,21 @@
   handler: GET /204
   server: HEADERS(s=1 END_STREAM [content-length=4, :status=200])
   server: HEADERS(s=3 END_STREAM [:status=204])
+== Expect: 100-continue early rejection
+  RFC 9110 §10.1.1: early rejection of Expect: 100-continue omits 100 and resets stream with NO_ERROR
+  CONFORMS
+  handler: POST / (204)
+  handler: GET /next (204)
+  server: HEADERS(s=1 [:status=204])
+  server: DATA(s=1 END_STREAM "")
+  server: RST_STREAM(s=1 NO_ERROR)
+  server: HEADERS(s=3 END_STREAM [:status=204])
+== unsupported Expect rejected with 417
+  RFC 9110 §10.1.1: unsupported Expect value rejected with 417 Expectation Failed
+  CONFORMS
+  handler: GET /next ok(0:"")
+  server: HEADERS(s=1 [content-length=0, :status=417])
+  server: DATA(s=1 END_STREAM "")
+  server: RST_STREAM(s=1 NO_ERROR)
+  server: HEADERS(s=3 [content-length=8, :status=200])
+  server: DATA(s=3 END_STREAM "ok:/next")

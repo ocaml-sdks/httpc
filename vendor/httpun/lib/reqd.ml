@@ -130,10 +130,16 @@ let respond_with_string t response str =
   | Waiting ->
     (* XXX(seliopou): check response body length *)
     Writer.write_response t.writer response;
-    Writer.write_string t.writer str;
-    if t.persistent then t.persistent <- Response.persistent_connection response;
-    if close_delimited t response then t.persistent <- false;
-    t.response_state <- Fixed response;
+    if
+      Status.is_informational response.status
+      && response.status <> `Switching_protocols
+    then ()
+    else (
+      Writer.write_string t.writer str;
+      if t.persistent
+      then t.persistent <- Response.persistent_connection response;
+      if close_delimited t response then t.persistent <- false;
+      t.response_state <- Fixed response);
     Writer.wakeup t.writer
   | Streaming _ | Upgrade _ ->
     failwith "httpun.Reqd.respond_with_string: response already started"
@@ -150,10 +156,16 @@ let respond_with_bigstring t response (bstr : Bigstringaf.t) =
   | Waiting ->
     (* XXX(seliopou): check response body length *)
     Writer.write_response t.writer response;
-    Writer.schedule_bigstring t.writer bstr;
-    if t.persistent then t.persistent <- Response.persistent_connection response;
-    if close_delimited t response then t.persistent <- false;
-    t.response_state <- Fixed response;
+    if
+      Status.is_informational response.status
+      && response.status <> `Switching_protocols
+    then ()
+    else (
+      Writer.schedule_bigstring t.writer bstr;
+      if t.persistent
+      then t.persistent <- Response.persistent_connection response;
+      if close_delimited t response then t.persistent <- false;
+      t.response_state <- Fixed response);
     Writer.wakeup t.writer
   | Streaming _ | Upgrade _ ->
     failwith "httpun.Reqd.respond_with_bigstring: response already started"

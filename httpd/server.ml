@@ -6,6 +6,11 @@ type config = {
   protocols : protocol list;
   max_concurrent_streams : int;
   stream_window : int;
+  max_connections : int;
+  header_timeout : float;
+  idle_timeout : float;
+  read_timeout : float;
+  write_timeout : float;
 }
 
 let default_config =
@@ -13,6 +18,11 @@ let default_config =
     protocols = [ `Http1; `Http2 ];
     max_concurrent_streams = 100;
     stream_window = 1024 * 1024;
+    max_connections = 1024;
+    header_timeout = 10.;
+    idle_timeout = 60.;
+    read_timeout = 30.;
+    write_timeout = 30.;
   }
 
 type error = [ `Ended of string | `Too_large ]
@@ -92,6 +102,8 @@ module Make (R : RUNNER) = struct
 
     type t = {
       r : Connection.request;
+      scope : R.scope;
+      read_timeout : float;
       mutable eof : bool;
       mutable reading : bool;
       mutable stash : slice option;
@@ -112,8 +124,11 @@ module Make (R : RUNNER) = struct
           if b.waiter <> None then
             invalid_arg "Httpd.Server.Body.next_slice: already reading";
           R.wait (fun k ->
+              let cancel_timer = ref ignore in
               b.waiter <- Some k;
               let give v =
+                !cancel_timer ();
+                cancel_timer := ignore;
                 match b.waiter with
                 | Some k ->
                     b.waiter <- None;
@@ -137,7 +152,16 @@ module Make (R : RUNNER) = struct
                     in
                     b.final <- Some v;
                     give v));
-              fun () -> b.waiter <- None)
+              if b.waiter <> None && Float.is_finite b.read_timeout then
+                cancel_timer :=
+                  R.timer b.scope b.read_timeout (fun () ->
+                      cancel_timer := ignore;
+                      if b.waiter <> None then
+                        Connection.abort ~reason:"read timeout" b.r);
+              fun () ->
+                !cancel_timer ();
+                cancel_timer := ignore;
+                b.waiter <- None)
 
     let next b =
       let* s = next_slice b in
@@ -221,6 +245,16 @@ module Make (R : RUNNER) = struct
     then invalid_arg "Httpd.Server.create: invalid max_concurrent_streams";
     if config.stream_window < 65535 || config.stream_window > max_i32 then
       invalid_arg "Httpd.Server.create: stream_window must be >= 65535";
+    if config.max_connections < 1 then
+      invalid_arg "Httpd.Server.create: max_connections must be >= 1";
+    let check_timeout name d =
+      if Float.is_nan d || d <= 0. then
+        invalid_arg (Printf.sprintf "Httpd.Server.create: invalid %s" name)
+    in
+    check_timeout "header_timeout" config.header_timeout;
+    check_timeout "idle_timeout" config.idle_timeout;
+    check_timeout "read_timeout" config.read_timeout;
+    check_timeout "write_timeout" config.write_timeout;
     { handler; on_error; tls; config; scope; conns = []; closed = false }
 
   let connections t = List.length t.conns
@@ -340,54 +374,63 @@ module Make (R : RUNNER) = struct
         loop ()
 
   let handle t r =
-    let body =
-      {
-        Body.r;
-        eof = false;
-        reading = false;
-        stash = None;
-        final = None;
-        waiter = None;
-      }
-    in
-    let meth = Navette_kit.Method.of_string (Connection.meth r) in
-    let request =
-      {
-        meth;
-        target = Connection.target r;
-        headers = Connection.headers r;
-        body;
-        protocol = Connection.request_protocol r;
-        https = Connection.https r;
-      }
-    in
-    let* result =
-      R.catch
-        (fun () ->
-          let* resp = t.handler request in
-          return (Ok resp))
-        (fun e -> return (Error e))
-    in
-    match result with
-    | Error e ->
-        (try t.on_error e with _ -> ());
-        (* The handler failed before its response. *)
-        (try
-           Connection.respond_string r ~status:500
-             ~headers:[ ("content-length", "0") ]
-             ""
-         with _ -> Connection.abort r);
+    match Connection.expect r with
+    | `Unsupported ->
+        Connection.respond_string r ~status:417
+          ~headers:[ ("content-length", "0") ]
+          "";
         return ()
-    | Ok resp ->
-        R.catch
-          (fun () -> send r ~head:(meth = `HEAD) resp)
-          (fun e ->
+    | `None | `Continue -> (
+        let body =
+          {
+            Body.r;
+            scope = t.scope;
+            read_timeout = t.config.read_timeout;
+            eof = false;
+            reading = false;
+            stash = None;
+            final = None;
+            waiter = None;
+          }
+        in
+        let meth = Navette_kit.Method.of_string (Connection.meth r) in
+        let request =
+          {
+            meth;
+            target = Connection.target r;
+            headers = Connection.headers r;
+            body;
+            protocol = Connection.request_protocol r;
+            https = Connection.https r;
+          }
+        in
+        let* result =
+          R.catch
+            (fun () ->
+              let* resp = t.handler request in
+              return (Ok resp))
+            (fun e -> return (Error e))
+        in
+        match result with
+        | Error e ->
             (try t.on_error e with _ -> ());
-            (* The body failed: the client cannot take it for whole. *)
-            Connection.abort r;
-            return ())
+            (* The handler failed before its response. *)
+            (try
+               Connection.respond_string r ~status:500
+                 ~headers:[ ("content-length", "0") ]
+                 ""
+             with _ -> Connection.abort r);
+            return ()
+        | Ok resp ->
+            R.catch
+              (fun () -> send r ~head:(meth = `HEAD) resp)
+              (fun e ->
+                (try t.on_error e with _ -> ());
+                (* The body failed: the client cannot take it for whole. *)
+                Connection.abort r;
+                return ()))
 
-  let rec read_loop c socket =
+  let rec read_loop c socket ~on_activity =
     match Connection.next_read c with
     | `Close -> return ()
     | `Yield ->
@@ -396,7 +439,7 @@ module Make (R : RUNNER) = struct
               Connection.on_readable c k;
               fun () -> Connection.cancel_readable c)
         in
-        read_loop c socket
+        read_loop c socket ~on_activity
     | `Read (buf, off, len) ->
         let* n =
           R.catch
@@ -406,53 +449,89 @@ module Make (R : RUNNER) = struct
                 (match e with Failure m -> m | e -> Printexc.to_string e);
               return (-1))
         in
-        if n >= 0 then Connection.read_done c n;
-        read_loop c socket
+        if n >= 0 then (
+          Connection.read_done c n;
+          on_activity (n > 0));
+        read_loop c socket ~on_activity
 
-  let rec write_loop c socket ~close ~arm_close_timer =
+  let rec write_loop t c socket ~close ~arm_close_timer ~set_writing =
     match Connection.next_write c with
     | `Close ->
+        set_writing false;
         close ();
         return ()
     | `Yield ->
+        set_writing false;
         let* () =
           R.wait (fun k ->
               Connection.on_writable c k;
               fun () -> Connection.cancel_writable c)
         in
-        write_loop c socket ~close ~arm_close_timer
+        write_loop t c socket ~close ~arm_close_timer ~set_writing
     | `Write strings ->
+        set_writing true;
         let last =
           Connection.is_closing c
           && List.fold_left (fun n s -> n + String.length s) 0 strings <= 1024
         in
         if last then arm_close_timer ();
+        let timed_out = ref false in
+        let cancel_write_timer =
+          if (not last) && Float.is_finite t.config.write_timeout then
+            R.timer t.scope t.config.write_timeout (fun () ->
+                timed_out := true;
+                Connection.write_failed c "write timeout";
+                close ())
+          else ignore
+        in
         let* () =
           R.catch
             (fun () ->
-              let* () =
-                if last then R.write_last socket strings
-                else R.write socket strings
-              in
-              Connection.write_done c;
-              return ())
+              R.protect
+                (fun () ->
+                  let* () =
+                    if last then R.write_last socket strings
+                    else R.write socket strings
+                  in
+                  if not !timed_out then Connection.write_done c;
+                  return ())
+                ~finally:cancel_write_timer)
             (fun e ->
-              Connection.write_failed c
-                (match e with Failure m -> m | e -> Printexc.to_string e);
+              if not !timed_out then
+                Connection.write_failed c
+                  (match e with Failure m -> m | e -> Printexc.to_string e);
               return ())
         in
-        write_loop c socket ~close ~arm_close_timer
+        write_loop t c socket ~close ~arm_close_timer ~set_writing
+
+  type timer_mode = None_ | Initial | Partial_head | Idle
 
   let serve_connection ?external_tls t socket =
-    if t.closed then (
+    if t.closed || List.length t.conns >= t.config.max_connections then (
       R.close socket;
       return ())
     else
+      let requests_seen = ref 0 in
+      let in_flight = ref 0 in
+      let writing = ref false in
+      let closing = ref false in
+      let conn_mode = ref None_ in
+      let conn_timer = ref ignore in
+      let update_conn_timer_ref = ref (fun ~activity:_ () -> ()) in
       let c =
         Connection.create ?tls:t.tls ?external_tls ~protocols:t.config.protocols
           ~max_concurrent:t.config.max_concurrent_streams
           ~window:t.config.stream_window
-          ~on_request:(fun r -> R.spawn t.scope (fun () -> handle t r))
+          ~on_request:(fun r ->
+            requests_seen := !requests_seen + 1;
+            in_flight := !in_flight + 1;
+            !update_conn_timer_ref ~activity:false ();
+            R.spawn t.scope (fun () ->
+                R.protect
+                  (fun () -> handle t r)
+                  ~finally:(fun () ->
+                    in_flight := !in_flight - 1;
+                    !update_conn_timer_ref ~activity:false ())))
           ()
       in
       (* The socket closes once the writing is over: a read that waits then
@@ -461,6 +540,10 @@ module Make (R : RUNNER) = struct
       let close () =
         if not !closed then (
           closed := true;
+          closing := true;
+          !conn_timer ();
+          conn_timer := ignore;
+          conn_mode := None_;
           R.close socket)
       in
       let entry = { c; close_socket = close; close_timer = ignore } in
@@ -469,15 +552,56 @@ module Make (R : RUNNER) = struct
         if not !timer_armed then (
           timer_armed := true;
           entry.close_timer ();
-          entry.close_timer <- R.timer t.scope 1. close)
+          entry.close_timer <-
+            R.timer t.scope (Float.min 1. t.config.write_timeout) close)
+      in
+      let desired_mode () =
+        if !closing || !in_flight > 0 then None_
+        else if !requests_seen = 0 then Initial
+        else if Connection.has_partial_head c then Partial_head
+        else if !writing then None_
+        else Idle
+      in
+      let update_conn_timer ~activity () =
+        let mode = desired_mode () in
+        if mode <> !conn_mode || (activity && mode = Idle) then (
+          !conn_timer ();
+          conn_timer := ignore;
+          conn_mode := mode;
+          match mode with
+          | None_ -> ()
+          | Initial | Partial_head ->
+              if Float.is_finite t.config.header_timeout then
+                conn_timer :=
+                  R.timer t.scope t.config.header_timeout (fun () ->
+                      conn_timer := ignore;
+                      conn_mode := None_;
+                      Connection.timeout c "header timeout";
+                      arm_close_timer ())
+          | Idle ->
+              if Float.is_finite t.config.idle_timeout then
+                conn_timer :=
+                  R.timer t.scope t.config.idle_timeout (fun () ->
+                      conn_timer := ignore;
+                      conn_mode := None_;
+                      Connection.shutdown c;
+                      arm_close_timer ()))
+      in
+      update_conn_timer_ref := update_conn_timer;
+      let set_writing w =
+        if !writing <> w then (
+          writing := w;
+          update_conn_timer ~activity:false ())
       in
       t.conns <- entry :: t.conns;
+      update_conn_timer ~activity:false ();
       let writer_done = ref None and writer_ended = ref false in
       R.spawn t.scope (fun () ->
           R.catch
             (fun () ->
               R.protect
-                (fun () -> write_loop c socket ~close ~arm_close_timer)
+                (fun () ->
+                  write_loop t c socket ~close ~arm_close_timer ~set_writing)
                 ~finally:(fun () ->
                   writer_ended := true;
                   Option.iter (fun k -> k ()) !writer_done))
@@ -488,13 +612,20 @@ module Make (R : RUNNER) = struct
         (fun () ->
           R.protect
             (fun () ->
-              let* () = read_loop c socket in
+              let* () =
+                read_loop c socket ~on_activity:(fun activity ->
+                    update_conn_timer ~activity ())
+              in
               if !writer_ended then return ()
               else
                 R.wait (fun k ->
                     writer_done := Some k;
                     fun () -> writer_done := None))
             ~finally:(fun () ->
+              closing := true;
+              !conn_timer ();
+              conn_timer := ignore;
+              conn_mode := None_;
               if not !writer_ended then Connection.shutdown c;
               entry.close_timer ();
               entry.close_timer <- ignore;

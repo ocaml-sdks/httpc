@@ -148,3 +148,84 @@ client connections: 1, server connections: 1
 == Body.abort before responding over HTTP/1.1 closes without 500
 closed before the response
 client connections: 0, server connections: 0
+== Expect: 100-continue accepted over HTTP/1.1
+first: 200 POST /upload to example.test, 5 bytes over HTTP/1.1
+body pulled immediately: true
+second: 200 GET /after to example.test, 0 bytes over HTTP/1.1
+client connections: 1, server connections: 1
+== Expect: 100-continue early rejection over HTTP/1.1 skips body
+fixed: 413 too large
+fixed: body pulled: false
+stream: 413 too large
+stream: body pulled: false
+client connections: 0, server connections: 0
+== Expect: 100-continue accepted and rejected over HTTP/2
+accepted: 200 POST /ok to example.test, 5 bytes over HTTP/2
+rejected: 413 too large
+after: 200 GET /after to example.test, 0 bytes over HTTP/2
+client connections: 1, server connections: 1
+== Expect: 100-continue emits 100 HEADERS without END_STREAM over HTTP/2
+h2 statuses: 100(es=false) -> 200(es=false), body: got:hello
+client connections: 0, server connections: 0
+== Expect: unsupported returns 417 without calling handler
+h1 417: HTTP/1.1 417 Expectation Failed (close=true)
+client connections: 0, server connections: 0
+== Expect: unsupported over HTTP/2 returns 417 and keeps connection open
+bad: 417 
+good: 200 ok
+client connections: 1, server connections: 1
+== Expect: 100-continue over HTTP/1.0 does not send 100 Continue
+http/1.0 first line: HTTP/1.1 200 OK
+client connections: 0, server connections: 0
+== header_timeout closes silent and slowloris connections
+silent at 0.5s: 1
+silent at 1.1s: 0
+slowloris at 0.8s: 1
+slowloris at 1.1s: 0
+keep-alive idle at 0.5s: 1
+second head partial at +0.5s: 1
+second head partial at +1.1s: 0
+client connections: 0, server connections: 0
+== header_timeout closes stalled TLS handshake
+stalled tls at 0.5s: 1
+stalled tls at 1.1s: 0
+client connections: 0, server connections: 0
+== header_timeout closes incomplete HTTP/2 HEADERS block
+h2 idle at 0.5s: 1
+h2 partial header at +0.5s: 1
+h2 partial header at +1.1s: 0
+client connections: 0, server connections: 0
+== idle_timeout closes idle HTTP/1.1 and HTTP/2 connections
+h1: 200 ok
+h2: 200 ok
+idle at 1.0s: 2
+idle at 2.2s: 0
+client connections: 0, server connections: 0
+== read_timeout aborts stalled request body (HTTP/1.1)
+h1 body result: error:read timeout
+client connections: 0, server connections: 0
+== read_timeout aborts only stalled stream over HTTP/2
+h2 stalled stream: error:read timeout
+slow: body: failed
+fast: 200 fast-ok
+client connections: 1, server connections: 1
+== write_timeout closes connection when client stops reading
+stalled writer at 0.5s: 1
+stalled writer at 1.2s: 0
+client connections: 0, server connections: 0
+== max_connections rejects excess connections immediately
+active while 2 held: 2
+c3: closed before the response
+c1: 200 held
+c2: 200 held
+c4: 200 ok
+client connections: 2, server connections: 2
+== config validation
+max_connections=0: rejected
+header_timeout=0: rejected
+header_timeout=-1: rejected
+header_timeout=nan: rejected
+idle_timeout=0: rejected
+read_timeout=-1: rejected
+write_timeout=nan: rejected
+infinity timeouts: accepted

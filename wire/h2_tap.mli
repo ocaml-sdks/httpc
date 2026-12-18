@@ -27,3 +27,7 @@ val feed : t -> string -> event list
 
 val feed_bigstring : t -> Bigstringaf.t -> len:int -> event list
 (** The same, for the first [len] bytes of a bigstring. *)
+
+val in_progress : t -> bool
+(** Whether a frame header, frame payload, or [HEADERS]/[CONTINUATION] block
+    has been started and not yet finished. *)

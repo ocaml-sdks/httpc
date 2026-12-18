@@ -112,10 +112,11 @@ type t = {
   on_error : exn -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
+  mutable handshaking : int;
   mutable closed : bool;
 }
 
-let connections t = S.connections t.server
+let connections t = S.connections t.server + t.handshaking
 
 let close t =
   if not t.closed then (
@@ -149,6 +150,7 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     on_error;
     stops = [];
     next_stop = 0;
+    handshaking = 0;
     closed = false;
   }
 
@@ -166,57 +168,75 @@ let serve_openssl t ctx socket =
     (socket :> Eio_unix.Net.stream_socket_ty Eio.Net.stream_socket)
   in
   let tcp = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
-  let stopped = ref false and cancel_ctx = ref None in
-  let stop () =
-    if not !stopped then (
-      stopped := true;
-      shutdown_flow tcp;
-      Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_ctx)
-  in
-  let unregister = register_stop t stop in
-  let accepted =
-    Fun.protect ~finally:unregister (fun () ->
-        if !stopped || t.closed then None
-        else
-          match
-            Eio.Cancel.sub (fun cctx ->
-                cancel_ctx := Some cctx;
-                Fun.protect
-                  ~finally:(fun () -> cancel_ctx := None)
-                  (fun () ->
-                    if !stopped || t.closed then raise Exit;
-                    let c = Eio_ssl.Context.create ~ctx stream in
-                    let ssl = Eio_ssl.Context.ssl_socket c in
-                    let flow = Eio_ssl.accept c in
-                    (flow, ssl)))
-          with
-          | res -> Some res
-          | exception Exit when !stopped -> None
-          | exception Eio.Cancel.Cancelled _ when !stopped ->
-              Eio.Fiber.check ();
-              None
-          | exception (Eio.Cancel.Cancelled _ as e) ->
-              shutdown_flow tcp;
-              raise e
-          | exception _ -> None)
-  in
-  match accepted with
-  | None -> shutdown_flow tcp
-  | Some (flow, ssl) -> (
-      if t.closed then (
-        shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
-        shutdown_flow tcp)
-      else
-        match negotiated_protocol t.config.protocols ssl with
-        | None ->
-            shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
-            shutdown_flow tcp
-        | Some protocol ->
-            let sock =
-              Httpd_eio.Runner.of_flow ~clock:t.clock ~tcp
-                (flow :> Eio.Flow.two_way_ty Eio.Resource.t)
+  if t.closed || connections t >= t.config.max_connections then
+    shutdown_flow tcp
+  else (
+    t.handshaking <- t.handshaking + 1;
+    let stopped = ref false and cancel_ctx = ref None in
+    let stop () =
+      if not !stopped then (
+        stopped := true;
+        shutdown_flow tcp;
+        Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_ctx)
+    in
+    let unregister = register_stop t stop in
+    let accepted =
+      Fun.protect
+        ~finally:(fun () ->
+          t.handshaking <- t.handshaking - 1;
+          unregister ())
+        (fun () ->
+          if !stopped || t.closed then None
+          else
+            let run_accept () =
+              let c = Eio_ssl.Context.create ~ctx stream in
+              let ssl = Eio_ssl.Context.ssl_socket c in
+              let flow = Eio_ssl.accept c in
+              (flow, ssl)
             in
-            S.serve_tls t.server ~protocol sock)
+            match
+              Eio.Cancel.sub (fun cctx ->
+                  cancel_ctx := Some cctx;
+                  Fun.protect
+                    ~finally:(fun () -> cancel_ctx := None)
+                    (fun () ->
+                      if !stopped || t.closed then raise Exit;
+                      if Float.is_finite t.config.header_timeout then
+                        match
+                          Eio.Time.with_timeout t.clock t.config.header_timeout
+                            (fun () -> Ok (run_accept ()))
+                        with
+                        | Ok res -> Some res
+                        | Error `Timeout -> None
+                      else Some (run_accept ())))
+            with
+            | res -> res
+            | exception Exit when !stopped -> None
+            | exception Eio.Cancel.Cancelled _ when !stopped ->
+                Eio.Fiber.check ();
+                None
+            | exception (Eio.Cancel.Cancelled _ as e) ->
+                shutdown_flow tcp;
+                raise e
+            | exception _ -> None)
+    in
+    match accepted with
+    | None -> shutdown_flow tcp
+    | Some (flow, ssl) -> (
+        if t.closed then (
+          shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
+          shutdown_flow tcp)
+        else
+          match negotiated_protocol t.config.protocols ssl with
+          | None ->
+              shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
+              shutdown_flow tcp
+          | Some protocol ->
+              let sock =
+                Httpd_eio.Runner.of_flow ~clock:t.clock ~tcp
+                  (flow :> Eio.Flow.two_way_ty Eio.Resource.t)
+              in
+              S.serve_tls t.server ~protocol sock))
 
 let serve t socket =
   if t.closed then shutdown_flow socket

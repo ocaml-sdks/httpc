@@ -33,6 +33,13 @@
     not sent. An HTTP/2 request's [:authority] is given as its [Host]
     header, when it has none.
 
+    A request with [Expect: 100-continue] gets [100 Continue] automatically
+    when the handler begins reading its body (over HTTP/1.1 and HTTP/2, never
+    HTTP/1.0). If the handler responds without reading the body, [100 Continue]
+    is not sent and the connection is closed over HTTP/1.1 (or the stream is
+    reset over HTTP/2). Any other [Expect] value is rejected with [417
+    Expectation Failed] without invoking the handler.
+
     A handler that raises gets a [500] response with an empty body. A
     response's stream that raises ends the response: over HTTP/1.1, that
     closes the connection, and over HTTP/2, it resets the stream.
@@ -46,13 +53,10 @@
 
     {1 Not yet}
 
-    The server does not limit yet how long a request's head, TLS handshake,
-    or body read/write may take, how many connections may be open at once,
-    or how long a connection may stay idle; nor does it limit the rate of
-    HTTP/2's resets, PINGs and SETTINGS. [close] closes the connections at
-    once, without letting the requests in progress end. Over HTTP/1.1,
-    response trailers are dropped, and there is no [Upgrade] or
-    [Expect: 100-continue] yet. *)
+    The server does not limit yet the rate of HTTP/2's resets, PINGs and
+    SETTINGS. [close] closes the connections at once, without letting the
+    requests in progress end. Over HTTP/1.1, response trailers are dropped,
+    and there is no [Upgrade] yet. *)
 
 (** {1 Configuration} *)
 
@@ -70,6 +74,25 @@ type config = {
   stream_window : int;
       (** HTTP/2: the bytes of a request's body that a client may send
           before the handler reads them, 1 MiB by default. *)
+  max_connections : int;
+      (** The most connections served at once, 1024 by default. Extra
+          connections are closed immediately on accept. *)
+  header_timeout : float;
+      (** Seconds allowed for the TLS handshake and the first request's head,
+          and for any subsequent request's head once its first byte arrives,
+          10 by default. [infinity] disables this timeout. *)
+  idle_timeout : float;
+      (** Seconds an idle connection with no active requests may stay open
+          waiting for the next request, 60 by default. [infinity] disables
+          this timeout. *)
+  read_timeout : float;
+      (** Seconds each read of a request's body ({!S.Body.next},
+          {!S.Body.next_slice}) may wait for bytes before aborting the
+          request with [`Ended "read timeout"], 30 by default. [infinity]
+          disables this timeout. *)
+  write_timeout : float;
+      (** Seconds each write to a client socket may take before failing the
+          connection, 30 by default. [infinity] disables this timeout. *)
 }
 
 val default_config : config
@@ -196,8 +219,9 @@ module Make (R : RUNNER) : sig
       [alpn_protocols] for HTTP/2. [on_error], if given, is called when a
       handler or response stream raises. Raises [Invalid_argument] if
       [config.protocols] is empty, [config.max_concurrent_streams] is
-      negative or exceeds [Int32.max_int], or [config.stream_window] is
-      less than 65535 or exceeds [Int32.max_int]. *)
+      negative or exceeds [Int32.max_int], [config.stream_window] is less
+      than 65535 or exceeds [Int32.max_int], [config.max_connections] is
+      less than 1, or any timeout is non-positive or [nan]. *)
 
   val serve : t -> R.socket -> unit R.io
   (** Serves a connection that the driver accepted, until it closes, and

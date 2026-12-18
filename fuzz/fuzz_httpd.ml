@@ -74,7 +74,12 @@ let run ~protocols ~close_mid ~chunks =
         | Error (`Ended _) -> return (S.response 400 Empty))
   in
   let config : Httpd.Server.config =
-    { protocols; max_concurrent_streams = 16; stream_window = 65535 }
+    {
+      Httpd.Server.default_config with
+      protocols;
+      max_concurrent_streams = 16;
+      stream_window = 65535;
+    }
   in
   Vrun.reset ();
   Vrun.pipe_capacity := 1024 * 1024;

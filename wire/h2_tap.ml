@@ -169,3 +169,5 @@ let feed_bigstring t buf ~len =
       Bigstringaf.blit_to_bytes buf ~src_off:pos b ~dst_off:off ~len:k)
     ~add:(fun b pos k ->
       Buffer.add_string b (Bigstringaf.substring buf ~off:pos ~len:k))
+
+let in_progress t = t.block >= 0 || t.hfill > 0 || t.skip > 0

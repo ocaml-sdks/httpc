@@ -743,6 +743,24 @@ let cases =
             [ (":method", "HEAD"); (":scheme", "http"); (":path", "/item") ])
       ^ headers_frame ~end_stream:true ~stream:3
           (hpack_block (std_get ~path:"/204" ())));
+    (* --- Expect: 100-continue (RFC 9110 §10.1.1) --- *)
+    case ~handler:No_read_204 ~follow_up_stream:(Some 3)
+      ~rule:
+        "RFC 9110 §10.1.1: early rejection of Expect: 100-continue omits 100 \
+         and resets stream with NO_ERROR"
+      "Expect: 100-continue early rejection"
+      (headers_frame ~end_stream:false ~stream:1
+         (hpack_block
+            (std_post ()
+            @ [ ("expect", "100-continue"); ("content-length", "5") ])));
+    case ~follow_up_stream:(Some 3)
+      ~rule:
+        "RFC 9110 §10.1.1: unsupported Expect value rejected with 417 \
+         Expectation Failed"
+      "unsupported Expect rejected with 417"
+      (headers_frame ~end_stream:false ~stream:1
+         (hpack_block
+            (std_post () @ [ ("expect", "unknown"); ("content-length", "5") ])));
   ]
 
 let () = List.iter run_case cases

@@ -33,13 +33,19 @@ type writer =
   | W2 of H2.Body.Writer.t
   | Dropped (* the response goes nowhere: the request ended *)
 
+type expect = [ `None | `Continue | `Unsupported ]
+
 type request = {
   conn : t;
   q : reqd;
   meth : string;
   target : string;
   headers : (string * string) list;
+  expect : expect;
+  h1_0 : bool;
   reader : reader;
+  mutable continued : bool;
+  mutable no_drain : bool;
   mutable body_ended : bool; (* the request's body was read to its end *)
   mutable pending_eof : (unit -> unit) option; (* of the read in progress *)
   mutable writer : writer;
@@ -219,6 +225,18 @@ let fail t msg =
     end_requests t;
     shutdown t)
 
+let timeout t msg = fail t msg
+
+let has_partial_head t =
+  match t.codec with
+  | None -> true
+  | Some _ -> (
+      match t.protocol with
+      | Some `Http1 -> ( match t.h1_head with Some n -> n > 0 | None -> false)
+      | Some `Http2 -> (
+          match t.tap with Some tap -> H2_tap.in_progress tap | None -> false)
+      | None -> true)
+
 (* Discard an unread HTTP/1.1 request body in O(1) memory instead of letting
    httpun buffer it indefinitely, closing the connection if it exceeds
    [max_plain]. *)
@@ -253,12 +271,35 @@ let ended r = r.ended
 let meth r = r.meth
 let target r = r.target
 let headers r = r.headers
+let expect r = r.expect
 let request_protocol r = match r.q with Q1 _ -> `Http1 | Q2 _ -> `Http2
 
 let https r =
   match r.conn.tls with
   | No_tls -> false
   | External_tls | Tls _ | Tls_closed -> true
+
+(* RFC 9110 §10.1.1: send [100 Continue] once, when the handler starts reading
+   an open request body over HTTP/1.1 or HTTP/2 (never HTTP/1.0). *)
+let maybe_send_continue r =
+  if
+    r.expect = `Continue && (not r.continued) && (not r.responded)
+    && (not r.h1_0) && (not r.body_ended) && r.ended = None
+  then
+    let body_open =
+      match r.reader with
+      | R1 b -> not (H.Body.Reader.is_closed b)
+      | R2 b -> not (H2.Body.Reader.is_closed b)
+    in
+    if body_open then (
+      r.continued <- true;
+      match r.q with
+      | Q1 q -> (
+          try H.Reqd.respond_with_string q (H.Response.create `Continue) ""
+          with Failure _ -> ())
+      | Q2 q -> (
+          try H2.Reqd.respond_with_string q (H2.Response.create `Continue) ""
+          with Failure _ -> ()))
 
 let read_body r ~on_chunk ~on_eof =
   let once = ref false in
@@ -280,6 +321,7 @@ let read_body r ~on_chunk ~on_eof =
   in
   if r.ended <> None || r.body_ended then on_eof ()
   else (
+    maybe_send_continue r;
     if r.finished && not (List.memq r r.conn.active) then
       r.conn.active <- r :: r.conn.active;
     r.pending_eof <- Some eof;
@@ -371,6 +413,15 @@ let unread_body_too_large r =
   | Some n -> n > Int64.of_int max_plain
   | None -> false
 
+let h1_should_close_without_drain r =
+  match r.reader with
+  | R1 b
+    when (not r.body_ended) && r.pending_eof = None
+         && not (H.Body.Reader.is_closed b) ->
+      unread_body_too_large r
+      || ((r.expect = `Continue || r.expect = `Unsupported) && not r.continued)
+  | R1 _ | R2 _ -> false
+
 (* A response whose body is [body], all of it. *)
 let respond_string r ~status ~headers body =
   validate_status status;
@@ -381,15 +432,11 @@ let respond_string r ~status ~headers body =
     (match r.q with
     | Q1 q -> (
         let headers =
-          match r.reader with
-          | R1 b
-            when (not r.body_ended) && r.pending_eof = None
-                 && (not (H.Body.Reader.is_closed b))
-                 && unread_body_too_large r ->
-              closing_h1 := true;
-              if has_connection_close headers then headers
-              else headers @ [ ("connection", "close") ]
-          | _ -> headers
+          if h1_should_close_without_drain r then (
+            closing_h1 := true;
+            if has_connection_close headers then headers
+            else headers @ [ ("connection", "close") ])
+          else headers
         in
         let resp =
           H.Response.create
@@ -430,6 +477,13 @@ let respond r ~status ~headers =
     r.writer <-
       (match r.q with
       | Q1 q -> (
+          let headers =
+            if h1_should_close_without_drain r then (
+              r.no_drain <- true;
+              if has_connection_close headers then headers
+              else headers @ [ ("connection", "close") ])
+            else headers
+          in
           let resp =
             H.Response.create
               ~headers:(H.Headers.of_list headers)
@@ -490,11 +544,11 @@ let close_body ?(trailers = []) r =
       H2.Body.Writer.close w
   | No_writer -> invalid_arg "Httpd.Connection.close_body: no response"
   | Dropped -> ());
-  if r.ended = None then response_done r
+  if r.ended = None then response_done ~drain:(not r.no_drain) r
 
-let abort r =
+let abort ?(reason = "the response was aborted") r =
   if r.ended = None then (
-    end_early r "the response was aborted";
+    end_early r reason;
     match r.q with
     | Q1 q ->
         if r.responded then
@@ -511,17 +565,41 @@ let strings_of_iovecs buffer_of iovecs =
       Bigstringaf.substring buffer ~off ~len)
     iovecs
 
+let parse_expect headers =
+  let tokens =
+    List.concat_map
+      (fun (n, v) ->
+        if String.lowercase_ascii n = "expect" then
+          List.filter_map
+            (fun s ->
+              let s = String.trim s in
+              if s = "" then None else Some (String.lowercase_ascii s))
+            (String.split_on_char ',' v)
+        else [])
+      headers
+  in
+  match tokens with
+  | [] -> `None
+  | _ when List.for_all (fun s -> s = "100-continue") tokens -> `Continue
+  | _ -> `Unsupported
+
 let request_of_h1 t q =
   let req = H.Reqd.request q in
   let b = H.Reqd.request_body q in
+  let headers = H.Headers.to_list req.headers in
   t.h1_body <- Some b;
   {
     conn = t;
     q = Q1 q;
     meth = H.Method.to_string req.meth;
     target = req.target;
-    headers = H.Headers.to_list req.headers;
+    headers;
+    expect = parse_expect headers;
+    h1_0 =
+      req.version.major < 1 || (req.version.major = 1 && req.version.minor < 1);
     reader = R1 b;
+    continued = false;
+    no_drain = false;
     body_ended = false;
     pending_eof = None;
     writer = No_writer;
@@ -543,13 +621,18 @@ let h2_request_headers (req : H2.Request.t) =
 
 let request_of_h2 t q =
   let req = H2.Reqd.request q in
+  let headers = h2_request_headers req in
   {
     conn = t;
     q = Q2 q;
     meth = H2.Method.to_string req.meth;
     target = req.target;
-    headers = h2_request_headers req;
+    headers;
+    expect = parse_expect headers;
+    h1_0 = false;
     reader = R2 (H2.Reqd.request_body q);
+    continued = false;
+    no_drain = false;
     body_ended = false;
     pending_eof = None;
     writer = No_writer;

@@ -128,10 +128,11 @@ type t = {
   on_error : exn -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
+  mutable handshaking : int;
   mutable closed : bool;
 }
 
-let connections t = S.connections t.server
+let connections t = S.connections t.server + t.handshaking
 
 let close t =
   if not t.closed then (
@@ -165,6 +166,7 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     on_error;
     stops = [];
     next_stop = 0;
+    handshaking = 0;
     closed = false;
   }
 
@@ -217,67 +219,83 @@ let ssl_flow s ssl =
   }
 
 let serve_openssl t ctx fd =
-  let stopped = ref false and cancel_hs = ref ignore in
-  let stop () =
-    if not !stopped then (
-      stopped := true;
-      (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ());
-      !cancel_hs ())
-  in
-  let unregister = register_stop t stop in
-  let hs =
-    Lwt.finalize
-      (fun () ->
-        if !stopped || t.closed then Lwt.return None
-        else
-          Lwt.catch
-            (fun () ->
-              let u = Lwt_ssl.embed_uninitialized_socket fd ctx in
-              let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
-              drain_errors ();
-              let p = Lwt_ssl.ssl_accept_handshake u in
-              (cancel_hs := fun () -> Lwt.cancel p);
-              Lwt.map (fun s -> Some (s, ssl)) p)
-            (function
-              | Lwt.Canceled when !stopped -> Lwt.return None
-              | Lwt.Canceled as e ->
-                  (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
-                   with Unix.Unix_error _ -> ());
-                  close_fd fd;
-                  Lwt.fail e
-              | _ ->
-                  drain_errors ();
-                  Lwt.return None))
-      (fun () ->
-        cancel_hs := ignore;
-        unregister ();
-        Lwt.return ())
-  in
-  Lwt.bind hs (function
-    | None ->
+  if t.closed || connections t >= t.config.max_connections then (
+    close_fd fd;
+    Lwt.return ())
+  else (
+    t.handshaking <- t.handshaking + 1;
+    let stopped = ref false and cancel_hs = ref ignore in
+    let stop () =
+      if not !stopped then (
+        stopped := true;
         (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
          with Unix.Unix_error _ -> ());
-        close_fd fd;
-        Lwt.return ()
-    | Some (s, ssl) -> (
-        if t.closed then (
-          (try ignore (Ssl.close_notify ssl : bool) with _ -> drain_errors ());
+        !cancel_hs ())
+    in
+    let unregister = register_stop t stop in
+    let timeout_p =
+      if Float.is_finite t.config.header_timeout then (
+        let p = Lwt_unix.sleep t.config.header_timeout in
+        Lwt.on_success p stop;
+        Some p)
+      else None
+    in
+    let hs =
+      Lwt.finalize
+        (fun () ->
+          if !stopped || t.closed then Lwt.return None
+          else
+            Lwt.catch
+              (fun () ->
+                let u = Lwt_ssl.embed_uninitialized_socket fd ctx in
+                let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
+                drain_errors ();
+                let p = Lwt_ssl.ssl_accept_handshake u in
+                (cancel_hs := fun () -> Lwt.cancel p);
+                Lwt.map (fun s -> Some (s, ssl)) p)
+              (function
+                | Lwt.Canceled when !stopped -> Lwt.return None
+                | Lwt.Canceled as e ->
+                    (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+                     with Unix.Unix_error _ -> ());
+                    close_fd fd;
+                    Lwt.fail e
+                | _ ->
+                    drain_errors ();
+                    Lwt.return None))
+        (fun () ->
+          Option.iter Lwt.cancel timeout_p;
+          cancel_hs := ignore;
+          unregister ();
+          t.handshaking <- t.handshaking - 1;
+          Lwt.return ())
+    in
+    Lwt.bind hs (function
+      | None ->
           (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
            with Unix.Unix_error _ -> ());
           close_fd fd;
-          Lwt.return ())
-        else
-          match negotiated_protocol t.config.protocols ssl with
-          | None ->
-              (try ignore (Ssl.close_notify ssl : bool)
-               with _ -> drain_errors ());
-              (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
-               with Unix.Unix_error _ -> ());
-              close_fd fd;
-              Lwt.return ()
-          | Some protocol ->
-              let sock = Httpd_lwt.Runner.of_fd ~flow:(ssl_flow s ssl) fd in
-              S.serve_tls t.server ~protocol sock))
+          Lwt.return ()
+      | Some (s, ssl) -> (
+          if t.closed then (
+            (try ignore (Ssl.close_notify ssl : bool)
+             with _ -> drain_errors ());
+            (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+             with Unix.Unix_error _ -> ());
+            close_fd fd;
+            Lwt.return ())
+          else
+            match negotiated_protocol t.config.protocols ssl with
+            | None ->
+                (try ignore (Ssl.close_notify ssl : bool)
+                 with _ -> drain_errors ());
+                (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+                 with Unix.Unix_error _ -> ());
+                close_fd fd;
+                Lwt.return ()
+            | Some protocol ->
+                let sock = Httpd_lwt.Runner.of_fd ~flow:(ssl_flow s ssl) fd in
+                S.serve_tls t.server ~protocol sock)))
 
 let serve t fd =
   if t.closed then (

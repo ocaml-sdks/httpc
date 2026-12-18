@@ -543,6 +543,38 @@ let cases =
     case ~rule:"RFC 9110 §15.4.5: 304 response omits Content-Length and body"
       ~handler:Head_or_204 "304 omits Content-Length and body"
       "GET /304 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    (* --- Expect: 100-continue (RFC 9110 §10.1.1) --- *)
+    case
+      ~rule:
+        "RFC 9110 §10.1.1: Expect: 100-continue sends 100 Continue on body \
+         read and keeps connection alive"
+      "Expect: 100-continue accepted"
+      "POST /c HTTP/1.1\r\n\
+       Host: example.test\r\n\
+       Expect: 100-continue\r\n\
+       Content-Length: 5\r\n\
+       \r\n\
+       hello";
+    case
+      ~rule:
+        "RFC 9110 §10.1.1: early rejection of Expect: 100-continue omits 100 \
+         and closes"
+      ~handler:No_read ~follow_up:false "Expect: 100-continue early rejection"
+      "POST /c-rej HTTP/1.1\r\n\
+       Host: example.test\r\n\
+       Expect: 100-continue\r\n\
+       Content-Length: 5\r\n\
+       \r\n";
+    case
+      ~rule:
+        "RFC 9110 §10.1.1: unsupported Expect value rejected with 417 \
+         Expectation Failed"
+      ~follow_up:false "unsupported Expect rejected with 417"
+      "POST /c-bad HTTP/1.1\r\n\
+       Host: example.test\r\n\
+       Expect: unknown-token\r\n\
+       Content-Length: 5\r\n\
+       \r\n";
     (* --- Truncated head at EOF --- *)
     case
       ~rule:"RFC 9112 §3: incomplete request head at EOF produces 400 or close"

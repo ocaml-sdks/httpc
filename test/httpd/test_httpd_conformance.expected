@@ -229,6 +229,24 @@
   handler: GET /next
   server: HTTP/1.1 304 Not Modified body=""
   server: HTTP/1.1 200 OK [cl=4] body="body"
+== Expect: 100-continue accepted
+  RFC 9110 §10.1.1: Expect: 100-continue sends 100 Continue on body read and keeps connection alive
+  CONFORMS
+  handler: POST /c host=example.test ok(5:"hello")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 100 Continue body=""
+  server: HTTP/1.1 200 OK [cl=5] body="ok:/c"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== Expect: 100-continue early rejection
+  RFC 9110 §10.1.1: early rejection of Expect: 100-continue omits 100 and closes
+  CONFORMS
+  handler: POST /c-rej (unread)
+  server: HTTP/1.1 200 OK [cl=11, connection=close] body="fast:/c-rej"
+== unsupported Expect rejected with 417
+  RFC 9110 §10.1.1: unsupported Expect value rejected with 417 Expectation Failed
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 417 Expectation Failed [cl=0, connection=close] body=""
 == incomplete request head at EOF
   RFC 9112 §3: incomplete request head at EOF produces 400 or close
   CONFORMS

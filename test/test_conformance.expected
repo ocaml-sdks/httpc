@@ -191,7 +191,7 @@
 == a field line with leading whitespace, first
   RFC 9112 §2.2: whitespace before the first field line: reject, or ignore the line
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: header: char ':'
+  1. GET /: error: malformed response: header: count_while1
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -207,7 +207,7 @@
 == an empty field name
   RFC 9110 §5.1: field-name = token
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: a header name ""
+  1. GET /: error: malformed response: header: count_while1
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -215,7 +215,7 @@
 == a field name with a character that a token does not allow
   RFC 9110 §5.1: field-name = token
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: a header name "X{a}"
+  1. GET /: error: malformed response: header: char ':'
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -223,7 +223,7 @@
 == a field name in UTF-8
   RFC 9110 §5.1: field-name = token, in ASCII
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: malformed response: a header name "X-\195\169"
+  1. GET /: error: malformed response: header: char ':'
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0

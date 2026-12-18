@@ -16,6 +16,7 @@
   test_hostile
   test_split
   test_conformance
+  test_h2_conformance
   test_decompress
   test_proxy
   test_client_cert
@@ -31,6 +32,7 @@
   test_hostile
   test_split
   test_conformance
+  test_h2_conformance
   test_decompress
   test_proxy
   test_client_cert
@@ -153,6 +155,16 @@
     test_conformance.output
     (run %{exe:test_conformance.exe}))
    (diff test_conformance.expected test_conformance.output))))
+
+(rule
+ (alias runtest)
+ (package httpc)
+ (action
+  (progn
+   (with-stdout-to
+    test_h2_conformance.output
+    (run %{exe:test_h2_conformance.exe}))
+   (diff test_h2_conformance.expected test_h2_conformance.output))))
 
 (rule
  (alias runtest)

@@ -41,10 +41,10 @@
   error: malformed response: a CR, LF or NUL inside a header line
   read 50 bytes, at 0s
 == an empty header name
-  error: malformed response: a header name ""
+  error: malformed response: header: count_while1
   read 45 bytes, at 0s
 == a header name with a control character
-  error: malformed response: a header name "X\001a"
+  error: malformed response: header: char ':'
   read 48 bytes, at 0s
 == a header value with bytes from 0x80, allowed
   200, 2 bytes "ok"

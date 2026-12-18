@@ -303,17 +303,9 @@ let cases =
     case ~rule:"RFC 9112 §3.1: valid HTTP/1.1 GET with keep-alive"
       "basic GET and keep-alive" "GET /a HTTP/1.1\r\nHost: example.test\r\n\r\n";
     case ~rule:"RFC 9112 §3.2: HTTP/1.1 request without Host MUST get 400"
-      ~verdict:
-        (Deviation
-           "httpun accepts HTTP/1.1 requests without a Host header instead of \
-            responding 400")
       "HTTP/1.1 missing Host" "GET / HTTP/1.1\r\n\r\n";
     case
       ~rule:"RFC 9112 §3.2: HTTP/1.1 request with duplicate Host MUST get 400"
-      ~verdict:
-        (Deviation
-           "httpun accepts duplicate Host headers in HTTP/1.1 requests instead \
-            of responding 400")
       "HTTP/1.1 duplicate Host"
       "GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n";
     case ~rule:"RFC 9112 §3.2: HTTP/1.0 without Host is valid and closes"
@@ -370,10 +362,6 @@ let cases =
       "NUL in header value"
       "GET / HTTP/1.1\r\nHost: example.test\r\nX-Bad: a\x00b\r\n\r\n";
     case ~rule:"RFC 9112 §5: empty header name MUST be rejected"
-      ~verdict:
-        (Deviation
-           "httpun accepts an empty header field name (\": val\") instead of \
-            responding 400")
       "empty header name"
       "GET / HTTP/1.1\r\nHost: example.test\r\n: val\r\n\r\n";
     (* --- Message framing & smuggling (RFC 9112 §6.3, §7.1) --- *)

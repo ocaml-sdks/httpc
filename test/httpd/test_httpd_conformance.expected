@@ -7,18 +7,14 @@
   server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
 == HTTP/1.1 missing Host
   RFC 9112 §3.2: HTTP/1.1 request without Host MUST get 400
-  DEVIATION: httpun accepts HTTP/1.1 requests without a Host header instead of responding 400
-  handler: GET / ok(0:"")
-  handler: GET /next host=example.test ok(0:"")
-  server: HTTP/1.1 200 OK [cl=4] body="ok:/"
-  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
 == HTTP/1.1 duplicate Host
   RFC 9112 §3.2: HTTP/1.1 request with duplicate Host MUST get 400
-  DEVIATION: httpun accepts duplicate Host headers in HTTP/1.1 requests instead of responding 400
-  handler: GET / host=a.test ok(0:"")
-  handler: GET /next host=example.test ok(0:"")
-  server: HTTP/1.1 200 OK [cl=4] body="ok:/"
-  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
 == HTTP/1.0 without Host closes by default
   RFC 9112 §3.2: HTTP/1.0 without Host is valid and closes
   CONFORMS
@@ -107,11 +103,9 @@
   server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
 == empty header name
   RFC 9112 §5: empty header name MUST be rejected
-  DEVIATION: httpun accepts an empty header field name (": val") instead of responding 400
-  handler: GET / host=example.test ok(0:"")
-  handler: GET /next host=example.test ok(0:"")
-  server: HTTP/1.1 200 OK [cl=4] body="ok:/"
-  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
 == Transfer-Encoding and Content-Length together
   RFC 9112 §6.3: Transfer-Encoding and Content-Length together MUST be rejected or TE wins and connection closes
   CHOICE: httpun lets Transfer-Encoding override Content-Length and keeps or closes; RFC 9112 §6.3 recommends 400 and closing to prevent request smuggling

@@ -579,10 +579,6 @@ let cases =
       ~rule:
         "RFC 9113 §8.1.1: DATA shorter than declared Content-Length at \
          END_STREAM MUST be malformed"
-      ~verdict:
-        (Deviation
-           "ocaml-h2 server does not check that total DATA bytes equal \
-            Content-Length when END_STREAM arrives early")
       "DATA shorter than Content-Length at END_STREAM"
       (headers_frame ~end_stream:false ~stream:1
          (hpack_block (std_post ~extra:[ ("content-length", "10") ] ()))

@@ -55,6 +55,12 @@ module Body_length = struct
     | `Error `Bad_request -> Format.pp_print_string fmt "Error: Bad request"
 end
 
+let validate_headers { version; headers; _ } =
+  match version, Headers.get_multi headers "host" with
+  | { Version.major = 1; minor = 1 }, [] -> bad_request
+  | _, _ :: _ :: _ -> bad_request
+  | _ -> `Ok
+
 let body_length { headers; _ } : Body_length.t =
   (* From RFC9112§6.3: "If a Transfer-Encoding header field is present in a
      request and the chunked transfer coding is not the final encoding, the

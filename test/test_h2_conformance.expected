@@ -1,0 +1,325 @@
+== basic GET and connection reuse
+  RFC 9113 §3.4: valid SETTINGS + 200 OK and connection reuse
+  CONFORMS
+  1: 200 "hello"
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== HTTP/1.1 response instead of SETTINGS preface
+  RFC 9113 §3.4: non-SETTINGS server preface MUST fail connection
+  CONFORMS
+  1: error(connect sent=false reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== SETTINGS on stream 1
+  RFC 9113 §6.5: SETTINGS on non-zero stream ID MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1): SETTINGS must be associated with stream id 0x0 sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== SETTINGS with 5-byte payload
+  RFC 9113 §6.5: SETTINGS with length not multiple of 6 MUST be FRAME_SIZE_ERROR
+  CONFORMS
+  1: error(failed:FRAME_SIZE_ERROR (0x6): SETTINGS payload size must be a multiple of 6 sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== SETTINGS_ENABLE_PUSH=2
+  RFC 9113 §6.5.2: SETTINGS_ENABLE_PUSH=2 MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1): SETTINGS_ENABLE_PUSH must be 0 or 1 sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== SETTINGS_MAX_FRAME_SIZE=16383
+  RFC 9113 §6.5.2: SETTINGS_MAX_FRAME_SIZE < 16384 MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1): Max frame size must be in the 16384 - 16777215 range sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== missing :status
+  RFC 9113 §8.3.2: missing :status MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== duplicate :status
+  RFC 9113 §8.3.2: duplicate :status MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== 2-digit :status
+  RFC 9113 §8.3.2: non-3-digit :status MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== :method pseudo-header in response
+  RFC 9113 §8.3: request :method in response MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== unknown pseudo-header :foo in response
+  RFC 9113 §8.3: unknown pseudo-header MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== pseudo-header after regular header
+  RFC 9113 §8.3: pseudo-header after regular header MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== uppercase header name
+  RFC 9113 §8.2.1: uppercase header name MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== empty header name
+  RFC 9113 §8.2.1: empty header name MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== non-token header name X{a}
+  RFC 9113 §8.2.1: non-token header name MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== CR/LF in header value
+  RFC 9113 §8.2.1: CR/LF in header value MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== NUL in header value
+  RFC 9113 §8.2.1: NUL in header value MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== Connection header in response
+  RFC 9113 §8.2.2: Connection header in HTTP/2 response MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== Transfer-Encoding header in response
+  RFC 9113 §8.2.2: Transfer-Encoding header in HTTP/2 response MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== Upgrade header in response
+  RFC 9113 §8.2.2: Upgrade header in HTTP/2 response MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== 100 and 103 interim responses before 200
+  RFC 9113 §8.1: 100 Continue + 103 Early Hints dropped before 200
+  CONFORMS
+  1: 200 "final"
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== HEAD with Content-Length and END_STREAM on HEADERS
+  RFC 9113 §8.1.1: HEAD response with non-zero Content-Length and no DATA
+  CONFORMS
+  1: 200 ""
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== 204 with END_STREAM on HEADERS
+  RFC 9113 §8.1.1: 204 No Content with non-zero Content-Length and no DATA
+  CONFORMS
+  1: 204 ""
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== 304 with END_STREAM on HEADERS
+  RFC 9113 §8.1.1: 304 Not Modified with non-zero Content-Length and no DATA
+  CONFORMS
+  1: 304 ""
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== DATA exceeds Content-Length
+  RFC 9113 §8.1.1: DATA exceeding Content-Length MUST be malformed
+  CONFORMS
+  1: 200 body-error(malformed response)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== DATA shorter than Content-Length at END_STREAM
+  RFC 9113 §8.1.1: DATA shorter than Content-Length at END_STREAM MUST be malformed
+  CONFORMS
+  1: 200 body-error(malformed response)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== 200 with non-zero Content-Length and no DATA
+  RFC 9113 §8.1.1: 200 GET with non-zero Content-Length and END_STREAM on HEADERS MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== conflicting Content-Length headers
+  RFC 9113 §8.1.1: conflicting Content-Length headers MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== signed Content-Length +2
+  RFC 9113 §8.1.1: non-decimal Content-Length (+2) MUST be malformed
+  CONFORMS
+  1: error(malformed response sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== trailers after DATA
+  RFC 9113 §8.1: valid response trailers after DATA
+  CONFORMS
+  1: 200 "hi" trailers=[grpc-status=0]
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== trailers split across CONTINUATION
+  RFC 9113 §6.10: response trailers split across CONTINUATION
+  CONFORMS
+  1: 200 "hi" trailers=[grpc-status=0]
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== pseudo-header in trailers
+  RFC 9113 §8.1: pseudo-header in response trailers MUST be malformed
+  CONFORMS
+  1: 200 body-error(malformed response)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== trailers without END_STREAM
+  RFC 9113 §8.1: response trailers without END_STREAM MUST be error
+  CONFORMS
+  1: 200 body-error(malformed response)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== PING interleaved in HEADERS/CONTINUATION
+  RFC 9113 §6.10: PING interleaved inside HEADERS/CONTINUATION MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1): HEADERS or PUSH_PROMISE without the END_HEADERS flag set must be followed by a CONTINUATION frame for the same stream sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== PING echoed with ACK
+  RFC 9113 §6.7: valid PING receives PING ACK with identical payload
+  CONFORMS
+  1: 200 "ok"
+  2: 200 "next"
+  ping_ack_matched: true
+  opened=1 reused=1 retried=0
+== PING on stream 1
+  RFC 9113 §6.7: PING on non-zero stream ID MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1): PING must be associated with stream id 0x0 sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== PING with 4-byte payload
+  RFC 9113 §6.7: PING with length <> 8 MUST be FRAME_SIZE_ERROR
+  CONFORMS
+  1: error(failed:FRAME_SIZE_ERROR (0x6): PING payload must be 8 octets in length sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== WINDOW_UPDATE 0 on connection
+  RFC 9113 §6.9: WINDOW_UPDATE 0 on stream 0 MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1): Window update must not be 0 sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== WINDOW_UPDATE 0 on open stream
+  RFC 9113 §6.9: WINDOW_UPDATE 0 on open stream MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1) sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== WINDOW_UPDATE overflows connection window
+  RFC 9113 §6.9.1: WINDOW_UPDATE overflowing 2^31-1 MUST be FLOW_CONTROL_ERROR
+  CONFORMS
+  1: error(failed:FLOW_CONTROL_ERROR (0x3): Window size for stream would exceed 2147483647 sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== RST_STREAM REFUSED_STREAM retries cleanly
+  RFC 9113 §8.1.4: RST_STREAM(REFUSED_STREAM) allows automatic retry on same connection
+  CONFORMS
+  1: 200 "retried"
+  2: 200 "next"
+  opened=1 reused=2 retried=1
+== RST_STREAM CANCEL mid-body
+  RFC 9113 §6.4: RST_STREAM(CANCEL) mid-body fails stream, keeps connection
+  CONFORMS
+  1: 200 body-error(failed:CANCEL (0x8))
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== RST_STREAM on idle stream 99
+  RFC 9113 §6.4: RST_STREAM on idle stream MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1) sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== RST_STREAM with 2-byte payload
+  RFC 9113 §6.4: RST_STREAM with length <> 4 MUST be FRAME_SIZE_ERROR
+  CONFORMS
+  1: error(failed:FRAME_SIZE_ERROR (0x6): RST_STREAM payload must be 4 octets in length sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== GOAWAY NO_ERROR drains in-flight stream
+  RFC 9113 §6.8: GOAWAY(NO_ERROR) lets in-flight stream finish, opens new connection for next
+  CONFORMS
+  1: 200 "drained"
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== GOAWAY last_stream=0 retries on new connection
+  RFC 9113 §6.8: GOAWAY(last_stream=0, NO_ERROR) retries refused stream on new connection
+  CONFORMS
+  1: 200 "on-new-conn"
+  2: 200 "next"
+  opened=2 reused=1 retried=1
+== GOAWAY PROTOCOL_ERROR
+  RFC 9113 §6.8: GOAWAY(PROTOCOL_ERROR) fails open stream and closes connection
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1) sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== unsolicited PUSH_PROMISE
+  RFC 9113 §6.6: PUSH_PROMISE when SETTINGS_ENABLE_PUSH=0 MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1): Push is disabled for this connection sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== valid padded DATA frame
+  RFC 9113 §6.1: padded DATA frame strips padding cleanly
+  CONFORMS
+  1: 200 "hello"
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== DATA with pad length >= payload length
+  RFC 9113 §6.1: DATA with pad length >= payload length MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: 200 body-error(failed:PROTOCOL_ERROR (0x1): Padding size exceeds payload size)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== DATA on stream 0
+  RFC 9113 §6.1: DATA on stream 0 MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1): Data frames must be associated with a stream sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== DATA on idle stream 99
+  RFC 9113 §5.1: DATA on idle stream MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1) sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== PRIORITY self-dependency on stream 1
+  RFC 9113 §5.3.1: PRIORITY self-dependency MUST be PROTOCOL_ERROR
+  CONFORMS
+  1: error(failed:PROTOCOL_ERROR (0x1) sent=true reused=false)
+  2: 200 "next"
+  opened=1 reused=1 retried=0
+== TCP EOF mid-body
+  RFC 9113 §8.1: TCP EOF mid-body fails body read and closes connection
+  CONFORMS
+  1: 200 body-error(malformed response)
+  2: 200 "next"
+  opened=2 reused=0 retried=0

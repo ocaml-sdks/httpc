@@ -82,7 +82,9 @@ module Make_runner (T : TLS) = struct
                  context := Some c;
                  Fun.protect
                    ~finally:(fun () -> context := None)
-                   (fun () -> if not !cancelled then Eio.Time.sleep clock d))
+                   (fun () ->
+                     if not !cancelled then
+                       Eio.Time.sleep clock (Float.max 0. d)))
            with Eio.Cancel.Cancelled _ when !cancelled -> Eio.Fiber.check ());
           if not !cancelled then f ();
           `Stop_daemon);

@@ -270,7 +270,9 @@ module Make (R : RUNNER) = struct
     let status = resp.status in
     let suppress = head || is_bodiless status in
     let has_trailers =
-      resp.trailers != no_trailers && Connection.request_protocol r = `Http2
+      (not suppress)
+      && resp.trailers != no_trailers
+      && Connection.request_protocol r = `Http2
     in
     match resp.body with
     | Empty when has_trailers ->
@@ -407,7 +409,7 @@ module Make (R : RUNNER) = struct
         if n >= 0 then Connection.read_done c n;
         read_loop c socket
 
-  let rec write_loop c socket ~close =
+  let rec write_loop c socket ~close ~arm_close_timer =
     match Connection.next_write c with
     | `Close ->
         close ();
@@ -418,12 +420,13 @@ module Make (R : RUNNER) = struct
               Connection.on_writable c k;
               fun () -> Connection.cancel_writable c)
         in
-        write_loop c socket ~close
+        write_loop c socket ~close ~arm_close_timer
     | `Write strings ->
         let last =
           Connection.is_closing c
           && List.fold_left (fun n s -> n + String.length s) 0 strings <= 1024
         in
+        if last then arm_close_timer ();
         let* () =
           R.catch
             (fun () ->
@@ -438,7 +441,7 @@ module Make (R : RUNNER) = struct
                 (match e with Failure m -> m | e -> Printexc.to_string e);
               return ())
         in
-        write_loop c socket ~close
+        write_loop c socket ~close ~arm_close_timer
 
   let serve_connection ?external_tls t socket =
     if t.closed then (
@@ -461,13 +464,20 @@ module Make (R : RUNNER) = struct
           R.close socket)
       in
       let entry = { c; close_socket = close; close_timer = ignore } in
+      let timer_armed = ref false in
+      let arm_close_timer () =
+        if not !timer_armed then (
+          timer_armed := true;
+          entry.close_timer ();
+          entry.close_timer <- R.timer t.scope 1. close)
+      in
       t.conns <- entry :: t.conns;
       let writer_done = ref None and writer_ended = ref false in
       R.spawn t.scope (fun () ->
           R.catch
             (fun () ->
               R.protect
-                (fun () -> write_loop c socket ~close)
+                (fun () -> write_loop c socket ~close ~arm_close_timer)
                 ~finally:(fun () ->
                   writer_ended := true;
                   Option.iter (fun k -> k ()) !writer_done))
@@ -485,6 +495,7 @@ module Make (R : RUNNER) = struct
                     writer_done := Some k;
                     fun () -> writer_done := None))
             ~finally:(fun () ->
+              if not !writer_ended then Connection.shutdown c;
               entry.close_timer ();
               entry.close_timer <- ignore;
               close ();

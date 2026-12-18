@@ -464,8 +464,15 @@ let handle_headers_block
           headers)
       else if Headers.trailers_valid headers
       then (
+        active_stream.Reqd.trailers_parser <- None;
         Reqd.deliver_trailer_headers reqd headers;
         let request_body = Reqd.request_body reqd in
+        (match reqd.state with
+        | Active (Open (ActiveMessage request_info), active_stream) ->
+          if Reqd.requires_output reqd
+          then reqd.state <- Active (HalfClosed request_info, active_stream)
+          else Stream.finish_stream reqd Finished
+        | _ -> ());
         Body.Reader.close request_body)
       else
         (* From RFC7540§8.1.2.1:
@@ -667,8 +674,7 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
           stream
           active_stream
           frame_header
-          headers_block;
-        Stream.finish_stream reqd Finished
+          headers_block
       | Active (HalfClosed _, _)
       (* From RFC7540§5.1:
        *   half-closed (remote): [...] If an endpoint receives additional
@@ -782,6 +788,19 @@ let process_data_frame
                 Stream.finish_stream descriptor Finished;
                 if len > 0 && not (Writer.is_closed t.writer)
                 then send_window_update t t.streams (Int32.of_int len));
+            (* From RFC7540§6.1 & §6.9:
+             *   Padding (including the Pad Length field) counts against both
+             *   flow-control windows, but is stripped during frame parsing and
+             *   never delivered to the application's `done_reading` callback.
+             *   Credit those bytes back immediately so padded DATA frames do
+             *   not permanently drain the connection or stream receive
+             *   windows. *)
+            let padding_len = payload_length - len in
+            if padding_len > 0 && not (Writer.is_closed t.writer)
+            then (
+              let padding_len32 = Int32.of_int padding_len in
+              send_window_update t t.streams padding_len32;
+              if not end_stream then send_window_update t stream padding_len32);
             (* From RFC7540§6.9.1:
              *   The receiver of a frame sends a WINDOW_UPDATE frame as it
              *   consumes data and frees up space in flow-control windows.

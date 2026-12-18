@@ -47,7 +47,9 @@ let rec plain_write fd s off =
       Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
           Unix.single_write_substring ufd s off (String.length s - off))
     with
-    | `Ok n -> plain_write fd s (off + n)
+    | `Ok n ->
+        if n = 0 then failwith "the connection closed"
+        else plain_write fd s (off + n)
     | `Already_closed -> failwith "the connection closed"
     | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
         Fd.ready_to fd `Write >>= function
@@ -110,7 +112,11 @@ module Runner = struct
     { fd; closed = false }
 
   let read s buf ~off ~len =
-    if s.closed then return 0 else plain_read s.fd buf ~off ~len
+    if s.closed then return 0
+    else
+      catch
+        (fun () -> plain_read s.fd buf ~off ~len)
+        (fun e -> if s.closed then return 0 else raise e)
 
   let write s strings =
     let rec go = function

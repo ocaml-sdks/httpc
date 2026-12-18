@@ -16,7 +16,9 @@ let plain fd =
     else
       Lwt.bind
         (Lwt_unix.write_string fd s off (String.length s - off))
-        (fun n -> write s (off + n))
+        (fun n ->
+          if n = 0 then Lwt.fail (Failure "the connection closed")
+          else write s (off + n))
   in
   {
     read = (fun buf ~off ~len -> Lwt_bytes.read fd buf off len);

@@ -637,4 +637,122 @@ let () =
         (not
            (String.starts_with ~prefix:"HTTP/1.1 200"
               (Buffer.contents down.data)));
-      return ())
+      return ());
+  test "HTTP/1.1 early response with delayed unread body and follow-up request"
+    (fun r -> return (S.response 200 (String ("early:" ^ r.target))))
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 1024; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 1024; eof = false; gone = false }
+      in
+      (* Send only headers first so t.plen = 0 when response_done runs. *)
+      Buffer.add_string up.data
+        "POST /1 HTTP/1.1\r\n\
+         Host: example.test\r\n\
+         Content-Length: 50000\r\n\
+         \r\n";
+      Vrun.after 0.05 (fun () ->
+          Buffer.add_string up.data (String.make 50000 'a');
+          Buffer.add_string up.data
+            "GET /2 HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+          up.eof <- true);
+      let placeholder = Server.raw ignore in
+      let sock : Vrun.socket =
+        { server = placeholder; closed = false; link = Some (up, down) }
+      in
+      let* () = S.serve server sock in
+      let resp = Buffer.contents down.data in
+      let has needle =
+        let n = String.length needle in
+        let rec find i =
+          if i + n > String.length resp then false
+          else if String.sub resp i n = needle then true
+          else find (i + 1)
+        in
+        find 0
+      in
+      print "got both early:/1 and early:/2: %b"
+        (has "early:/1" && has "early:/2");
+      return ());
+  test "HTTP/2 request trailers before response"
+    (fun r ->
+      let* b = S.Body.to_string r.body in
+      return
+        (S.response 200
+           (String
+              (match b with
+              | Ok s -> "got:" ^ s
+              | Error e -> Httpd.Server.error_to_string e))))
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      in
+      let settings = "\x00\x00\x00\x04\x00\x00\x00\x00\x00" in
+      (* HEADERS stream 1 (END_HEADERS, no END_STREAM): POST / http *)
+      let hdrs = "\x00\x00\x03\x01\x04\x00\x00\x00\x01\x83\x84\x86" in
+      (* DATA stream 1 (no END_STREAM): "hi" *)
+      let data = "\x00\x00\x02\x00\x00\x00\x00\x00\x01hi" in
+      (* Trailing HEADERS stream 1 (END_STREAM | END_HEADERS):
+         literal without indexing, name "x-t" (3 bytes), value "1" (1 byte) *)
+      let trailers = "\x00\x00\x07\x01\x05\x00\x00\x00\x01\x00\x03x-t\x011" in
+      Buffer.add_string up.data
+        ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ^ settings ^ hdrs ^ data ^ trailers);
+      Vrun.after 0.1 (fun () -> up.eof <- true);
+      let placeholder = Server.raw ignore in
+      let sock : Vrun.socket =
+        { server = placeholder; closed = false; link = Some (up, down) }
+      in
+      let* () = S.serve server sock in
+      let raw = Buffer.contents down.data in
+      let has_body =
+        let needle = "got:hi" in
+        let n = String.length needle in
+        let rec find i =
+          if i + n > String.length raw then false
+          else if String.sub raw i n = needle then true
+          else find (i + 1)
+        in
+        find 0
+      in
+      print "got response after trailers: %b" has_body;
+      return ());
+  test "HTTP/2 empty early response resets open stream and frees slot"
+    ~protocols:[ `Http2_cleartext ]
+    ~config:{ Httpd.Server.default_config with max_concurrent_streams = 1 }
+    (fun _ -> return (S.response 204 Empty))
+    (fun client _ ->
+      let send_upload label =
+        let left = ref 20 in
+        let body =
+          Client.Stream
+            {
+              length = None;
+              next =
+                (fun () ->
+                  if !left = 0 then return None
+                  else (
+                    decr left;
+                    let* () = tick () in
+                    return (Some (String.make 16384 'u'))));
+            }
+        in
+        fetch ~label client (request ~meth:`POST ~body "http://example.test/")
+      in
+      let* () = send_upload "first: " in
+      send_upload "second: ");
+  test "HTTP/2 HEAD and 204 suppress trailers" ~protocols:[ `Http2_cleartext ]
+    (fun r ->
+      let trailers () = return [ ("x-trail", "nope") ] in
+      if r.target = "/204" then return (S.response ~trailers 204 Empty)
+      else return (S.response ~trailers 200 (String "body")))
+    (fun client _ ->
+      let* () = fetch client (request ~meth:`HEAD "http://example.test/head") in
+      fetch client (request "http://example.test/204"));
+  test "Body.abort before responding over HTTP/1.1 closes without 500"
+    (fun r ->
+      S.Body.abort r.body;
+      return (S.response 200 (String "never")))
+    (fun client _ -> fetch client (request "http://example.test/"))

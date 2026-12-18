@@ -12,3 +12,6 @@ listen stopped
 200 http2 https=true /tls2
 200 http2 https=true sec
 listen stopped
+== pipelined HTTP/1.1 synchronous responses
+got both pipelined responses: true
+listen stopped

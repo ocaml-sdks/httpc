@@ -195,7 +195,9 @@ let serve_openssl t ctx socket =
           | exception Eio.Cancel.Cancelled _ when !stopped ->
               Eio.Fiber.check ();
               None
-          | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+          | exception (Eio.Cancel.Cancelled _ as e) ->
+              shutdown_flow tcp;
+              raise e
           | exception _ -> None)
   in
   match accepted with

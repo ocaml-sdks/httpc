@@ -82,6 +82,8 @@ and t = {
   mutable tls_close_sent : bool; (* a TLS close_notify was already queued *)
   mutable h1_head : int option;
       (* HTTP/1.1: bytes of the next request's head scanned so far *)
+  mutable h1_body : H.Body.Reader.t option;
+      (* HTTP/1.1: request body of the latest request, if not yet closed *)
 }
 
 (* The most bytes in clear that the codec may leave untaken: a request's
@@ -117,24 +119,30 @@ let after_codec t f =
   if t.in_codec then t.after_codec <- f :: t.after_codec else f ()
 
 let drain_after_codec t =
+  let ran = ref false in
   let rec drain () =
     match List.rev t.after_codec with
-    | [] -> ()
+    | [] -> !ran
     | l ->
+        ran := true;
         t.after_codec <- [];
         List.iter (fun f -> f ()) l;
         drain ()
   in
   drain ()
 
-let in_codec t f =
+let in_codec_changed t f =
   let outer = t.in_codec in
   t.in_codec <- true;
   let v = Fun.protect ~finally:(fun () -> t.in_codec <- outer) f in
-  if not outer then drain_after_codec t;
-  v
+  let changed = if not outer then drain_after_codec t else false in
+  (v, changed)
+
+let in_codec t f = fst (in_codec_changed t f)
 
 (* {1 Requests} *)
+
+exception Aborted
 
 let call_flushes r =
   let l = List.rev r.flushes in
@@ -143,17 +151,19 @@ let call_flushes r =
 
 let forget r = r.conn.active <- List.filter (fun r' -> r' != r) r.conn.active
 
+let h1_body_open t =
+  match t.h1_body with
+  | Some b -> not (H.Body.Reader.is_closed b)
+  | None -> false
+
 (* The response was handed to the codec in full: the request is over,
    unless a read of its body is in progress, which the end of the
    connection must end. *)
 let maybe_expect_h1_head t =
-  if t.protocol = Some `Http1 && t.h1_head = None && t.active = [] && t.plen = 0
+  if
+    t.protocol = Some `Http1 && t.h1_head = None && t.active = [] && t.plen = 0
+    && not (h1_body_open t)
   then t.h1_head <- Some 0
-
-let response_done r =
-  r.finished <- true;
-  if r.body_ended || r.pending_eof = None then forget r;
-  maybe_expect_h1_head r.conn
 
 (* The request ends early: the client reset its stream, or the connection
    ended. A read in progress ends, as do the flushes; what is written next
@@ -169,6 +179,75 @@ let end_early r why =
         k ()
     | None -> ());
     call_flushes r)
+
+(* The requests not ended end early: the connection is over. *)
+let end_requests t =
+  let why =
+    match t.failure with Some m -> m | None -> "the connection closed"
+  in
+  let l = t.active in
+  t.active <- [];
+  List.iter (fun r -> end_early r why) l
+
+(* No more reading. Responses in progress go on: a client may end its side
+   once its requests are sent. *)
+let end_reading t =
+  if not t.reading_ended then (
+    t.reading_ended <- true;
+    wake_reader t;
+    wake_writer t)
+
+(* No more writing: the connection is over. *)
+let end_writing t =
+  if not t.writing_ended then (
+    t.writing_ended <- true;
+    end_requests t;
+    end_reading t)
+
+let shutdown t =
+  t.shut <- true;
+  end_requests t;
+  (match t.codec with
+  | Some c -> after_codec t (fun () -> c.shutdown ())
+  | None -> ());
+  end_reading t;
+  wake_writer t
+
+let fail t msg =
+  if t.failure = None && not (is_closed t) then (
+    t.failure <- Some msg;
+    end_requests t;
+    shutdown t)
+
+(* Discard an unread HTTP/1.1 request body in O(1) memory instead of letting
+   httpun buffer it indefinitely, closing the connection if it exceeds
+   [max_plain]. *)
+let drain_h1_body t b =
+  let discarded = ref 0 in
+  let rec step () =
+    if not (t.shut || t.failure <> None) then
+      if H.Body.Reader.is_closed b then maybe_expect_h1_head t
+      else
+        H.Body.Reader.schedule_read b
+          ~on_eof:(fun () -> maybe_expect_h1_head t)
+          ~on_read:(fun _ ~off:_ ~len ->
+            discarded := !discarded + len;
+            if !discarded > max_plain then shutdown t else step ())
+  in
+  step ()
+
+let response_done ?(drain = true) r =
+  r.finished <- true;
+  if r.body_ended || r.pending_eof = None then forget r;
+  (if drain then
+     match r.reader with
+     | R1 b
+       when (not r.body_ended) && r.pending_eof = None
+            && not (H.Body.Reader.is_closed b) ->
+         r.body_ended <- true;
+         drain_h1_body r.conn b
+     | R1 _ | R2 _ -> ());
+  maybe_expect_h1_head r.conn
 
 let ended r = r.ended
 let meth r = r.meth
@@ -271,14 +350,47 @@ let check_respond r =
   if r.responded then invalid_arg "Httpd.Connection: a second response";
   r.responded <- true
 
+let has_connection_close headers =
+  List.exists
+    (fun (n, v) ->
+      String.lowercase_ascii n = "connection"
+      && List.exists
+           (fun s -> String.lowercase_ascii (String.trim s) = "close")
+           (String.split_on_char ',' v))
+    headers
+
+let unread_body_too_large r =
+  match
+    List.find_map
+      (fun (n, v) ->
+        if String.lowercase_ascii n = "content-length" then
+          Int64.of_string_opt (String.trim v)
+        else None)
+      r.headers
+  with
+  | Some n -> n > Int64.of_int max_plain
+  | None -> false
+
 (* A response whose body is [body], all of it. *)
 let respond_string r ~status ~headers body =
   validate_status status;
   validate_headers headers;
   check_respond r;
   if r.ended = None then (
+    let closing_h1 = ref false in
     (match r.q with
     | Q1 q -> (
+        let headers =
+          match r.reader with
+          | R1 b
+            when (not r.body_ended) && r.pending_eof = None
+                 && (not (H.Body.Reader.is_closed b))
+                 && unread_body_too_large r ->
+              closing_h1 := true;
+              if has_connection_close headers then headers
+              else headers @ [ ("connection", "close") ]
+          | _ -> headers
+        in
         let resp =
           H.Response.create
             ~headers:(H.Headers.of_list headers)
@@ -290,8 +402,24 @@ let respond_string r ~status ~headers body =
           H2.Response.create ~headers:(h2_headers headers)
             (H2.Status.of_code status)
         in
-        try H2.Reqd.respond_with_string q resp body with Failure _ -> ()));
-    response_done r)
+        let body_open =
+          match r.reader with
+          | R2 b -> (not r.body_ended) && not (H2.Body.Reader.is_closed b)
+          | R1 _ -> false
+        in
+        try
+          if body = "" && body_open then
+            (* Use streaming + close so h2's [close_stream] resets the still-
+               open stream with NO_ERROR instead of leaving the client uploading
+               and holding a concurrent-stream slot. *)
+            let w =
+              H2.Reqd.respond_with_streaming q ~flush_headers_immediately:true
+                resp
+            in
+            H2.Body.Writer.close w
+          else H2.Reqd.respond_with_string q resp body
+        with Failure _ -> ()));
+    response_done ~drain:(not !closing_h1) r)
 
 let respond r ~status ~headers =
   validate_status status;
@@ -366,11 +494,13 @@ let close_body ?(trailers = []) r =
 
 let abort r =
   if r.ended = None then (
-    let exn = Failure "the response was aborted" in
-    (match r.q with
-    | Q1 q -> after_codec r.conn (fun () -> H.Reqd.report_exn q exn)
-    | Q2 q -> after_codec r.conn (fun () -> H2.Reqd.report_exn q exn));
-    end_early r "the response was aborted")
+    end_early r "the response was aborted";
+    match r.q with
+    | Q1 q ->
+        if r.responded then
+          after_codec r.conn (fun () -> H.Reqd.report_exn q Aborted)
+        else shutdown r.conn
+    | Q2 q -> after_codec r.conn (fun () -> H2.Reqd.report_exn q Aborted))
 
 (* {1 The codecs} *)
 
@@ -381,54 +511,17 @@ let strings_of_iovecs buffer_of iovecs =
       Bigstringaf.substring buffer ~off ~len)
     iovecs
 
-(* The requests not ended end early: the connection is over. *)
-let end_requests t =
-  let why =
-    match t.failure with Some m -> m | None -> "the connection closed"
-  in
-  let l = t.active in
-  t.active <- [];
-  List.iter (fun r -> end_early r why) l
-
-(* No more reading. Responses in progress go on: a client may end its side
-   once its requests are sent. *)
-let end_reading t =
-  if not t.reading_ended then (
-    t.reading_ended <- true;
-    wake_reader t;
-    wake_writer t)
-
-(* No more writing: the connection is over. *)
-let end_writing t =
-  if not t.writing_ended then (
-    t.writing_ended <- true;
-    end_requests t;
-    end_reading t)
-
-let shutdown t =
-  t.shut <- true;
-  end_requests t;
-  (match t.codec with
-  | Some c -> after_codec t (fun () -> c.shutdown ())
-  | None -> ());
-  end_reading t;
-  wake_writer t
-
-let fail t msg =
-  if t.failure = None && not (is_closed t) then (
-    t.failure <- Some msg;
-    end_requests t;
-    shutdown t)
-
 let request_of_h1 t q =
   let req = H.Reqd.request q in
+  let b = H.Reqd.request_body q in
+  t.h1_body <- Some b;
   {
     conn = t;
     q = Q1 q;
     meth = H.Method.to_string req.meth;
     target = req.target;
     headers = H.Headers.to_list req.headers;
-    reader = R1 (H.Reqd.request_body q);
+    reader = R1 b;
     body_ended = false;
     pending_eof = None;
     writer = No_writer;
@@ -516,14 +609,28 @@ let h1_codec t =
 
 let h2_codec t =
   let error_handler ?request:_ error start =
-    let body =
-      match error with
-      | `Bad_request -> "bad request\n"
-      | `Internal_server_error | `Exn _ -> "internal server error\n"
-    in
-    let w = start H2.Headers.empty in
-    H2.Body.Writer.write_string w body;
-    H2.Body.Writer.close w
+    List.iter
+      (fun r ->
+        match r.q with
+        | Q2 q when H2.Reqd.error_code q <> None ->
+            end_early r "malformed HTTP/2 request"
+        | _ -> ())
+      t.active;
+    match error with
+    | `Exn Aborted ->
+        (* h2 requires [start] to be called on Waiting streams before
+           [close_stream] will emit RST_STREAM(INTERNAL_ERROR). *)
+        let w = start H2.Headers.empty in
+        H2.Body.Writer.close w
+    | _ ->
+        let body =
+          match error with
+          | `Bad_request -> "bad request\n"
+          | `Internal_server_error | `Exn _ -> "internal server error\n"
+        in
+        let w = start H2.Headers.empty in
+        H2.Body.Writer.write_string w body;
+        H2.Body.Writer.close w
   in
   let c =
     H2.Server_connection.create ~config:t.h2_config ~error_handler (fun q ->
@@ -614,7 +721,7 @@ let look_at_resets t =
       (fun r ->
         match r.q with
         | Q2 q -> (
-            if (not r.finished) || not r.body_ended then
+            if not r.finished then
               match H2.Reqd.request_body q with
               | _ -> ()
               | exception Failure _ ->
@@ -649,7 +756,7 @@ let codec_read_into t c len =
   if t.plen = 0 then t.poff <- 0;
   if not outer then (
     look_at_resets t;
-    drain_after_codec t);
+    ignore (drain_after_codec t : bool));
   used
 
 let rec pump t =
@@ -673,17 +780,11 @@ let rec pump t =
               | Some i ->
                   t.h1_head <- None;
                   let used = codec_read_into t c i in
-                  if
-                    List.for_all
-                      (fun r ->
-                        match r.reader with
-                        | R1 b -> H.Body.Reader.is_closed b
-                        | R2 _ -> true)
-                      t.active
-                  then t.h1_head <- Some 0;
+                  if not (h1_body_open t) then t.h1_head <- Some 0;
                   if used > 0 then pump t)
           | None ->
               let used = codec_read_into t c t.plen in
+              if not (h1_body_open t) then maybe_expect_h1_head t;
               if used > 0 then pump t)
 
 (* Room for [n] more bytes in clear after those that the codec has not
@@ -729,7 +830,7 @@ let take_input t =
         t.plen <- 0;
         if not outer then (
           look_at_resets t;
-          drain_after_codec t);
+          ignore (drain_after_codec t : bool));
         (* httpun does not end the read of a body that the end of the
            input cuts short, and h2 does not close open streams on TCP EOF. *)
         List.iter
@@ -744,7 +845,7 @@ let take_input t =
                   "the client closed the connection during the request's body"
             | R1 _ | R2 _ -> ())
           t.active
-    | None -> end_writing t
+    | None -> if t.tls_out = [] then end_writing t
 
 let read_done t n =
   if not t.reading_ended then (
@@ -819,15 +920,20 @@ let next_read t =
 (* The codec takes one callback at a time. *)
 let on_readable t k =
   t.read_waiter <- Some k;
-  match t.codec with
-  | Some c
-    when (not t.reader_yielded) && in_codec t c.next_read_operation = `Yield ->
-      t.reader_yielded <- true;
-      c.yield_reader (fun () ->
-          t.reader_yielded <- false;
-          pump t;
-          wake_reader t)
-  | _ -> ()
+  if t.reading_ended || t.eof || t.failure <> None then wake_reader t
+  else
+    match t.codec with
+    | None -> wake_reader t
+    | Some c when not t.reader_yielded -> (
+        match in_codec t c.next_read_operation with
+        | `Yield ->
+            t.reader_yielded <- true;
+            c.yield_reader (fun () ->
+                t.reader_yielded <- false;
+                pump t;
+                wake_reader t)
+        | `Read | `Close -> wake_reader t)
+    | Some _ -> ()
 
 (* {1 Writing} *)
 
@@ -860,7 +966,8 @@ let rec next_write t =
           `Close)
         else `Yield
     | Some c -> (
-        match in_codec t c.next_write_operation with
+        let op, changed = in_codec_changed t c.next_write_operation in
+        match op with
         | `Write strings ->
             let n = List.fold_left (fun n s -> n + String.length s) 0 strings in
             let out = encrypt t strings in
@@ -872,6 +979,10 @@ let rec next_write t =
               t.codec_bytes <- n;
               `Write out)
         | `Yield
+          when changed || t.writing_ended || t.shut || t.tls = Tls_closed
+               || t.tls_out <> [] ->
+            next_write t
+        | `Yield
           when t.eof && (not t.eof_shut) && t.codec_bytes = 0
                && List.for_all (fun r -> r.finished || r.ended <> None) t.active
           ->
@@ -879,7 +990,7 @@ let rec next_write t =
                connection is over, even if httpun waits for the rest of a
                body that nobody reads. *)
             t.eof_shut <- true;
-            c.shutdown ();
+            in_codec t c.shutdown;
             next_write t
         | `Yield -> `Yield
         | `Close -> (
@@ -916,7 +1027,10 @@ let write_failed t msg =
 
 let on_writable t k =
   t.write_waiter <- Some k;
-  if t.tls_out <> [] || (t.reading_ended && t.codec = None) then wake_writer t
+  if
+    t.writing_ended || t.shut || t.tls = Tls_closed || t.tls_out <> []
+    || (t.reading_ended && t.codec = None)
+  then wake_writer t
   else
     match t.codec with
     | Some c when not t.writer_yielded ->
@@ -988,6 +1102,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       shut = false;
       tls_close_sent = false;
       h1_head = None;
+      h1_body = None;
     }
   in
   Option.iter (start t) external_tls;

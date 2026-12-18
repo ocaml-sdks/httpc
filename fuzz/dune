@@ -37,15 +37,39 @@
 
 (copy_files# ../test/vrun.ml)
 
+(library
+ (name fuzz_vrun)
+ (wrapped false)
+ (modules vrun)
+ (flags
+  (:standard -open Navette_wire))
+ (libraries httpc httpc_test_support navette-wire bigstringaf))
+
 (executables
- (names fuzz_client fuzz_streams fuzz_httpd)
- (modules vrun fuzz_client fuzz_streams fuzz_httpd)
+ (names fuzz_client fuzz_streams)
+ (modules fuzz_client fuzz_streams)
+ (flags
+  (:standard -open Navette_wire))
+ (libraries
+  unix
+  httpc
+  fuzz_vrun
+  httpc_test_support
+  navette-wire
+  bigstringaf
+  faraday
+  angstrom))
+
+(executable
+ (name fuzz_httpd)
+ (modules fuzz_httpd)
  (flags
   (:standard -open Navette_wire))
  (libraries
   unix
   httpc
   httpd
+  fuzz_vrun
   httpc_test_support
   navette-wire
   bigstringaf

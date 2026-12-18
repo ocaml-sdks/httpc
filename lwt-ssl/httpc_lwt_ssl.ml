@@ -141,7 +141,8 @@ module Openssl = struct
                   (fun () ->
                     ignore (drain_errors () : Ssl.Error.t);
                     Lwt.bind (Lwt_ssl.write s b off len) (fun n ->
-                        write b (off + n) (len - n)))
+                        if n = 0 then Lwt.fail (Failure "the connection closed")
+                        else write b (off + n) (len - n)))
                   (fun exn ->
                     (match exn with
                     | Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) ->
@@ -181,7 +182,8 @@ module Openssl = struct
                 shutdown =
                   (fun () ->
                     if not !fatal then
-                      try ignore (Ssl.close_notify ssl : bool) with _ -> ());
+                      try ignore (Ssl.close_notify ssl : bool)
+                      with _ -> ignore (drain_errors () : Ssl.Error.t));
               },
               Ssl.get_negotiated_alpn_protocol ssl ))
           (Lwt_ssl.ssl_perform_handshake u))

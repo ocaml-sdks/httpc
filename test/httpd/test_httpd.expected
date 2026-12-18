@@ -108,12 +108,10 @@ client connections: 0, server connections: 0
 204 
 client connections: 1, server connections: 1
 == invalid status code over HTTP/2 aborts instead of hanging
-500 internal server error
-
+500 
 client connections: 1, server connections: 1
 == CRLF in response header is rejected
-500 internal server error
-
+closed before the response
 client connections: 0, server connections: 0
 == Empty response with trailers over HTTP/2
 200  trailers: grpc-status=3
@@ -132,4 +130,21 @@ client connections: 0, server connections: 0
 client connections: 1, server connections: 1
 == HTTP/1.1 oversized head of many short headers is rejected
 closed without 200: true
+client connections: 0, server connections: 0
+== HTTP/1.1 early response with delayed unread body and follow-up request
+got both early:/1 and early:/2: true
+client connections: 0, server connections: 0
+== HTTP/2 request trailers before response
+got response after trailers: true
+client connections: 0, server connections: 0
+== HTTP/2 empty early response resets open stream and frees slot
+first: 204 
+second: 204 
+client connections: 1, server connections: 1
+== HTTP/2 HEAD and 204 suppress trailers
+200 
+204 
+client connections: 1, server connections: 1
+== Body.abort before responding over HTTP/1.1 closes without 500
+closed before the response
 client connections: 0, server connections: 0

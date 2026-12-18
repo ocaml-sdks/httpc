@@ -7,8 +7,7 @@
    to [plain], which the codec takes from as it can (httpun stops while a
    response body is not taken). Writing: what the codec writes is
    encrypted and handed to the driver; the codec is told it was written
-   once the driver says so, so that [written] counts the bytes on the
-   wire. *)
+   once the driver says so. *)
 
 module H = Httpun
 
@@ -172,7 +171,6 @@ and t = {
   mutable handed : bool; (* see [handed_over] *)
   mutable writing : int option; (* the codec's bytes in the write in flight *)
   mutable taken : int; (* the codec's bytes taken for writing *)
-  mutable written : int; (* the codec's bytes handed to the socket *)
   mutable codec_read : int; (* bytes the codec has taken *)
   mutable head : int option;
       (* HTTP/1.1: a response's head is awaited; [plain] holds it until it
@@ -321,8 +319,11 @@ let request_error r reason =
     | `Refused | `Handshake_refused _ -> r.refused <- true
     | _ -> ());
     let was_sent = sent r in
-    if (not was_sent) && (r.conn.failure <> None || r.conn.shut) then
-      r.conn.unsent_failed <- true;
+    if
+      (not was_sent)
+      && (r.conn.failure <> None || r.conn.shut || r.conn.eof
+        || r.conn.reading_ended)
+    then r.conn.unsent_failed <- true;
     r.ended <- true;
     remove r;
     call_flushes r;
@@ -592,7 +593,6 @@ let create
       handed = false;
       writing = None;
       taken = 0;
-      written = 0;
       codec_read = 0;
       in_codec = false;
       after_codec = [];
@@ -1254,18 +1254,13 @@ let write_done t =
   | None -> ()
   | Some n -> (
       t.writing <- None;
-      t.written <- t.written + n;
       (match t.proto with P2 h when n > 0 -> h.to_ack <- 0 | _ -> ());
       if n > 0 then
         match t.codec with
         | Some c -> c.report_write_result (`Ok n)
         | None -> ())
 
-(* The bytes of a failed write may have left, in part: they count as
-   written, so that [sent] is [false] only when no byte of a request was
-   handed to the socket. *)
 let write_failed t msg =
-  (match t.writing with Some n -> t.written <- t.written + n | None -> ());
   t.writing <- None;
   if t.write_failure = None then t.write_failure <- Some ("write: " ^ msg);
   Option.iter (fun c -> c.report_write_result `Closed) t.codec;

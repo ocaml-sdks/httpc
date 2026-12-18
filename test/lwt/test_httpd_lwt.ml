@@ -114,16 +114,51 @@ let main () =
         Lwt.return ())
   in
   print "== ocaml-tls HTTPS HTTP/2";
-  with_server
-    ~tls:(server_tls [ "h2"; "http/1.1" ])
-    (fun ~port ~server:_ ->
-      let c = Httpc_lwt.create ~tls:client_tls () in
-      let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/tls2" port) in
+  let* () =
+    with_server
+      ~tls:(server_tls [ "h2"; "http/1.1" ])
+      (fun ~port ~server:_ ->
+        let c = Httpc_lwt.create ~tls:client_tls () in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/tls2" port) in
+        let* () =
+          fetch ~meth:`POST ~body:(Httpc_lwt.String "sec") c
+            (Printf.sprintf "https://127.0.0.1:%d/echo" port)
+        in
+        Httpc_lwt.close c;
+        Lwt.return ())
+  in
+  print "== pipelined HTTP/1.1 synchronous responses";
+  with_server (fun ~port ~server:_ ->
+      let fd = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
       let* () =
-        fetch ~meth:`POST ~body:(Httpc_lwt.String "sec") c
-          (Printf.sprintf "https://127.0.0.1:%d/echo" port)
+        Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
       in
-      Httpc_lwt.close c;
+      let reqs =
+        "GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        ^ "GET /p2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+      in
+      let* _ = Lwt_unix.write_string fd reqs 0 (String.length reqs) in
+      let buf = Buffer.create 256 in
+      let tmp = Bytes.create 1024 in
+      let rec read_all () =
+        let* n = Lwt_unix.read fd tmp 0 (Bytes.length tmp) in
+        if n = 0 then Lwt.return (Buffer.contents buf)
+        else (
+          Buffer.add_subbytes buf tmp 0 n;
+          read_all ())
+      in
+      let* resp = read_all () in
+      let* () = Lwt_unix.close fd in
+      let has needle =
+        let n = String.length needle in
+        let rec find i =
+          if i + n > String.length resp then false
+          else if String.sub resp i n = needle then true
+          else find (i + 1)
+        in
+        find 0
+      in
+      print "got both pipelined responses: %b" (has "/p1" && has "/p2");
       Lwt.return ())
 
 let () =

@@ -184,7 +184,8 @@ let ssl_flow s ssl =
         (fun () ->
           drain_errors ();
           Lwt.bind (Lwt_ssl.write s b off len) (fun n ->
-              write b (off + n) (len - n)))
+              if n = 0 then Lwt.fail (Failure "the connection closed")
+              else write b (off + n) (len - n)))
         (fun exn ->
           (match exn with
           | Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) ->
@@ -212,7 +213,7 @@ let ssl_flow s ssl =
     shutdown =
       (fun () ->
         if not !fatal then
-          try ignore (Ssl.close_notify ssl : bool) with _ -> ());
+          try ignore (Ssl.close_notify ssl : bool) with _ -> drain_errors ());
   }
 
 let serve_openssl t ctx fd =
@@ -239,7 +240,11 @@ let serve_openssl t ctx fd =
               Lwt.map (fun s -> Some (s, ssl)) p)
             (function
               | Lwt.Canceled when !stopped -> Lwt.return None
-              | Lwt.Canceled as e -> Lwt.fail e
+              | Lwt.Canceled as e ->
+                  (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+                   with Unix.Unix_error _ -> ());
+                  close_fd fd;
+                  Lwt.fail e
               | _ ->
                   drain_errors ();
                   Lwt.return None))
@@ -256,7 +261,7 @@ let serve_openssl t ctx fd =
         Lwt.return ()
     | Some (s, ssl) -> (
         if t.closed then (
-          (try ignore (Ssl.close_notify ssl : bool) with _ -> ());
+          (try ignore (Ssl.close_notify ssl : bool) with _ -> drain_errors ());
           (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
            with Unix.Unix_error _ -> ());
           close_fd fd;
@@ -264,7 +269,8 @@ let serve_openssl t ctx fd =
         else
           match negotiated_protocol t.config.protocols ssl with
           | None ->
-              (try ignore (Ssl.close_notify ssl : bool) with _ -> ());
+              (try ignore (Ssl.close_notify ssl : bool)
+               with _ -> drain_errors ());
               (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
                with Unix.Unix_error _ -> ());
               close_fd fd;

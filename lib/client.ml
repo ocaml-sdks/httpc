@@ -1799,19 +1799,21 @@ module Make (R : RUNNER) = struct
         | (Ok None | Error _) as r -> r)
 
     let to_string ?(max = max_int) b =
-      let buf = Buffer.create 1024 in
-      let rec go () =
-        let* chunk = next_slice b in
-        match chunk with
-        | Ok (Some { len; _ }) when len > max - Buffer.length buf ->
-            fail b (`Too_large max)
-        | Ok (Some { buf = s; off; len }) ->
-            Buffer.add_string buf (Bigstringaf.substring s ~off ~len);
-            go ()
-        | Ok None -> return (Ok (Buffer.contents buf))
-        | Error e -> return (Error e)
-      in
-      go ()
+      if max < 0 then fail b (`Too_large max)
+      else
+        let buf = Buffer.create 1024 in
+        let rec go () =
+          let* chunk = next_slice b in
+          match chunk with
+          | Ok (Some { len; _ }) when len > max - Buffer.length buf ->
+              fail b (`Too_large max)
+          | Ok (Some { buf = s; off; len }) ->
+              Buffer.add_string buf (Bigstringaf.substring s ~off ~len);
+              go ()
+          | Ok None -> return (Ok (Buffer.contents buf))
+          | Error e -> return (Error e)
+        in
+        go ()
 
     let trailers b =
       if b.complete && b.error = None then Connection.trailers b.r else []

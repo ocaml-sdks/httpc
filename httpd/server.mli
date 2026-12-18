@@ -119,7 +119,8 @@ module type S = sig
 
     val abort : t -> unit
     (** Aborts the request and its response early: closes the connection
-        over HTTP/1.1, or resets the stream over HTTP/2. *)
+        over HTTP/1.1, or resets the stream over HTTP/2 (sending an empty
+        500 header before the reset if no response has started yet). *)
 
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes

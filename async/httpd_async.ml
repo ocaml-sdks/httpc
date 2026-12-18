@@ -123,9 +123,13 @@ module Runner = struct
       | [] -> return ()
       | x :: rest -> plain_write s.fd x 0 >>= fun () -> go rest
     in
-    let total = List.fold_left (fun n x -> n + String.length x) 0 strings in
-    if total <= 65536 then plain_write s.fd (String.concat "" strings) 0
-    else go strings
+    match strings with
+    | [] -> return ()
+    | [ x ] -> plain_write s.fd x 0
+    | _ ->
+        let total = List.fold_left (fun n x -> n + String.length x) 0 strings in
+        if total <= 65536 then plain_write s.fd (String.concat "" strings) 0
+        else go strings
 
   let write_last = write
 

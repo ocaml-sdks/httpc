@@ -31,11 +31,26 @@ let error_to_string = function
   | `Ended m -> m
   | `Too_large -> "the request's body is too large"
 
+(* Zero-allocation ASCII case-insensitive comparison against a lowercase
+   literal. *)
+let equal_lower s lower =
+  let n = String.length s in
+  n = String.length lower
+  &&
+  let rec go i =
+    if i = n then true
+    else
+      let c = String.unsafe_get s i in
+      let c =
+        if c >= 'A' && c <= 'Z' then Char.unsafe_chr (Char.code c + 32) else c
+      in
+      c = String.unsafe_get lower i && go (i + 1)
+  in
+  go 0
+
 (* The headers that give a body's length, which the server computes. *)
 let is_framing name =
-  match String.lowercase_ascii name with
-  | "content-length" | "transfer-encoding" -> true
-  | _ -> false
+  equal_lower name "content-length" || equal_lower name "transfer-encoding"
 
 module type S = sig
   type 'a io
@@ -326,9 +341,19 @@ module Make (R : RUNNER) = struct
   (* The response's headers, with the body's length, as the server
      computes it. *)
   let head_of r (resp : response) =
-    let headers = List.filter (fun (n, _) -> not (is_framing n)) resp.headers in
+    let headers =
+      match resp.headers with
+      | [] -> []
+      | hs ->
+          if List.exists (fun (n, _) -> is_framing n) hs then
+            List.filter (fun (n, _) -> not (is_framing n)) hs
+          else hs
+    in
     let bodiless = is_bodiless resp.status in
-    let length n = headers @ [ ("content-length", Int64.to_string n) ] in
+    let length n =
+      let cl = ("content-length", Int64.to_string n) in
+      match headers with [] -> [ cl ] | _ -> headers @ [ cl ]
+    in
     match resp.body with
     | _ when bodiless -> headers
     | Empty -> length 0L
@@ -338,7 +363,9 @@ module Make (R : RUNNER) = struct
         length n
     | Stream { length = None; _ } -> (
         match Connection.request_protocol r with
-        | `Http1 -> headers @ [ ("transfer-encoding", "chunked") ]
+        | `Http1 -> (
+            let te = ("transfer-encoding", "chunked") in
+            match headers with [] -> [ te ] | _ -> headers @ [ te ])
         | `Http2 -> headers)
 
   let send_with_trailers r ~status ~headers body trailers_fn =
@@ -475,13 +502,37 @@ module Make (R : RUNNER) = struct
              with _ -> Connection.abort r);
             return ()
         | Ok resp ->
-            R.catch
-              (fun () -> send r ~head:(meth = `HEAD) resp)
-              (fun e ->
-                (try t.on_error e with _ -> ());
-                (* The body failed: the client cannot take it for whole. *)
-                Connection.abort r;
-                return ()))
+            let head = meth = `HEAD in
+            let suppress = head || is_bodiless resp.status in
+            let sync_send =
+              match resp.body with
+              | Empty | String _ ->
+                  suppress
+                  || resp.trailers == no_trailers
+                  || Connection.request_protocol r <> `Http2
+              | Stream _ -> suppress
+            in
+            if sync_send then (
+              (try
+                 let headers = head_of r resp in
+                 let body =
+                   match resp.body with
+                   | String s when not suppress -> s
+                   | Empty | String _ | Stream _ -> ""
+                 in
+                 Connection.respond_string r ~status:resp.status ~headers body
+               with e ->
+                 (try t.on_error e with _ -> ());
+                 Connection.abort r);
+              return ())
+            else
+              R.catch
+                (fun () -> send r ~head resp)
+                (fun e ->
+                  (try t.on_error e with _ -> ());
+                  (* The body failed: the client cannot take it for whole. *)
+                  Connection.abort r;
+                  return ()))
 
   let rec read_loop c socket ~on_activity =
     match Connection.next_read c with
@@ -507,7 +558,8 @@ module Make (R : RUNNER) = struct
           on_activity (n > 0));
         read_loop c socket ~on_activity
 
-  let rec write_loop t c socket ~close ~arm_close_timer ~set_writing =
+  let rec write_loop t c socket ~close ~arm_close_timer ~set_writing
+      ~start_write_timer ~stop_write_timer =
     match Connection.next_write c with
     | `Close ->
         set_writing false;
@@ -521,6 +573,7 @@ module Make (R : RUNNER) = struct
               fun () -> Connection.cancel_writable c)
         in
         write_loop t c socket ~close ~arm_close_timer ~set_writing
+          ~start_write_timer ~stop_write_timer
     | `Write strings ->
         set_writing true;
         let last =
@@ -529,14 +582,14 @@ module Make (R : RUNNER) = struct
         in
         if last then arm_close_timer ();
         let timed_out = ref false in
-        let cancel_write_timer =
-          if (not last) && Float.is_finite t.config.write_timeout then
-            R.timer t.scope t.config.write_timeout (fun () ->
-                timed_out := true;
-                Connection.write_failed c "write timeout";
-                close ())
-          else ignore
+        let armed_write =
+          (not last) && Float.is_finite t.config.write_timeout
         in
+        if armed_write then
+          start_write_timer (fun () ->
+              timed_out := true;
+              Connection.write_failed c "write timeout";
+              close ());
         let* () =
           R.catch
             (fun () ->
@@ -548,7 +601,7 @@ module Make (R : RUNNER) = struct
                   in
                   if not !timed_out then Connection.write_done c;
                   return ())
-                ~finally:cancel_write_timer)
+                ~finally:(fun () -> if armed_write then stop_write_timer ()))
             (fun e ->
               if not !timed_out then
                 Connection.write_failed c
@@ -556,6 +609,7 @@ module Make (R : RUNNER) = struct
               return ())
         in
         write_loop t c socket ~close ~arm_close_timer ~set_writing
+          ~start_write_timer ~stop_write_timer
 
   type timer_mode = None_ | Initial | Partial_head | Idle
 
@@ -570,8 +624,25 @@ module Make (R : RUNNER) = struct
       let writing = ref false in
       let conn_draining = ref false in
       let closing = ref false in
+      (* One lazy deadline timer per connection covers header_timeout,
+         idle_timeout, and write_timeout. Extending a deadline only updates a
+         float; a new R.timer is only armed when a deadline moves earlier than
+         [scheduled_at], avoiding per-request and per-write timer churn. *)
       let conn_mode = ref None_ in
-      let conn_timer = ref ignore in
+      let conn_deadline = ref Float.infinity in
+      let write_deadline = ref Float.infinity in
+      let write_on_timeout = ref ignore in
+      let scheduled_at = ref Float.infinity in
+      let timer_cancel = ref ignore in
+      let cancel_timer () =
+        !timer_cancel ();
+        timer_cancel := ignore;
+        scheduled_at := Float.infinity;
+        conn_deadline := Float.infinity;
+        write_deadline := Float.infinity;
+        write_on_timeout := ignore;
+        conn_mode := None_
+      in
       let update_conn_timer_ref = ref (fun ~activity:_ () -> ()) in
       let maybe_finish_drain_ref = ref (fun () -> ()) in
       let c =
@@ -598,9 +669,7 @@ module Make (R : RUNNER) = struct
         if not !closed then (
           closed := true;
           closing := true;
-          !conn_timer ();
-          conn_timer := ignore;
-          conn_mode := None_;
+          cancel_timer ();
           R.close socket)
       in
       let drain_conn_ref = ref ignore in
@@ -619,6 +688,51 @@ module Make (R : RUNNER) = struct
           entry.close_timer ();
           entry.close_timer <-
             R.timer t.scope (Float.min 1. t.config.write_timeout) close)
+      in
+      let rec ensure_timer () =
+        if not !closing then
+          let next = Float.min !write_deadline !conn_deadline in
+          if next < !scheduled_at then (
+            !timer_cancel ();
+            timer_cancel := ignore;
+            scheduled_at := next;
+            if Float.is_finite next then
+              let d = Float.max 0. (next -. R.now ()) in
+              timer_cancel :=
+                R.timer t.scope d (fun () ->
+                    timer_cancel := ignore;
+                    scheduled_at := Float.infinity;
+                    on_timer ()))
+      and on_timer () =
+        if not !closing then
+          let now = R.now () in
+          if now >= !write_deadline then (
+            let f = !write_on_timeout in
+            write_deadline := Float.infinity;
+            write_on_timeout := ignore;
+            f ())
+          else if now >= !conn_deadline then (
+            let mode = !conn_mode in
+            conn_deadline := Float.infinity;
+            conn_mode := None_;
+            match mode with
+            | Initial | Partial_head ->
+                Connection.timeout c "header timeout";
+                arm_close_timer ()
+            | Idle ->
+                Connection.shutdown c;
+                arm_close_timer ()
+            | None_ -> ensure_timer ())
+          else ensure_timer ()
+      in
+      let start_write_timer on_timeout =
+        write_on_timeout := on_timeout;
+        write_deadline := R.now () +. t.config.write_timeout;
+        ensure_timer ()
+      in
+      let stop_write_timer () =
+        write_deadline := Float.infinity;
+        write_on_timeout := ignore
       in
       let maybe_finish_drain () =
         if
@@ -646,27 +760,20 @@ module Make (R : RUNNER) = struct
       let update_conn_timer ~activity () =
         let mode = desired_mode () in
         if mode <> !conn_mode || (activity && mode = Idle) then (
-          !conn_timer ();
-          conn_timer := ignore;
           conn_mode := mode;
-          match mode with
-          | None_ -> ()
+          (match mode with
+          | None_ -> conn_deadline := Float.infinity
           | Initial | Partial_head ->
-              if Float.is_finite t.config.header_timeout then
-                conn_timer :=
-                  R.timer t.scope t.config.header_timeout (fun () ->
-                      conn_timer := ignore;
-                      conn_mode := None_;
-                      Connection.timeout c "header timeout";
-                      arm_close_timer ())
+              conn_deadline :=
+                if Float.is_finite t.config.header_timeout then
+                  R.now () +. t.config.header_timeout
+                else Float.infinity
           | Idle ->
-              if Float.is_finite t.config.idle_timeout then
-                conn_timer :=
-                  R.timer t.scope t.config.idle_timeout (fun () ->
-                      conn_timer := ignore;
-                      conn_mode := None_;
-                      Connection.shutdown c;
-                      arm_close_timer ()))
+              conn_deadline :=
+                if Float.is_finite t.config.idle_timeout then
+                  R.now () +. t.config.idle_timeout
+                else Float.infinity);
+          ensure_timer ())
       in
       update_conn_timer_ref := update_conn_timer;
       let set_writing w =
@@ -683,7 +790,8 @@ module Make (R : RUNNER) = struct
             (fun () ->
               R.protect
                 (fun () ->
-                  write_loop t c socket ~close ~arm_close_timer ~set_writing)
+                  write_loop t c socket ~close ~arm_close_timer ~set_writing
+                    ~start_write_timer ~stop_write_timer)
                 ~finally:(fun () ->
                   writer_ended := true;
                   Option.iter (fun k -> k ()) !writer_done))
@@ -705,9 +813,7 @@ module Make (R : RUNNER) = struct
                     fun () -> writer_done := None))
             ~finally:(fun () ->
               closing := true;
-              !conn_timer ();
-              conn_timer := ignore;
-              conn_mode := None_;
+              cancel_timer ();
               if not !writer_ended then Connection.shutdown c;
               entry.close_timer ();
               entry.close_timer <- ignore;

@@ -3,8 +3,11 @@
      dune exec --profile release bench/bench_httpd.exe -- [OPTIONS]
    Options:
      --driver all|eio|lwt|async   which drivers to run (default: all)
+     --mode all|h1|h2c|h2/ocaml-tls|h2/openssl
+                                  which transport(s) to run (default: all)
      --duration SEC               seconds per workload (default: 1.5)
      --quick                      short smoke run (duration 0.25s)
+     --memprof                    print top allocation sites (Gc.Memprof)
 
    In loopback mode, client and server share one process, so CPU and
    allocation figures cover both sides. *)
@@ -536,38 +539,137 @@ let run_async ~duration modes =
   Deferred.upon (go modes) (fun () -> Async_unix.Shutdown.shutdown 0);
   Core.never_returns (Async_unix.Scheduler.go ())
 
+let memprof_sites : (string, int ref) Hashtbl.t = Hashtbl.create 128
+
+let start_memprof () =
+  Hashtbl.clear memprof_sites;
+  let track (a : Gc.Memprof.allocation) =
+    let slots =
+      Option.value ~default:[||] (Printexc.backtrace_slots a.callstack)
+    in
+    let key =
+      let rec go i =
+        if i >= Array.length slots then "?"
+        else
+          match Printexc.Slot.location slots.(i) with
+          | Some l ->
+              let base = Filename.basename l.filename in
+              if
+                List.mem base
+                  [
+                    "list.ml";
+                    "bytes.ml";
+                    "string.ml";
+                    "buffer.ml";
+                    "bigstringaf.ml";
+                    "bigarray.ml";
+                    "faraday.ml";
+                    "angstrom.ml";
+                    "cstruct.ml";
+                  ]
+              then go (i + 1)
+              else Printf.sprintf "%s:%d" l.filename l.line_number
+          | None -> go (i + 1)
+      in
+      go 0
+    in
+    let c =
+      match Hashtbl.find_opt memprof_sites key with
+      | Some r -> r
+      | None ->
+          let r = ref 0 in
+          Hashtbl.add memprof_sites key r;
+          r
+    in
+    c := !c + a.n_samples;
+    None
+  in
+  Gc.Memprof.start ~sampling_rate:1e-3 ~callstack_size:16
+    { Gc.Memprof.null_tracker with alloc_minor = track; alloc_major = track }
+
+let stop_memprof () =
+  Gc.Memprof.stop ();
+  let items =
+    Hashtbl.fold (fun k r acc -> (!r, k) :: acc) memprof_sites []
+    |> List.sort (fun (a, _) (b, _) -> compare b a)
+  in
+  let total = List.fold_left (fun s (n, _) -> s + n) 0 items in
+  Printf.printf "\nTop allocation sites (%d samples):\n" total;
+  let rec take k = function
+    | [] -> ()
+    | _ when k = 0 -> ()
+    | (n, site) :: rest ->
+        Printf.printf "  %5.1f%%  %6d  %s\n"
+          (100. *. float n /. float (max 1 total))
+          n site;
+        take (k - 1) rest
+  in
+  take 15 items
+
 let () =
-  let driver = ref "all" and duration = ref 1.5 in
+  let driver = ref "all"
+  and mode_filter = ref "all"
+  and duration = ref 1.5
+  and use_memprof = ref false in
   let specs =
     [
       ( "--driver",
         Arg.Set_string driver,
         "all|eio|lwt|async  Driver(s) to benchmark (default: all)" );
+      ( "--mode",
+        Arg.Set_string mode_filter,
+        "all|h1|h2c|h2/ocaml-tls|h2/openssl  Transport(s) (default: all)" );
       ( "--duration",
         Arg.Set_float duration,
         "SEC  Duration per workload in seconds (default: 1.5)" );
       ( "--quick",
         Arg.Unit (fun () -> duration := 0.25),
         "Short smoke benchmark (0.25s per workload)" );
+      ( "--memprof",
+        Arg.Set use_memprof,
+        "Sample and print top allocation sites with Gc.Memprof" );
     ]
   in
   Arg.parse specs
     (fun s -> raise (Arg.Bad ("unexpected argument: " ^ s)))
-    "bench_httpd.exe [--driver all|eio|lwt|async] [--duration SEC] [--quick]";
+    "bench_httpd.exe [--driver all|eio|lwt|async] [--mode ...] [--duration \
+     SEC] [--quick] [--memprof]";
   let d = !duration in
-  let all_modes = [ H1; H2c; H2_ocaml_tls; H2_openssl ] in
-  let async_modes = [ H1; H2c; H2_ocaml_tls ] in
+  let filter_modes ms =
+    match !mode_filter with
+    | "all" -> ms
+    | wanted ->
+        let kept = List.filter (fun m -> mode_name m = wanted) ms in
+        if kept = [] then (
+          Printf.eprintf "unknown mode %S\n" wanted;
+          exit 2);
+        kept
+  in
+  let all_modes = filter_modes [ H1; H2c; H2_ocaml_tls; H2_openssl ] in
+  let async_modes =
+    if !mode_filter = "h2/openssl" then []
+    else filter_modes [ H1; H2c; H2_ocaml_tls ]
+  in
   Printf.printf
     "httpd loopback benchmark (%.2fs/workload; client+server in one process)\n\n\
      %!"
     d;
+  if !use_memprof then ignore (start_memprof () : Gc.Memprof.t);
+  let finish () = if !use_memprof then stop_memprof () in
   match !driver with
-  | "eio" -> List.iter (run_eio ~duration:d) all_modes
-  | "lwt" -> List.iter (run_lwt ~duration:d) all_modes
-  | "async" -> run_async ~duration:d async_modes
+  | "eio" ->
+      List.iter (run_eio ~duration:d) all_modes;
+      finish ()
+  | "lwt" ->
+      List.iter (run_lwt ~duration:d) all_modes;
+      finish ()
+  | "async" ->
+      at_exit finish;
+      run_async ~duration:d async_modes
   | "all" ->
       List.iter (run_eio ~duration:d) all_modes;
       List.iter (run_lwt ~duration:d) all_modes;
+      at_exit finish;
       run_async ~duration:d async_modes
   | s ->
       Printf.eprintf "unknown driver %S (expected all, eio, lwt, async)\n" s;

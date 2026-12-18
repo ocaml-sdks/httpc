@@ -94,11 +94,17 @@ module Runner = struct
       | [] -> Lwt.return ()
       | x :: rest -> Lwt.bind (s.flow.write x) (fun () -> go rest)
     in
-    let total = List.fold_left (fun n x -> n + String.length x) 0 strings in
     Lwt.catch
       (fun () ->
-        if total <= 65536 then s.flow.write (String.concat "" strings)
-        else go strings)
+        match strings with
+        | [] -> Lwt.return ()
+        | [ x ] -> s.flow.write x
+        | _ ->
+            let total =
+              List.fold_left (fun n x -> n + String.length x) 0 strings
+            in
+            if total <= 65536 then s.flow.write (String.concat "" strings)
+            else go strings)
       (function
         | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
 

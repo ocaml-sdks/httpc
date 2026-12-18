@@ -103,6 +103,7 @@ module Make_runner (T : TLS) = struct
     release : unit Eio.Promise.u;
     in_last : int ref;
     last_done : Eio.Condition.t;
+    mutable wbuf : Cstruct.t option;
     mutable closed : bool;
   }
 
@@ -246,6 +247,7 @@ module Make_runner (T : TLS) = struct
       release;
       in_last;
       last_done;
+      wbuf = None;
       closed = false;
     }
 
@@ -272,24 +274,48 @@ module Make_runner (T : TLS) = struct
       | exception (Httpc.Client.Handshake_refused _ as e) -> raise e
       | exception e -> failwith (message e)
 
+  let write_buf_size = 65536
+
+  let get_wbuf s =
+    match s.wbuf with
+    | Some b -> b
+    | None ->
+        let b = Cstruct.create write_buf_size in
+        s.wbuf <- Some b;
+        b
+
   (* Small writes go as one: a TLS of the runner's own, such as eio-ssl,
-     makes a record of each buffer. *)
+     makes a record of each buffer. Reusing a per-socket Cstruct avoids
+     allocating a fresh Bigarray on every write. *)
   let write s strings =
-    let buffers =
-      match strings with
-      | [ _ ] | [] -> List.map Cstruct.of_string strings
-      | _ ->
-          let length =
-            List.fold_left (fun n s -> n + String.length s) 0 strings
-          in
-          if length <= 65536 then
-            [ Cstruct.of_string (String.concat "" strings) ]
-          else List.map Cstruct.of_string strings
+    let flush_buf wbuf len =
+      if len > 0 then Eio.Flow.write s.flow [ Cstruct.sub wbuf 0 len ]
     in
-    match Eio.Flow.write s.flow buffers with
-    | () -> ()
-    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-    | exception e -> failwith (message e)
+    match strings with
+    | [] -> ()
+    | _ -> (
+        try
+          let wbuf = get_wbuf s in
+          let pos = ref 0 in
+          let write_str str =
+            let slen = String.length str in
+            let soff = ref 0 in
+            while !soff < slen do
+              let space = write_buf_size - !pos in
+              let take = min space (slen - !soff) in
+              Cstruct.blit_from_string str !soff wbuf !pos take;
+              pos := !pos + take;
+              soff := !soff + take;
+              if !pos = write_buf_size then (
+                flush_buf wbuf write_buf_size;
+                pos := 0)
+            done
+          in
+          List.iter write_str strings;
+          flush_buf wbuf !pos
+        with
+        | Eio.Cancel.Cancelled _ as e -> raise e
+        | e -> failwith (message e))
 
   (* Not cancelled with the scope's switch, which would end the connection
      without TLS's close_notify, but given a second, in case the server no
@@ -313,6 +339,7 @@ module Make_runner (T : TLS) = struct
   let close s =
     if not s.closed then (
       s.closed <- true;
+      s.wbuf <- None;
       Eio.Cancel.protect (fun () ->
           Fun.protect
             ~finally:(fun () ->

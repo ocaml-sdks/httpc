@@ -408,10 +408,35 @@ let validate_status status =
   if status < 100 || status > 599 then
     invalid_arg (Printf.sprintf "Httpd: invalid status code %d" status)
 
+let equal_lower s lower =
+  let n = String.length s in
+  n = String.length lower
+  &&
+  let rec go i =
+    if i = n then true
+    else
+      let c = String.unsafe_get s i in
+      let c =
+        if c >= 'A' && c <= 'Z' then Char.unsafe_chr (Char.code c + 32) else c
+      in
+      c = String.unsafe_get lower i && go (i + 1)
+  in
+  go 0
+
+let lowercase_ascii_if_needed s =
+  let n = String.length s in
+  let rec has_upper i =
+    if i = n then false
+    else
+      let c = String.unsafe_get s i in
+      (c >= 'A' && c <= 'Z') || has_upper (i + 1)
+  in
+  if has_upper 0 then String.lowercase_ascii s else s
+
 (* The headers that HTTP/2 does not allow, which a response for HTTP/1.1
    may have (RFC 9113 §8.2.2). *)
 let connection_specific name =
-  match String.lowercase_ascii name with
+  match name with
   | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
   | "upgrade" | "te" ->
       true
@@ -423,26 +448,32 @@ let is_sensitive_response name =
   | _ -> false
 
 let h2_headers headers =
-  let nominated =
-    List.concat_map
-      (fun (n, v) ->
-        if String.lowercase_ascii n = "connection" then
-          List.filter_map
-            (fun s ->
-              let s = String.lowercase_ascii (String.trim s) in
-              if s = "" then None else Some s)
-            (String.split_on_char ',' v)
-        else [])
-      headers
-  in
-  List.fold_left
-    (fun acc (n, v) ->
-      if String.length n > 0 && n.[0] = ':' then acc
-      else
-        let n = String.lowercase_ascii n in
-        if connection_specific n || List.mem n nominated then acc
-        else H2.Headers.add acc ~sensitive:(is_sensitive_response n) n v)
-    H2.Headers.empty headers
+  match headers with
+  | [] -> H2.Headers.empty
+  | _ ->
+      let nominated =
+        if List.exists (fun (n, _) -> equal_lower n "connection") headers then
+          List.concat_map
+            (fun (n, v) ->
+              if equal_lower n "connection" then
+                List.filter_map
+                  (fun s ->
+                    let s = lowercase_ascii_if_needed (String.trim s) in
+                    if s = "" then None else Some s)
+                  (String.split_on_char ',' v)
+              else [])
+            headers
+        else []
+      in
+      List.fold_left
+        (fun acc (n, v) ->
+          if String.length n > 0 && String.unsafe_get n 0 = ':' then acc
+          else
+            let n = lowercase_ascii_if_needed n in
+            if connection_specific n || (nominated <> [] && List.mem n nominated)
+            then acc
+            else H2.Headers.add acc ~sensitive:(is_sensitive_response n) n v)
+        H2.Headers.empty headers
 
 let check_respond r =
   if r.responded then invalid_arg "Httpd.Connection: a second response";
@@ -451,9 +482,9 @@ let check_respond r =
 let has_connection_close headers =
   List.exists
     (fun (n, v) ->
-      String.lowercase_ascii n = "connection"
+      equal_lower n "connection"
       && List.exists
-           (fun s -> String.lowercase_ascii (String.trim s) = "close")
+           (fun s -> equal_lower (String.trim s) "close")
            (String.split_on_char ',' v))
     headers
 
@@ -461,7 +492,7 @@ let unread_body_too_large r =
   match
     List.find_map
       (fun (n, v) ->
-        if String.lowercase_ascii n = "content-length" then
+        if equal_lower n "content-length" then
           Int64.of_string_opt (String.trim v)
         else None)
       r.headers
@@ -616,30 +647,59 @@ let abort ?(reason = "the response was aborted") r =
 
 (* {1 The codecs} *)
 
+(* Coalesce small iovec lists (<= 64 KiB) into a single string directly from
+   the codec's bigstrings, avoiding intermediate per-iovec strings and a second
+   concatenation copy in the drivers. *)
 let strings_of_iovecs buffer_of iovecs =
-  List.map
-    (fun iov ->
+  match iovecs with
+  | [] -> []
+  | [ iov ] ->
       let buffer, off, len = buffer_of iov in
-      Bigstringaf.substring buffer ~off ~len)
-    iovecs
+      [ Bigstringaf.substring buffer ~off ~len ]
+  | _ ->
+      let total =
+        List.fold_left
+          (fun acc iov ->
+            let _, _, len = buffer_of iov in
+            acc + len)
+          0 iovecs
+      in
+      if total <= 65536 then (
+        let dst = Bytes.create total in
+        let pos = ref 0 in
+        List.iter
+          (fun iov ->
+            let buffer, off, len = buffer_of iov in
+            Bigstringaf.blit_to_bytes buffer ~src_off:off dst ~dst_off:!pos ~len;
+            pos := !pos + len)
+          iovecs;
+        [ Bytes.unsafe_to_string dst ])
+      else
+        List.map
+          (fun iov ->
+            let buffer, off, len = buffer_of iov in
+            Bigstringaf.substring buffer ~off ~len)
+          iovecs
 
 let parse_expect headers =
-  let tokens =
-    List.concat_map
-      (fun (n, v) ->
-        if String.lowercase_ascii n = "expect" then
-          List.filter_map
-            (fun s ->
-              let s = String.trim s in
-              if s = "" then None else Some (String.lowercase_ascii s))
-            (String.split_on_char ',' v)
-        else [])
-      headers
-  in
-  match tokens with
-  | [] -> `None
-  | _ when List.for_all (fun s -> s = "100-continue") tokens -> `Continue
-  | _ -> `Unsupported
+  if not (List.exists (fun (n, _) -> equal_lower n "expect") headers) then `None
+  else
+    let tokens =
+      List.concat_map
+        (fun (n, v) ->
+          if equal_lower n "expect" then
+            List.filter_map
+              (fun s ->
+                let s = String.trim s in
+                if s = "" then None else Some (lowercase_ascii_if_needed s))
+              (String.split_on_char ',' v)
+          else [])
+        headers
+    in
+    match tokens with
+    | [] -> `None
+    | _ when List.for_all (fun s -> s = "100-continue") tokens -> `Continue
+    | _ -> `Unsupported
 
 let request_of_h1 t q =
   let req = H.Reqd.request q in
@@ -832,9 +892,8 @@ let tap_bytes t ~off ~len =
   match t.tap with
   | None -> ()
   | Some tap when t.failure = None && len > 0 ->
-      let events =
-        H2_tap.feed_bigstring tap (Bigstringaf.sub t.plain ~off ~len) ~len
-      in
+      let bs = if off = 0 then t.plain else Bigstringaf.sub t.plain ~off ~len in
+      let events = H2_tap.feed_bigstring tap bs ~len in
       handle_tap_events t events
   | Some _ -> ()
 

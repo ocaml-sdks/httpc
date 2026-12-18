@@ -66,6 +66,7 @@ module Runner = struct
     clock : float Eio.Time.clock_ty Eio.Resource.t;
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
     tcp : Eio.Flow.two_way_ty Eio.Resource.t;
+    mutable wbuf : Cstruct.t option;
     mutable closed : bool;
   }
 
@@ -90,6 +91,7 @@ module Runner = struct
       clock :> float Eio.Time.clock_ty Eio.Resource.t;
       flow;
       tcp;
+      wbuf = None;
       closed = false;
     }
 
@@ -109,22 +111,45 @@ module Runner = struct
       | exception _ when s.closed -> 0
       | exception e -> failwith (message e)
 
+  let write_buf_size = 65536
+
+  let get_wbuf s =
+    match s.wbuf with
+    | Some b -> b
+    | None ->
+        let b = Cstruct.create write_buf_size in
+        s.wbuf <- Some b;
+        b
+
   let write s strings =
-    let buffers =
-      match strings with
-      | [ _ ] | [] -> List.map Cstruct.of_string strings
-      | _ ->
-          let length =
-            List.fold_left (fun n s -> n + String.length s) 0 strings
-          in
-          if length <= 65536 then
-            [ Cstruct.of_string (String.concat "" strings) ]
-          else List.map Cstruct.of_string strings
+    let flush_buf wbuf len =
+      if len > 0 then Eio.Flow.write s.flow [ Cstruct.sub wbuf 0 len ]
     in
-    match Eio.Flow.write s.flow buffers with
-    | () -> ()
-    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-    | exception e -> failwith (message e)
+    match strings with
+    | [] -> ()
+    | _ -> (
+        try
+          let wbuf = get_wbuf s in
+          let pos = ref 0 in
+          let write_str str =
+            let slen = String.length str in
+            let soff = ref 0 in
+            while !soff < slen do
+              let space = write_buf_size - !pos in
+              let take = min space (slen - !soff) in
+              Cstruct.blit_from_string str !soff wbuf !pos take;
+              pos := !pos + take;
+              soff := !soff + take;
+              if !pos = write_buf_size then (
+                flush_buf wbuf write_buf_size;
+                pos := 0)
+            done
+          in
+          List.iter write_str strings;
+          flush_buf wbuf !pos
+        with
+        | Eio.Cancel.Cancelled _ as e -> raise e
+        | e -> failwith (message e))
 
   let write_last s strings =
     Eio.Cancel.protect (fun () ->
@@ -137,6 +162,7 @@ module Runner = struct
   let close s =
     if not s.closed then (
       s.closed <- true;
+      s.wbuf <- None;
       Eio.Cancel.protect (fun () ->
           let shutdown flow = try Eio.Flow.shutdown flow `All with _ -> () in
           shutdown s.flow;

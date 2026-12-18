@@ -11,3 +11,35 @@
   eio
   eio_main
   unix))
+
+; httpd throughput and latency across Eio, Lwt, Async, ocaml-tls, and OpenSSL.
+
+(executable
+ (name bench_httpd)
+ (libraries
+  httpc
+  httpd
+  navette-eio.httpc
+  navette-eio.httpd
+  navette-eio-ssl.httpc
+  navette-eio-ssl.httpd
+  navette-lwt.httpc
+  navette-lwt.httpd
+  navette-lwt-ssl.httpc
+  navette-lwt-ssl.httpd
+  navette-async.httpc
+  navette-async.httpd
+  tls
+  x509
+  ipaddr
+  ptime
+  ptime.clock.os
+  mirage-crypto-rng.unix
+  eio
+  eio_main
+  lwt
+  lwt.unix
+  async_kernel
+  async_unix
+  core
+  unix))

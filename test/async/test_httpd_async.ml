@@ -12,9 +12,22 @@ let return = Deferred.return
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
-let handler (req : Httpd_async.request) =
+let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_async.request)
+    =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
   match req.target with
+  | "/slow" ->
+      on_slow ();
+      let* () = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.05) in
+      return (Httpd_async.response 200 (String (tag ^ " slow-ok")))
+  | "/hold" ->
+      on_hold ();
+      let* () = release_hold () in
+      return (Httpd_async.response 200 (String (tag ^ " held")))
+  | "/big" ->
+      on_big ();
+      return
+        (Httpd_async.response 200 (String (String.make (4 * 1024 * 1024) 'w')))
   | "/echo" -> (
       let* b = Httpd_async.Body.to_string req.body in
       match b with
@@ -51,8 +64,12 @@ let fetch ?(meth = `GET) ?(body = Httpc_async.Empty) client url =
           print "body err: %s" (C.error_to_string e);
           return ())
 
-let with_server ?tls ?config f =
-  let server = Httpd_async.create ?tls ?config handler in
+let with_server ?tls ?config ?(on_slow = ignore) ?(on_hold = ignore)
+    ?(release_hold = fun () -> return ()) ?(on_big = ignore) f =
+  let server =
+    Httpd_async.create ?tls ?config
+      (handler ~on_slow ~on_hold ~release_hold ~on_big)
+  in
   let sock =
     Socket.create Socket.Type.tcp |> fun s ->
     Socket.bind_inet s
@@ -115,16 +132,251 @@ let main () =
         return ())
   in
   print "== ocaml-tls HTTPS HTTP/2";
+  let* () =
+    with_server
+      ~tls:(server_tls [ "h2"; "http/1.1" ])
+      (fun ~port ~server:_ ->
+        let c = Httpc_async.create ~tls:client_tls () in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/tls2" port) in
+        let* () =
+          fetch ~meth:`POST ~body:(Httpc_async.String "sec") c
+            (Printf.sprintf "https://127.0.0.1:%d/echo" port)
+        in
+        Httpc_async.close c;
+        return ())
+  in
+  let rec wait_conns_zero server n =
+    if Httpd_async.connections server = 0 || n = 0 then return ()
+    else
+      let* () = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.02) in
+      wait_conns_zero server (n - 1)
+  in
+  let connect_raw port =
+    let s = Socket.create Socket.Type.tcp in
+    Socket.connect s
+      (Socket.Address.Inet.create Async_unix.Unix.Inet_addr.localhost ~port)
+  in
+  let write_all fd s =
+    let rec go off =
+      if off >= String.length s then return ()
+      else
+        match
+          Async_unix.Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+              Unix.single_write_substring ufd s off (String.length s - off))
+        with
+        | `Ok n -> go (off + n)
+        | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
+            let* r = Async_unix.Fd.ready_to fd `Write in
+            match r with `Ready -> go off | _ -> return ())
+        | _ -> return ()
+    in
+    go 0
+  in
+  let read_once fd =
+    let buf = Bytes.create 256 in
+    let rec go () =
+      match
+        Async_unix.Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+            Unix.read ufd buf 0 (Bytes.length buf))
+      with
+      | `Ok n -> return (Bytes.sub_string buf 0 n)
+      | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
+          let* r = Async_unix.Fd.ready_to fd `Read in
+          match r with `Ready -> go () | _ -> return "")
+      | _ -> return ""
+    in
+    go ()
+  in
+  let read_all_fd fd =
+    let out = Buffer.create 256 in
+    let rec go () =
+      let* s = read_once fd in
+      if s = "" then return (Buffer.contents out)
+      else (
+        Buffer.add_string out s;
+        go ())
+    in
+    go ()
+  in
+  let contains haystack needle =
+    let hn = String.length haystack and nn = String.length needle in
+    let rec go i =
+      if i + nn > hn then false
+      else if String.sub haystack i nn = needle then true
+      else go (i + 1)
+    in
+    go 0
+  in
+  print "== graceful drain";
+  let started = Async_kernel.Ivar.create () in
+  let* () =
+    with_server
+      ~on_slow:(fun () -> Async_kernel.Ivar.fill_if_empty started ())
+      (fun ~port ~server ->
+        let c = Httpc_async.create () in
+        let req = fetch c (Printf.sprintf "http://127.0.0.1:%d/slow" port) in
+        let* () = Async_kernel.Ivar.read started in
+        let* () = Httpd_async.drain ~timeout:2. server in
+        let* () = req in
+        print "drained: conns=%d" (Httpd_async.connections server);
+        Httpc_async.close c;
+        return ())
+  in
+  print "== Expect: 100-continue and 417";
+  let* () =
+    with_server (fun ~port ~server:_ ->
+        let* s1 = connect_raw port in
+        let fd1 = Socket.fd s1 in
+        let* () =
+          write_all fd1
+            "POST /echo HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Expect: 100-continue\r\n\
+             Content-Length: 5\r\n\
+             Connection: close\r\n\
+             \r\n"
+        in
+        let* first = read_once fd1 in
+        let* () = write_all fd1 "hello" in
+        let* rest = read_all_fd fd1 in
+        let* () = Async_unix.Fd.close fd1 in
+        print "100-continue: got100=%b got200=%b gotbody=%b"
+          (contains first "100 Continue")
+          (contains (first ^ rest) "200 OK")
+          (contains (first ^ rest) "hello");
+        let* s2 = connect_raw port in
+        let fd2 = Socket.fd s2 in
+        let* () =
+          write_all fd2
+            "POST /echo HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Expect: bogus\r\n\
+             Content-Length: 5\r\n\
+             Connection: close\r\n\
+             \r\n"
+        in
+        let* r2 = read_all_fd fd2 in
+        let* () = Async_unix.Fd.close fd2 in
+        print "unsupported expect: got417=%b" (contains r2 "417");
+        return ())
+  in
+  print "== header_timeout";
+  let* () =
+    with_server
+      ~config:{ Httpd.Server.default_config with header_timeout = 0.15 }
+      (fun ~port ~server ->
+        let* s = connect_raw port in
+        let fd = Socket.fd s in
+        let* resp = read_all_fd fd in
+        let* () = Async_unix.Fd.close fd in
+        let* () = wait_conns_zero server 100 in
+        print "header_timeout closed: empty=%b conns=%d" (resp = "")
+          (Httpd_async.connections server);
+        return ())
+  in
+  print "== idle_timeout";
+  let* () =
+    with_server ~config:{ Httpd.Server.default_config with idle_timeout = 0.15 }
+      (fun ~port ~server ->
+        let* s = connect_raw port in
+        let fd = Socket.fd s in
+        let* () = write_all fd "GET /hi HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+        let* resp = read_all_fd fd in
+        let* () = Async_unix.Fd.close fd in
+        let* () = wait_conns_zero server 100 in
+        print "idle_timeout closed: got200=%b conns=%d" (contains resp "200 OK")
+          (Httpd_async.connections server);
+        return ())
+  in
+  print "== read_timeout";
+  let* () =
+    with_server ~config:{ Httpd.Server.default_config with read_timeout = 0.15 }
+      (fun ~port ~server ->
+        let* s = connect_raw port in
+        let fd = Socket.fd s in
+        let* () =
+          write_all fd
+            "POST /echo HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Length: 10\r\n\
+             \r\n\
+             hi"
+        in
+        let* resp = read_all_fd fd in
+        let* () = Async_unix.Fd.close fd in
+        let* () = wait_conns_zero server 100 in
+        print "read_timeout: closed=%b conns=%d"
+          (resp = "" || contains resp "500")
+          (Httpd_async.connections server);
+        return ())
+  in
+  print "== write_timeout";
+  let big_started = Async_kernel.Ivar.create () in
+  let* () =
+    with_server
+      ~config:{ Httpd.Server.default_config with write_timeout = 0.15 }
+      ~on_big:(fun () -> Async_kernel.Ivar.fill_if_empty big_started ())
+      (fun ~port ~server ->
+        let s = Socket.create Socket.Type.tcp in
+        ignore
+          (Async_unix.Fd.with_file_descr (Socket.fd s) (fun ufd ->
+               try Unix.setsockopt_int ufd Unix.SO_RCVBUF 4096 with _ -> ()));
+        let* s =
+          Socket.connect s
+            (Socket.Address.Inet.create Async_unix.Unix.Inet_addr.localhost
+               ~port)
+        in
+        let fd = Socket.fd s in
+        let* () =
+          write_all fd
+            "GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        in
+        let* () = Async_kernel.Ivar.read big_started in
+        let* () = wait_conns_zero server 100 in
+        let* () = Async_unix.Fd.close fd in
+        print "write_timeout closed: conns=%d" (Httpd_async.connections server);
+        return ())
+  in
+  print "== max_connections";
+  let held = Async_kernel.Ivar.create () in
+  let rel = Async_kernel.Ivar.create () in
   with_server
-    ~tls:(server_tls [ "h2"; "http/1.1" ])
-    (fun ~port ~server:_ ->
-      let c = Httpc_async.create ~tls:client_tls () in
-      let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/tls2" port) in
-      let* () =
-        fetch ~meth:`POST ~body:(Httpc_async.String "sec") c
-          (Printf.sprintf "https://127.0.0.1:%d/echo" port)
+    ~config:
+      {
+        Httpd.Server.default_config with
+        protocols = [ `Http1 ];
+        max_connections = 1;
+      }
+    ~on_hold:(fun () -> Async_kernel.Ivar.fill_if_empty held ())
+    ~release_hold:(fun () -> Async_kernel.Ivar.read rel)
+    (fun ~port ~server ->
+      let url p = Printf.sprintf "http://127.0.0.1:%d%s" port p in
+      let c1 =
+        Httpc_async.create
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
       in
-      Httpc_async.close c;
+      let c2 =
+        Httpc_async.create
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      in
+      let p1 = fetch c1 (url "/hold") in
+      let* () = Async_kernel.Ivar.read held in
+      print "while held: conns=%d" (Httpd_async.connections server);
+      let* r2 =
+        Httpc_async.send c2
+          { meth = `GET; url = url "/excess"; headers = []; body = Empty }
+      in
+      (match r2 with
+      | Error _ -> print "excess rejected"
+      | Ok _ -> print "excess unexpectedly succeeded");
+      Async_kernel.Ivar.fill_if_empty rel ();
+      let* () = p1 in
+      Httpc_async.close c1;
+      let* () = wait_conns_zero server 100 in
+      let* () = fetch c2 (url "/after") in
+      Httpc_async.close c2;
       return ())
 
 let () =

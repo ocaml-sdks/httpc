@@ -2441,11 +2441,31 @@ module Make (R : RUNNER) = struct
                           perform t h conn ?timeout ~response_timeout
                             ~read_timeout ~gzip ~upgrade u req
                         else (
-                          (* It went away, or closed, since it was given. *)
+                          (* It went away, filled up, or closed since it was
+                             given. If it is still open (e.g. HTTP/2
+                             MAX_CONCURRENT_STREAMS dropped), wait for room as
+                             normal. If it closed: a reused connection may have
+                             gone idle, so retry once on a fresh one; a fresh
+                             connection that closed before anything was sent
+                             fails immediately instead of looping. *)
                           changed t h conn;
-                          attempt ~check_down:false t ?timeout ~response_timeout
-                            ~read_timeout ~gzip ~upgrade ~queued_until
-                            ~idempotent ~unused_only req)))))
+                          if not (Connection.is_closed conn.c) then
+                            attempt ~check_down:false t ?timeout
+                              ~response_timeout ~read_timeout ~gzip ~upgrade
+                              ~queued_until ~idempotent ~unused_only req
+                          else if conn.served > 0 && not unused_only then
+                            attempt ~check_down:false t ?timeout
+                              ~response_timeout ~read_timeout ~gzip ~upgrade
+                              ~queued_until ~idempotent ~unused_only:true req
+                          else
+                            let reason =
+                              match Connection.failure conn.c with
+                              | Some m -> `Failed m
+                              | None -> `Closed_before_response
+                            in
+                            return
+                              (Error { sent = false; reused = false; reason })))
+                )))
 
   let send t = send_ ~upgrade:None t
 

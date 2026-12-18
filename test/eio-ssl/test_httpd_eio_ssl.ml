@@ -9,9 +9,13 @@ module C = Httpc.Client
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
-let handler (req : Httpd_eio_ssl.request) =
+let handler ~clock ~on_slow (req : Httpd_eio_ssl.request) =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
   match req.target with
+  | "/slow" ->
+      on_slow ();
+      Eio.Time.sleep clock 0.05;
+      Httpd_eio_ssl.response 200 (String (tag ^ " slow-ok"))
   | "/echo" -> (
       match Httpd_eio_ssl.Body.to_string req.body with
       | Ok b -> Httpd_eio_ssl.response 200 (String (tag ^ " " ^ b))
@@ -28,9 +32,12 @@ let fetch ?(meth = `GET) ?(body = Httpc_eio_ssl.Empty) client url =
       | Ok b -> print "%d %s" resp.status b
       | Error e -> print "body err: %s" (C.error_to_string e))
 
-let with_server ~net ~clock ?context ?tls ?config f =
+let with_server ~net ~clock ?context ?tls ?config ?(on_slow = ignore) f =
   Eio.Switch.run @@ fun sw ->
-  let server = Httpd_eio_ssl.create ?context ?tls ?config ~sw ~clock handler in
+  let server =
+    Httpd_eio_ssl.create ?context ?tls ?config ~sw ~clock
+      (handler ~clock ~on_slow)
+  in
   let sock =
     Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
       (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
@@ -81,7 +88,9 @@ let () =
             ~certificates:(`Single ([ Certs.cert ], Certs.key))
             ())
      in
-     ignore (Httpd_eio_ssl.create ~context ~tls ~sw ~clock handler)
+     ignore
+       (Httpd_eio_ssl.create ~context ~tls ~sw ~clock
+          (handler ~clock ~on_slow:ignore))
    with
   | () -> print "unexpected ok"
   | exception Invalid_argument _ -> print "both context and tls rejected");
@@ -136,4 +145,83 @@ let () =
   with_server ~net ~clock (fun ~sw ~port ~server:_ ->
       let c = Httpc_eio_ssl.create ~sw ~net ~clock () in
       fetch c (Printf.sprintf "http://127.0.0.1:%d/plain" port);
+      Httpc_eio_ssl.close c);
+  let wait_conns ~clock server target =
+    let rec loop n =
+      if Httpd_eio_ssl.connections server = target || n = 0 then ()
+      else (
+        Eio.Time.sleep clock 0.02;
+        loop (n - 1))
+    in
+    loop 100
+  in
+  let read_all_flow flow =
+    let buf = Buffer.create 64 and tmp = Cstruct.create 256 in
+    let rec loop () =
+      match Eio.Flow.single_read flow tmp with
+      | n ->
+          Buffer.add_string buf (Cstruct.to_string tmp ~len:n);
+          loop ()
+      | exception End_of_file -> Buffer.contents buf
+      | exception Eio.Io _ -> Buffer.contents buf
+    in
+    loop ()
+  in
+  print "== OpenSSL handshake header_timeout";
+  with_server ~net ~clock ~context:ctx_h2
+    ~config:{ Httpd.Server.default_config with header_timeout = 0.15 }
+    (fun ~sw ~port ~server ->
+      let f =
+        Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      in
+      let resp = read_all_flow f in
+      wait_conns ~clock server 0;
+      print "openssl handshake timeout: empty=%b conns=%d" (resp = "")
+        (Httpd_eio_ssl.connections server));
+  print "== OpenSSL max_connections includes handshaking";
+  with_server ~net ~clock ~context:ctx_h2
+    ~config:{ Httpd.Server.default_config with max_connections = 1 }
+    (fun ~sw ~port ~server ->
+      let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
+      Eio.Switch.run (fun raw_sw ->
+          let _f =
+            Eio.Net.connect ~sw:raw_sw net
+              (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+          in
+          wait_conns ~clock server 1;
+          print "while handshaking: conns=%d" (Httpd_eio_ssl.connections server);
+          match
+            Httpc_eio_ssl.send c
+              {
+                meth = `GET;
+                url = Printf.sprintf "https://127.0.0.1:%d/excess" port;
+                headers = [];
+                body = Empty;
+              }
+          with
+          | Error _ -> print "excess rejected"
+          | Ok _ -> print "excess unexpectedly succeeded");
+      wait_conns ~clock server 0;
+      fetch c (Printf.sprintf "https://127.0.0.1:%d/after" port);
+      Httpc_eio_ssl.close c);
+  print "== OpenSSL graceful drain cancels handshake and finishes HTTP/2";
+  let started, set_started = Eio.Promise.create () in
+  with_server ~net ~clock ~context:ctx_h2
+    ~on_slow:(fun () -> Eio.Promise.resolve set_started ())
+    (fun ~sw ~port ~server ->
+      let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
+      let done_, set_done = Eio.Promise.create () in
+      Eio.Fiber.fork ~sw (fun () ->
+          fetch c (Printf.sprintf "https://127.0.0.1:%d/slow" port);
+          Eio.Promise.resolve set_done ());
+      Eio.Promise.await started;
+      let raw =
+        Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      in
+      wait_conns ~clock server 2;
+      Httpd_eio_ssl.drain ~timeout:2. server;
+      Eio.Promise.await done_;
+      ignore (read_all_flow raw : string);
+      wait_conns ~clock server 0;
+      print "openssl drained: conns=%d" (Httpd_eio_ssl.connections server);
       Httpc_eio_ssl.close c)

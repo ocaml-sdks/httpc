@@ -9,13 +9,21 @@ let ( let* ) = Lwt.bind
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
-let handler ~on_slow (req : Httpd_lwt.request) =
+let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_lwt.request) =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
   match req.target with
   | "/slow" ->
       on_slow ();
       let* () = Lwt_unix.sleep 0.05 in
       Lwt.return (Httpd_lwt.response 200 (String (tag ^ " slow-ok")))
+  | "/hold" ->
+      on_hold ();
+      let* () = release_hold () in
+      Lwt.return (Httpd_lwt.response 200 (String (tag ^ " held")))
+  | "/big" ->
+      on_big ();
+      Lwt.return
+        (Httpd_lwt.response 200 (String (String.make (4 * 1024 * 1024) 'w')))
   | "/echo" -> (
       let* b = Httpd_lwt.Body.to_string req.body in
       match b with
@@ -51,8 +59,12 @@ let fetch ?(meth = `GET) ?(body = Httpc_lwt.Empty) client url =
           print "body err: %s" (C.error_to_string e);
           Lwt.return ())
 
-let with_server ?tls ?config ?(on_slow = ignore) f =
-  let server = Httpd_lwt.create ?tls ?config (handler ~on_slow) in
+let with_server ?tls ?config ?(on_slow = ignore) ?(on_hold = ignore)
+    ?(release_hold = fun () -> Lwt.return ()) ?(on_big = ignore) f =
+  let server =
+    Httpd_lwt.create ?tls ?config
+      (handler ~on_slow ~on_hold ~release_hold ~on_big)
+  in
   let sock = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
   let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
@@ -170,16 +182,205 @@ let main () =
   in
   print "== graceful drain";
   let started, set_started = Lwt.wait () in
+  let* () =
+    with_server
+      ~on_slow:(fun () -> Lwt.wakeup_later set_started ())
+      (fun ~port ~server ->
+        let c = Httpc_lwt.create () in
+        let req = fetch c (Printf.sprintf "http://127.0.0.1:%d/slow" port) in
+        let* () = started in
+        let* () = Httpd_lwt.drain ~timeout:2. server in
+        let* () = req in
+        print "drained: conns=%d" (Httpd_lwt.connections server);
+        Httpc_lwt.close c;
+        Lwt.return ())
+  in
+  let rec wait_conns_zero server n =
+    if Httpd_lwt.connections server = 0 || n = 0 then Lwt.return ()
+    else
+      let* () = Lwt_unix.sleep 0.02 in
+      wait_conns_zero server (n - 1)
+  in
+  let connect_raw port =
+    let fd = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+    let* () =
+      Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+    in
+    Lwt.return fd
+  in
+  let read_all_fd fd =
+    let buf = Buffer.create 256 and tmp = Bytes.create 1024 in
+    let rec loop () =
+      Lwt.catch
+        (fun () ->
+          let* n = Lwt_unix.read fd tmp 0 (Bytes.length tmp) in
+          if n = 0 then Lwt.return (Buffer.contents buf)
+          else (
+            Buffer.add_subbytes buf tmp 0 n;
+            loop ()))
+        (fun _ -> Lwt.return (Buffer.contents buf))
+    in
+    loop ()
+  in
+  let contains haystack needle =
+    let hn = String.length haystack and nn = String.length needle in
+    let rec go i =
+      if i + nn > hn then false
+      else if String.sub haystack i nn = needle then true
+      else go (i + 1)
+    in
+    go 0
+  in
+  print "== Expect: 100-continue and 417";
+  let* () =
+    with_server (fun ~port ~server:_ ->
+        let* fd1 = connect_raw port in
+        let req1 =
+          "POST /echo HTTP/1.1\r\n\
+           Host: localhost\r\n\
+           Expect: 100-continue\r\n\
+           Content-Length: 5\r\n\
+           Connection: close\r\n\
+           \r\n"
+        in
+        let* _ = Lwt_unix.write_string fd1 req1 0 (String.length req1) in
+        let tmp = Bytes.create 256 in
+        let* n = Lwt_unix.read fd1 tmp 0 (Bytes.length tmp) in
+        let first = Bytes.sub_string tmp 0 n in
+        let* _ = Lwt_unix.write_string fd1 "hello" 0 5 in
+        let* rest = read_all_fd fd1 in
+        let* () = Lwt_unix.close fd1 in
+        print "100-continue: got100=%b got200=%b gotbody=%b"
+          (contains first "100 Continue")
+          (contains (first ^ rest) "200 OK")
+          (contains (first ^ rest) "hello");
+        let* fd2 = connect_raw port in
+        let req2 =
+          "POST /echo HTTP/1.1\r\n\
+           Host: localhost\r\n\
+           Expect: bogus\r\n\
+           Content-Length: 5\r\n\
+           Connection: close\r\n\
+           \r\n"
+        in
+        let* _ = Lwt_unix.write_string fd2 req2 0 (String.length req2) in
+        let* r2 = read_all_fd fd2 in
+        let* () = Lwt_unix.close fd2 in
+        print "unsupported expect: got417=%b" (contains r2 "417");
+        Lwt.return ())
+  in
+  print "== header_timeout";
+  let* () =
+    with_server
+      ~config:{ Httpd.Server.default_config with header_timeout = 0.15 }
+      (fun ~port ~server ->
+        let* fd = connect_raw port in
+        let* resp = read_all_fd fd in
+        let* () = Lwt_unix.close fd in
+        let* () = wait_conns_zero server 100 in
+        print "header_timeout closed: empty=%b conns=%d" (resp = "")
+          (Httpd_lwt.connections server);
+        Lwt.return ())
+  in
+  print "== idle_timeout";
+  let* () =
+    with_server ~config:{ Httpd.Server.default_config with idle_timeout = 0.15 }
+      (fun ~port ~server ->
+        let* fd = connect_raw port in
+        let req = "GET /hi HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+        let* _ = Lwt_unix.write_string fd req 0 (String.length req) in
+        let* resp = read_all_fd fd in
+        let* () = Lwt_unix.close fd in
+        let* () = wait_conns_zero server 100 in
+        print "idle_timeout closed: got200=%b conns=%d" (contains resp "200 OK")
+          (Httpd_lwt.connections server);
+        Lwt.return ())
+  in
+  print "== read_timeout";
+  let* () =
+    with_server ~config:{ Httpd.Server.default_config with read_timeout = 0.15 }
+      (fun ~port ~server ->
+        let* fd = connect_raw port in
+        let req =
+          "POST /echo HTTP/1.1\r\n\
+           Host: localhost\r\n\
+           Content-Length: 10\r\n\
+           \r\n\
+           hi"
+        in
+        let* _ = Lwt_unix.write_string fd req 0 (String.length req) in
+        let* resp = read_all_fd fd in
+        let* () = Lwt_unix.close fd in
+        let* () = wait_conns_zero server 100 in
+        print "read_timeout: closed=%b conns=%d"
+          (resp = "" || contains resp "500")
+          (Httpd_lwt.connections server);
+        Lwt.return ())
+  in
+  print "== write_timeout";
+  let big_started, set_big_started = Lwt.wait () in
+  let* () =
+    with_server
+      ~config:{ Httpd.Server.default_config with write_timeout = 0.15 }
+      ~on_big:(fun () -> Lwt.wakeup_later set_big_started ())
+      (fun ~port ~server ->
+        let fd =
+          Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0
+        in
+        (try Lwt_unix.setsockopt_int fd Unix.SO_RCVBUF 4096 with _ -> ());
+        let* () =
+          Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+        in
+        let req =
+          "GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        in
+        let* _ = Lwt_unix.write_string fd req 0 (String.length req) in
+        let* () = big_started in
+        let* () = wait_conns_zero server 100 in
+        let* () = Lwt_unix.close fd in
+        print "write_timeout closed: conns=%d" (Httpd_lwt.connections server);
+        Lwt.return ())
+  in
+  print "== max_connections";
+  let held, set_held = Lwt.wait () in
+  let rel, set_rel = Lwt.wait () in
   with_server
-    ~on_slow:(fun () -> Lwt.wakeup_later set_started ())
+    ~config:
+      {
+        Httpd.Server.default_config with
+        protocols = [ `Http1 ];
+        max_connections = 1;
+      }
+    ~on_hold:(fun () -> Lwt.wakeup_later set_held ())
+    ~release_hold:(fun () -> rel)
     (fun ~port ~server ->
-      let c = Httpc_lwt.create () in
-      let req = fetch c (Printf.sprintf "http://127.0.0.1:%d/slow" port) in
-      let* () = started in
-      let* () = Httpd_lwt.drain ~timeout:2. server in
-      let* () = req in
-      print "drained: conns=%d" (Httpd_lwt.connections server);
-      Httpc_lwt.close c;
+      let url p = Printf.sprintf "http://127.0.0.1:%d%s" port p in
+      let c1 =
+        Httpc_lwt.create
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      in
+      let c2 =
+        Httpc_lwt.create
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      in
+      let p1 = fetch c1 (url "/hold") in
+      let* () = held in
+      print "while held: conns=%d" (Httpd_lwt.connections server);
+      let* r2 =
+        Httpc_lwt.send c2
+          { meth = `GET; url = url "/excess"; headers = []; body = Empty }
+      in
+      (match r2 with
+      | Error _ -> print "excess rejected"
+      | Ok _ -> print "excess unexpectedly succeeded");
+      Lwt.wakeup_later set_rel ();
+      let* () = p1 in
+      Httpc_lwt.close c1;
+      let* () = wait_conns_zero server 100 in
+      let* () = fetch c2 (url "/after") in
+      Httpc_lwt.close c2;
       Lwt.return ())
 
 let () =

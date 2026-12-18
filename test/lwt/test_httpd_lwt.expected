@@ -19,3 +19,25 @@ listen stopped
 200 http1 https=false slow-ok
 drained: conns=0
 listen stopped
+== Expect: 100-continue and 417
+100-continue: got100=true got200=true gotbody=true
+unsupported expect: got417=true
+listen stopped
+== header_timeout
+header_timeout closed: empty=true conns=0
+listen stopped
+== idle_timeout
+idle_timeout closed: got200=true conns=0
+listen stopped
+== read_timeout
+read_timeout: closed=true conns=0
+listen stopped
+== write_timeout
+write_timeout closed: conns=0
+listen stopped
+== max_connections
+while held: conns=1
+excess rejected
+200 http1 https=false held
+200 http1 https=false /after
+listen stopped

@@ -17,3 +17,15 @@ listen stopped
 == cleartext fallback
 200 http1 https=false /plain
 listen stopped
+== OpenSSL handshake header_timeout
+openssl handshake timeout: empty=true conns=0
+listen stopped
+== OpenSSL max_connections includes handshaking
+while handshaking: conns=1
+excess rejected
+200 http2 https=true /after
+listen stopped
+== OpenSSL graceful drain cancels handshake and finishes HTTP/2
+200 http2 https=true slow-ok
+openssl drained: conns=0
+listen stopped

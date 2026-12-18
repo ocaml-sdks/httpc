@@ -43,12 +43,6 @@ is not worth it.
 
 - **HTTP/1.1 `Upgrade` / WebSockets.** Support `101 Switching Protocols` on
   `httpd` for server-side WebSockets (mirroring `Httpc.Client.upgrade`).
-- **Benchmarks and driver hardening.** Add `httpd` throughput/latency
-  benchmarks and real-socket integration tests for `header_timeout`,
-  `idle_timeout`, `read_timeout`, `write_timeout`, `max_connections`,
-  `drain`, and `Expect: 100-continue` across all five drivers (including
-  OpenSSL handshake timeouts/limits in `navette-eio-ssl` and
-  `navette-lwt-ssl`).
 
 ## Robustness
 

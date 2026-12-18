@@ -8,13 +8,21 @@ module C = Httpc.Client
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
-let handler ~clock ~on_slow (req : Httpd_eio.request) =
+let handler ~clock ~on_slow ~on_hold ~release_hold ~on_big
+    (req : Httpd_eio.request) =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
   match req.target with
   | "/slow" ->
       on_slow ();
       Eio.Time.sleep clock 0.05;
       Httpd_eio.response 200 (String (tag ^ " slow-ok"))
+  | "/hold" ->
+      on_hold ();
+      release_hold ();
+      Httpd_eio.response 200 (String (tag ^ " held"))
+  | "/big" ->
+      on_big ();
+      Httpd_eio.response 200 (String (String.make (4 * 1024 * 1024) 'w'))
   | "/echo" -> (
       match Httpd_eio.Body.to_string req.body with
       | Ok b -> Httpd_eio.response 200 (String (tag ^ " " ^ b))
@@ -40,10 +48,12 @@ let fetch ?(meth = `GET) ?(body = Httpc_eio.Empty) client url =
       | Ok b -> print "%d %s" resp.status b
       | Error e -> print "body err: %s" (C.error_to_string e))
 
-let with_server ~net ~clock ?tls ?config ?(on_slow = ignore) f =
+let with_server ~net ~clock ?tls ?config ?(on_slow = ignore) ?(on_hold = ignore)
+    ?(release_hold = ignore) ?(on_big = ignore) f =
   Eio.Switch.run @@ fun sw ->
   let server =
-    Httpd_eio.create ?tls ?config ~sw ~clock (handler ~clock ~on_slow)
+    Httpd_eio.create ?tls ?config ~sw ~clock
+      (handler ~clock ~on_slow ~on_hold ~release_hold ~on_big)
   in
   let sock =
     Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
@@ -123,4 +133,165 @@ let () =
       Httpd_eio.drain ~timeout:2. server;
       Eio.Promise.await done_;
       print "drained: conns=%d" (Httpd_eio.connections server);
-      Httpc_eio.close c)
+      Httpc_eio.close c);
+  let wait_conns_zero ~clock server =
+    let rec loop n =
+      if Httpd_eio.connections server = 0 || n = 0 then ()
+      else (
+        Eio.Time.sleep clock 0.02;
+        loop (n - 1))
+    in
+    loop 100
+  in
+  let read_all_flow flow =
+    let buf = Buffer.create 256 and tmp = Cstruct.create 1024 in
+    let rec loop () =
+      match Eio.Flow.single_read flow tmp with
+      | n ->
+          Buffer.add_string buf (Cstruct.to_string tmp ~len:n);
+          loop ()
+      | exception End_of_file -> Buffer.contents buf
+      | exception Eio.Io _ -> Buffer.contents buf
+    in
+    loop ()
+  in
+  let contains haystack needle =
+    let hn = String.length haystack and nn = String.length needle in
+    let rec go i =
+      if i + nn > hn then false
+      else if String.sub haystack i nn = needle then true
+      else go (i + 1)
+    in
+    go 0
+  in
+  print "== Expect: 100-continue and 417";
+  with_server ~net ~clock (fun ~sw ~port ~server:_ ->
+      let addr = `Tcp (Eio.Net.Ipaddr.V4.loopback, port) in
+      let f1 = Eio.Net.connect ~sw net addr in
+      Eio.Flow.copy_string
+        "POST /echo HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Expect: 100-continue\r\n\
+         Content-Length: 5\r\n\
+         Connection: close\r\n\
+         \r\n"
+        f1;
+      let tmp = Cstruct.create 256 in
+      let n = Eio.Flow.single_read f1 tmp in
+      let first = Cstruct.to_string tmp ~len:n in
+      Eio.Flow.copy_string "hello" f1;
+      let rest = read_all_flow f1 in
+      print "100-continue: got100=%b got200=%b gotbody=%b"
+        (contains first "100 Continue")
+        (contains (first ^ rest) "200 OK")
+        (contains (first ^ rest) "hello");
+      let f2 = Eio.Net.connect ~sw net addr in
+      Eio.Flow.copy_string
+        "POST /echo HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Expect: bogus\r\n\
+         Content-Length: 5\r\n\
+         Connection: close\r\n\
+         \r\n"
+        f2;
+      let r2 = read_all_flow f2 in
+      print "unsupported expect: got417=%b" (contains r2 "417"));
+  print "== header_timeout";
+  with_server ~net ~clock
+    ~config:{ Httpd.Server.default_config with header_timeout = 0.15 }
+    (fun ~sw ~port ~server ->
+      let f =
+        Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      in
+      let resp = read_all_flow f in
+      wait_conns_zero ~clock server;
+      print "header_timeout closed: empty=%b conns=%d" (resp = "")
+        (Httpd_eio.connections server));
+  print "== idle_timeout";
+  with_server ~net ~clock
+    ~config:{ Httpd.Server.default_config with idle_timeout = 0.15 }
+    (fun ~sw ~port ~server ->
+      let f =
+        Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      in
+      Eio.Flow.copy_string "GET /hi HTTP/1.1\r\nHost: localhost\r\n\r\n" f;
+      let resp = read_all_flow f in
+      wait_conns_zero ~clock server;
+      print "idle_timeout closed: got200=%b conns=%d" (contains resp "200 OK")
+        (Httpd_eio.connections server));
+  print "== read_timeout";
+  with_server ~net ~clock
+    ~config:{ Httpd.Server.default_config with read_timeout = 0.15 }
+    (fun ~sw ~port ~server ->
+      let f =
+        Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      in
+      Eio.Flow.copy_string
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhi"
+        f;
+      let resp = read_all_flow f in
+      wait_conns_zero ~clock server;
+      print "read_timeout: closed=%b conns=%d"
+        (resp = "" || contains resp "500")
+        (Httpd_eio.connections server));
+  print "== write_timeout";
+  let big_started, set_big_started = Eio.Promise.create () in
+  with_server ~net ~clock
+    ~config:{ Httpd.Server.default_config with write_timeout = 0.15 }
+    ~on_big:(fun () -> Eio.Promise.resolve set_big_started ())
+    (fun ~sw ~port ~server ->
+      let f =
+        Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+      in
+      (match Eio_unix.Resource.fd_opt f with
+      | Some fd ->
+          Eio_unix.Fd.use_exn "rcvbuf" fd (fun ufd ->
+              try Unix.setsockopt_int ufd Unix.SO_RCVBUF 4096 with _ -> ())
+      | None -> ());
+      Eio.Flow.copy_string
+        "GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" f;
+      Eio.Promise.await big_started;
+      wait_conns_zero ~clock server;
+      print "write_timeout closed: conns=%d" (Httpd_eio.connections server));
+  print "== max_connections";
+  let held, set_held = Eio.Promise.create () in
+  let rel, set_rel = Eio.Promise.create () in
+  with_server ~net ~clock
+    ~config:
+      {
+        Httpd.Server.default_config with
+        protocols = [ `Http1 ];
+        max_connections = 1;
+      }
+    ~on_hold:(fun () -> Eio.Promise.resolve set_held ())
+    ~release_hold:(fun () -> Eio.Promise.await rel)
+    (fun ~sw ~port ~server ->
+      let url p = Printf.sprintf "http://127.0.0.1:%d%s" port p in
+      let c1 =
+        Httpc_eio.create
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ~sw ~net ~clock ()
+      in
+      let c2 =
+        Httpc_eio.create
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ~sw ~net ~clock ()
+      in
+      let p1_done, set_p1 = Eio.Promise.create () in
+      Eio.Fiber.fork ~sw (fun () ->
+          fetch c1 (url "/hold");
+          Eio.Promise.resolve set_p1 ());
+      Eio.Promise.await held;
+      print "while held: conns=%d" (Httpd_eio.connections server);
+      (match
+         Httpc_eio.send c2
+           { meth = `GET; url = url "/excess"; headers = []; body = Empty }
+       with
+      | Error _ -> print "excess rejected"
+      | Ok _ -> print "excess unexpectedly succeeded");
+      Eio.Promise.resolve set_rel ();
+      Eio.Promise.await p1_done;
+      Httpc_eio.close c1;
+      wait_conns_zero ~clock server;
+      fetch c2 (url "/after");
+      Httpc_eio.close c2)

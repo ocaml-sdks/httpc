@@ -10,9 +10,13 @@ let ( let* ) = Lwt.bind
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
-let handler (req : Httpd_lwt_ssl.request) =
+let handler ~on_slow (req : Httpd_lwt_ssl.request) =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
   match req.target with
+  | "/slow" ->
+      on_slow ();
+      let* () = Lwt_unix.sleep 0.05 in
+      Lwt.return (Httpd_lwt_ssl.response 200 (String (tag ^ " slow-ok")))
   | "/echo" -> (
       let* b = Httpd_lwt_ssl.Body.to_string req.body in
       match b with
@@ -43,8 +47,8 @@ let fetch ?(meth = `GET) ?(body = Httpc_lwt_ssl.Empty) client url =
           print "body err: %s" (C.error_to_string e);
           Lwt.return ())
 
-let with_server ?context ?tls ?config f =
-  let server = Httpd_lwt_ssl.create ?context ?tls ?config handler in
+let with_server ?context ?tls ?config ?(on_slow = ignore) f =
+  let server = Httpd_lwt_ssl.create ?context ?tls ?config (handler ~on_slow) in
   let sock = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
   let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
@@ -81,7 +85,7 @@ let main ca_file cert_file key_file =
             ~certificates:(`Single ([ Certs.cert ], Certs.key))
             ())
      in
-     ignore (Httpd_lwt_ssl.create ~context ~tls handler)
+     ignore (Httpd_lwt_ssl.create ~context ~tls (handler ~on_slow:ignore))
    with
   | () -> print "unexpected ok"
   | exception Invalid_argument _ -> print "both context and tls rejected");
@@ -147,9 +151,96 @@ let main ca_file cert_file key_file =
         Lwt.return ())
   in
   print "== cleartext fallback";
-  with_server (fun ~port ~server:_ ->
-      let c = Httpc_lwt_ssl.create () in
-      let* () = fetch c (Printf.sprintf "http://127.0.0.1:%d/plain" port) in
+  let* () =
+    with_server (fun ~port ~server:_ ->
+        let c = Httpc_lwt_ssl.create () in
+        let* () = fetch c (Printf.sprintf "http://127.0.0.1:%d/plain" port) in
+        Httpc_lwt_ssl.close c;
+        Lwt.return ())
+  in
+  let rec wait_conns server target n =
+    if Httpd_lwt_ssl.connections server = target || n = 0 then Lwt.return ()
+    else
+      let* () = Lwt_unix.sleep 0.02 in
+      wait_conns server target (n - 1)
+  in
+  let connect_raw port =
+    let fd = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+    let* () =
+      Lwt_unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port))
+    in
+    Lwt.return fd
+  in
+  let read_all_fd fd =
+    let buf = Buffer.create 64 and tmp = Bytes.create 256 in
+    let rec loop () =
+      Lwt.catch
+        (fun () ->
+          let* n = Lwt_unix.read fd tmp 0 (Bytes.length tmp) in
+          if n = 0 then Lwt.return (Buffer.contents buf)
+          else (
+            Buffer.add_subbytes buf tmp 0 n;
+            loop ()))
+        (fun _ -> Lwt.return (Buffer.contents buf))
+    in
+    loop ()
+  in
+  print "== OpenSSL handshake header_timeout";
+  let* () =
+    with_server ~context:ctx_h2
+      ~config:{ Httpd.Server.default_config with header_timeout = 0.15 }
+      (fun ~port ~server ->
+        let* fd = connect_raw port in
+        let* resp = read_all_fd fd in
+        let* () = Lwt_unix.close fd in
+        let* () = wait_conns server 0 100 in
+        print "openssl handshake timeout: empty=%b conns=%d" (resp = "")
+          (Httpd_lwt_ssl.connections server);
+        Lwt.return ())
+  in
+  print "== OpenSSL max_connections includes handshaking";
+  let* () =
+    with_server ~context:ctx_h2
+      ~config:{ Httpd.Server.default_config with max_connections = 1 }
+      (fun ~port ~server ->
+        let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+        let* fd = connect_raw port in
+        let* () = wait_conns server 1 100 in
+        print "while handshaking: conns=%d" (Httpd_lwt_ssl.connections server);
+        let* r =
+          Httpc_lwt_ssl.send c
+            {
+              meth = `GET;
+              url = Printf.sprintf "https://127.0.0.1:%d/excess" port;
+              headers = [];
+              body = Empty;
+            }
+        in
+        (match r with
+        | Error _ -> print "excess rejected"
+        | Ok _ -> print "excess unexpectedly succeeded");
+        let* () = Lwt_unix.close fd in
+        let* () = wait_conns server 0 100 in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/after" port) in
+        Httpc_lwt_ssl.close c;
+        Lwt.return ())
+  in
+  print "== OpenSSL graceful drain cancels handshake and finishes HTTP/2";
+  let started, set_started = Lwt.wait () in
+  with_server ~context:ctx_h2
+    ~on_slow:(fun () -> Lwt.wakeup_later set_started ())
+    (fun ~port ~server ->
+      let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+      let req = fetch c (Printf.sprintf "https://127.0.0.1:%d/slow" port) in
+      let* () = started in
+      let* raw = connect_raw port in
+      let* () = wait_conns server 2 100 in
+      let* () = Httpd_lwt_ssl.drain ~timeout:2. server in
+      let* () = req in
+      let* _ = read_all_fd raw in
+      let* () = Lwt_unix.close raw in
+      let* () = wait_conns server 0 100 in
+      print "openssl drained: conns=%d" (Httpd_lwt_ssl.connections server);
       Httpc_lwt_ssl.close c;
       Lwt.return ())
 

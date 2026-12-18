@@ -145,7 +145,7 @@ let report_error t = function
        * The frames that follow, in the bytes already read, are not
        * processed: the reader closes now, not once the GOAWAY frame is
        * written. *)
-      if error <> Error_code.NoError then Reader.stop t.reader;
+      Reader.stop t.reader;
       if error <> Error_code.NoError
       then
         (* The streams still open get no more frames: they fail too, or their
@@ -464,27 +464,24 @@ let handle_headers_block
       else if Headers.trailers_valid headers
       then (
         active_stream.Reqd.trailers_parser <- None;
-        let short_body =
-          match reqd.state with
-          | Active (Open (ActiveMessage request_info), _) ->
-            (match Message.body_length request_info.request.headers with
+        match reqd.state with
+        | Active (Open (ActiveMessage request_info), active_stream) ->
+          let short_body =
+            match Message.body_length request_info.request.headers with
             | `Fixed len ->
               Int64.compare request_info.request_body_bytes len < 0
-            | `Unknown | `Error _ -> false)
-          | _ -> false
-        in
-        if short_body
-        then set_error_and_handle t reqd `Bad_request ProtocolError
-        else (
-          Reqd.deliver_trailer_headers reqd headers;
-          let request_body = Reqd.request_body reqd in
-          (match reqd.state with
-          | Active (Open (ActiveMessage request_info), active_stream) ->
+            | `Unknown | `Error _ -> false
+          in
+          if short_body
+          then set_error_and_handle t reqd `Bad_request ProtocolError
+          else (
+            Reqd.deliver_trailer_headers reqd headers;
+            let request_body = Reqd.request_body reqd in
             if Reqd.requires_output reqd
             then reqd.state <- Active (HalfClosed request_info, active_stream)
-            else Stream.finish_stream reqd Finished
-          | _ -> ());
-          Body.Reader.close request_body))
+            else Stream.finish_stream reqd Finished;
+            Body.Reader.close request_body)
+        | _ -> ())
       else
         (* From RFC7540§8.1.2.1:
          *   Pseudo-header fields MUST NOT appear in trailers. Endpoints MUST
@@ -605,18 +602,16 @@ let trailers_buffer_size flags headers_block =
   max 2 (if Flags.test_end_header flags then len else 2 * len)
 
 let process_trailer_headers t stream active_stream frame_header headers_block =
-  let (Scheduler.Stream { descriptor = reqd; _ }) = stream in
   let { Frame.stream_id; flags; _ } = frame_header in
   let end_stream = Flags.test_end_stream flags in
   if not end_stream
   then
-    (* From RFC7540§8.1:
+    (* From RFC9113§8.1 & §4.3:
      *   A HEADERS frame (and associated CONTINUATION frames) can only appear
-     *   at the start or end of a stream. An endpoint that receives a HEADERS
-     *   frame without the END_STREAM flag set after receiving a final
-     *   (non-informational) status code MUST treat the corresponding request
-     *   or response as malformed (Section 8.1.2.6). *)
-    set_error_and_handle t reqd `Bad_request ProtocolError
+     *   at the start or end of a stream. Because we do not decompress the
+     *   header block here, treat it as a connection error of type
+     *   PROTOCOL_ERROR so the HPACK decoder state cannot desynchronize. *)
+    report_connection_error t Error_code.ProtocolError
   else
     let partial_headers =
       { Stream.parse_state =
@@ -679,7 +674,7 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
         assert false
       (* if we're getting a HEADERS frame at this point, they must be
        * trailers, and the END_STREAM flag needs to be set. *)
-      | Active (Open (FullHeaders | ActiveMessage _), active_stream) ->
+      | Active (Open (ActiveMessage _), active_stream) ->
         process_trailer_headers
           t
           stream
@@ -687,27 +682,13 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
           frame_header
           headers_block
       | Active (HalfClosed _, _)
-      (* From RFC7540§5.1:
-       *   half-closed (remote): [...] If an endpoint receives additional
-       *   frames, other than WINDOW_UPDATE, PRIORITY, or RST_STREAM, for a
-       *   stream that is in this state, it MUST respond with a stream
-       *   error (Section 5.4.2) of type STREAM_CLOSED. *)
-      | Closed { reason = ResetByThem _; _ } ->
-        (* From RFC7540§5.1:
-         *   closed: [...] An endpoint that receives any frame other than
-         *   PRIORITY after receiving a RST_STREAM MUST treat that as a
-         *   stream error (Section 5.4.2) of type STREAM_CLOSED. *)
-        report_stream_error t stream_id Error_code.StreamClosed
-      (* From RFC7540§5.1:
-       *   reserved (local): [...] Receiving any type of frame other than
-       *   RST_STREAM, PRIORITY, or WINDOW_UPDATE on a stream in this state
-       *   MUST be treated as a connection error (Section 5.4.1) of type
-       *   PROTOCOL_ERROR. *)
+      | Active (Open FullHeaders, _)
       | Reserved _ | Closed _ ->
-        (* From RFC7540§5.1:
-         *   Similarly, an endpoint that receives any frames after receiving
-         *   a frame with the END_STREAM flag set MUST treat that as a
-         *   connection error (Section 5.4.1) of type STREAM_CLOSED [...]. *)
+        (* From RFC9113§5.1 & §4.3:
+         *   Receiving a HEADERS frame on a half-closed (remote) or closed
+         *   stream is a STREAM_CLOSED error. Because the header block is not
+         *   decompressed here, treat it as a connection error (Section 5.4.1)
+         *   so the HPACK decoder state cannot desynchronize. *)
         report_connection_error t Error_code.StreamClosed)
 
 let process_data_frame

@@ -95,7 +95,7 @@ let client_data_bytes wire =
   in
   go 24 0L
 
-let trace ~initial_window pieces =
+let trace ~initial_window ~interleave_writes pieces =
   let log = Buffer.create 256 in
   let add fmt = Printf.bprintf log (fmt ^^ "\n") in
   let written = Buffer.create 256 in
@@ -151,21 +151,24 @@ let trace ~initial_window pieces =
     }
   in
   let t = Server_connection.create ~config ~error_handler request_handler in
+  let drain_one_write () =
+    match Server_connection.next_write_operation t with
+    | `Write iovecs ->
+        List.iter
+          (fun { IOVec.buffer; off; len } ->
+            Buffer.add_string written (Bigstringaf.substring buffer ~off ~len))
+          iovecs;
+        Server_connection.report_write_result t (`Ok (IOVec.lengthv iovecs));
+        true
+    | `Yield | `Close _ -> false
+  in
+  let rec drain_writes k =
+    if k < 10_000 && drain_one_write () then drain_writes (k + 1)
+  in
   let pending = ref "" and pieces = ref pieces and eof = ref false in
   let rec loop n =
     if n < 100_000 then
-      let wrote =
-        match Server_connection.next_write_operation t with
-        | `Write iovecs ->
-            List.iter
-              (fun { IOVec.buffer; off; len } ->
-                Buffer.add_string written
-                  (Bigstringaf.substring buffer ~off ~len))
-              iovecs;
-            Server_connection.report_write_result t (`Ok (IOVec.lengthv iovecs));
-            true
-        | `Yield | `Close _ -> false
-      in
+      let wrote = if interleave_writes then drain_one_write () else false in
       match Server_connection.next_read_operation t with
       | `Read -> (
           match !pieces with
@@ -191,10 +194,13 @@ let trace ~initial_window pieces =
                 pending := "";
                 loop (n + 1))
               else add "read after eof")
-      | `Close -> add "close"
+      | `Close ->
+          drain_writes 0;
+          add "close"
       | `Yield -> if wrote then loop (n + 1) else add "yield"
   in
   loop 0;
+  drain_writes 0;
   (Buffer.contents log, Buffer.contents written)
 
 let check input =
@@ -203,20 +209,32 @@ let check input =
     let n = String.length wire in
     let k = Char.code input.[0] * n / 256 in
     let initial_window = 65535 in
-    let whole, written = trace ~initial_window [ wire ] in
-    if Sys.getenv_opt "SHOW" <> None then prerr_string whole;
-    let credited = conn_window_updates_in written in
     let sent_data = client_data_bytes wire in
-    if credited > sent_data then (
-      Printf.eprintf
-        "connection window over-credited: credited=%Ld > data=%Ld\n" credited
-        sent_data;
-      abort ());
-    let two, _ =
-      trace ~initial_window [ String.sub wire 0 k; String.sub wire k (n - k) ]
+    let check_window written =
+      let credited = conn_window_updates_in written in
+      if credited > sent_data then (
+        Printf.eprintf
+          "connection window over-credited: credited=%Ld > data=%Ld\n" credited
+          sent_data;
+        abort ())
     in
+    let pieces_two = [ String.sub wire 0 k; String.sub wire k (n - k) ] in
+    let pieces_bytes = List.init n (fun i -> String.make 1 wire.[i]) in
+    (* 1. Interleaved read+write runs: stress early responses, stream resets,
+       and connection-window refunds across chunking boundaries. *)
+    let _, w1 = trace ~initial_window ~interleave_writes:true [ wire ] in
+    check_window w1;
+    let _, w2 = trace ~initial_window ~interleave_writes:true pieces_two in
+    check_window w2;
+    let _, w3 = trace ~initial_window ~interleave_writes:true pieces_bytes in
+    check_window w3;
+    (* 2. Deterministic reader chunking-invariance check without writer-flush
+       interleaving races. *)
+    let whole, _ = trace ~initial_window ~interleave_writes:false [ wire ] in
+    if Sys.getenv_opt "SHOW" <> None then prerr_string whole;
+    let two, _ = trace ~initial_window ~interleave_writes:false pieces_two in
     let bytes, _ =
-      trace ~initial_window (List.init n (fun i -> String.make 1 wire.[i]))
+      trace ~initial_window ~interleave_writes:false pieces_bytes
     in
     if whole <> two || whole <> bytes then (
       prerr_string

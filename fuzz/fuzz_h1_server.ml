@@ -54,16 +54,18 @@ let trace pieces =
             add "body %d %S trailers %d" id (Buffer.contents buf)
               (List.length trailers);
             let resp_body = if req.meth = `HEAD then "" else "ok" in
-            Reqd.respond_with_string reqd
-              (Response.create
-                 ~headers:
-                   (Headers.of_list
-                      [
-                        ( "content-length",
-                          string_of_int (String.length resp_body) );
-                      ])
-                 `OK)
-              resp_body)
+            try
+              Reqd.respond_with_string reqd
+                (Response.create
+                   ~headers:
+                     (Headers.of_list
+                        [
+                          ( "content-length",
+                            string_of_int (String.length resp_body) );
+                        ])
+                   `OK)
+                resp_body
+            with Failure _ -> ())
           ~on_read:(fun bs ~off ~len ->
             Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
             go ())

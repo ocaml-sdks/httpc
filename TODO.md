@@ -58,23 +58,6 @@ is not worth it.
   `idle_timeout`, `read_timeout`, `write_timeout`, `max_connections`, and
   `Expect: 100-continue` across all five drivers (including OpenSSL handshake
   timeouts/limits in `navette-eio-ssl` and `navette-lwt-ssl`).
-- **CI fuzzing findings (run `50380191977` on `4919163`).** Twelve of 14
-  `fuzz_httpd` crashes and 28 of 89 `fuzz_h1_server` crashes are already fixed
-  on `main`; remaining items to address:
-  - `ocaml-h2`: `Reqd.deliver_trailer_headers` (`vendor/ocaml-h2/lib/reqd.ml:602`)
-    hits `assert false` when trailing `HEADERS` arrive before any `DATA` frame
-    (stream still in `Open FullHeaders`) or on a closed/errored stream (28
-    crashes in `fuzz_h2_server`).
-  - `httpd`: `fuzz_httpd` hits `Vrun.run: too much time` (2 crashes, e.g.
-    `id:000010`) when a handler stops reading an HTTP/1.1 body early via
-    `Body.to_string ~max` and malformed trailing bytes follow before EOF.
-  - `fuzz_h1_server`: `on_eof` calls `Reqd.respond_with_string` without
-    guarding against `Failure` after `error_handler` closes the request body
-    (61 crashes).
-  - `fuzz_h2_server`: chunking divergence when multiple malformed frames arrive
-    in one read buffer vs one byte at a time (227 crashes; `parse.ml`
-    processes subsequent frames in the buffer after a connection error before
-    `next_read_operation` is checked).
 
 ## Robustness
 

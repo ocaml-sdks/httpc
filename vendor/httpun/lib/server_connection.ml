@@ -372,7 +372,9 @@ and _final_write_operation_for t reqd =
       Writer.next t.writer
     | Complete ->
       (match Reader.next t.reader with
-      | `Error _ -> Writer.next t.writer
+      | `Error _ ->
+        wakeup_reader t;
+        Writer.next t.writer
       | _ ->
         advance_request_queue t;
         wakeup_reader t;

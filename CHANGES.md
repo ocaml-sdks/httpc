@@ -11,8 +11,16 @@ The first version.
   nothing but the standard library, and works with js_of_ocaml and
   wasm_of_ocaml.
 - `navette-wire`: httpc's copies of httpun and h2, from forks with fixes
-  not released upstream, under other names. For httpc and httpd only: it
-  may change in any version.
+  not released upstream, under other names, the signature of the
+  drivers' runners (`Runner.S`), and a reader of the HTTP/2 frames that
+  h2 does not report. For httpc, httpd and their drivers only: it may
+  change in any version.
+- `httpd`, `Httpd.Server`: an HTTP server for HTTP/1.1 and HTTP/2, over
+  TLS (ALPN) or in clear (HTTP/2 by prior knowledge), written without
+  I/O in a functor over the runner. A handler returns a response for a
+  request; both bodies stream with back-pressure; trailers over HTTP/2; a
+  handler that fails gets a 500, a body that fails ends its response. No
+  driver yet.
 - `httpc`: the connections, the pool and the client, written once
   without I/O and run by the drivers below.
   - HTTP/1.1 over httpun and HTTP/2 over h2, as ALPN chooses, both

@@ -25,14 +25,16 @@ has a page with examples:
 - {{:../navette-async/Httpc_async/index.html}[Httpc_async]}, in
   [navette-async], for Async.
 
-Each package will hold the server's library too, [httpd], which is to
-come.
+Each package will hold the server's library too, [httpd], once its
+drivers are written.
 
 Each of these pulls in {{!Httpc}[httpc]},
 {{:../navette-kit/Navette_kit/index.html}[navette-kit]} and
-[navette-wire], which httpc will share with a server, httpd, which is to
-come. [navette-kit] holds methods, headers as a list of pairs, and the
-parser of URLs; [navette-wire], httpc's copies of httpun and h2.
+[navette-wire], which httpc shares with the server,
+{{:../httpd/Httpd/index.html}[httpd]}. [navette-kit] holds methods,
+headers as a list of pairs, and the parser of URLs; [navette-wire],
+httpc's copies of httpun and h2, and the signature of the drivers'
+runners.
 
 This program fetches a page with Eio and prints it:
 

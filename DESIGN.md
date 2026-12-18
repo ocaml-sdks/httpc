@@ -786,6 +786,37 @@ reqwest allow cleartext anywhere by default (reqwest has an
 allows it. `Cleartext_anywhere` gives libcurl's behaviour, and
 `No_cleartext` refuses every http URL.
 
+### The server
+
+httpd is built as httpc is. `Httpd.Connection`, private for now, is a
+connection without I/O, with the same two loops as httpc's: TLS from
+`Tls.Engine`, then httpun's or h2's server connection. Over TLS, ALPN
+chooses the protocol; in clear, the first bytes do: HTTP/2's preface
+(`PRI * HTTP/2.0`) means HTTP/2 by prior knowledge, anything else
+HTTP/1.1. `Httpd.Server.Make` runs it over a runner, whose signature,
+`Navette_wire.Runner.S`, httpc's `RUNNER` includes: httpd needs no way
+to connect, since the driver accepts the connections.
+
+A handler gets the request's head, and its body as a reader; it returns
+a response whose body is a string or a stream. The server asks the
+stream for its next piece once the last one is written to the socket,
+so a client that does not read stops the handler. The other way, a
+handler that does not read leaves the client stopped by HTTP/1.1's
+socket buffers, or by HTTP/2's window, 1 MiB for each stream by
+default: the tests measure both, through pipes in memory with buffers
+of 64 KiB.
+
+A client may leave in the middle of a request, and neither codec tells
+the handler in every case. h2 closes a stream that the client resets
+without ending a read of its body in progress, so the server reads
+HTTP/2's frames as httpc does (`Navette_wire.H2_tap`), and on a
+RST_STREAM, ends the reads of the requests whose stream h2 has closed.
+httpun does not end the read of a body that the client's end of the
+input cuts short, so the server ends it once the input has ended. And
+once the client has ended its side and has every response, the server
+closes the connection, which httpun would otherwise keep open, waiting
+for the rest of a body that nobody reads.
+
 ### openapi-gen's backends
 
 openapi-gen gets one more backend per runner, next to libcurl and

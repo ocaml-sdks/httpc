@@ -25,8 +25,8 @@ Then pick the package for your concurrency library, and its library
 | Lwt | `navette-lwt` | `navette-lwt.httpc` | `Httpc_lwt` |
 | Async | `navette-async` | `navette-async.httpc` | `Httpc_async` |
 
-Each package will hold the server's library too, `httpd`, which is to
-come. These use ocaml-tls for https. `navette-eio-ssl` and
+Each package will hold the server's library too, `httpd`, once its
+drivers are written (see [The server](#the-server-httpd)). These use ocaml-tls for https. `navette-eio-ssl` and
 `navette-lwt-ssl` use OpenSSL instead, with the libraries
 `navette-eio-ssl.httpc` and `navette-lwt-ssl.httpc`. There is no OpenSSL
 package for Async yet, because async_ssl does not build with OpenSSL 4.
@@ -34,9 +34,10 @@ package for Async yet, because async_ssl does not build with OpenSSL 4.
 [Building](#building).
 
 Each of these pulls in `httpc`, `navette-kit` and `navette-wire`, which
-httpc will share with a server, httpd, which is to come. `navette-kit`
-holds methods, headers as a list of pairs, and the parser of URLs;
-`navette-wire`, httpc's copies of httpun and h2.
+httpc shares with the server, httpd. `navette-kit` holds methods,
+headers as a list of pairs, and the parser of URLs; `navette-wire`,
+httpc's copies of httpun and h2, and the signature of the drivers'
+runners.
 
 This program fetches a page with Eio and prints it:
 
@@ -93,6 +94,16 @@ WebSockets.
 
 [DESIGN.md](DESIGN.md) explains how httpc is built.
 
+## The server, httpd
+
+`httpd`, in this repository too, is an HTTP server for HTTP/1.1 and
+HTTP/2, over TLS or in clear, written as httpc is: once, without I/O, in
+a functor over the driver's runner. A handler takes a request and
+returns its response; both bodies stream, and wait for their reader. Its
+drivers, one in each of the packages above, are not written yet: for
+now, `Httpd.Server.Make` runs on the virtual runner of the tests, which
+check it against httpc.
+
 ## Testing
 
 Most tests run the client on a virtual clock, against HTTP/1.1 and
@@ -127,7 +138,7 @@ older than 1.4. Its development version, at the commit recorded in
 build the packages other than `navette-eio-ssl`:
 
 ```sh
-dune build -p navette-kit,navette-wire,httpc,navette-eio,navette-lwt,navette-lwt-ssl,navette-async @install @runtest
+dune build -p navette-kit,navette-wire,httpc,httpd,navette-eio,navette-lwt,navette-lwt-ssl,navette-async @install @runtest
 ```
 
 ## License

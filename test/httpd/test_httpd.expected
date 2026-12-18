@@ -1,0 +1,98 @@
+== HTTP/1.1 in clear
+200 GET /a?b=c no host, 0 bytes over HTTP/1.1
+200 POST /post no host, 5 bytes over HTTP/1.1
+client connections: 1, server connections: 1
+== HTTP/2 in clear, by prior knowledge
+200 GET /a?b=c to example.test, 0 bytes over HTTP/2
+200 POST /post to example.test, 5 bytes over HTTP/2
+client connections: 1, server connections: 1
+== TLS, where ALPN chooses HTTP/2
+200 GET / to example.test, 0 bytes, https over HTTP/2
+client connections: 1, server connections: 1
+== TLS, where ALPN chooses HTTP/1.1
+200 GET / no host, 0 bytes, https over HTTP/1.1
+client connections: 1, server connections: 1
+== TLS, without ALPN
+200 GET / no host, 0 bytes, https over HTTP/1.1
+client connections: 1, server connections: 1
+== a megabyte back, as it comes, over HTTP/1.1
+200, the same body: true
+client connections: 1, server connections: 1
+== a megabyte back, as it comes, over HTTP/2
+200, the same body: true
+client connections: 1, server connections: 1
+== a stream with trailers, over HTTP/1.1, which drops them
+200 piece 1;piece 2;piece 3;
+client connections: 1, server connections: 1
+== a stream with trailers, over HTTP/2
+200 piece 1;piece 2;piece 3; trailers: grpc-status=0
+client connections: 1, server connections: 1
+== a stream of a known length
+200 fixed
+200 
+client connections: 1, server connections: 1
+== a handler that fails, over HTTP/1.1
+raise: 500 
+body: body: malformed response
+after: 500 
+client connections: 1, server connections: 1
+== a handler that fails, over HTTP/2
+raise: 500 
+body: body: failed
+after: 500 
+client connections: 1, server connections: 1
+== an unread request body, over HTTP/1.1
+first: 200 no need
+second: 200 no need
+client connections: 1, server connections: 1
+== an unread request body, over HTTP/2
+first: 200 no need
+second: 200 no need
+client connections: 1, server connections: 1
+== a client that leaves, over HTTP/1.1
+the server stopped asking for the body: true
+next: 200 short
+client connections: 1, server connections: 1
+== a client that leaves, over HTTP/2
+the server stopped asking for the body: true
+next: 200 short
+client connections: 1, server connections: 1
+== an unread small body, then another request on the connection
+200 no need for /1
+200 no need for /2
+client connections: 1, server connections: 1
+== a slow reader of the request's body, over HTTP/1.1
+before the handler reads, the client gave 70 KB
+200 10000000 bytes
+client connections: 1, server connections: 1
+== a slow reader of the request's body, over HTTP/2
+before the handler reads, the client gave 1050 KB
+200 10000000 bytes
+client connections: 1, server connections: 1
+== a slow reader of the response, over HTTP/1.1
+before the client reads, the server made 70 KB
+client connections: 0, server connections: 0
+== a slow reader of the response, over HTTP/2
+before the client reads, the server made 4200 KB
+client connections: 1, server connections: 1
+== a client that leaves while its body is read, over HTTP/1.1
+the handler's read: error: the client closed the connection during the request's body
+client connections: 0, server connections: 0
+== a client that leaves while its body is read, over HTTP/2
+the handler's read: error: the client reset the request's stream
+client connections: 1, server connections: 1
+== requests at once, over one HTTP/2 connection
+200 /10
+200 /20
+200 /30
+handled in the order: /10 /20 /30 
+connections opened: 1
+client connections: 1, server connections: 1
+== the server closes, over HTTP/1.1
+closed before the response
+server connections after: 0
+client connections: 0, server connections: 0
+== the server closes, over HTTP/2
+closed before the response
+server connections after: 0
+client connections: 0, server connections: 0

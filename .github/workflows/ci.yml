@@ -28,19 +28,19 @@ jobs:
       - uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: ${{ matrix.ocaml }}
-      # httpc, navette-lwt and navette-async on every version; navette-eio needs
-      # OCaml 5.
+      # httpc, httpd, navette-lwt and navette-async on every version;
+      # navette-eio needs OCaml 5.
       - if: matrix.ocaml == '4.14'
         run: |
-          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
-          opam exec -- dune build -p navette-kit,navette-wire,httpc,navette-lwt,navette-lwt-ssl,navette-async @install
-          opam exec -- dune build @@test/runtest @test/lwt/runtest @test/lwt-ssl/runtest @test/async/runtest @fuzz/runtest
+          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
+          opam exec -- dune build -p navette-kit,navette-wire,httpc,httpd,navette-lwt,navette-lwt-ssl,navette-async @install
+          opam exec -- dune build @@test/runtest @test/httpd/runtest @test/lwt/runtest @test/lwt-ssl/runtest @test/async/runtest @fuzz/runtest
       # eio-ssl's release needs Eio before 1.4: its development version,
       # at the commit in vendor/EIO_SSL_VERSION, works with later ones.
       - if: matrix.ocaml != '4.14'
         run: |
           opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
-          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
+          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
           opam exec -- dune build @install
           opam exec -- dune runtest
       # The API documentation, with no odoc warning outside vendor/: the

@@ -129,7 +129,7 @@ type frame_header =
 
 (* A slice of a buffer. A DATA frame's payload is a slice of the buffer that
  * the runtime gave the parser: it is valid only while the frame is handled. *)
-type payload_view = Bigstringaf.t Httpc_httpun_types.IOVec.t
+type payload_view = Bigstringaf.t Navette_httpun_types.IOVec.t
 
 (* From RFC7540§4.1:
  *   The structure and content of the frame payload is dependent entirely on

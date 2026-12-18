@@ -2,21 +2,20 @@
 opam-version: "2.0"
 synopsis: "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections"
 description:
-  "The connections, the pool and the client, without I/O of their own: httpc-eio, httpc-lwt and httpc-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with httpc-eio-ssl and httpc-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, both vendored."
+  "The connections, the pool and the client, without I/O of their own: httpc-eio, httpc-lwt and httpc-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with httpc-eio-ssl and httpc-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, through navette-wire."
 maintainer: ["Jérôme Vouillon <jerome.vouillon@gmail.com>"]
 authors: ["Jérôme Vouillon"]
-license: ["ISC" "BSD-3-Clause"]
+license: "ISC"
 homepage: "https://github.com/ocaml-sdks/httpc"
 bug-reports: "https://github.com/ocaml-sdks/httpc/issues"
 depends: [
   "dune" {>= "3.18"}
   "ocaml" {>= "4.14"}
   "navette-kit" {= version}
-  "angstrom" {>= "0.15.0"}
-  "faraday" {>= "0.8.0"}
+  "navette-wire" {= version}
   "bigstringaf" {>= "0.9.0"}
-  "base64" {>= "3.0.0"}
-  "psq"
+  "angstrom" {with-test & >= "0.15.0"}
+  "faraday" {with-test & >= "0.8.0"}
   "tls" {>= "2.0"}
   "x509"
   "mirage-crypto-pk"

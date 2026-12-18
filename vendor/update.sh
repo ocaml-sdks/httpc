@@ -9,12 +9,12 @@
 #
 # Only the libraries' sources and the licences are copied, and renamed so
 # that a program can link httpc together with the released httpun and h2:
-# - the libraries are httpc_httpun_types, httpc_httpun, httpc_hpack and
-#   httpc_h2, private to the httpc package (vendor/*/dune, which this
+# - the libraries are navette_httpun_types, navette_httpun, navette_hpack
+#   and navette_h2, of the navette-wire package (vendor/*/dune, which this
 #   script leaves alone);
-# - the main modules Httpun, Hpack and H2 become Httpc_httpun, Httpc_hpack
-#   and Httpc_h2, and the references to Httpun_types and Hpack change
-#   accordingly.
+# - the main modules Httpun, Hpack and H2 become Navette_httpun,
+#   Navette_hpack and Navette_h2, and the references to Httpun_types and
+#   Hpack change accordingly.
 # The copies are not edited by hand: a change goes to the fork, then its
 # commit to the *_VERSION file, then this script runs again.
 set -e
@@ -41,8 +41,8 @@ rename() {
 # references FILES: to the renamed libraries.
 references() {
   for f in "$@"; do
-    sed -i -e 's/\bHttpun_types\b/Httpc_httpun_types/g' \
-      -e 's/\bHpack\b/Httpc_hpack/g' "$f"
+    sed -i -e 's/\bHttpun_types\b/Navette_httpun_types/g' \
+      -e 's/\bHpack\b/Navette_hpack/g' "$f"
   done
 }
 
@@ -51,8 +51,8 @@ h2_from() {
   copy "$1/lib" "$vendor/ocaml-h2/lib"
   cp "$1/LICENSE" "$vendor/ocaml-h2/LICENSE"
   cp "$1/httpaf.LICENSE" "$vendor/ocaml-h2/httpaf.LICENSE"
-  rename "$vendor/ocaml-h2/hpack" hpack httpc_hpack
-  rename "$vendor/ocaml-h2/lib" h2 httpc_h2
+  rename "$vendor/ocaml-h2/hpack" hpack navette_hpack
+  rename "$vendor/ocaml-h2/lib" h2 navette_h2
   references "$vendor"/ocaml-h2/lib/*.ml*
 }
 
@@ -70,6 +70,6 @@ git -C "$2" archive "$(cat "$vendor/OCAML_H2_VERSION")" \
 copy "$tmp/httpun/types" "$vendor/httpun/types"
 copy "$tmp/httpun/lib" "$vendor/httpun/lib"
 cp "$tmp/httpun/LICENSE" "$vendor/httpun/LICENSE"
-rename "$vendor/httpun/lib" httpun httpc_httpun
+rename "$vendor/httpun/lib" httpun navette_httpun
 references "$vendor"/httpun/lib/*.ml*
 h2_from "$tmp/h2"

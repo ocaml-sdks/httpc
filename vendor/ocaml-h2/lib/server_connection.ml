@@ -81,8 +81,8 @@ type t =
     (* From RFC7540§4.3:
      *   Header compression is stateful. One compression context and one
      *   decompression context are used for the entire connection. *)
-  ; hpack_encoder : Httpc_hpack.Encoder.t
-  ; hpack_decoder : Httpc_hpack.Decoder.t
+  ; hpack_encoder : Navette_hpack.Encoder.t
+  ; hpack_decoder : Navette_hpack.Decoder.t
   }
 
 let is_closed t = Reader.is_closed t.reader && Writer.is_closed t.writer
@@ -353,7 +353,7 @@ let handle_headers t ~end_stream stream active_stream headers =
           Request.create
             ~scheme
             ~headers
-            (Httpc_httpun_types.Method.of_string meth)
+            (Navette_httpun_types.Method.of_string meth)
             path
         in
         let request_body =
@@ -542,7 +542,7 @@ let process_first_headers_block t frame_header stream headers_block =
     { Stream.parse_state =
         AB.parse
           ~initial_buffer_size
-          (Httpc_hpack.Decoder.decode_headers t.hpack_decoder)
+          (Navette_hpack.Decoder.decode_headers t.hpack_decoder)
     ; end_stream = Flags.test_end_stream flags
     }
   in
@@ -590,7 +590,7 @@ let process_trailer_headers t stream active_stream frame_header headers_block =
       { Stream.parse_state =
           AB.parse
             ~initial_buffer_size:(trailers_buffer_size flags headers_block)
-            (Httpc_hpack.Decoder.decode_headers t.hpack_decoder)
+            (Navette_hpack.Decoder.decode_headers t.hpack_decoder)
           (* obviously true at this point. *)
       ; end_stream
       }
@@ -682,7 +682,7 @@ let process_headers_frame t { Frame.frame_header; _ } ~priority headers_block =
 let process_data_frame
       t
       { Frame.frame_header; _ }
-      { Httpc_httpun_types.IOVec.buffer; off; len }
+      { Navette_httpun_types.IOVec.buffer; off; len }
   =
   let open Scheduler in
   let { Frame.flags; stream_id; payload_length; _ } = frame_header in
@@ -945,7 +945,7 @@ let apply_settings_list t settings =
             *   Allows the sender to inform the remote endpoint of the maximum
             *   size of the header compression table used to decode header
             *   blocks, in octets. *)
-           Httpc_hpack.Encoder.set_capacity t.hpack_encoder x;
+           Navette_hpack.Encoder.set_capacity t.hpack_encoder x;
            { acc with header_table_size = x }
          | EnablePush x ->
            (* We've already verified that this setting is either 0 or 1 in the
@@ -1347,8 +1347,8 @@ let create_generic ~h2c ~config ~error_handler request_handler =
       ; did_send_go_away = false
       ; unacked_settings = 0
       ; connection_credit = 0l
-      ; hpack_encoder = Httpc_hpack.Encoder.(create settings.header_table_size)
-      ; hpack_decoder = Httpc_hpack.Decoder.(create settings.header_table_size)
+      ; hpack_encoder = Navette_hpack.Encoder.(create settings.header_table_size)
+      ; hpack_decoder = Navette_hpack.Decoder.(create settings.header_table_size)
       }
   in
   Lazy.force t
@@ -1375,7 +1375,7 @@ let handle_h2c_request t headers request_body_iovecs =
         (create_push_stream t)
     in
     t.max_client_stream_id <- reqd.Stream.id;
-    let lengthv = Httpc_httpun_types.IOVec.lengthv request_body_iovecs in
+    let lengthv = Navette_httpun_types.IOVec.lengthv request_body_iovecs in
     let end_stream = lengthv = 0 in
     handle_headers t ~end_stream stream active_stream headers;
     let request = Reqd.request reqd in
@@ -1394,7 +1394,7 @@ let handle_h2c_request t headers request_body_iovecs =
       if not (Body.Reader.is_closed request_body)
       then (
         List.iter
-          (fun { Httpc_httpun_types.IOVec.buffer; off; len } ->
+          (fun { Navette_httpun_types.IOVec.buffer; off; len } ->
              Body.Reader.schedule_bigstring request_body ~off ~len buffer)
           request_body_iovecs;
         (* Close the request body, we're not expecting more input. *)
@@ -1432,7 +1432,7 @@ let create_h2c
    *   field is not present or if more than one is present. A server MUST NOT
    *   send this header field. *)
   match
-    Httpc_httpun_types.Headers.(
+    Navette_httpun_types.Headers.(
       get_multi headers "http2-settings", get_multi headers "connection")
   with
   | [ settings ], [ connection ] when Headers.is_valid_h2c_connection connection

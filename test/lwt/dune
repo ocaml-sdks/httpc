@@ -1,14 +1,14 @@
 (library
  (name lwt_listener)
  (modules lwt_listener)
- (flags (:standard -open Httpc_vendored))
- (libraries httpc_test_support httpc_vendored tls lwt lwt.unix unix ipaddr))
+ (flags (:standard -open Navette_wire))
+ (libraries httpc_test_support navette-wire tls lwt lwt.unix unix ipaddr))
 
 (executable
  (name test_lwt)
  (modules test_lwt)
- (flags (:standard -open Httpc_vendored))
- (libraries httpc httpc-lwt httpc_test_support lwt_listener httpc_vendored tls
+ (flags (:standard -open Navette_wire))
+ (libraries httpc httpc-lwt httpc_test_support lwt_listener navette-wire tls
   x509 ptime ptime.clock.os lwt lwt.unix ipaddr))
 
 (rule

@@ -35,7 +35,7 @@
 type name = string
 type value = string
 
-type header = Httpc_hpack.header =
+type header = Navette_hpack.header =
   { name : name
   ; value : value
   ; sensitive : bool
@@ -419,7 +419,7 @@ let is_valid_h2c_connection connection =
   | _ -> false
 
 let of_http1 ~headers ~meth ~target =
-  let module Headers = Httpc_httpun_types.Headers in
+  let module Headers = Navette_httpun_types.Headers in
   match Headers.get headers "host" with
   | Some host ->
     (* From RFC7540§8.1.2.3:
@@ -467,7 +467,7 @@ let of_http1 ~headers ~meth ~target =
             (name, value) :: acc)
         ~init:
           [ ":authority", host
-          ; ":method", Httpc_httpun_types.Method.to_string meth
+          ; ":method", Navette_httpun_types.Method.to_string meth
           ; ":path", target
           ; ":scheme", "https"
           ]

@@ -87,8 +87,8 @@ type t =
     (* From RFC7540§4.3:
      *   Header compression is stateful. One compression context and one
      *   decompression context are used for the entire connection. *)
-  ; hpack_encoder : Httpc_hpack.Encoder.t
-  ; hpack_decoder : Httpc_hpack.Decoder.t
+  ; hpack_encoder : Navette_hpack.Encoder.t
+  ; hpack_decoder : Navette_hpack.Decoder.t
   }
 
 let default_push_handler = Sys.opaque_identity (fun _ -> Ok (fun _ _ -> ()))
@@ -302,12 +302,12 @@ let handle_push_promise_headers t respd headers =
      *   error (Section 5.4.2) of type PROTOCOL_ERROR. *)
     report_stream_error t respd.Stream.id Error_code.ProtocolError
   | `Valid (meth, path, scheme) ->
-    let meth = Httpc_httpun_types.Method.of_string meth in
+    let meth = Navette_httpun_types.Method.of_string meth in
     (match
        meth, Headers.get_pseudo headers "authority", Message.body_length headers
      with
-    | (#Httpc_httpun_types.Method.standard as meth), _, _
-      when not Httpc_httpun_types.Method.(is_cacheable meth && is_safe meth) ->
+    | (#Navette_httpun_types.Method.standard as meth), _, _
+      when not Navette_httpun_types.Method.(is_cacheable meth && is_safe meth) ->
       report_stream_error t respd.id Error_code.ProtocolError
     | _, _, `Fixed len when not (Int64.equal len 0L) ->
       (* From RFC7540§8.2:
@@ -672,7 +672,7 @@ let create_partial_headers t flags headers_block =
   { Stream.parse_state =
       AB.parse
         ~initial_buffer_size
-        (Httpc_hpack.Decoder.decode_headers t.hpack_decoder)
+        (Navette_hpack.Decoder.decode_headers t.hpack_decoder)
   ; end_stream = Flags.test_end_stream flags
   }
 
@@ -779,7 +779,7 @@ let process_trailer_headers t stream active_response frame_header headers_block 
       { Stream.parse_state =
           AB.parse
             ~initial_buffer_size:(trailers_buffer_size flags headers_block)
-            (Httpc_hpack.Decoder.decode_headers t.hpack_decoder)
+            (Navette_hpack.Decoder.decode_headers t.hpack_decoder)
           (* obviously true at this point. *)
       ; end_stream
       }
@@ -878,7 +878,7 @@ let process_headers_frame t { Frame.frame_header; _ } headers_block =
 let process_data_frame
       t
       { Frame.frame_header; _ }
-      { Httpc_httpun_types.IOVec.buffer; off; len }
+      { Navette_httpun_types.IOVec.buffer; off; len }
   =
   let open Scheduler in
   let { Frame.flags; stream_id; payload_length; _ } = frame_header in
@@ -1199,7 +1199,7 @@ let process_settings_frame t { Frame.frame_header; _ } settings =
                 *   Allows the sender to inform the remote endpoint of the maximum
                 *   size of the header compression table used to decode header
                 *   blocks, in octets. *)
-               Httpc_hpack.Encoder.set_capacity t.hpack_encoder x;
+               Navette_hpack.Encoder.set_capacity t.hpack_encoder x;
                { acc with header_table_size = x }
              | EnablePush x ->
                (* We've already verified that this setting is either 0 or 1 in the
@@ -1728,8 +1728,8 @@ let create ?(config = Config.default) ?push_handler ~error_handler () =
           (* From RFC7540§4.3:
            *   Header compression is stateful. One compression context and one
            *   decompression context are used for the entire connection. *)
-      ; hpack_encoder = Httpc_hpack.Encoder.(create settings.header_table_size)
-      ; hpack_decoder = Httpc_hpack.Decoder.(create settings.header_table_size)
+      ; hpack_encoder = Navette_hpack.Encoder.(create settings.header_table_size)
+      ; hpack_decoder = Navette_hpack.Decoder.(create settings.header_table_size)
       }
   in
   let t = Lazy.force t in

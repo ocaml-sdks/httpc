@@ -1,5 +1,5 @@
 (library
- (name httpc_httpun)
- (package httpc)
- (libraries angstrom faraday bigstringaf httpc_httpun_types)
- (flags :standard -open Httpc_httpun_types))
+ (name navette_httpun)
+ (public_name navette-wire.httpun)
+ (libraries angstrom faraday bigstringaf navette_httpun_types)
+ (flags :standard -open Navette_httpun_types))

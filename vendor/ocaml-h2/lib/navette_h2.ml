@@ -33,8 +33,8 @@
  *---------------------------------------------------------------------------*)
 
 module Headers = Headers
-module IOVec = Httpc_httpun_types.IOVec
-module Method = Httpc_httpun_types.Method
+module IOVec = Navette_httpun_types.IOVec
+module Method = Navette_httpun_types.Method
 module Reqd = Reqd
 module Request = Request
 module Response = Response

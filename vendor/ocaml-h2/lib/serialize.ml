@@ -33,7 +33,7 @@
  *---------------------------------------------------------------------------*)
 
 open Faraday
-module IOVec = Httpc_httpun_types.IOVec
+module IOVec = Navette_httpun_types.IOVec
 
 type frame_info =
   { flags : Flags.t
@@ -488,13 +488,13 @@ module Writer = struct
 
   let encode_headers hpack_encoder faraday headers =
     Headers.iter_hpack headers ~f:(fun header ->
-      Httpc_hpack.Encoder.encode_header hpack_encoder faraday header)
+      Navette_hpack.Encoder.encode_header hpack_encoder faraday header)
 
   let with_headers_encoder t hpack_encoder f =
     let faraday = t.headers_encoder in
     if Faraday.pending_bytes faraday > 0
     then failwith "with_headers_encoder: undrained scratch encoder";
-    Httpc_hpack.Encoder.start_block hpack_encoder faraday;
+    Navette_hpack.Encoder.start_block hpack_encoder faraday;
     f faraday;
     if Faraday.pending_bytes faraday > 0
     then failwith "with_headers_encoder: scratch encoder not fully drained"
@@ -502,22 +502,22 @@ module Writer = struct
   let write_request_like_frame t hpack_encoder ~write_frame frame_info request =
     with_headers_encoder t hpack_encoder (fun faraday ->
       let { Request.meth; target; scheme; headers } = request in
-      Httpc_hpack.Encoder.encode_header
+      Navette_hpack.Encoder.encode_header
         hpack_encoder
         faraday
         { Headers.name = ":method"
-        ; value = Httpc_httpun_types.Method.to_string meth
+        ; value = Navette_httpun_types.Method.to_string meth
         ; sensitive = false
         };
       if meth <> `CONNECT
       then (
         (* From RFC7540§8.3:
          *   The :scheme and :path pseudo-header fields MUST be omitted. *)
-        Httpc_hpack.Encoder.encode_header
+        Navette_hpack.Encoder.encode_header
           hpack_encoder
           faraday
           { Headers.name = ":path"; value = target; sensitive = false };
-        Httpc_hpack.Encoder.encode_header
+        Navette_hpack.Encoder.encode_header
           hpack_encoder
           faraday
           { Headers.name = ":scheme"; value = scheme; sensitive = false });
@@ -546,7 +546,7 @@ module Writer = struct
          *   defined that carries the HTTP status code field (see [RFC7231],
          *   Section 6). This pseudo-header field MUST be included in all
          *   responses; otherwise, the response is malformed (Section 8.1.2.6). *)
-        Httpc_hpack.Encoder.encode_header
+        Navette_hpack.Encoder.encode_header
           hpack_encoder
           faraday
           { Headers.name = ":status"

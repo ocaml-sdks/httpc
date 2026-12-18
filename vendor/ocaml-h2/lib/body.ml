@@ -37,7 +37,7 @@ module Reader = struct
      read takes the first one, whatever the number of chunks that wait behind
      it. *)
   type t =
-    { chunks : Bigstringaf.t Httpc_httpun_types.IOVec.t Queue.t
+    { chunks : Bigstringaf.t Navette_httpun_types.IOVec.t Queue.t
     ; mutable closed : bool
     ; mutable read_scheduled : bool
     ; mutable in_place : bool
@@ -75,7 +75,7 @@ module Reader = struct
     let len =
       match len with None -> Bigstringaf.length buffer - off | Some len -> len
     in
-    if len > 0 then Queue.push { Httpc_httpun_types.IOVec.buffer; off; len } t.chunks
+    if len > 0 then Queue.push { Navette_httpun_types.IOVec.buffer; off; len } t.chunks
 
   let rec do_execute_read t on_eof on_read =
     match Queue.take_opt t.chunks with
@@ -86,7 +86,7 @@ module Reader = struct
         t.on_eof <- default_on_eof;
         t.on_read <- default_on_read;
         on_eof ())
-    | Some { Httpc_httpun_types.IOVec.buffer; off; len } ->
+    | Some { Navette_httpun_types.IOVec.buffer; off; len } ->
       t.read_scheduled <- false;
       t.on_eof <- default_on_eof;
       t.on_read <- default_on_read;
@@ -134,7 +134,7 @@ module Reader = struct
         t.done_reading len)
       else
         Queue.push
-          { Httpc_httpun_types.IOVec.buffer = Bigstringaf.copy buffer ~off ~len
+          { Navette_httpun_types.IOVec.buffer = Bigstringaf.copy buffer ~off ~len
           ; off = 0
           ; len
           }
@@ -149,7 +149,7 @@ module Reader = struct
   let close_and_drain t =
     t.closed <- true;
     let dropped =
-      Queue.fold (fun n { Httpc_httpun_types.IOVec.len; _ } -> n + len) 0 t.chunks
+      Queue.fold (fun n { Navette_httpun_types.IOVec.len; _ } -> n + len) 0 t.chunks
     in
     Queue.clear t.chunks;
     execute_read t;
@@ -250,8 +250,8 @@ module Writer = struct
       match Faraday.operation faraday with
       | `Yield | `Close -> 0
       | `Writev iovecs ->
-        let iovecs = Httpc_httpun_types.IOVec.shiftv iovecs t.buffered_bytes in
-        let lengthv = Httpc_httpun_types.IOVec.lengthv iovecs in
+        let iovecs = Navette_httpun_types.IOVec.shiftv iovecs t.buffered_bytes in
+        let lengthv = Navette_httpun_types.IOVec.lengthv iovecs in
         let writev_len = if max_bytes < lengthv then max_bytes else lengthv in
         t.buffered_bytes <- t.buffered_bytes + writev_len;
         let frame_info = Writer.make_frame_info ~max_frame_size stream_id in

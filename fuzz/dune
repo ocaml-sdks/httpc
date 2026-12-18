@@ -5,8 +5,8 @@
 (executables
  (names fuzz_h1 fuzz_h2 fuzz_hpack)
  (modules fuzz_h1 fuzz_h2 fuzz_hpack)
- (flags (:standard -open Httpc_vendored))
- (libraries unix httpc_vendored angstrom faraday bigstringaf))
+ (flags (:standard -open Navette_wire))
+ (libraries unix navette-wire angstrom faraday bigstringaf))
 
 ; httpc's gzip decoder, private to the library: its source is copied
 ; here.
@@ -26,8 +26,8 @@
 (executables
  (names fuzz_client fuzz_streams)
  (modules vrun fuzz_client fuzz_streams)
- (flags (:standard -open Httpc_vendored))
- (libraries unix httpc httpc_test_support httpc_vendored bigstringaf faraday
+ (flags (:standard -open Navette_wire))
+ (libraries unix httpc httpc_test_support navette-wire bigstringaf faraday
   angstrom))
 
 ; httpc's proxy code, which does no I/O.

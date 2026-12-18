@@ -1,15 +1,15 @@
 (library
  (name async_listener)
  (modules async_listener)
- (flags (:standard -open Httpc_vendored))
- (libraries httpc_test_support httpc_vendored tls async_kernel async_unix core
+ (flags (:standard -open Navette_wire))
+ (libraries httpc_test_support navette-wire tls async_kernel async_unix core
   unix))
 
 (executable
  (name test_async)
  (modules test_async)
- (flags (:standard -open Httpc_vendored))
- (libraries httpc httpc-async httpc_test_support async_listener httpc_vendored tls x509 ptime ptime.clock.os async_kernel async_unix core))
+ (flags (:standard -open Navette_wire))
+ (libraries httpc httpc-async httpc_test_support async_listener navette-wire tls x509 ptime ptime.clock.os async_kernel async_unix core))
 
 (rule
  (alias runtest)

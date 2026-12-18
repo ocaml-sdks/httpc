@@ -30,9 +30,10 @@ async_ssl does not build with OpenSSL 4.
 `httpc-eio-ssl` also needs a development version of eio-ssl: see
 [Building](#building).
 
-Each of these pulls in `httpc` and `navette-kit`. `navette-kit` holds
-what httpc will share with a server, httpd, which is to come: methods,
-headers as a list of pairs, and the parser of URLs.
+Each of these pulls in `httpc`, `navette-kit` and `navette-wire`, which
+httpc will share with a server, httpd, which is to come. `navette-kit`
+holds methods, headers as a list of pairs, and the parser of URLs;
+`navette-wire`, httpc's copies of httpun and h2.
 
 This program fetches a page with Eio and prints it:
 
@@ -107,9 +108,9 @@ of Go's net/http.
 
 ## Building
 
-httpc carries its own copies of httpun and h2, taken from forks whose
-fixes are proposed upstream (see `vendor/README.md`). They need no
-setup:
+httpc uses its own copies of httpun and h2, taken from forks whose
+fixes are proposed upstream, in the `navette-wire` package of this
+repository (see `vendor/README.md`). They need no setup:
 
 ```sh
 opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
@@ -123,7 +124,7 @@ older than 1.4. Its development version, at the commit recorded in
 build the packages other than `httpc-eio-ssl`:
 
 ```sh
-dune build -p navette-kit,httpc,httpc-eio,httpc-lwt,httpc-lwt-ssl,httpc-async @install @runtest
+dune build -p navette-kit,navette-wire,httpc,httpc-eio,httpc-lwt,httpc-lwt-ssl,httpc-async @install @runtest
 ```
 
 ## License

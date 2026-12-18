@@ -1,11 +1,11 @@
 (library
- (name httpc_h2)
- (package httpc)
+ (name navette_h2)
+ (public_name navette-wire.h2)
  (libraries
   angstrom
   base64
   faraday
   bigstringaf
   psq
-  httpc_httpun_types
-  httpc_hpack))
+  navette_httpun_types
+  navette_hpack))

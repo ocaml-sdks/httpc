@@ -49,7 +49,7 @@ type response_state =
       { response : Response.t
       ; mutable iovec :
           [ `String of string | `Bigstring of Bigstringaf.t ]
-            Httpc_httpun_types.IOVec.t
+            Navette_httpun_types.IOVec.t
       }
   | Streaming of
       { response : Response.t
@@ -68,7 +68,7 @@ type active_state = (request_info, request_info) Stream.active_state
 
 type active_stream =
   { body_buffer_size : int
-  ; encoder : Httpc_hpack.Encoder.t
+  ; encoder : Navette_hpack.Encoder.t
   ; mutable response_state : response_state
     (* We're not doing anything with these yet, we could probably have a
      * `Reqd.schedule_read_trailers` function that would be called once
@@ -156,12 +156,12 @@ let send_fixed_response (t : t) s response data =
       match data with
       | `String s ->
         let len = String.length s in
-        let iovec = { Httpc_httpun_types.IOVec.buffer = `String s; off = 0; len } in
+        let iovec = { Navette_httpun_types.IOVec.buffer = `String s; off = 0; len } in
         iovec, len
       | `Bigstring b ->
         let len = Bigstringaf.length b in
         let iovec =
-          { Httpc_httpun_types.IOVec.buffer = `Bigstring b; off = 0; len }
+          { Navette_httpun_types.IOVec.buffer = `Bigstring b; off = 0; len }
         in
         iovec, len
     in
@@ -568,7 +568,7 @@ let flush_response_body (t : t) ~max_bytes =
       in
       let len_to_write = if is_partial_flush then max_bytes else len in
       write_buffer_data t.writer ~off ~len:len_to_write frame_info buffer;
-      r.iovec <- Httpc_httpun_types.IOVec.shift iovec len_to_write;
+      r.iovec <- Navette_httpun_types.IOVec.shift iovec len_to_write;
       if not is_partial_flush then close_stream t;
       len_to_write
     | Fixed _ | Waiting | Complete _ -> 0)

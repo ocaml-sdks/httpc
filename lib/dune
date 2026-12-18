@@ -2,10 +2,10 @@
  (name httpc)
  (public_name httpc)
  (private_modules h2_tap gunzip syntax)
- (flags (:standard -open Httpc_vendored))
+ (flags (:standard -open Navette_wire))
  (libraries
   navette_kit
-  httpc_vendored
+  navette-wire
   tls
   x509
   mirage-crypto-pk

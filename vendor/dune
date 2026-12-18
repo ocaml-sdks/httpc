@@ -1,13 +1,13 @@
 ; httpun and h2, copied from the commits of the forks in
 ; vendor/HTTPUN_VERSION and vendor/OCAML_H2_VERSION by vendor/update.sh,
-; under other names, private to the httpc package (see vendor/README.md).
+; under other names, in the navette-wire package (see vendor/README.md).
 
 (vendored_dirs httpun ocaml-h2)
 
 ; H2, Httpun and Hpack, the names httpc's code uses.
 
 (library
- (name httpc_vendored)
- (package httpc)
- (modules httpc_vendored)
- (libraries httpc_httpun httpc_hpack httpc_h2))
+ (name navette_wire)
+ (public_name navette-wire)
+ (modules navette_wire)
+ (libraries navette_httpun navette_hpack navette_h2))

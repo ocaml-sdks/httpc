@@ -1,4 +1,4 @@
 (library
- (name httpc_httpun_types)
- (package httpc)
+ (name navette_httpun_types)
+ (public_name navette-wire.httpun-types)
  (libraries faraday))

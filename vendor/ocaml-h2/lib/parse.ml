@@ -167,7 +167,7 @@ let parse_data_frame ({ Frame.stream_id; payload_length; _ } as frame_header) =
      * the parser to stop for the padding, the input could be another buffer
      * by the time the frame is handled. *)
     let view length buffer ~off ~len:_ =
-      Ok (Frame.Data { Httpc_httpun_types.IOVec.buffer; off; len = length })
+      Ok (Frame.Data { Navette_httpun_types.IOVec.buffer; off; len = length })
     in
     let parse_data length =
       if Flags.test_padded frame_header.flags
@@ -501,7 +501,7 @@ let read_frame_payload
          ; frame_payload =
              (* A view, as [parse_data_frame] gives: the frame is handled
               * before [bs] changes. *)
-             Data { Httpc_httpun_types.IOVec.buffer = bs; off; len = payload_length }
+             Data { Navette_httpun_types.IOVec.buffer = bs; off; len = payload_length }
          })
   | Headers
     when (not (Stream_identifier.is_connection stream_id))

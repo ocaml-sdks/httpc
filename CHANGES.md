@@ -10,10 +10,13 @@ The first version.
   https URLs (`Url`), which keeps the target as written. It depends on
   nothing but the standard library, and works with js_of_ocaml and
   wasm_of_ocaml.
+- `navette-wire`: httpc's copies of httpun and h2, from forks with fixes
+  not released upstream, under other names. For httpc and httpd only: it
+  may change in any version.
 - `httpc`: the connections, the pool and the client, written once
   without I/O and run by the drivers below.
   - HTTP/1.1 over httpun and HTTP/2 over h2, as ALPN chooses, both
-    vendored as private libraries, so that a program can link its own
+    vendored in `navette-wire`, so that a program can link its own
     httpun and h2. The protocols that a client speaks are a list
     (`config.protocols`): HTTP/1.1, HTTP/2 over TLS, and HTTP/2 in clear,
     so that a gRPC client can require HTTP/2.

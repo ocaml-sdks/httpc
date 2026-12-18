@@ -36,11 +36,11 @@
 
 (** {2 Basic HTTP Types} *)
 
-module IOVec : module type of Httpc_httpun_types.IOVec
-module Version : module type of Httpc_httpun_types.Version
-module Method : module type of Httpc_httpun_types.Method
-module Status : module type of Httpc_httpun_types.Status
-module Headers : module type of Httpc_httpun_types.Headers
+module IOVec : module type of Navette_httpun_types.IOVec
+module Version : module type of Navette_httpun_types.Version
+module Method : module type of Navette_httpun_types.Method
+module Status : module type of Navette_httpun_types.Status
+module Headers : module type of Navette_httpun_types.Headers
 
 (** {2 Message Body} *)
 

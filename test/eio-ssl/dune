@@ -1,7 +1,7 @@
 (executable
  (name test_eio_ssl)
- (flags (:standard -open Httpc_vendored))
- (libraries httpc httpc-eio httpc-eio-ssl httpc_test_support listener httpc_vendored tls
+ (flags (:standard -open Navette_wire))
+ (libraries httpc httpc-eio httpc-eio-ssl httpc_test_support listener navette-wire tls
   x509 eio eio_main eio-ssl eio.unix ssl unix str ptime.clock.os))
 
 (rule

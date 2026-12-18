@@ -23,16 +23,14 @@
    (>= 4.14))))
 
 (package
- (name httpc)
- (synopsis "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections")
+ (name navette-wire)
+ (synopsis "Copies of httpun and h2, as httpc and httpd use them")
  (license ISC BSD-3-Clause)
  (description
-  "The connections, the pool and the client, without I/O of their own: httpc-eio, httpc-lwt and httpc-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with httpc-eio-ssl and httpc-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, both vendored.")
+  "Copies of the forks ocaml-sdks/httpun and ocaml-sdks/ocaml-h2, with fixes not released upstream, under other names, so that a program can link them together with the released httpun and h2. For httpc and httpd only: it may change in any version.")
  (depends
   (ocaml
    (>= 4.14))
-  (navette-kit
-   (= :version))
   (angstrom
    (>= 0.15.0))
   (faraday
@@ -41,7 +39,30 @@
    (>= 0.9.0))
   (base64
    (>= 3.0.0))
-  psq
+  psq))
+
+(package
+ (name httpc)
+ (synopsis "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections")
+ (description
+  "The connections, the pool and the client, without I/O of their own: httpc-eio, httpc-lwt and httpc-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with httpc-eio-ssl and httpc-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, through navette-wire.")
+ (depends
+  (ocaml
+   (>= 4.14))
+  (navette-kit
+   (= :version))
+  (navette-wire
+   (= :version))
+  (bigstringaf
+   (>= 0.9.0))
+  (angstrom
+   (and
+    :with-test
+    (>= 0.15.0)))
+  (faraday
+   (and
+    :with-test
+    (>= 0.8.0)))
   (tls
    (>= 2.0))
   x509

@@ -1,4 +1,4 @@
 (library
- (name httpc_hpack)
- (package httpc)
+ (name navette_hpack)
+ (public_name navette-wire.hpack)
  (libraries angstrom faraday))

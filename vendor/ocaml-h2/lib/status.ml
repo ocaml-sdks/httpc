@@ -38,17 +38,17 @@
  *
  *   Note: While the above is true, we don't enforce in this library, as it
  *   makes unifying types with httpun much easier. `H2.Status.t` is, thus, a
- *   strict superset of `Httpc_httpun_types.Status.t`. *)
+ *   strict superset of `Navette_httpun_types.Status.t`. *)
 
 include (
-  Httpc_httpun_types.Status :
-    module type of Httpc_httpun_types.Status
-    with type client_error := Httpc_httpun_types.Status.client_error
-     and type standard := Httpc_httpun_types.Status.standard
-     and type t := Httpc_httpun_types.Status.t)
+  Navette_httpun_types.Status :
+    module type of Navette_httpun_types.Status
+    with type client_error := Navette_httpun_types.Status.client_error
+     and type standard := Navette_httpun_types.Status.standard
+     and type t := Navette_httpun_types.Status.t)
 
 type client_error =
-  [ Httpc_httpun_types.Status.client_error
+  [ Navette_httpun_types.Status.client_error
   | (* From RFC7540§9.1.2:
      *   The 421 (Misdirected Request) status code indicates that the request
      *   was directed at a server that is not able to produce a response. This
@@ -59,7 +59,7 @@ type client_error =
   ]
 
 type standard =
-  [ Httpc_httpun_types.Status.standard
+  [ Navette_httpun_types.Status.standard
   | client_error
   ]
 
@@ -76,48 +76,48 @@ type t =
  *   included in an HTTP/1.1 status line. *)
 let default_reason_phrase = function
   | `Misdirected_request -> "Misdirected Request"
-  | #Httpc_httpun_types.Status.standard as t ->
-    Httpc_httpun_types.Status.default_reason_phrase t
+  | #Navette_httpun_types.Status.standard as t ->
+    Navette_httpun_types.Status.default_reason_phrase t
 
 let to_code = function
   | `Misdirected_request -> 421
-  | #Httpc_httpun_types.Status.t as t -> Httpc_httpun_types.Status.to_code t
+  | #Navette_httpun_types.Status.t as t -> Navette_httpun_types.Status.to_code t
 
 let unsafe_of_code = function
   | 421 -> `Misdirected_request
-  | c -> (Httpc_httpun_types.Status.unsafe_of_code c :> t)
+  | c -> (Navette_httpun_types.Status.unsafe_of_code c :> t)
 
 let of_code = function
   | 421 -> `Misdirected_request
-  | c -> (Httpc_httpun_types.Status.of_code c :> t)
+  | c -> (Navette_httpun_types.Status.of_code c :> t)
 
 let is_informational = function
   | `Misdirected_request -> false
-  | #Httpc_httpun_types.Status.t as t -> Httpc_httpun_types.Status.is_informational t
+  | #Navette_httpun_types.Status.t as t -> Navette_httpun_types.Status.is_informational t
 
 let is_successful = function
   | `Misdirected_request -> false
-  | #Httpc_httpun_types.Status.t as t -> Httpc_httpun_types.Status.is_successful t
+  | #Navette_httpun_types.Status.t as t -> Navette_httpun_types.Status.is_successful t
 
 let is_redirection = function
   | `Misdirected_request -> false
-  | #Httpc_httpun_types.Status.t as t -> Httpc_httpun_types.Status.is_redirection t
+  | #Navette_httpun_types.Status.t as t -> Navette_httpun_types.Status.is_redirection t
 
 let is_client_error = function
   | `Misdirected_request -> true
-  | #Httpc_httpun_types.Status.t as t -> Httpc_httpun_types.Status.is_client_error t
+  | #Navette_httpun_types.Status.t as t -> Navette_httpun_types.Status.is_client_error t
 
 let is_server_error = function
   | `Misdirected_request -> false
-  | #Httpc_httpun_types.Status.t as t -> Httpc_httpun_types.Status.is_server_error t
+  | #Navette_httpun_types.Status.t as t -> Navette_httpun_types.Status.is_server_error t
 
 let is_error = function
   | `Misdirected_request -> true
-  | #Httpc_httpun_types.Status.t as t -> Httpc_httpun_types.Status.is_error t
+  | #Navette_httpun_types.Status.t as t -> Navette_httpun_types.Status.is_error t
 
 let to_string = function
   | `Misdirected_request -> "421"
-  | #Httpc_httpun_types.Status.t as t -> Httpc_httpun_types.Status.to_string t
+  | #Navette_httpun_types.Status.t as t -> Navette_httpun_types.Status.to_string t
 
 let of_string x = of_code (int_of_string x)
 let pp_hum fmt t = Format.fprintf fmt "%u" (to_code t)

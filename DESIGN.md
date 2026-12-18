@@ -105,9 +105,10 @@ server has closed it.
 httpun and h2 come from forks,
 [ocaml-sdks/httpun](https://github.com/ocaml-sdks/httpun) and
 [ocaml-sdks/ocaml-h2](https://github.com/ocaml-sdks/ocaml-h2), whose fixes
-are on their way upstream. httpc carries copies of them, under other names
-and private to the package, so that a program can use httpc together with
-the released httpun and h2 (`vendor/README.md`).
+are on their way upstream. httpc uses copies of them, under other names,
+so that a program can use httpc together with the released httpun and h2
+(`vendor/README.md`). The copies are a package of their own,
+`navette-wire`, which httpd, the server to come, will use too.
 
 ### The pool and the client, over a runner
 

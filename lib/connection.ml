@@ -1640,6 +1640,15 @@ let read_body_slice r ~on_chunk ~on_eof =
         if once () then (
           (match (r.expected, reader) with
           | _ when r.cut -> request_error r (cut_short r)
+          | _, R2 _ when not r.server_ended ->
+              (* A body that ends without the server's END_STREAM is cut
+                 short, whether or not h2 has reported an error for it. *)
+              request_error r
+                (match r.conn.failure with
+                | Some m -> `Failed m
+                | None ->
+                    `Malformed_response
+                      "the stream ended before the end of the response")
           | Some n, _ when r.received < n ->
               request_error r
                 (`Malformed_response

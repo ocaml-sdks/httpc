@@ -937,10 +937,12 @@ module Make (R : RUNNER) = struct
         (R.timer t.scope d (fun () ->
              conn.busy_ping <- None;
              let interval = Float.max min_busy_ping t.config.http2_busy_ping in
-             let quiet = R.now () -. conn.last_heard in
+             (* A time, not a duration since the last byte: the
+                difference may round to a timer that comes at once. *)
+             let due = conn.last_heard +. interval in
              if conn.socket_closed || Connection.active conn.c = 0 then ()
-             else if quiet < interval then
-               busy_ping_later t h conn (interval -. quiet)
+             else if R.now () < due then
+               busy_ping_later t h conn (due -. R.now ())
              else (
                if conn.suspect = None then (
                  check_alive ~busy:true t h conn;

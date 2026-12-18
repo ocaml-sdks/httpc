@@ -15,8 +15,9 @@ licences, under other names: the libraries `navette-wire.httpun`,
 whose main modules are `Navette_httpun`, `Navette_h2` and
 `Navette_hpack`. A program can then link httpc together with the
 released httpun and h2. httpc's code reaches them through `navette-wire`,
-whose module `Navette_wire` names them `Httpun`, `H2` and `Hpack` again.
-The package is for httpc and httpd only, and changes as the forks do.
+whose module `Navette_wire`, in `wire/`, names them `Httpun`, `H2` and
+`Hpack` again, next to the signature of the drivers' runners. The package
+is for httpc and httpd only, and changes as the forks do.
 
 The copies are not edited here. A change goes to the fork, on a branch
 for upstream and in the integration branch that httpc uses; then the new

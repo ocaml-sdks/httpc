@@ -1,20 +1,5 @@
 module type RUNNER = sig
-  type 'a io
-
-  val return : 'a -> 'a io
-  val bind : 'a io -> ('a -> 'b io) -> 'b io
-  val fail : exn -> 'a io
-  val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
-  val wait : (('a -> unit) -> unit -> unit) -> 'a io
-  val now : unit -> float
-  val yield : unit -> unit io
-
-  type scope
-
-  val spawn : scope -> (unit -> unit io) -> unit
-  val timer : scope -> float -> (unit -> unit) -> unit -> unit
-
-  type socket
+  include Runner.S
 
   val connect :
     scope ->
@@ -33,11 +18,6 @@ module type RUNNER = sig
     port:int ->
     alpn:string list ->
     (socket * string option) io
-
-  val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
-  val write : socket -> string list -> unit io
-  val write_last : socket -> string list -> unit io
-  val close : socket -> unit
 end
 
 exception Handshake_refused of string

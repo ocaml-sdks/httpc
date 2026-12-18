@@ -1,0 +1,7 @@
+; What httpc and httpd share: the runners' signature, and httpun and h2
+; (vendor/), as Httpun, H2 and Hpack.
+
+(library
+ (name navette_wire)
+ (public_name navette-wire)
+ (libraries bigstringaf navette_httpun navette_hpack navette_h2))

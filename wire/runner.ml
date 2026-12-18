@@ -1,0 +1,59 @@
+(** What a driver gives httpc and httpd: its promises, its tasks, its
+    timers and its sockets. httpc's runner, [Httpc.Client.RUNNER], adds a
+    way to connect; httpd's takes sockets already connected. *)
+
+module type S = sig
+  type 'a io
+
+  val return : 'a -> 'a io
+  val bind : 'a io -> ('a -> 'b io) -> 'b io
+  val fail : exn -> 'a io
+  val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+
+  val wait : (('a -> unit) -> unit -> unit) -> 'a io
+  (** [wait register] waits for a value. [register k] arranges for [k v]
+      to be called once, from the driver's own thread of control, and
+      returns a function that undoes that. If the wait is cancelled before
+      [k] is called, that function is called. Once [k] has been called,
+      [wait] must return [v], even if it was cancelled meanwhile: [v] may
+      be a place on a connection, which would otherwise be lost. *)
+
+  val now : unit -> float
+  (** Seconds, for timeouts, from a monotonic clock: only differences
+      count, and setting the system's clock must not change them. *)
+
+  val yield : unit -> unit io
+  (** Lets the other tasks that are ready run before this one goes on. A
+      connection calls it after handing a caller a piece of a body that is
+      still in the read buffer. The caller then takes it before the
+      connection reads more, and the next piece can be handed over in place
+      too, instead of being copied. *)
+
+  type scope
+  (** What owns the background tasks and the sockets: an Eio switch, or
+      nothing for Lwt and Async. *)
+
+  val spawn : scope -> (unit -> unit io) -> unit
+  (** Runs a task in the background. It must not fail. *)
+
+  val timer : scope -> float -> (unit -> unit) -> unit -> unit
+  (** [timer s d f] calls [f] in [d] seconds. The result cancels it. *)
+
+  type socket
+
+  val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io
+  (** Reads at most [len] bytes, and returns [0] at the end of the input.
+      It fails with [Failure] and a message. *)
+
+  val write : socket -> string list -> unit io
+
+  val write_last : socket -> string list -> unit io
+  (** Writes the last bytes of a connection that is closing, a few dozen:
+      TLS's closing message, after HTTP/2's GOAWAY frame, if any. A driver
+      that cancels its background tasks when their scope ends, as Eio
+      does, lets this write finish, within a short time, so that the peer
+      sees the connection end properly. Other drivers write as
+      {!val-write} does. *)
+
+  val close : socket -> unit
+end

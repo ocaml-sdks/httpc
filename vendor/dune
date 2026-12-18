@@ -3,11 +3,3 @@
 ; under other names, in the navette-wire package (see vendor/README.md).
 
 (vendored_dirs httpun ocaml-h2)
-
-; H2, Httpun and Hpack, the names httpc's code uses.
-
-(library
- (name navette_wire)
- (public_name navette-wire)
- (modules navette_wire)
- (libraries navette_httpun navette_hpack navette_h2))

@@ -361,4 +361,98 @@ let () =
   test_upgrade ~label:"upgrade ws:// (cleartext)" "ws";
   test_upgrade ~label:"upgrade wss:// (ocaml-tls)"
     ~tls:(server_tls [ "h2"; "http/1.1" ])
-    "wss"
+    "wss";
+  print "== ocaml-tls TLS 1.3 session resumption on real sockets";
+  let cert_checks = ref 0 in
+  let counting_auth ?ip ~host certs =
+    incr cert_checks;
+    authenticator ?ip ~host certs
+  in
+  ( Eio.Switch.run @@ fun sw ->
+    let close_handler (r : Httpd_eio.request) =
+      Httpd_eio.response
+        ~headers:[ ("connection", "close") ]
+        200 (String r.target)
+    in
+    let server =
+      Httpd_eio.create ~tls:(server_tls [ "http/1.1" ]) ~sw ~clock close_handler
+    in
+    let sock =
+      Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
+        (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+    in
+    let port =
+      match Eio.Net.listening_addr sock with
+      | `Tcp (_, p) -> p
+      | _ -> assert false
+    in
+    let listen_done, set_done = Eio.Promise.create () in
+    Eio.Fiber.fork ~sw (fun () ->
+        Httpd_eio.listen server sock;
+        Eio.Promise.resolve set_done ());
+    let c =
+      Httpc_eio.create ~tls:(C.Ocaml_tls counting_auth) ~sw ~net ~clock ()
+    in
+    let u p = Printf.sprintf "https://127.0.0.1:%d%s" port p in
+    fetch c (u "/r1");
+    fetch c (u "/r2");
+    fetch c (u "/r3");
+    fetch c (u "/r4");
+    print "cert checks: %d" !cert_checks;
+    Httpc_eio.close c;
+    Httpd_eio.close server;
+    Eio.Promise.await listen_done );
+  print "== large (>128 KiB) echo via Body.next_slice (HTTP/1.1 and HTTP/2)";
+  let big = String.init 150_000 (fun i -> Char.chr (65 + (i mod 26))) in
+  Eio.Switch.run @@ fun sw ->
+  let echo_slice (r : Httpd_eio.request) =
+    let buf = Buffer.create 150_000 in
+    let rec loop () =
+      match Httpd_eio.Body.next_slice r.body with
+      | Ok (Some { buf = b; off; len }) ->
+          Buffer.add_string buf (Bigstringaf.substring b ~off ~len);
+          loop ()
+      | Ok None -> Httpd_eio.response 200 (String (Buffer.contents buf))
+      | Error _ -> Httpd_eio.response 400 Empty
+    in
+    loop ()
+  in
+  let server = Httpd_eio.create ~sw ~clock echo_slice in
+  let sock =
+    Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+  in
+  let port =
+    match Eio.Net.listening_addr sock with
+    | `Tcp (_, p) -> p
+    | _ -> assert false
+  in
+  let listen_done, set_done = Eio.Promise.create () in
+  Eio.Fiber.fork ~sw (fun () ->
+      Httpd_eio.listen server sock;
+      Eio.Promise.resolve set_done ());
+  let run_echo label protocols =
+    let c =
+      Httpc_eio.create
+        ~config:{ C.default_config with protocols }
+        ~sw ~net ~clock ()
+    in
+    (match
+       Httpc_eio.with_response c
+         {
+           meth = `POST;
+           url = Printf.sprintf "http://127.0.0.1:%d/echo" port;
+           headers = [];
+           body = String big;
+         }
+         (fun resp -> (resp.status, Httpc_eio.Body.to_string resp.body))
+     with
+    | Ok (st, Ok s) ->
+        print "%s: %d len=%d match=%b" label st (String.length s) (s = big)
+    | Ok (_, Error e) | Error e -> print "%s: %s" label (C.error_to_string e));
+    Httpc_eio.close c
+  in
+  run_echo "h1" [ `Http1 ];
+  run_echo "h2c" [ `Http2_cleartext ];
+  Httpd_eio.close server;
+  Eio.Promise.await listen_done

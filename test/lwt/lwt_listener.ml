@@ -209,3 +209,180 @@ let socks_relay () =
   in
   Lwt.async accept;
   Lwt.return s
+
+(* A minimal HTTP CONNECT tunnel proxy on 127.0.0.1 (cleartext, or over
+   ocaml-tls when [~tls] is given). *)
+let connect_proxy ?tls () =
+  let sock = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
+  let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
+  Lwt_unix.listen sock 16;
+  let port =
+    match Lwt_unix.getsockname sock with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> assert false
+  in
+  let rec write_all fd s off =
+    if off >= String.length s then Lwt.return ()
+    else
+      let* n = Lwt_unix.write_string fd s off (String.length s - off) in
+      write_all fd s (off + n)
+  in
+  let serve_plain fd =
+    let rec read_head buf =
+      let s = Buffer.contents buf in
+      let n = String.length s in
+      let rec find i =
+        if i + 4 > n then None
+        else if String.sub s i 4 = "\r\n\r\n" then Some (i + 4)
+        else find (i + 1)
+      in
+      match find 0 with
+      | Some j -> Lwt.return (String.sub s 0 j, String.sub s j (n - j))
+      | None ->
+          let b = Bytes.create 1024 in
+          let* k = Lwt_unix.read fd b 0 1024 in
+          if k = 0 then Lwt.fail End_of_file
+          else (
+            Buffer.add_subbytes buf b 0 k;
+            read_head buf)
+    in
+    let* head, rest = read_head (Buffer.create 128) in
+    let first = List.hd (String.split_on_char '\r' head) in
+    let target = List.nth (String.split_on_char ' ' first) 1 in
+    let tport =
+      let j = String.rindex target ':' in
+      int_of_string (String.sub target (j + 1) (String.length target - j - 1))
+    in
+    let up = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    let* () =
+      Lwt_unix.connect up (Unix.ADDR_INET (Unix.inet_addr_loopback, tport))
+    in
+    let* () = write_all fd "HTTP/1.1 200 Connection Established\r\n\r\n" 0 in
+    let* () = if rest <> "" then write_all up rest 0 else Lwt.return () in
+    let rec copy src dst =
+      let b = Bytes.create 4096 in
+      let* n =
+        Lwt.catch (fun () -> Lwt_unix.read src b 0 4096) (fun _ -> Lwt.return 0)
+      in
+      if n = 0 then (
+        (try Lwt_unix.shutdown dst Unix.SHUTDOWN_SEND
+         with Unix.Unix_error _ -> ());
+        Lwt.return ())
+      else
+        let* () = write_all dst (Bytes.sub_string b 0 n) 0 in
+        copy src dst
+    in
+    let* () = Lwt.join [ copy fd up; copy up fd ] in
+    let* () =
+      Lwt.catch (fun () -> Lwt_unix.close up) (fun _ -> Lwt.return ())
+    in
+    Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ())
+  in
+  let serve_tls cfg fd =
+    let st = ref (Tls.Engine.server cfg) in
+    let send_tls plain =
+      match Tls.Engine.send_application_data !st [ plain ] with
+      | Some (s', out) ->
+          st := s';
+          write_all fd out 0
+      | None -> Lwt.return ()
+    in
+    let read_tls () =
+      let buf = Bytes.create 4096 in
+      let rec loop () =
+        let* n =
+          Lwt.catch
+            (fun () -> Lwt_unix.read fd buf 0 4096)
+            (fun _ -> Lwt.return 0)
+        in
+        if n = 0 then Lwt.return None
+        else
+          match Tls.Engine.handle_tls !st (Bytes.sub_string buf 0 n) with
+          | Ok (s', eof, `Response r, `Data d) -> (
+              st := s';
+              let* () =
+                match r with
+                | Some out -> write_all fd out 0
+                | None -> Lwt.return ()
+              in
+              match d with
+              | Some data when data <> "" -> Lwt.return (Some data)
+              | _ -> if eof = Some `Eof then Lwt.return None else loop ())
+          | Error _ -> Lwt.return None
+      in
+      loop ()
+    in
+    let rec read_head acc =
+      let n = String.length acc in
+      let rec find i =
+        if i + 4 > n then None
+        else if String.sub acc i 4 = "\r\n\r\n" then Some (i + 4)
+        else find (i + 1)
+      in
+      match find 0 with
+      | Some j -> Lwt.return (String.sub acc 0 j, String.sub acc j (n - j))
+      | None -> (
+          let* chunk = read_tls () in
+          match chunk with
+          | None -> Lwt.fail End_of_file
+          | Some d -> read_head (acc ^ d))
+    in
+    let* head, rest = read_head "" in
+    let first = List.hd (String.split_on_char '\r' head) in
+    let target = List.nth (String.split_on_char ' ' first) 1 in
+    let tport =
+      let j = String.rindex target ':' in
+      int_of_string (String.sub target (j + 1) (String.length target - j - 1))
+    in
+    let up = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    let* () =
+      Lwt_unix.connect up (Unix.ADDR_INET (Unix.inet_addr_loopback, tport))
+    in
+    let* () = send_tls "HTTP/1.1 200 Connection Established\r\n\r\n" in
+    let* () = if rest <> "" then write_all up rest 0 else Lwt.return () in
+    let rec from_client () =
+      let* chunk = read_tls () in
+      match chunk with
+      | None ->
+          (try Lwt_unix.shutdown up Unix.SHUTDOWN_SEND
+           with Unix.Unix_error _ -> ());
+          Lwt.return ()
+      | Some d ->
+          let* () = write_all up d 0 in
+          from_client ()
+    and from_up () =
+      let b = Bytes.create 4096 in
+      let* n =
+        Lwt.catch (fun () -> Lwt_unix.read up b 0 4096) (fun _ -> Lwt.return 0)
+      in
+      if n = 0 then (
+        let s', out = Tls.Engine.send_close_notify !st in
+        st := s';
+        let* () =
+          Lwt.catch (fun () -> write_all fd out 0) (fun _ -> Lwt.return ())
+        in
+        Lwt.return ())
+      else
+        let* () = send_tls (Bytes.sub_string b 0 n) in
+        from_up ()
+    in
+    let* () = Lwt.join [ from_client (); from_up () ] in
+    let* () =
+      Lwt.catch (fun () -> Lwt_unix.close up) (fun _ -> Lwt.return ())
+    in
+    Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ())
+  in
+  let rec accept () =
+    let* fd, _ = Lwt_unix.accept sock in
+    Lwt.async (fun () ->
+        Lwt.catch
+          (fun () ->
+            match tls with
+            | None -> serve_plain fd
+            | Some cfg -> serve_tls cfg fd)
+          (fun _ -> Lwt.return ()));
+    accept ()
+  in
+  Lwt.async accept;
+  Lwt.return port

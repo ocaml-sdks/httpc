@@ -2619,3 +2619,224 @@ let () =
       let* () = fetch client (request "https://example.test/d2") in
       print "cert checks: %d" !checks_disabled;
       return ())
+
+let () =
+  let big_payload k =
+    String.init 131_072 (fun i -> Char.chr (65 + ((i + k) mod 26)))
+  in
+  let large_handler (r : S.request) =
+    match r.target with
+    | "/big" -> return (S.response 200 (String (big_payload 0)))
+    | "/order/1" ->
+        let* () =
+          Vrun.wait (fun k ->
+              Vrun.after 0.03 k;
+              ignore)
+        in
+        return (S.response 200 (String "one"))
+    | "/order/2" ->
+        let* () =
+          Vrun.wait (fun k ->
+              Vrun.after 0.01 k;
+              ignore)
+        in
+        return (S.response 200 (String "two"))
+    | "/order/3" ->
+        let* () =
+          Vrun.wait (fun k ->
+              Vrun.after 0.04 k;
+              ignore)
+        in
+        return (S.response 200 (String "three"))
+    | "/order/4" ->
+        let* () =
+          Vrun.wait (fun k ->
+              Vrun.after 0.02 k;
+              ignore)
+        in
+        return (S.response 200 (String "four"))
+    | path when String.starts_with ~prefix:"/big/" path ->
+        let k = int_of_string (String.sub path 5 (String.length path - 5)) in
+        return (S.response 200 (String (big_payload k)))
+    | _ -> return (S.response 404 Empty)
+  in
+  test "large String (>15 KiB) over HTTP/1.1: GET, HEAD, and mid-body abort"
+    ~protocols:[ `Http1 ] large_handler (fun client _ ->
+      let* r1 =
+        Client.with_response client (request "http://example.test/big")
+          (fun resp ->
+            let* b = Client.Body.to_string resp.body in
+            return (resp.status, b))
+      in
+      (match r1 with
+      | Ok (st, Ok s) ->
+          print "GET /big: %d len=%d match=%b" st (String.length s)
+            (s = big_payload 0)
+      | _ -> print "GET /big: failed");
+      let* r2 =
+        Client.with_response client
+          {
+            Client.meth = `HEAD;
+            url = "http://example.test/big";
+            headers = [];
+            body = Empty;
+          } (fun resp ->
+            let cl =
+              Option.value ~default:"-"
+                (Navette_kit.Headers.get resp.headers "content-length")
+            in
+            let* b = Client.Body.to_string resp.body in
+            return (resp.status, cl, b))
+      in
+      (match r2 with
+      | Ok (st, cl, Ok s) ->
+          print "HEAD /big: %d content-length=%s body_len=%d" st cl
+            (String.length s)
+      | _ -> print "HEAD /big: failed");
+      let* r3 = Client.send client (request "http://example.test/big") in
+      let* () =
+        match r3 with
+        | Ok resp ->
+            let* first = Client.Body.next resp.body in
+            print "abort /big: got_first=%b"
+              (match first with Ok (Some s) -> s <> "" | _ -> false);
+            Client.Body.abort resp.body;
+            return ()
+        | Error e ->
+            print "abort /big error: %s" (C.error_to_string e);
+            return ()
+      in
+      return ());
+
+  test
+    "HTTP/2: 4x128 KiB concurrent String responses and out-of-order \
+     active-list completion"
+    ~protocols:[ `Http2_cleartext ] large_handler (fun client _ ->
+      let results = Array.make 4 "" in
+      let ps =
+        List.init 4 (fun k ->
+            let* r =
+              Client.with_response client
+                (request (Printf.sprintf "http://example.test/big/%d" k))
+                (fun resp ->
+                  let* b = Client.Body.to_string resp.body in
+                  return b)
+            in
+            results.(k) <-
+              (match r with
+              | Ok (Ok s) ->
+                  Printf.sprintf "big/%d: len=%d match=%b" k (String.length s)
+                    (s = big_payload k)
+              | Ok (Error e) | Error e ->
+                  Printf.sprintf "big/%d: %s" k (C.error_to_string e));
+            return ())
+      in
+      let* () =
+        List.fold_left
+          (fun acc p ->
+            let* () = acc in
+            p)
+          (return ()) ps
+      in
+      Array.iter (print "%s") results;
+      (* 4 concurrent streams finishing in order 2 (middle), 4 (tail), 1 (head), 3 *)
+      let order = ref [] in
+      let ps2 =
+        List.init 4 (fun i ->
+            let* r =
+              Client.with_response client
+                (request
+                   (Printf.sprintf "http://example.test/order/%d" (i + 1)))
+                (fun resp -> Client.Body.to_string resp.body)
+            in
+            (match r with
+            | Ok (Ok s) -> order := s :: !order
+            | _ -> order := "err" :: !order);
+            return ())
+      in
+      let* () =
+        List.fold_left
+          (fun acc p ->
+            let* () = acc in
+            p)
+          (return ()) ps2
+      in
+      print "completion order: %s" (String.concat ", " (List.rev !order));
+      return ());
+
+  (* HTTP/1.1 chunked request trailers via raw Vrun pipe. *)
+  print "== HTTP/1.1 chunked request trailers";
+  Vrun.reset ();
+  let trailer_handler (r : S.request) =
+    let* b = S.Body.to_string r.body in
+    let tr = S.Body.trailers r.body in
+    let tr_s = String.concat ", " (List.map (fun (k, v) -> k ^ "=" ^ v) tr) in
+    match b with
+    | Ok s -> return (S.response 200 (String (s ^ "|" ^ tr_s)))
+    | Error e ->
+        return (S.response 400 (String (Httpd.Server.error_to_string e)))
+  in
+  let server_tr = S.create () trailer_handler in
+  let up : Vrun.pipe = { data = Buffer.create 64; eof = false; gone = false }
+  and down : Vrun.pipe =
+    { data = Buffer.create 64; eof = false; gone = false }
+  in
+  let placeholder = Server.raw ignore in
+  let sock : Vrun.socket =
+    { server = placeholder; closed = false; link = Some (up, down) }
+  in
+  Buffer.add_string up.data
+    "POST /tr HTTP/1.1\r\n\
+     Host: example.test\r\n\
+     Transfer-Encoding: chunked\r\n\
+     Connection: close\r\n\
+     \r\n\
+     5\r\n\
+     hello\r\n\
+     0\r\n\
+     X-Checksum: abc123\r\n\
+     X-End: yes\r\n\
+     \r\n";
+  up.eof <- true;
+  Vrun.run (fun () -> S.serve server_tr sock);
+  Vrun.settle ();
+  let resp = Buffer.contents down.data in
+  let body_part =
+    match String.split_on_char '\n' resp with l -> List.hd (List.rev l)
+  in
+  print "chunked trailers response body: %S (conns=%d)" body_part
+    (S.connections server_tr);
+
+  (* S.Body.to_string ~max exact boundaries over HTTP/1.1 and HTTP/2. *)
+  let max_handler (r : S.request) =
+    let max =
+      int_of_string (String.sub r.target 1 (String.length r.target - 1))
+    in
+    let* b = S.Body.to_string ~max r.body in
+    match b with
+    | Ok s -> return (S.response 200 (String ("ok:" ^ s)))
+    | Error `Too_large -> return (S.response 413 (String "too_large"))
+    | Error (`Ended m) -> return (S.response 400 (String ("ended:" ^ m)))
+  in
+  let run_max_checks client =
+    let one max payload =
+      fetch
+        ~label:(Printf.sprintf "max=%d len=%d: " max (String.length payload))
+        client
+        {
+          Client.meth = `POST;
+          url = Printf.sprintf "http://example.test/%d" max;
+          headers = [];
+          body = (if payload = "" then Empty else String payload);
+        }
+    in
+    let* () = one 0 "" in
+    let* () = one 0 "x" in
+    let* () = one 5 "12345" in
+    one 4 "12345"
+  in
+  test "S.Body.to_string ~max exact boundaries (HTTP/1.1)" ~protocols:[ `Http1 ]
+    max_handler (fun client _ -> run_max_checks client);
+  test "S.Body.to_string ~max exact boundaries (HTTP/2)"
+    ~protocols:[ `Http2_cleartext ] max_handler (fun client _ ->
+      run_max_checks client)

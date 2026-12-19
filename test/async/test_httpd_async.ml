@@ -455,9 +455,98 @@ let main () =
         return ())
   in
   let* () = test_upgrade ~label:"upgrade ws:// (cleartext)" "ws" in
-  test_upgrade ~label:"upgrade wss:// (ocaml-tls)"
-    ~tls:(server_tls [ "h2"; "http/1.1" ])
-    "wss"
+  let* () =
+    test_upgrade ~label:"upgrade wss:// (ocaml-tls)"
+      ~tls:(server_tls [ "h2"; "http/1.1" ])
+      "wss"
+  in
+  print "== ocaml-tls TLS 1.3 session resumption on real sockets";
+  let cert_checks = ref 0 in
+  let counting_auth ?ip ~host certs =
+    incr cert_checks;
+    authenticator ?ip ~host certs
+  in
+  let* () =
+    let close_handler (r : Httpd_async.request) =
+      return
+        (Httpd_async.response
+           ~headers:[ ("connection", "close") ]
+           200 (String r.target))
+    in
+    let server =
+      Httpd_async.create ~tls:(server_tls [ "http/1.1" ]) close_handler
+    in
+    let sock =
+      Socket.create Socket.Type.tcp |> fun s ->
+      Socket.bind_inet s
+        (Socket.Address.Inet.create Async_unix.Unix.Inet_addr.localhost ~port:0)
+      |> Socket.listen ~backlog:16
+    in
+    let port = Socket.Address.Inet.port (Socket.getsockname sock) in
+    let listening = Httpd_async.listen server sock in
+    let c = Httpc_async.create ~tls:(C.Ocaml_tls counting_auth) () in
+    let u p = Printf.sprintf "https://127.0.0.1:%d%s" port p in
+    let* () = fetch c (u "/r1") in
+    let* () = fetch c (u "/r2") in
+    let* () = fetch c (u "/r3") in
+    let* () = fetch c (u "/r4") in
+    print "cert checks: %d" !cert_checks;
+    Httpc_async.close c;
+    Httpd_async.close server;
+    let* () = listening in
+    Async_unix.Fd.close (Socket.fd sock)
+  in
+  print "== large (>128 KiB) echo via Body.next_slice (HTTP/1.1 and HTTP/2)";
+  let big = String.init 150_000 (fun i -> Char.chr (65 + (i mod 26))) in
+  let echo_slice (r : Httpd_async.request) =
+    let buf = Buffer.create 150_000 in
+    let rec loop () =
+      let* s = Httpd_async.Body.next_slice r.body in
+      match s with
+      | Ok (Some { buf = b; off; len }) ->
+          Buffer.add_string buf (Bigstringaf.substring b ~off ~len);
+          loop ()
+      | Ok None ->
+          return (Httpd_async.response 200 (String (Buffer.contents buf)))
+      | Error _ -> return (Httpd_async.response 400 Empty)
+    in
+    loop ()
+  in
+  let server = Httpd_async.create echo_slice in
+  let sock =
+    Socket.create Socket.Type.tcp |> fun s ->
+    Socket.bind_inet s
+      (Socket.Address.Inet.create Async_unix.Unix.Inet_addr.localhost ~port:0)
+    |> Socket.listen ~backlog:16
+  in
+  let port = Socket.Address.Inet.port (Socket.getsockname sock) in
+  let listening = Httpd_async.listen server sock in
+  let run_echo label protocols =
+    let c = Httpc_async.create ~config:{ C.default_config with protocols } () in
+    let* r =
+      Httpc_async.with_response c
+        {
+          meth = `POST;
+          url = Printf.sprintf "http://127.0.0.1:%d/echo" port;
+          headers = [];
+          body = String big;
+        }
+        (fun resp ->
+          let* b = Httpc_async.Body.to_string resp.body in
+          return (resp.status, b))
+    in
+    (match r with
+    | Ok (st, Ok s) ->
+        print "%s: %d len=%d match=%b" label st (String.length s) (s = big)
+    | Ok (_, Error e) | Error e -> print "%s: %s" label (C.error_to_string e));
+    Httpc_async.close c;
+    return ()
+  in
+  let* () = run_echo "h1" [ `Http1 ] in
+  let* () = run_echo "h2c" [ `Http2_cleartext ] in
+  Httpd_async.close server;
+  let* () = listening in
+  Async_unix.Fd.close (Socket.fd sock)
 
 let () =
   Deferred.upon (main ()) (fun () -> Async_unix.Shutdown.shutdown 0);

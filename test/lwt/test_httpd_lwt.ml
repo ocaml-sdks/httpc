@@ -457,9 +457,118 @@ let main () =
         Lwt.return ())
   in
   let* () = test_upgrade ~label:"upgrade ws:// (cleartext)" "ws" in
-  test_upgrade ~label:"upgrade wss:// (ocaml-tls)"
-    ~tls:(server_tls [ "h2"; "http/1.1" ])
-    "wss"
+  let* () =
+    test_upgrade ~label:"upgrade wss:// (ocaml-tls)"
+      ~tls:(server_tls [ "h2"; "http/1.1" ])
+      "wss"
+  in
+  print "== ocaml-tls TLS 1.3 session resumption on real sockets";
+  let cert_checks = ref 0 in
+  let counting_auth ?ip ~host certs =
+    incr cert_checks;
+    authenticator ?ip ~host certs
+  in
+  let* () =
+    let close_handler (r : Httpd_lwt.request) =
+      Lwt.return
+        (Httpd_lwt.response
+           ~headers:[ ("connection", "close") ]
+           200 (String r.target))
+    in
+    let server =
+      Httpd_lwt.create ~tls:(server_tls [ "http/1.1" ]) close_handler
+    in
+    let sock = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
+    let* () =
+      Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0))
+    in
+    Lwt_unix.listen sock 16;
+    let port =
+      match Lwt_unix.getsockname sock with
+      | Unix.ADDR_INET (_, p) -> p
+      | _ -> assert false
+    in
+    let rec accept () =
+      Lwt.catch
+        (fun () ->
+          let* fd, _ = Lwt_unix.accept sock in
+          Lwt.async (fun () -> Httpd_lwt.serve server fd);
+          accept ())
+        (fun _ -> Lwt.return ())
+    in
+    Lwt.async accept;
+    let c = Httpc_lwt.create ~tls:(C.Ocaml_tls counting_auth) () in
+    let u p = Printf.sprintf "https://127.0.0.1:%d%s" port p in
+    let* () = fetch c (u "/r1") in
+    let* () = fetch c (u "/r2") in
+    let* () = fetch c (u "/r3") in
+    let* () = fetch c (u "/r4") in
+    print "cert checks: %d" !cert_checks;
+    Httpc_lwt.close c;
+    Httpd_lwt.close server;
+    Lwt.catch (fun () -> Lwt_unix.close sock) (fun _ -> Lwt.return ())
+  in
+  print "== large (>128 KiB) echo via Body.next_slice (HTTP/1.1 and HTTP/2)";
+  let big = String.init 150_000 (fun i -> Char.chr (65 + (i mod 26))) in
+  let echo_slice (r : Httpd_lwt.request) =
+    let buf = Buffer.create 150_000 in
+    let rec loop () =
+      let* s = Httpd_lwt.Body.next_slice r.body in
+      match s with
+      | Ok (Some { buf = b; off; len }) ->
+          Buffer.add_string buf (Bigstringaf.substring b ~off ~len);
+          loop ()
+      | Ok None ->
+          Lwt.return (Httpd_lwt.response 200 (String (Buffer.contents buf)))
+      | Error _ -> Lwt.return (Httpd_lwt.response 400 Empty)
+    in
+    loop ()
+  in
+  let server = Httpd_lwt.create echo_slice in
+  let sock = Lwt_unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
+  let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
+  Lwt_unix.listen sock 16;
+  let port =
+    match Lwt_unix.getsockname sock with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> assert false
+  in
+  let rec accept () =
+    Lwt.catch
+      (fun () ->
+        let* fd, _ = Lwt_unix.accept sock in
+        Lwt.async (fun () -> Httpd_lwt.serve server fd);
+        accept ())
+      (fun _ -> Lwt.return ())
+  in
+  Lwt.async accept;
+  let run_echo label protocols =
+    let c = Httpc_lwt.create ~config:{ C.default_config with protocols } () in
+    let* r =
+      Httpc_lwt.with_response c
+        {
+          meth = `POST;
+          url = Printf.sprintf "http://127.0.0.1:%d/echo" port;
+          headers = [];
+          body = String big;
+        }
+        (fun resp ->
+          let* b = Httpc_lwt.Body.to_string resp.body in
+          Lwt.return (resp.status, b))
+    in
+    (match r with
+    | Ok (st, Ok s) ->
+        print "%s: %d len=%d match=%b" label st (String.length s) (s = big)
+    | Ok (_, Error e) | Error e -> print "%s: %s" label (C.error_to_string e));
+    Httpc_lwt.close c;
+    Lwt.return ()
+  in
+  let* () = run_echo "h1" [ `Http1 ] in
+  let* () = run_echo "h2c" [ `Http2_cleartext ] in
+  Httpd_lwt.close server;
+  Lwt.catch (fun () -> Lwt_unix.close sock) (fun _ -> Lwt.return ())
 
 let () =
   Lwt_main.run (main ());

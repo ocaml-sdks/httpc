@@ -286,6 +286,111 @@ let main () =
   print "connections opened: %d, open: %d"
     (Httpc_async.opened pinging)
     (Httpc_async.connections pinging);
+  print "== large (>128 KiB) upload & iter_slices (HTTP/1.1 and HTTP/2)";
+  let big = String.init 150_000 (fun i -> Char.chr (65 + (i mod 26))) in
+  let h1_big ~wake:_ ~close:_ reqd =
+    let rb = H.Reqd.request_body reqd in
+    let buf = Buffer.create 150_000 in
+    let rec drain () =
+      H.Body.Reader.schedule_read rb
+        ~on_eof:(fun () -> respond reqd `OK (Buffer.contents buf))
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+          drain ())
+    in
+    drain ()
+  in
+  let h2_big ~wake ~silence:_ reqd =
+    let rb = H2.Reqd.request_body reqd in
+    let buf = Buffer.create 150_000 in
+    let rec drain () =
+      H2.Body.Reader.schedule_read rb
+        ~on_eof:(fun () ->
+          respond2 reqd `OK (Buffer.contents buf);
+          wake ())
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+          drain ())
+    in
+    drain ()
+  in
+  let* lbig1 = listen h1_big in
+  let* lbig2 = listen ~tls:(server_tls [ "h2" ]) ~h2:h2_big h1_big in
+  let check_big label c url =
+    let* r =
+      Httpc_async.with_response c
+        { meth = `POST; url; headers = []; body = String big } (fun resp ->
+          let buf = Buffer.create 150_000 in
+          let* res =
+            Httpc_async.Body.iter_slices resp.body (fun { buf = b; off; len } ->
+                Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+          in
+          return (resp.status, res, Buffer.contents buf))
+    in
+    (match r with
+    | Ok (st, Ok (), s) ->
+        print "%s: %d len=%d match=%b" label st (String.length s) (s = big)
+    | Ok (_, Error e, _) | Error e -> print "%s: %s" label (C.error_to_string e));
+    return ()
+  in
+  let* () =
+    check_big "h1" client (Printf.sprintf "http://127.0.0.1:%d/echo" lbig1.port)
+  in
+  let* () =
+    check_big "h2" secure2
+      (Printf.sprintf "https://127.0.0.1:%d/echo" lbig2.port)
+  in
+  print "== client certificates (HTTP/1.1 and HTTP/2)";
+  let ok ~wake:_ ~close:_ reqd = respond reqd `OK "HTTP/1.1" in
+  let h2_ok ~wake ~silence:_ reqd =
+    respond2 reqd `OK "HTTP/2";
+    wake ()
+  in
+  let* asking1 = listen ~tls:(Certs.asking [ "http/1.1" ]) ok in
+  let* asking2 = listen ~tls:(Certs.asking [ "h2"; "http/1.1" ]) ~h2:h2_ok ok in
+  let right = { C.chain = [ Certs.client_cert ]; key = Certs.client_key }
+  and wrong =
+    { C.chain = [ Certs.other_client_cert ]; key = Certs.other_client_key }
+  in
+  let show_cert c url =
+    let* r =
+      Httpc_async.send c { meth = `GET; url; headers = []; body = Empty }
+    in
+    match r with
+    | Error e ->
+        print "err (sent=%b): %s" e.sent (C.error_to_string e);
+        return ()
+    | Ok resp -> (
+        let* b = Httpc_async.Body.to_string resp.body in
+        match b with
+        | Ok s ->
+            print "%d %s" resp.status s;
+            return ()
+        | Error e ->
+            print "body: %s" (C.error_to_string e);
+            return ())
+  in
+  let rec iter_s f = function
+    | [] -> return ()
+    | x :: xs ->
+        let* () = f x in
+        iter_s f xs
+  in
+  let* () =
+    iter_s
+      (fun (label, (l : listener)) ->
+        iter_s
+          (fun (which, certificate) ->
+            print "%s, %s:" label which;
+            let c = Httpc_async.create ~tls ?certificate ~config () in
+            let* () =
+              show_cert c (Printf.sprintf "https://127.0.0.1:%d/" l.port)
+            in
+            Httpc_async.close c;
+            return ())
+          [ ("right", Some right); ("none", None); ("wrong", Some wrong) ])
+      [ ("HTTP/1.1", asking1); ("HTTP/2", asking2) ]
+  in
   List.iter Httpc_async.close
     [ client; capped; single; secure; secure2; shared; pinging ];
   return ()

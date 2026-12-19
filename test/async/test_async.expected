@@ -60,3 +60,19 @@ connections opened: 1, accepted: 1
 timeout (on a reused connection)
 200 HTTP/2, you asked for /after
 connections opened: 2, open: 1
+== large (>128 KiB) upload & iter_slices (HTTP/1.1 and HTTP/2)
+h1: 200 len=150000 match=true
+h2: 200 len=150000 match=true
+== client certificates (HTTP/1.1 and HTTP/2)
+HTTP/1.1, right:
+200 HTTP/1.1
+HTTP/1.1, none:
+err (sent=false): cannot connect: TLS: alert bad certificate (the request was not sent)
+HTTP/1.1, wrong:
+err (sent=false): cannot connect: TLS: alert bad certificate (the request was not sent)
+HTTP/2, right:
+200 HTTP/2
+HTTP/2, none:
+err (sent=false): cannot connect: TLS: alert bad certificate (the request was not sent)
+HTTP/2, wrong:
+err (sent=false): cannot connect: TLS: alert bad certificate (the request was not sent)

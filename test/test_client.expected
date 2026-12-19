@@ -450,3 +450,45 @@ connections opened: 1, open: 0, requests: 2, reused: 1
 == Body.iter_slices over HTTP/2
 h2 iter_slices: match=true len=50000
 connections opened: 1, open: 1, requests: 1
+== Body.iter_slices: empty, mixed reads, gzip, trailers, timeout, cancel
+/empty: ok len=0 match=true
+/zero: ok len=0 match=true
+/mixed: "helloworld"
+/gz: ok len=2000 match=true
+/gz-big: error the response's body is larger than 4096 bytes (on a reused connection)
+/stall: error timeout
+/stall: cancelled
+connections opened: 3, open: 0, requests: 7, reused: 4
+== Body.iter_slices: HTTP/2 trailers and HEAD empty body
+tr: ok=true body="payload" trailers=grpc-status=0
+head: ok=true slices=0
+connections opened: 1, open: 1, requests: 2, reused: 1
+== Body.to_string ~max exact boundaries (HTTP/1.1)
+/0 max=0: ok ""
+/1 max=0: the response's body is larger than 0 bytes (on a reused connection)
+/5 max=5: ok "12345"
+/5 max=4: the response's body is larger than 4 bytes (on a reused connection)
+connections opened: 2, open: 0, requests: 4, reused: 2
+== Body.to_string ~max exact boundaries (HTTP/2)
+/0 max=0: ok ""
+/1 max=0: the response's body is larger than 0 bytes (on a reused connection)
+/5 max=5: ok "12345"
+/5 max=4: the response's body is larger than 4 bytes (on a reused connection)
+connections opened: 1, open: 1, requests: 4, reused: 3
+== HTTP/2: 200 KiB request_with_string upload and 4x128 KiB concurrent responses
+upload: 200000 match=true
+stream 0: match=true len=131072
+stream 1: match=true len=131072
+stream 2: match=true len=131072
+stream 3: match=true len=131072
+opened=1
+connections opened: 1, open: 1, requests: 5, reused: 4
+== lazy deadline timer reuse: shared and distinct timeouts, out-of-order
+r4(fast,1.0s): ok fast (t=0.1)
+r2(stall,0.2s): timeout (on a reused connection) (t=0.2)
+r3(mid,1.0s): ok mid (t=0.3)
+r1(stall,1.0s): timeout (t=1.0)
+connections opened: 1, open: 1, requests: 4, reused: 3
+== Client.stats counters across connect_failures, failures, and retired
+stats: opened=4 connect_failures=1 failures=0 retired=1
+connections opened: 4, open: 1, connect failures: 1, retired: 1, requests: 4, reused: 1

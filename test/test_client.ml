@@ -2292,3 +2292,468 @@ let () =
           | Error e ->
               print "h2 iter_slices error: %s" (C.error_to_string e);
               Vrun.return ()))
+
+let gzip_compress s =
+  let i = De.bigstring_create De.io_buffer_size
+  and o = De.bigstring_create De.io_buffer_size in
+  let w = De.Lz77.make_window ~bits:15 and q = De.Queue.create 4096 in
+  let pos = ref 0 and out = Buffer.create 256 in
+  let refill buf =
+    let n = min (String.length s - !pos) (Bigstringaf.length buf) in
+    Bigstringaf.blit_from_string s ~src_off:!pos buf ~dst_off:0 ~len:n;
+    pos := !pos + n;
+    n
+  in
+  let flush buf n =
+    Buffer.add_string out (Bigstringaf.substring buf ~off:0 ~len:n)
+  in
+  let cfg = Gz.Higher.configuration Gz.Unix (fun () -> 0l) in
+  Gz.Higher.compress ~level:6 ~w ~q ~refill ~flush () cfg i o;
+  Buffer.contents out
+
+let () =
+  test "Body.iter_slices: empty, mixed reads, gzip, trailers, timeout, cancel"
+    ~config:{ C.default_config with decompress = true; max_decompressed = 4096 }
+    (fun client ->
+      let plain = String.init 2000 (fun i -> Char.chr (65 + (i mod 26))) in
+      let gz_ok = gzip_compress plain in
+      let gz_big =
+        gzip_compress (String.init 8000 (fun i -> Char.chr (97 + (i mod 26))))
+      in
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               Server.create (fun reqd ->
+                   match (H.Reqd.request reqd).target with
+                   | "/empty" -> respond reqd `No_content ""
+                   | "/zero" -> respond reqd `OK ""
+                   | "/mixed" ->
+                       let body =
+                         H.Reqd.respond_with_streaming reqd
+                           (H.Response.create
+                              ~headers:
+                                (H.Headers.of_list [ ("Content-Length", "10") ])
+                              `OK)
+                       in
+                       H.Body.Writer.write_string body "hello";
+                       H.Body.Writer.flush body (fun _ ->
+                           Vrun.after 0.01 (fun () ->
+                               H.Body.Writer.write_string body "world";
+                               H.Body.Writer.close body))
+                   | "/gz" ->
+                       respond
+                         ~headers:[ ("Content-Encoding", "gzip") ]
+                         reqd `OK gz_ok
+                   | "/gz-big" ->
+                       respond
+                         ~headers:[ ("Content-Encoding", "gzip") ]
+                         reqd `OK gz_big
+                   | "/stall" ->
+                       let body =
+                         H.Reqd.respond_with_streaming reqd
+                           (H.Response.create
+                              ~headers:
+                                (H.Headers.of_list [ ("Content-Length", "10") ])
+                              `OK)
+                       in
+                       H.Body.Writer.write_string body "ab";
+                       H.Body.Writer.flush body ignore
+                   | _ -> respond reqd `OK "ok")));
+      let run_iter ?read_timeout path =
+        let* r =
+          Client.send client ?read_timeout
+            {
+              meth = `GET;
+              url = "http://example.test" ^ path;
+              headers = [];
+              body = Empty;
+            }
+        in
+        match r with
+        | Error e ->
+            print "%s: send error %s" path (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let slices = ref 0 and buf = Buffer.create 64 in
+            let* res =
+              Client.Body.iter_slices resp.body (fun { buf = b; off; len } ->
+                  incr slices;
+                  Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+            in
+            (match res with
+            | Ok () ->
+                print "%s: ok len=%d match=%b" path (Buffer.length buf)
+                  (if path = "/gz" then Buffer.contents buf = plain else true)
+            | Error e -> print "%s: error %s" path (C.error_to_string e));
+            Vrun.return ()
+      in
+      let* () = run_iter "/empty" in
+      let* () = run_iter "/zero" in
+      let* () =
+        let* r = get client "http://example.test/mixed" in
+        match r with
+        | Error e ->
+            print "/mixed: %s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp -> (
+            let* first = Client.Body.next resp.body in
+            let buf = Buffer.create 16 in
+            (match first with
+            | Ok (Some s) -> Buffer.add_string buf s
+            | _ -> ());
+            let* rest =
+              Client.Body.iter_slices resp.body (fun { buf = b; off; len } ->
+                  Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+            in
+            match rest with
+            | Ok () ->
+                print "/mixed: %S" (Buffer.contents buf);
+                Vrun.return ()
+            | Error e ->
+                print "/mixed error: %s" (C.error_to_string e);
+                Vrun.return ())
+      in
+      let* () = run_iter "/gz" in
+      let* () = run_iter "/gz-big" in
+      let* () = run_iter ~read_timeout:0.2 "/stall" in
+      (* Cancellation mid-iter_slices. *)
+      let* r = get client "http://example.test/stall" in
+      match r with
+      | Error e ->
+          print "/stall cancel: %s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let p = Client.Body.iter_slices resp.body (fun _ -> ()) in
+          Vrun.after 0.05 (fun () -> Vrun.cancel p);
+          let* () =
+            Vrun.catch
+              (fun () ->
+                let* _ = p in
+                print "unexpected ok";
+                Vrun.return ())
+              (function
+                | Vrun.Cancelled ->
+                    print "/stall: cancelled";
+                    Vrun.return ()
+                | e -> Vrun.fail e)
+          in
+          Vrun.return ());
+
+  test "Body.iter_slices: HTTP/2 trailers and HEAD empty body"
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    (fun client ->
+      serve2 (fun _ _ reqd ->
+          let req = H2.Reqd.request reqd in
+          if req.meth = `HEAD then
+            H2.Reqd.respond_with_string reqd
+              (H2.Response.create
+                 ~headers:(H2.Headers.of_list [ ("content-length", "100") ])
+                 `OK)
+              ""
+          else
+            let body =
+              H2.Reqd.respond_with_streaming reqd (H2.Response.create `OK)
+            in
+            H2.Body.Writer.write_string body "payload";
+            H2.Reqd.schedule_trailers reqd
+              (H2.Headers.of_list [ ("grpc-status", "0") ]);
+            H2.Body.Writer.close body);
+      let* r =
+        Client.send client
+          {
+            meth = `GET;
+            url = "http://example.test/tr";
+            headers = [ ("te", "trailers") ];
+            body = Empty;
+          }
+      in
+      let* () =
+        match r with
+        | Error e ->
+            print "tr error: %s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let buf = Buffer.create 16 in
+            let* res =
+              Client.Body.iter_slices resp.body (fun { buf = b; off; len } ->
+                  Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+            in
+            let tr = Client.Body.trailers resp.body in
+            print "tr: ok=%b body=%S trailers=%s" (Result.is_ok res)
+              (Buffer.contents buf)
+              (String.concat "," (List.map (fun (k, v) -> k ^ "=" ^ v) tr));
+            Vrun.return ()
+      in
+      let* r2 =
+        Client.send client
+          {
+            meth = `HEAD;
+            url = "http://example.test/head";
+            headers = [];
+            body = Empty;
+          }
+      in
+      match r2 with
+      | Error e ->
+          print "head error: %s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let slices = ref 0 in
+          let* res = Client.Body.iter_slices resp.body (fun _ -> incr slices) in
+          print "head: ok=%b slices=%d" (Result.is_ok res) !slices;
+          Vrun.return ());
+
+  test "Body.to_string ~max exact boundaries (HTTP/1.1)"
+    ~config:{ C.default_config with protocols = [ `Http1 ] } (fun client ->
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               Server.create (fun reqd ->
+                   match (H.Reqd.request reqd).target with
+                   | "/0" -> respond reqd `OK ""
+                   | "/1" -> respond reqd `OK "x"
+                   | _ -> respond reqd `OK "12345")));
+      let check path max =
+        let* r = get client ("http://example.test" ^ path) in
+        match r with
+        | Error e ->
+            print "%s max=%d: send %s" path max (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let* b = Client.Body.to_string ~max resp.body in
+            (match b with
+            | Ok s -> print "%s max=%d: ok %S" path max s
+            | Error e -> print "%s max=%d: %s" path max (C.error_to_string e));
+            Vrun.return ()
+      in
+      let* () = check "/0" 0 in
+      let* () = check "/1" 0 in
+      let* () = check "/5" 5 in
+      check "/5" 4);
+
+  test "Body.to_string ~max exact boundaries (HTTP/2)"
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    (fun client ->
+      serve2 (fun _ _ reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/0" -> respond2 reqd `OK ""
+          | "/1" -> respond2 reqd `OK "x"
+          | _ -> respond2 reqd `OK "12345");
+      let check path max =
+        let* r = get client ("http://example.test" ^ path) in
+        match r with
+        | Error e ->
+            print "%s max=%d: send %s" path max (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let* b = Client.Body.to_string ~max resp.body in
+            (match b with
+            | Ok s -> print "%s max=%d: ok %S" path max s
+            | Error e -> print "%s max=%d: %s" path max (C.error_to_string e));
+            Vrun.return ()
+      in
+      let* () = check "/0" 0 in
+      let* () = check "/1" 0 in
+      let* () = check "/5" 5 in
+      check "/5" 4);
+
+  test
+    "HTTP/2: 200 KiB request_with_string upload and 4x128 KiB concurrent \
+     responses"
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    (fun client ->
+      let upload_payload =
+        String.init 200_000 (fun i -> Char.chr (33 + (i mod 90)))
+      in
+      let down_payload k =
+        String.init 131_072 (fun i -> Char.chr (65 + ((i + k) mod 26)))
+      in
+      let upload_ok = ref false in
+      serve2 (fun _ _ reqd ->
+          let req = H2.Reqd.request reqd in
+          if req.target = "/upload" then
+            let rb = H2.Reqd.request_body reqd in
+            let buf = Buffer.create 200_000 in
+            let rec drain () =
+              H2.Body.Reader.schedule_read_in_place rb
+                ~on_eof:(fun () ->
+                  upload_ok := Buffer.contents buf = upload_payload;
+                  respond2 reqd `OK (string_of_int (Buffer.length buf)))
+                ~on_read:(fun bs ~off ~len ->
+                  Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+                  drain ())
+            in
+            drain ()
+          else
+            let k =
+              int_of_string
+                (String.sub req.target 1 (String.length req.target - 1))
+            in
+            respond2 reqd `OK (down_payload k));
+      let* r_up =
+        Client.with_response client
+          {
+            meth = `POST;
+            url = "http://example.test/upload";
+            headers = [];
+            body = String upload_payload;
+          } (fun resp -> Client.Body.to_string resp.body)
+      in
+      (match r_up with
+      | Ok (Ok s) -> print "upload: %s match=%b" s !upload_ok
+      | Ok (Error e) | Error e -> print "upload error: %s" (C.error_to_string e));
+      let results = Array.make 4 "" in
+      let ps =
+        List.init 4 (fun k ->
+            let* r =
+              Client.with_response client
+                {
+                  meth = `GET;
+                  url = Printf.sprintf "http://example.test/%d" k;
+                  headers = [];
+                  body = Empty;
+                }
+                (fun resp ->
+                  let buf = Buffer.create 131_072 in
+                  let* res =
+                    Client.Body.iter_slices resp.body
+                      (fun { buf = b; off; len } ->
+                        Buffer.add_string buf
+                          (Bigstringaf.substring b ~off ~len))
+                  in
+                  Vrun.return
+                    (match res with
+                    | Ok () ->
+                        Printf.sprintf "stream %d: match=%b len=%d" k
+                          (Buffer.contents buf = down_payload k)
+                          (Buffer.length buf)
+                    | Error e ->
+                        Printf.sprintf "stream %d: %s" k (C.error_to_string e)))
+            in
+            results.(k) <-
+              (match r with Ok s -> s | Error e -> C.error_to_string e);
+            Vrun.return ())
+      in
+      let* () =
+        List.fold_left
+          (fun acc p ->
+            let* () = acc in
+            p)
+          (Vrun.return ()) ps
+      in
+      Array.iter (print "%s") results;
+      print "opened=%d" (Client.opened client);
+      Vrun.return ());
+
+  test "lazy deadline timer reuse: shared and distinct timeouts, out-of-order"
+    ~config:
+      {
+        C.default_config with
+        protocols = [ `Http2_cleartext ];
+        response_timeout = 1.0;
+      } (fun client ->
+      serve2 (fun _ _ reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/fast" -> Vrun.after 0.1 (fun () -> respond2 reqd `OK "fast")
+          | "/mid" -> Vrun.after 0.3 (fun () -> respond2 reqd `OK "mid")
+          | _ -> () (* stall until timeout *));
+      let run_req ?response_timeout label path =
+        let* r =
+          Client.with_response client ?response_timeout
+            {
+              meth = `GET;
+              url = "http://example.test" ^ path;
+              headers = [];
+              body = Empty;
+            }
+            (fun resp -> Client.Body.to_string resp.body)
+        in
+        let msg =
+          match r with
+          | Ok (Ok s) ->
+              Printf.sprintf "%s: ok %s (t=%.1f)" label s (Vrun.now ())
+          | Ok (Error e) | Error e ->
+              Printf.sprintf "%s: %s (t=%.1f)" label (C.error_to_string e)
+                (Vrun.now ())
+        in
+        print "%s" msg;
+        Vrun.return ()
+      in
+      let p1 = run_req "r1(stall,1.0s)" "/stall1" in
+      let p2 = run_req ~response_timeout:0.2 "r2(stall,0.2s)" "/stall2" in
+      let p3 = run_req "r3(mid,1.0s)" "/mid" in
+      let p4 = run_req "r4(fast,1.0s)" "/fast" in
+      let* () = p4 in
+      let* () = p2 in
+      let* () = p3 in
+      let* () = p1 in
+      Vrun.return ());
+
+  test "Client.stats counters across connect_failures, failures, and retired"
+    ~config:
+      {
+        C.default_config with
+        protocols = [ `Http1 ];
+        max_lifetime = 1.0;
+        fail_fast = 0.;
+      } (fun client ->
+      let mode = ref `Refuse in
+      (Vrun.hosts :=
+         fun _ ->
+           match !mode with
+           | `Refuse -> Vrun.Refuse
+           | `Break_second ->
+               Vrun.Serve
+                 (fun () ->
+                   let n = ref 0 in
+                   let rec s =
+                     lazy
+                       (Server.raw (fun _ ->
+                            incr n;
+                            if !n = 1 then
+                              Server.send (Lazy.force s)
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                            else (
+                              Server.send (Lazy.force s) "NOT HTTP\r\n\r\n";
+                              Server.close (Lazy.force s))))
+                   in
+                   Lazy.force s)
+           | `Ok ->
+               Vrun.Serve
+                 (fun () -> Server.create (fun reqd -> respond reqd `OK "ok")));
+      let* _ = get client "http://example.test/1" in
+      mode := `Break_second;
+      let* r = get client "http://example.test/2" in
+      let* () =
+        match r with
+        | Ok resp ->
+            let* _ = Client.Body.to_string resp.body in
+            Vrun.return ()
+        | Error _ -> Vrun.return ()
+      in
+      let* _ = get client "http://example.test/3" in
+      mode := `Ok;
+      let* r2 = get client "http://example.test/4" in
+      let* () =
+        match r2 with
+        | Ok resp ->
+            let* _ = Client.Body.to_string resp.body in
+            Vrun.return ()
+        | Error _ -> Vrun.return ()
+      in
+      (* Advance past max_lifetime (1.0s +/- 10% -> 1.2s) so next request retires it. *)
+      let* () = Vrun.wait (fun k -> Vrun.timer () 1.5 (fun () -> k ())) in
+      let* r3 = get client "http://example.test/5" in
+      let* () =
+        match r3 with
+        | Ok resp ->
+            let* _ = Client.Body.to_string resp.body in
+            Vrun.return ()
+        | Error _ -> Vrun.return ()
+      in
+      let st = Client.stats client in
+      print "stats: opened=%d connect_failures=%d failures=%d retired=%d"
+        st.opened st.connect_failures st.failures st.retired;
+      Vrun.return ())

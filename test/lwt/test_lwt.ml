@@ -240,7 +240,102 @@ let main () =
   let* a = Httpc_lwt.Runner.resolve { Httpc_lwt.Runner.tls = () } "localhost" in
   print "localhost has 127.0.0.1: %b"
     (List.mem (Ipaddr.of_string_exn "127.0.0.1") a);
-  Httpc_lwt.close socks;
+  print "== large (>128 KiB) upload & iter_slices over HTTP/1.1 and HTTP/2";
+  let big = String.init 150_000 (fun i -> Char.chr (65 + (i mod 26))) in
+  let h1_big ~wake:_ ~close:_ reqd =
+    let rb = H.Reqd.request_body reqd in
+    let buf = Buffer.create 150_000 in
+    let rec drain () =
+      H.Body.Reader.schedule_read rb
+        ~on_eof:(fun () -> respond reqd `OK (Buffer.contents buf))
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+          drain ())
+    in
+    drain ()
+  in
+  let h2_big ~wake ~silence:_ reqd =
+    let rb = H2.Reqd.request_body reqd in
+    let buf = Buffer.create 150_000 in
+    let rec drain () =
+      H2.Body.Reader.schedule_read rb
+        ~on_eof:(fun () ->
+          respond2 reqd `OK (Buffer.contents buf);
+          wake ())
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+          drain ())
+    in
+    drain ()
+  in
+  let* lbig1 = listen h1_big in
+  let* lbig2 = listen ~tls:(server_tls [ "h2" ]) ~h2:h2_big h1_big in
+  let check_big label c url =
+    let* r =
+      Httpc_lwt.with_response c
+        { meth = `POST; url; headers = []; body = String big } (fun resp ->
+          let buf = Buffer.create 150_000 in
+          let* res =
+            Httpc_lwt.Body.iter_slices resp.body (fun { buf = b; off; len } ->
+                Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+          in
+          Lwt.return (resp.status, res, Buffer.contents buf))
+    in
+    (match r with
+    | Ok (st, Ok (), s) ->
+        print "%s: %d len=%d match=%b" label st (String.length s) (s = big)
+    | Ok (_, Error e, _) | Error e -> print "%s: %s" label (C.error_to_string e));
+    Lwt.return ()
+  in
+  let* () =
+    check_big "h1" client (Printf.sprintf "http://127.0.0.1:%d/echo" lbig1.port)
+  in
+  let* () =
+    check_big "h2" secure2
+      (Printf.sprintf "https://127.0.0.1:%d/echo" lbig2.port)
+  in
+  print "== HTTP CONNECT proxy and https:// proxy (TLS inside TLS)";
+  let* p_http = connect_proxy () in
+  let* p_https = connect_proxy ~tls:(server_tls [ "http/1.1" ]) () in
+  let c_http_proxy =
+    Httpc_lwt.create ~tls
+      ~config:
+        {
+          config with
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "http://127.0.0.1:%d" p_http;
+                no_proxy = "";
+              };
+        }
+      ()
+  in
+  let c_https_proxy =
+    Httpc_lwt.create ~tls
+      ~config:
+        {
+          config with
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "https://127.0.0.1:%d" p_https;
+                no_proxy = "";
+              };
+        }
+      ()
+  in
+  let* () =
+    fetch ~label:"http proxy h1: " c_http_proxy
+      (Printf.sprintf "https://127.0.0.1:%d/via-http" ls.port)
+  in
+  let* () = fetch ~label:"http proxy h2: " c_http_proxy (u2 "/via-http") in
+  let* () =
+    fetch ~label:"https proxy h1: " c_https_proxy
+      (Printf.sprintf "https://127.0.0.1:%d/via-https" ls.port)
+  in
+  let* () = fetch ~label:"https proxy h2: " c_https_proxy (u2 "/via-https") in
+  List.iter Httpc_lwt.close [ c_http_proxy; c_https_proxy; socks ];
   List.iter Httpc_lwt.close [ client; capped; secure; secure2; pinging ];
   Lwt.return ()
 

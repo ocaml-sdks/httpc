@@ -367,3 +367,29 @@ checks_a=3 checks_b=1 hits=2 misses=1 pruned=true
 200 /d2 over HTTP/1.1
 cert checks: 2
 client connections: 0, server connections: 0
+== large String (>15 KiB) over HTTP/1.1: GET, HEAD, and mid-body abort
+GET /big: 200 len=131072 match=true
+HEAD /big: 200 content-length=131072 body_len=0
+abort /big: got_first=true
+client connections: 0, server connections: 0
+== HTTP/2: 4x128 KiB concurrent String responses and out-of-order active-list completion
+big/0: len=131072 match=true
+big/1: len=131072 match=true
+big/2: len=131072 match=true
+big/3: len=131072 match=true
+completion order: two, four, one, three
+client connections: 1, server connections: 1
+== HTTP/1.1 chunked request trailers
+chunked trailers response body: "hello|X-Checksum=abc123, X-End=yes" (conns=0)
+== S.Body.to_string ~max exact boundaries (HTTP/1.1)
+max=0 len=0: 200 ok:
+max=0 len=1: 413 too_large
+max=5 len=5: 200 ok:12345
+max=4 len=5: 413 too_large
+client connections: 1, server connections: 1
+== S.Body.to_string ~max exact boundaries (HTTP/2)
+max=0 len=0: 200 ok:
+max=0 len=1: 413 too_large
+max=5 len=5: 200 ok:12345
+max=4 len=5: 413 too_large
+client connections: 1, server connections: 1

@@ -236,23 +236,123 @@ let main ca_file =
             print "body: %s" (C.error_to_string e);
             Lwt.return ())
   in
-  Lwt_list.iter_s
-    (fun (label, (l : listener)) ->
-      Lwt_list.iter_s
-        (fun (which, certificate) ->
-          print "%s, %s:" label which;
-          let context = Httpc_lwt_ssl.context ~ca_file ?certificate () in
-          let c = Httpc_lwt_ssl.create ~config ~context () in
-          let* () = show_sent c (url l "127.0.0.1" "/") in
-          let* () = show_sent c (url l "127.0.0.1" "/") in
-          Httpc_lwt_ssl.close c;
-          Lwt.return ())
-        [
-          ("the right one", Some right);
-          ("none", None);
-          ("another CA's", Some wrong);
-        ])
-    [ ("HTTP/1.1, TLS 1.3", asking1); ("HTTP/2, TLS 1.3", asking2) ]
+  let* () =
+    Lwt_list.iter_s
+      (fun (label, (l : listener)) ->
+        Lwt_list.iter_s
+          (fun (which, certificate) ->
+            print "%s, %s:" label which;
+            let context = Httpc_lwt_ssl.context ~ca_file ?certificate () in
+            let c = Httpc_lwt_ssl.create ~config ~context () in
+            let* () = show_sent c (url l "127.0.0.1" "/") in
+            let* () = show_sent c (url l "127.0.0.1" "/") in
+            Httpc_lwt_ssl.close c;
+            Lwt.return ())
+          [
+            ("the right one", Some right);
+            ("none", None);
+            ("another CA's", Some wrong);
+          ])
+      [ ("HTTP/1.1, TLS 1.3", asking1); ("HTTP/2, TLS 1.3", asking2) ]
+  in
+  print "== large (>128 KiB) OpenSSL upload & iter_slices (HTTP/1.1 and HTTP/2)";
+  let big = String.init 150_000 (fun i -> Char.chr (65 + (i mod 26))) in
+  let h1_big ~wake:_ ~close:_ reqd =
+    let rb = H.Reqd.request_body reqd in
+    let buf = Buffer.create 150_000 in
+    let rec drain () =
+      H.Body.Reader.schedule_read rb
+        ~on_eof:(fun () -> respond reqd `OK (Buffer.contents buf))
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+          drain ())
+    in
+    drain ()
+  in
+  let h2_big ~wake ~silence:_ reqd =
+    let rb = H2.Reqd.request_body reqd in
+    let buf = Buffer.create 150_000 in
+    let rec drain () =
+      H2.Body.Reader.schedule_read rb
+        ~on_eof:(fun () ->
+          respond2 reqd `OK (Buffer.contents buf);
+          wake ())
+        ~on_read:(fun bs ~off ~len ->
+          Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+          drain ())
+    in
+    drain ()
+  in
+  let* lbig1 = listen ~tls:(server_tls [ "http/1.1" ]) h1_big in
+  let* lbig2 =
+    listen ~tls:(server_tls [ "h2"; "http/1.1" ]) ~h2:h2_big h1_big
+  in
+  let c_big = Httpc_lwt_ssl.create ~config ~context () in
+  let check_big label l =
+    let* r =
+      Httpc_lwt_ssl.with_response c_big
+        {
+          meth = `POST;
+          url = url l "127.0.0.1" "/echo";
+          headers = [];
+          body = String big;
+        }
+        (fun resp ->
+          let buf = Buffer.create 150_000 in
+          let* res =
+            Httpc_lwt_ssl.Body.iter_slices resp.body
+              (fun { buf = b; off; len } ->
+                Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+          in
+          Lwt.return (resp.status, res, Buffer.contents buf))
+    in
+    (match r with
+    | Ok (st, Ok (), s) ->
+        print "%s: %d len=%d match=%b" label st (String.length s) (s = big)
+    | Ok (_, Error e, _) | Error e -> print "%s: %s" label (C.error_to_string e));
+    Lwt.return ()
+  in
+  let* () = check_big "h1" lbig1 in
+  let* () = check_big "h2" lbig2 in
+  Httpc_lwt_ssl.close c_big;
+  print "== through HTTP CONNECT and SOCKS5 proxies (HTTP/1.1 and HTTP/2)";
+  let* p_http = connect_proxy () in
+  let* sr = socks_relay () in
+  let c_http =
+    Httpc_lwt_ssl.create ~context
+      ~config:
+        {
+          config with
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "http://127.0.0.1:%d" p_http;
+                no_proxy = "";
+              };
+        }
+      ()
+  in
+  let c_socks =
+    Httpc_lwt_ssl.create ~context
+      ~config:
+        {
+          config with
+          proxy =
+            Proxy
+              {
+                url = Printf.sprintf "socks5://127.0.0.1:%d" sr.socks_port;
+                no_proxy = "";
+              };
+        }
+      ()
+  in
+  let* () = show c_http (url l1 "127.0.0.1" "/connect-h1") in
+  let* () = show c_http (url l2 "127.0.0.1" "/connect-h2") in
+  let* () = show c_socks (url l1 "127.0.0.1" "/socks-h1") in
+  let* () = show c_socks (url l2 "127.0.0.1" "/socks-h2") in
+  Httpc_lwt_ssl.close c_http;
+  Httpc_lwt_ssl.close c_socks;
+  Lwt.return ()
 
 let () =
   let ca_file = Filename.temp_file "httpc" ".pem" in

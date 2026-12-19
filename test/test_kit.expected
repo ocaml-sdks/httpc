@@ -10,35 +10,79 @@ TRACE: known, safe true, idempotent true
 get: other, safe false, idempotent false
 PROPFIND: other, safe false, idempotent false
 `Other "GET" is idempotent: true
+`Other "GET" is safe: true
+method to_string roundtrip: ok
 == headers
 get accept: a
+get missing: -
 get_all accept: a, b
+get_all empty: 0
 mem x-two: true, mem x-three: false
 set accept: [accept: c; X-One: 1; X-Two: 2]
 set x-three: [Accept: a; X-One: 1; accept: b; X-Two: 2; X-Three: 3]
+set on empty: [Host: a]
 add accept: [Accept: a; X-One: 1; accept: b; X-Two: 2; Accept: d]
 remove ACCEPT: [X-One: 1; X-Two: 2]
+remove missing: [A: 1]
 is_name "x-api-key": true
+is_name "!#$%&'*+-.^_`|~09AZaz": true
 is_name "": false
 is_name "a b": false
 is_name "a:b": false
+is_name "a\tb": false
 is_name "\195\169": false
+is_name "\127": false
 is_value "a b\tc": true
 is_value "": true
+is_value " ": true
+is_value "\t": true
 is_value "a\r\nb": false
+is_value "a\rb": false
+is_value "a\nb": false
 is_value "a\000": false
+is_value "\031": false
 is_value "caf\195\169": true
 is_value "\127": false
+is_value "\128": true
+== URL helpers
+is_authority "": false
+is_authority "example.test:443": true
+is_authority "[::1]:80": true
+is_authority "a@b": false
+is_authority "a b": false
+is_authority "ex\195\164mple.test": false
+is_target "/": true
+is_target "/a?b=c": true
+is_target "": true
+is_target "/a b": false
+is_target "/a\tb": false
+is_target "/a\r\nb": false
+is_target "/a\127b": false
+is_target "/caf\195\169": true
 == URLs
 https://Example.TEST: https true, host example.test, port 443, target /, authority Example.TEST
 http://example.test:8080/a%7Cb?q=a|b#frag: https false, host example.test, port 8080, target /a%7Cb?q=a|b, authority example.test:8080
 HTTPS://[::1]:8443?x: https true, host ::1, port 8443, target /?x, authority [::1]:8443
+http://[2001:DB8::1]: https false, host 2001:db8::1, port 80, target /, authority [2001:DB8::1]
+http://[::ffff:127.0.0.1]:1/: https false, host ::ffff:127.0.0.1, port 1, target /, authority [::ffff:127.0.0.1]:1
+https://example.test:65535#onlyfrag: https true, host example.test, port 65535, target /, authority example.test:65535
+https://example.test:0/: bad port in the URL
+https://example.test:65536/: bad port in the URL
+https://example.test:abc/: bad port in the URL
 https://user:secret@example.test/: credentials in the URL are not supported
 ftp://example.test/: not an http or https URL: ftp://
+ws://example.test/chat: not an http or https URL: ws://
 example.test/path: not an http or https URL
+bad scheme://secret/token: not an http or https URL
 https://exämple.test/: the URL's host has characters that a URL does not allow there: a host in another script goes in its ASCII form (punycode)
 https://example.test/a b: the URL's path or query has spaces or control characters: they go percent-encoded
+https://example.test/a\r\nb: the URL's path or query has spaces or control characters: they go percent-encoded
 https://example.test:99999/: bad port in the URL
 https://:443/: no host in the URL
 http://example.test:/: https false, host example.test, port 80, target /, authority example.test
+http://[::1]:/: https false, host ::1, port 80, target /, authority [::1]
+http://[::1/: bad host in the URL
+http://[::1]extra/: bad host in the URL
 http://[foo!bar]/: bad host in the URL
+http://::1/: bad host in the URL
+https://: the URL's host has characters that a URL does not allow there: a host in another script goes in its ASCII form (punycode)

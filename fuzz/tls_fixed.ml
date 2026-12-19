@@ -35,6 +35,11 @@ let reset_server_rng () =
     (Mirage_crypto_rng.create ~seed:"httpc fuzz tls server"
        (module Mirage_crypto_rng.Fortuna))
 
+let reset_server_rng2 () =
+  Mirage_crypto_rng.set_default_generator
+    (Mirage_crypto_rng.create ~seed:"httpc fuzz tls server 2"
+       (module Mirage_crypto_rng.Fortuna))
+
 (* The CA's private key, matching [ca_pem] above. Used to sign the fixed
    server and client certificates for [fuzz_tls_server] and [tls_seeds]. *)
 let ca_key =

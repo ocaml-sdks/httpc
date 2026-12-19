@@ -653,7 +653,11 @@ let server_seeds dir =
         let client_cfg2 =
           mk_client ~version:tls13 ~ticket_cache:cli_cache ~cached_ticket ()
         in
-        let f2 = record_one ~server_g ~server_cfg ~client_cfg:client_cfg2 () in
+        Tls_fixed.reset_server_rng2 ();
+        let server_g2 = Mirage_crypto_rng.default_generator () in
+        let f2 =
+          record_one ~server_g:server_g2 ~server_cfg ~client_cfg:client_cfg2 ()
+        in
         f1 ^ "\xfe\xfd" ^ f2 );
     ]
   in

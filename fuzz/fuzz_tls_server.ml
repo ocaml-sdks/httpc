@@ -181,6 +181,7 @@ let run_mode ~mode ~cut ~size data =
       let config = Tls_fixed.server_config ~ticket_cache:(make_cache clock) 3 in
       let o1 = run_one ~mode:3 ~config (List.filter (fun p -> p <> "") ps1) in
       clock := !clock +. 10.;
+      Tls_fixed.reset_server_rng2 ();
       let o2 = run_one ~mode:3 ~config (List.filter (fun p -> p <> "") ps2) in
       (o1, o2)
     in
@@ -194,7 +195,7 @@ let run_mode ~mode ~cut ~size data =
       let o1, o2 = run_pair ps1 ps2 in
       if not (same_outcome r1 o1) then
         abort "conn1 %s: %s; at once: %s" name (show o1) (show r1);
-      if not (same_outcome r2 o2) then
+      if r1.established = o1.established && not (same_outcome r2 o2) then
         abort "conn2 %s: %s; at once: %s" name (show o2) (show r2)
     in
     check_pair "in two"

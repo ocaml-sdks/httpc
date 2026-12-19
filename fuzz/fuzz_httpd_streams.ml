@@ -177,7 +177,8 @@ type h2_stream = {
   mutable s_ended : bool;
   mutable status : int option;
   got_data : Buffer.t;
-  mutable recv_window : int;
+  mutable sent_window_updates : int;
+  mutable received_data : int;
   mutable reset : bool;
 }
 
@@ -206,7 +207,8 @@ type client_conn = {
   mutable h2_buf : string;
   mutable h2_block : (int * int * Buffer.t) option;
   mutable h2_conn_recv_window : int;
-  mutable h2_init_stream_window : int;
+  mutable h2_acked_init_window : int;
+  h2_pending_init_windows : int Queue.t;
   (* HTTP/1.1 client state *)
   h1 : h1_state;
 }
@@ -251,6 +253,12 @@ let set_paused c p =
     | None -> ()
 
 let find_stream c sid = List.find_opt (fun s -> s.sid = sid) c.h2_streams
+
+(* The largest initial stream window the server may currently be using: the
+   last acknowledged SETTINGS value or any unacknowledged SETTINGS still in
+   flight. *)
+let eff_stream_init_window c =
+  Queue.fold max c.h2_acked_init_window c.h2_pending_init_windows
 
 let finish_h2_header_block c sid flags block =
   let hs =
@@ -335,10 +343,13 @@ let process_h2_frame c typ flags sid payload =
           if st.s_ended then
             abort "conn %d stream %d: server sent DATA after END_STREAM" c.cid
               sid;
-          st.recv_window <- st.recv_window - len;
-          if st.recv_window < 0 then
-            abort "conn %d stream %d: server exceeded stream window (%d)" c.cid
-              sid st.recv_window;
+          st.received_data <- st.received_data + len;
+          let max_window = eff_stream_init_window c + st.sent_window_updates in
+          if len > 0 && st.received_data > max_window then
+            abort
+              "conn %d stream %d: server exceeded stream window (received %d > \
+               window %d)"
+              c.cid sid st.received_data max_window;
           Buffer.add_string st.got_data data;
           if flags land 1 <> 0 then (
             st.s_ended <- true;
@@ -409,6 +420,8 @@ let process_h2_frame c typ flags sid payload =
       if flags land 1 = 0 then
         (* Acknowledge server SETTINGS. *)
         send_raw c (Server.frame ~typ:4 ~flags:1 ~stream:0 "")
+      else if not (Queue.is_empty c.h2_pending_init_windows) then
+        c.h2_acked_init_window <- Queue.take c.h2_pending_init_windows
   | 6 ->
       (* PING *)
       if sid <> 0 || len <> 8 then
@@ -701,7 +714,8 @@ let run input =
           h2_buf = "";
           h2_block = None;
           h2_conn_recv_window = 65535;
-          h2_init_stream_window = 65535;
+          h2_acked_init_window = 65535;
+          h2_pending_init_windows = Queue.create ();
           h1 =
             {
               raw_got = Buffer.create 128;
@@ -713,7 +727,9 @@ let run input =
         }
       in
       conns := c :: !conns;
-      if h2 then send_raw c (preface ^ Server.frame ~typ:4 ~flags:0 ~stream:0 "");
+      if h2 then (
+        Queue.push 65535 c.h2_pending_init_windows;
+        send_raw c (preface ^ Server.frame ~typ:4 ~flags:0 ~stream:0 ""));
       start_client_reader ~h2 c;
       incr active_serves;
       Vrun.spawn () (fun () ->
@@ -728,115 +744,121 @@ let run input =
           return ()))
   in
   let op_h2_headers c ~target ~arg =
-    let sid = c.next_sid in
-    c.next_sid <- sid + 2;
-    let path = targets.(target mod Array.length targets) in
-    let meth =
-      match arg land 3 with
-      | 0 -> "GET"
-      | 1 -> "POST"
-      | 2 -> "HEAD"
-      | _ -> "PUT"
-    in
-    let end_stream = arg land 4 <> 0 in
-    let expect_hdr =
-      match (arg lsr 3) land 3 with
-      | 1 -> [ ("expect", "100-continue") ]
-      | 2 -> [ ("expect", "unknown-token") ]
-      | _ -> []
-    in
-    let split_cont = arg land 32 <> 0 in
-    let hs =
-      [
-        (":method", meth);
-        (":scheme", if use_serve_tls then "https" else "http");
-        (":authority", "example.test");
-        (":path", path);
-      ]
-      @ expect_hdr
-    in
-    let block = encode_h2 c hs in
-    let flags_es = if end_stream then 1 else 0 in
-    if split_cont && String.length block > 1 then (
-      let cut = String.length block / 2 in
-      let b1 = String.sub block 0 cut
-      and b2 = String.sub block cut (String.length block - cut) in
-      send_raw c (Server.frame ~typ:1 ~flags:flags_es ~stream:sid b1);
-      send_raw c (Server.frame ~typ:9 ~flags:4 ~stream:sid b2))
-    else
-      send_raw c (Server.frame ~typ:1 ~flags:(flags_es lor 4) ~stream:sid block);
-    let st =
-      {
-        sid;
-        kind = path;
-        head = meth = "HEAD";
-        sent_data = Buffer.create 32;
-        c_ended = end_stream;
-        s_ended = false;
-        status = None;
-        got_data = Buffer.create 32;
-        recv_window = c.h2_init_stream_window;
-        reset = false;
-      }
-    in
-    c.h2_streams <- st :: c.h2_streams
+    if (not c.closed_up) && not c.dropped then (
+      let sid = c.next_sid in
+      c.next_sid <- sid + 2;
+      let path = targets.(target mod Array.length targets) in
+      let meth =
+        match arg land 3 with
+        | 0 -> "GET"
+        | 1 -> "POST"
+        | 2 -> "HEAD"
+        | _ -> "PUT"
+      in
+      let end_stream = arg land 4 <> 0 in
+      let expect_hdr =
+        match (arg lsr 3) land 3 with
+        | 1 -> [ ("expect", "100-continue") ]
+        | 2 -> [ ("expect", "unknown-token") ]
+        | _ -> []
+      in
+      let split_cont = arg land 32 <> 0 in
+      let hs =
+        [
+          (":method", meth);
+          (":scheme", if use_serve_tls then "https" else "http");
+          (":authority", "example.test");
+          (":path", path);
+        ]
+        @ expect_hdr
+      in
+      let block = encode_h2 c hs in
+      let flags_es = if end_stream then 1 else 0 in
+      if split_cont && String.length block > 1 then (
+        let cut = String.length block / 2 in
+        let b1 = String.sub block 0 cut
+        and b2 = String.sub block cut (String.length block - cut) in
+        send_raw c (Server.frame ~typ:1 ~flags:flags_es ~stream:sid b1);
+        send_raw c (Server.frame ~typ:9 ~flags:4 ~stream:sid b2))
+      else
+        send_raw c
+          (Server.frame ~typ:1 ~flags:(flags_es lor 4) ~stream:sid block);
+      let st =
+        {
+          sid;
+          kind = path;
+          head = meth = "HEAD";
+          sent_data = Buffer.create 32;
+          c_ended = end_stream;
+          s_ended = false;
+          status = None;
+          got_data = Buffer.create 32;
+          sent_window_updates = 0;
+          received_data = 0;
+          reset = false;
+        }
+      in
+      c.h2_streams <- st :: c.h2_streams)
   in
   let op_h2_data c ~target ~arg =
-    match nth_mod (List.rev c.h2_streams) target with
-    | None -> ()
-    | Some st when st.c_ended -> ()
-    | Some st ->
-        let n = arg land 63 in
-        let off = Buffer.length st.sent_data in
-        let payload = String.init n (fun j -> req_byte st.sid (off + j)) in
-        Buffer.add_string st.sent_data payload;
-        let end_stream = arg land 64 <> 0 in
-        let padded = arg land 128 <> 0 in
-        let f_flags =
-          (if end_stream then 1 else 0) lor if padded then 8 else 0
-        in
-        let wire_payload =
-          if padded then "\002" ^ payload ^ "\000\000" else payload
-        in
-        if end_stream then st.c_ended <- true;
-        send_raw c
-          (Server.frame ~typ:0 ~flags:f_flags ~stream:st.sid wire_payload)
+    if (not c.closed_up) && not c.dropped then
+      match nth_mod (List.rev c.h2_streams) target with
+      | None -> ()
+      | Some st when st.c_ended -> ()
+      | Some st ->
+          let n = arg land 63 in
+          let off = Buffer.length st.sent_data in
+          let payload = String.init n (fun j -> req_byte st.sid (off + j)) in
+          Buffer.add_string st.sent_data payload;
+          let end_stream = arg land 64 <> 0 in
+          let padded = arg land 128 <> 0 in
+          let f_flags =
+            (if end_stream then 1 else 0) lor if padded then 8 else 0
+          in
+          let wire_payload =
+            if padded then "\002" ^ payload ^ "\000\000" else payload
+          in
+          if end_stream then st.c_ended <- true;
+          send_raw c
+            (Server.frame ~typ:0 ~flags:f_flags ~stream:st.sid wire_payload)
   in
   let op_h2_trailers c ~target =
-    match nth_mod (List.rev c.h2_streams) target with
-    | None -> ()
-    | Some st when st.c_ended -> ()
-    | Some st ->
-        st.c_ended <- true;
-        let block = encode_h2 c [ ("x-client-trailer", "yes") ] in
-        send_raw c (Server.frame ~typ:1 ~flags:5 ~stream:st.sid block)
+    if (not c.closed_up) && not c.dropped then
+      match nth_mod (List.rev c.h2_streams) target with
+      | None -> ()
+      | Some st when st.c_ended -> ()
+      | Some st ->
+          st.c_ended <- true;
+          let block = encode_h2 c [ ("x-client-trailer", "yes") ] in
+          send_raw c (Server.frame ~typ:1 ~flags:5 ~stream:st.sid block)
   in
   let op_h2_rst c ~target ~arg =
-    match nth_mod (List.rev c.h2_streams) target with
-    | None -> ()
-    | Some st ->
-        st.reset <- true;
-        st.c_ended <- true;
-        send_raw c (Server.rst_stream ~stream:st.sid ~code:(arg land 15))
-  in
-  let op_h2_window c ~target ~arg =
-    let inc = 1 + (arg land 63 * 1024) in
-    if arg land 64 = 0 then (
-      c.h2_conn_recv_window <- c.h2_conn_recv_window + inc;
-      send_raw c (Server.frame ~typ:8 ~flags:0 ~stream:0 (u32 inc)))
-    else
+    if (not c.closed_up) && not c.dropped then
       match nth_mod (List.rev c.h2_streams) target with
       | None -> ()
       | Some st ->
-          st.recv_window <- st.recv_window + inc;
-          send_raw c (Server.frame ~typ:8 ~flags:0 ~stream:st.sid (u32 inc))
+          st.reset <- true;
+          st.c_ended <- true;
+          send_raw c (Server.rst_stream ~stream:st.sid ~code:(arg land 15))
+  in
+  let op_h2_window c ~target ~arg =
+    if (not c.closed_up) && not c.dropped then
+      let inc = 1 + (arg land 63 * 1024) in
+      if arg land 64 = 0 then (
+        c.h2_conn_recv_window <- c.h2_conn_recv_window + inc;
+        send_raw c (Server.frame ~typ:8 ~flags:0 ~stream:0 (u32 inc)))
+      else
+        match nth_mod (List.rev c.h2_streams) target with
+        | None -> ()
+        | Some st ->
+            st.sent_window_updates <- st.sent_window_updates + inc;
+            send_raw c (Server.frame ~typ:8 ~flags:0 ~stream:st.sid (u32 inc))
   in
   let op_h2_settings c ~arg =
-    let new_w = [| 0; 1024; 16384; 65535; 131072 |].(arg mod 5) in
-    let delta = new_w - c.h2_init_stream_window in
-    c.h2_init_stream_window <- new_w;
-    List.iter (fun st -> st.recv_window <- st.recv_window + delta) c.h2_streams;
-    send_raw c (Server.frame ~typ:4 ~flags:0 ~stream:0 (u16 4 ^ u32 new_w))
+    if (not c.closed_up) && not c.dropped then (
+      let new_w = [| 0; 1024; 16384; 65535; 131072 |].(arg mod 5) in
+      Queue.push new_w c.h2_pending_init_windows;
+      send_raw c (Server.frame ~typ:4 ~flags:0 ~stream:0 (u16 4 ^ u32 new_w)))
   in
   let op_h2_malformed c ~arg =
     let sid = max 1 (c.next_sid - 2) in
@@ -867,99 +889,102 @@ let run input =
     send_raw c f
   in
   let op_h1_request c ~target ~arg =
-    if c.h1.upgraded then (
-      let chunk = String.init (1 + (arg land 31)) (fun j -> req_byte c.cid j) in
-      Buffer.add_string c.h1.upgrade_sent chunk;
-      send_raw c chunk)
-    else if c.h1.pending_fixed > 0 then (
-      let take = min c.h1.pending_fixed (1 + (arg land 31)) in
-      c.h1.pending_fixed <- c.h1.pending_fixed - take;
-      send_raw c (String.make take 'b'))
-    else if c.h1.in_chunked then
-      if arg land 1 = 0 then
-        let n = 1 + (arg land 15) in
-        send_raw c (Printf.sprintf "%x\r\n%s\r\n" n (String.make n 'c'))
-      else (
-        c.h1.in_chunked <- false;
-        send_raw c "0\r\nX-Trailer: 1\r\n\r\n")
-    else
-      let path = h1_targets.(target mod Array.length h1_targets) in
-      if path = "/upgrade" then (
-        c.h1.upgraded <- true;
-        let leftover =
-          if arg land 1 <> 0 then (
-            let s = "pipelined-ws-bytes" in
-            Buffer.add_string c.h1.upgrade_sent s;
-            s)
-          else ""
+    if (not c.closed_up) && not c.dropped then
+      if c.h1.upgraded then (
+        let chunk =
+          String.init (1 + (arg land 31)) (fun j -> req_byte c.cid j)
         in
-        send_raw c
-          ("GET /upgrade HTTP/1.1\r\n\
-            Host: example.test\r\n\
-            Connection: Upgrade\r\n\
-            Upgrade: echo\r\n\
-            \r\n" ^ leftover))
+        Buffer.add_string c.h1.upgrade_sent chunk;
+        send_raw c chunk)
+      else if c.h1.pending_fixed > 0 then (
+        let take = min c.h1.pending_fixed (1 + (arg land 31)) in
+        c.h1.pending_fixed <- c.h1.pending_fixed - take;
+        send_raw c (String.make take 'b'))
+      else if c.h1.in_chunked then
+        if arg land 1 = 0 then
+          let n = 1 + (arg land 15) in
+          send_raw c (Printf.sprintf "%x\r\n%s\r\n" n (String.make n 'c'))
+        else (
+          c.h1.in_chunked <- false;
+          send_raw c "0\r\nX-Trailer: 1\r\n\r\n")
       else
-        match arg mod 6 with
-        | 0 ->
-            send_raw c
-              (Printf.sprintf "GET %s HTTP/1.1\r\nHost: example.test\r\n\r\n"
-                 path)
-        | 1 ->
-            let len = 1 + (arg land 31) in
-            let partial = arg land 64 <> 0 in
-            let body =
-              if partial then (
-                let first = len / 2 in
-                c.h1.pending_fixed <- len - first;
-                String.make first 'a')
-              else String.make len 'a'
-            in
-            send_raw c
-              (Printf.sprintf
-                 "POST %s HTTP/1.1\r\n\
-                  Host: example.test\r\n\
-                  Content-Length: %d\r\n\
-                  \r\n\
-                  %s"
-                 path len body)
-        | 2 ->
-            c.h1.in_chunked <- true;
-            send_raw c
-              (Printf.sprintf
-                 "POST %s HTTP/1.1\r\n\
-                  Host: example.test\r\n\
-                  Transfer-Encoding: chunked\r\n\
-                  \r\n"
-                 path)
-        | 3 ->
-            let len = 8 in
-            let send_now = arg land 64 <> 0 in
-            if not send_now then c.h1.pending_fixed <- len;
-            send_raw c
-              (Printf.sprintf
-                 "POST %s HTTP/1.1\r\n\
-                  Host: example.test\r\n\
-                  Expect: 100-continue\r\n\
-                  Content-Length: %d\r\n\
-                  \r\n\
-                  %s"
-                 path len
-                 (if send_now then String.make len 'e' else ""))
-        | 4 ->
-            send_raw c
-              (Printf.sprintf
-                 "POST %s HTTP/1.1\r\n\
-                  Host: example.test\r\n\
-                  Expect: bogus\r\n\
-                  Content-Length: 3\r\n\
-                  \r\n\
-                  abc"
-                 path)
-        | _ ->
-            send_raw c
-              (Printf.sprintf "HEAD %s HTTP/1.1\r\nHost: example.test\r\n\r\n"
-                 path)
+        let path = h1_targets.(target mod Array.length h1_targets) in
+        if path = "/upgrade" then (
+          c.h1.upgraded <- true;
+          let leftover =
+            if arg land 1 <> 0 then (
+              let s = "pipelined-ws-bytes" in
+              Buffer.add_string c.h1.upgrade_sent s;
+              s)
+            else ""
+          in
+          send_raw c
+            ("GET /upgrade HTTP/1.1\r\n\
+              Host: example.test\r\n\
+              Connection: Upgrade\r\n\
+              Upgrade: echo\r\n\
+              \r\n" ^ leftover))
+        else
+          match arg mod 6 with
+          | 0 ->
+              send_raw c
+                (Printf.sprintf "GET %s HTTP/1.1\r\nHost: example.test\r\n\r\n"
+                   path)
+          | 1 ->
+              let len = 1 + (arg land 31) in
+              let partial = arg land 64 <> 0 in
+              let body =
+                if partial then (
+                  let first = len / 2 in
+                  c.h1.pending_fixed <- len - first;
+                  String.make first 'a')
+                else String.make len 'a'
+              in
+              send_raw c
+                (Printf.sprintf
+                   "POST %s HTTP/1.1\r\n\
+                    Host: example.test\r\n\
+                    Content-Length: %d\r\n\
+                    \r\n\
+                    %s"
+                   path len body)
+          | 2 ->
+              c.h1.in_chunked <- true;
+              send_raw c
+                (Printf.sprintf
+                   "POST %s HTTP/1.1\r\n\
+                    Host: example.test\r\n\
+                    Transfer-Encoding: chunked\r\n\
+                    \r\n"
+                   path)
+          | 3 ->
+              let len = 8 in
+              let send_now = arg land 64 <> 0 in
+              if not send_now then c.h1.pending_fixed <- len;
+              send_raw c
+                (Printf.sprintf
+                   "POST %s HTTP/1.1\r\n\
+                    Host: example.test\r\n\
+                    Expect: 100-continue\r\n\
+                    Content-Length: %d\r\n\
+                    \r\n\
+                    %s"
+                   path len
+                   (if send_now then String.make len 'e' else ""))
+          | 4 ->
+              send_raw c
+                (Printf.sprintf
+                   "POST %s HTTP/1.1\r\n\
+                    Host: example.test\r\n\
+                    Expect: bogus\r\n\
+                    Content-Length: 3\r\n\
+                    \r\n\
+                    abc"
+                   path)
+          | _ ->
+              send_raw c
+                (Printf.sprintf "HEAD %s HTTP/1.1\r\nHost: example.test\r\n\r\n"
+                   path)
   in
   let steps = min 160 ((String.length input - 1) / 3) in
   let step k =

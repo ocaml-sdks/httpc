@@ -53,10 +53,22 @@ module Reader = struct
     ; trailers = Headers.empty
     }
 
+  (* Shared, already-closed Faraday buffer for empty bodies: never mutated after
+     initialization (safe across domains). *)
+  let empty_faraday =
+    let f = Faraday.of_bigstring Bigstringaf.empty in
+    Faraday.close f;
+    f
+
   let create_empty () =
-    let t = create Bigstringaf.empty ~when_ready_to_read:Optional_thunk.none in
-    Faraday.close t.faraday;
-    t
+    { faraday = empty_faraday
+    ; read_scheduled = false
+    ; eof_has_been_called = false
+    ; on_eof = default_on_eof
+    ; on_read = default_on_read
+    ; when_ready_to_read = Optional_thunk.none
+    ; trailers = Headers.empty
+    }
 
   let is_closed t = Faraday.is_closed t.faraday
   let unsafe_faraday t = t.faraday
@@ -101,7 +113,7 @@ module Reader = struct
     ready_to_read t
 
   let close t =
-    Faraday.close t.faraday;
+    if not (Faraday.is_closed t.faraday) then Faraday.close t.faraday;
     execute_read t;
     ready_to_read t
 

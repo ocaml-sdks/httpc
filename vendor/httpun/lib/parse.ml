@@ -400,6 +400,10 @@ module Reader = struct
 
   type 'error t =
     { parser : (unit, 'error) result Angstrom.t
+    ; fast_start : Bigstringaf.t -> off:int -> len:int -> int
+      (* Direct Bigstringaf.t fast path when [parse_state = Done]; returns
+         consumed bytes (>= 0) on a complete valid head (and complete fixed body
+         if any), or -1 to fall back to [parser]. *)
     ; mutable parse_state : 'error parse_state
       (* The state of the parse for the current request *)
     ; mutable closed : bool
@@ -411,8 +415,147 @@ module Reader = struct
   type request = request_error t
   type response = response_error t
 
-  let create parser =
-    { parser; parse_state = Done; closed = false; wakeup = Optional_thunk.none }
+  let no_fast_start _ ~off:_ ~len:_ = -1
+
+  let create ?(fast_start = no_fast_start) parser =
+    { parser
+    ; fast_start
+    ; parse_state = Done
+    ; closed = false
+    ; wakeup = Optional_thunk.none
+    }
+
+  let v1_1 = { Version.major = 1; minor = 1 }
+  let v1_0 = { Version.major = 1; minor = 0 }
+
+  let fast_version bs ~pos ~limit =
+    if
+      pos + 8 <= limit
+      && Bigstringaf.unsafe_get bs pos = 'H'
+      && Bigstringaf.unsafe_get bs (pos + 1) = 'T'
+      && Bigstringaf.unsafe_get bs (pos + 2) = 'T'
+      && Bigstringaf.unsafe_get bs (pos + 3) = 'P'
+      && Bigstringaf.unsafe_get bs (pos + 4) = '/'
+      && Bigstringaf.unsafe_get bs (pos + 6) = '.'
+    then
+      let d1 = Bigstringaf.unsafe_get bs (pos + 5) in
+      let d2 = Bigstringaf.unsafe_get bs (pos + 7) in
+      if P.is_digit d1 && P.is_digit d2
+      then
+        let major = Char.code d1 - 48 in
+        let minor = Char.code d2 - 48 in
+        let v =
+          if major = 1 && minor = 1
+          then v1_1
+          else if major = 1 && minor = 0
+          then v1_0
+          else { Version.major; minor }
+        in
+        Some (v, pos + 8)
+      else None
+    else None
+
+  let fast_method bs ~off ~len =
+    match len with
+    | 3
+      when Bigstringaf.unsafe_get bs off = 'G'
+           && Bigstringaf.unsafe_get bs (off + 1) = 'E'
+           && Bigstringaf.unsafe_get bs (off + 2) = 'T' ->
+      `GET
+    | 3
+      when Bigstringaf.unsafe_get bs off = 'P'
+           && Bigstringaf.unsafe_get bs (off + 1) = 'U'
+           && Bigstringaf.unsafe_get bs (off + 2) = 'T' ->
+      `PUT
+    | 4
+      when Bigstringaf.unsafe_get bs off = 'P'
+           && Bigstringaf.unsafe_get bs (off + 1) = 'O'
+           && Bigstringaf.unsafe_get bs (off + 2) = 'S'
+           && Bigstringaf.unsafe_get bs (off + 3) = 'T' ->
+      `POST
+    | 4
+      when Bigstringaf.unsafe_get bs off = 'H'
+           && Bigstringaf.unsafe_get bs (off + 1) = 'E'
+           && Bigstringaf.unsafe_get bs (off + 2) = 'A'
+           && Bigstringaf.unsafe_get bs (off + 3) = 'D' ->
+      `HEAD
+    | 6
+      when Bigstringaf.unsafe_get bs off = 'D'
+           && Bigstringaf.unsafe_get bs (off + 1) = 'E'
+           && Bigstringaf.unsafe_get bs (off + 2) = 'L'
+           && Bigstringaf.unsafe_get bs (off + 3) = 'E'
+           && Bigstringaf.unsafe_get bs (off + 4) = 'T'
+           && Bigstringaf.unsafe_get bs (off + 5) = 'E' ->
+      `DELETE
+    | _ -> Method.of_string (Bigstringaf.substring bs ~off ~len)
+
+  let fast_headers bs ~pos ~limit =
+    let rec loop pos acc =
+      if pos + 1 >= limit
+      then None
+      else if Bigstringaf.unsafe_get bs pos = '\r'
+      then
+        if Bigstringaf.unsafe_get bs (pos + 1) = '\n'
+        then Some (Headers.of_rev_list acc, pos + 2)
+        else None
+      else
+        let name_start = pos in
+        let p = ref pos in
+        while !p < limit && P.is_token (Bigstringaf.unsafe_get bs !p) do
+          incr p
+        done;
+        let name_end = !p in
+        if
+          name_end = name_start
+          || name_end >= limit
+          || Bigstringaf.unsafe_get bs name_end <> ':'
+        then None
+        else
+          let p = ref (name_end + 1) in
+          while !p < limit && P.is_space (Bigstringaf.unsafe_get bs !p) do
+            incr p
+          done;
+          let val_start = !p in
+          while
+            !p < limit
+            && not (P.is_field_line_end (Bigstringaf.unsafe_get bs !p))
+          do
+            incr p
+          done;
+          let line_end = !p in
+          if
+            line_end + 1 >= limit
+            || Bigstringaf.unsafe_get bs line_end <> '\r'
+            || Bigstringaf.unsafe_get bs (line_end + 1) <> '\n'
+          then None
+          else
+            let next_pos = line_end + 2 in
+            (* Bail out to Angstrom if the next line is an obs-fold
+               continuation. *)
+            if
+              next_pos < limit
+              && P.is_space (Bigstringaf.unsafe_get bs next_pos)
+            then None
+            else
+              let ve = ref line_end in
+              while
+                !ve > val_start
+                && P.is_space (Bigstringaf.unsafe_get bs (!ve - 1))
+              do
+                decr ve
+              done;
+              let name =
+                Bigstringaf.substring
+                  bs
+                  ~off:name_start
+                  ~len:(name_end - name_start)
+              in
+              let value =
+                Bigstringaf.substring bs ~off:val_start ~len:(!ve - val_start)
+              in
+              loop next_pos ((name, value) :: acc)
+    in
+    loop pos []
 
   let ok = return (Ok ())
   let is_closed t = t.closed
@@ -449,7 +592,89 @@ module Reader = struct
           in
           handler request request_body;
           body ~obs_fold:`Reject ~encoding request_body *> ok)
-    and t = lazy (create (parser t handler)) in
+    and fast_start t bs ~off ~len =
+      let limit = off + len in
+      let p = ref off in
+      while
+        !p < limit && P.is_vchar_or_obs_text (Bigstringaf.unsafe_get bs !p)
+      do
+        incr p
+      done;
+      let meth_end = !p in
+      if
+        meth_end = off
+        || meth_end >= limit
+        || Bigstringaf.unsafe_get bs meth_end <> ' '
+      then -1
+      else
+        let target_start = meth_end + 1 in
+        p := target_start;
+        while
+          !p < limit && P.is_vchar_or_obs_text (Bigstringaf.unsafe_get bs !p)
+        do
+          incr p
+        done;
+        let target_end = !p in
+        if
+          target_end = target_start
+          || target_end >= limit
+          || Bigstringaf.unsafe_get bs target_end <> ' '
+        then -1
+        else
+          match fast_version bs ~pos:(target_end + 1) ~limit with
+          | None -> -1
+          | Some (version, v_end) ->
+            if
+              v_end + 1 >= limit
+              || Bigstringaf.unsafe_get bs v_end <> '\r'
+              || Bigstringaf.unsafe_get bs (v_end + 1) <> '\n'
+            then -1
+            else (
+              match fast_headers bs ~pos:(v_end + 2) ~limit with
+              | None -> -1
+              | Some (headers, body_off) ->
+                let meth = fast_method bs ~off ~len:(meth_end - off) in
+                let target =
+                  Bigstringaf.substring
+                    bs
+                    ~off:target_start
+                    ~len:(target_end - target_start)
+                in
+                let req = Request.create ~version ~headers meth target in
+                (match Request.validate_headers req with
+                | `Error _ -> -1
+                | `Ok ->
+                  (match Request.body_length req with
+                  | `Fixed 0L ->
+                    handler req (Body.Reader.create_empty ());
+                    body_off - off
+                  | `Fixed n
+                    when n > 0L
+                         && Int64.compare n (Int64.of_int (limit - body_off))
+                            <= 0 ->
+                    let n = Int64.to_int n in
+                    let request_body =
+                      Body.Reader.create
+                        Bigstringaf.empty
+                        ~when_ready_to_read:
+                          (Optional_thunk.some (fun () -> wakeup (Lazy.force t)))
+                    in
+                    handler req request_body;
+                    let faraday = Body.Reader.unsafe_faraday request_body in
+                    if not (Faraday.is_closed faraday)
+                    then
+                      Faraday.schedule_bigstring
+                        faraday
+                        (Bigstringaf.copy bs ~off:body_off ~len:n);
+                    Body.Reader.close request_body;
+                    body_off + n - off
+                  | `Fixed _ | `Chunked | `Error _ -> -1)))
+    and t =
+      lazy
+        (create
+           ~fast_start:(fun bs ~off ~len -> fast_start t bs ~off ~len)
+           (parser t handler))
+    in
     Lazy.force t
 
   let response request_queue =
@@ -497,7 +722,106 @@ module Reader = struct
           respd.response_handler response response_body;
           body ~obs_fold:`Unfold ~encoding response_body *> ok)
     in
-    let rec t = lazy (create (parser t request_queue)) in
+    let fast_start t bs ~off ~len =
+      let exception Local of Respd.t in
+      match
+        Queue.iter
+          (fun respd ->
+             if respd.Respd.state = Awaiting_response then raise (Local respd))
+          request_queue
+      with
+      | () -> -1
+      | exception Local respd ->
+        let limit = off + len in
+        (match fast_version bs ~pos:off ~limit with
+        | None -> -1
+        | Some (version, v_end) ->
+          if v_end + 5 >= limit || Bigstringaf.unsafe_get bs v_end <> ' '
+          then -1
+          else
+            let d0 = Bigstringaf.unsafe_get bs (v_end + 1) in
+            let d1 = Bigstringaf.unsafe_get bs (v_end + 2) in
+            let d2 = Bigstringaf.unsafe_get bs (v_end + 3) in
+            if
+              not
+                (P.is_digit d0
+                && P.is_digit d1
+                && P.is_digit d2
+                && d0 <> '0'
+                && d0 <> '1'
+                && Bigstringaf.unsafe_get bs (v_end + 4) = ' ')
+            then -1
+            else
+              let reason_start = v_end + 5 in
+              let p = ref reason_start in
+              while
+                !p < limit
+                && P.is_reason_phrase_char (Bigstringaf.unsafe_get bs !p)
+              do
+                incr p
+              done;
+              let reason_end = !p in
+              if
+                reason_end + 1 >= limit
+                || Bigstringaf.unsafe_get bs reason_end <> '\r'
+                || Bigstringaf.unsafe_get bs (reason_end + 1) <> '\n'
+              then -1
+              else (
+                match fast_headers bs ~pos:(reason_end + 2) ~limit with
+                | None -> -1
+                | Some (headers, body_off) ->
+                  let code =
+                    ((Char.code d0 - 48) * 100)
+                    + ((Char.code d1 - 48) * 10)
+                    + (Char.code d2 - 48)
+                  in
+                  let status = Status.of_code code in
+                  let reason_len = reason_end - reason_start in
+                  let reason =
+                    if
+                      reason_len = 2
+                      && Bigstringaf.unsafe_get bs reason_start = 'O'
+                      && Bigstringaf.unsafe_get bs (reason_start + 1) = 'K'
+                    then "OK"
+                    else
+                      Bigstringaf.substring bs ~off:reason_start ~len:reason_len
+                  in
+                  let resp = Response.create ~reason ~version ~headers status in
+                  let request = Respd.request respd in
+                  (match
+                     Response.body_length ~request_method:request.meth resp
+                   with
+                  | `Fixed 0L ->
+                    respd.response_handler resp (Body.Reader.create_empty ());
+                    body_off - off
+                  | `Fixed n
+                    when n > 0L
+                         && Int64.compare n (Int64.of_int (limit - body_off))
+                            <= 0 ->
+                    let n = Int64.to_int n in
+                    let response_body =
+                      Body.Reader.create
+                        Bigstringaf.empty
+                        ~when_ready_to_read:
+                          (Optional_thunk.some (fun () -> wakeup (Lazy.force t)))
+                    in
+                    respd.response_handler resp response_body;
+                    let faraday = Body.Reader.unsafe_faraday response_body in
+                    if not (Faraday.is_closed faraday)
+                    then
+                      Faraday.schedule_bigstring
+                        faraday
+                        (Bigstringaf.copy bs ~off:body_off ~len:n);
+                    Body.Reader.close response_body;
+                    body_off + n - off
+                  | `Fixed _ | `Chunked | `Close_delimited | `Error _ -> -1)))
+    in
+    let rec t =
+      lazy
+        (create
+           ~fast_start:(fun bs ~off ~len -> fast_start t bs ~off ~len)
+           (parser t request_queue))
+    in
     Lazy.force t
 
   let transition t state =
@@ -531,8 +855,12 @@ module Reader = struct
       (* Don't feed empty input when we're at a request boundary *)
       | Done when len = 0 -> 0
       | Done ->
-        start t (AU.parse t.parser);
-        _read_with_more t bs ~off ~len more
+        let n = t.fast_start bs ~off ~len in
+        if n >= 0
+        then n
+        else (
+          start t (AU.parse t.parser);
+          _read_with_more t bs ~off ~len more)
       | Partial continue -> transition t (continue bs more ~off ~len)
     in
     (* Special case where the parser just started and was fed a zero-length *

@@ -613,4 +613,82 @@ let () =
   in
   print "32bit-safe max_age=%.0f retry_after=%.0f"
     (Option.value (Option.bind ck_100y Cookie.expires) ~default:(-1.))
-    (Option.value (retry_after ~now:0. "3153600000") ~default:(-1.))
+    (Option.value (retry_after ~now:0. "3153600000") ~default:(-1.));
+
+  print "== Retry.retry_after_ms & headers";
+  let show_opt = function
+    | None -> "none"
+    | Some x -> Printf.sprintf "%.3f" x
+  in
+  print "ms: 250=%s 1500.5=%s neg=%s bad=%s"
+    (show_opt (Retry.retry_after_ms " 250 "))
+    (show_opt (Retry.retry_after_ms "1500.5"))
+    (show_opt (Retry.retry_after_ms "-10"))
+    (show_opt (Retry.retry_after_ms "1e5"));
+  print "hdrs: ms_wins=%s fallback=%s"
+    (show_opt
+       (Retry.retry_after_headers ~now:100.
+          [ ("Retry-After", "5"); ("retry-after-ms", "250") ]))
+    (show_opt
+       (Retry.retry_after_headers ~now:100.
+          [ ("retry-after-ms", "bogus"); ("Retry-After", "3") ]));
+
+  print "== Sse";
+  let sse_wire =
+    "\xEF\xBB\xBF: keepalive comment\r\n\
+     event: delta\r\n\
+     id: 42\r\n\
+     retry: 1500\r\n\
+     data: line 1\r\n\
+     data:  line 2\r\n\
+     \r\n\
+     id: bad\x00id\n\
+     retry: abc\n\
+     data:second\r\rdata: trailing"
+  in
+  let run_sse ~chunk_size s =
+    let p = Sse.Parser.create ~max_event_size:1024 () in
+    let len = String.length s in
+    let acc = ref [] in
+    let rec go i =
+      if i >= len then
+        match Sse.Parser.finish p with
+        | Ok tail -> Ok (List.rev !acc, tail, Sse.Parser.last_event_id p)
+        | Error e -> Error e
+      else
+        let n = min chunk_size (len - i) in
+        match Sse.Parser.feed p (String.sub s i n) with
+        | Error e -> Error e
+        | Ok evs ->
+            acc := List.rev_append evs !acc;
+            go (i + n)
+    in
+    go 0
+  in
+  let r_whole = run_sse ~chunk_size:(String.length sse_wire) sse_wire in
+  let r_byte = run_sse ~chunk_size:1 sse_wire in
+  print "sse whole=byte: %b" (r_whole = r_byte);
+  (match r_whole with
+  | Ok (evs, tail, last_id) ->
+      List.iter
+        (fun (e : Sse.event) ->
+          print "  ev type=%s id=%s retry=%s data=%S"
+            (Option.value e.event_type ~default:"-")
+            (Option.value e.id ~default:"-")
+            (match e.retry with Some r -> string_of_int r | None -> "-")
+            e.data)
+        evs;
+      print "  tail=%s last_id=%s"
+        (match tail with Some e -> e.data | None -> "-")
+        (Option.value last_id ~default:"-")
+  | Error (`Too_large n) -> print "  sse err too_large %d" n);
+  let enc = Sse.encode ~event_type:"msg" ~id:"7" ~retry:500 "a\nb\nc" in
+  (match run_sse ~chunk_size:4 enc with
+  | Ok ([ ev ], None, Some "7") ->
+      print "sse roundtrip: ok=%b"
+        (ev.event_type = Some "msg" && ev.id = Some "7" && ev.retry = Some 500
+       && ev.data = "a\nb\nc")
+  | _ -> print "sse roundtrip: FAIL");
+  let p_cap = Sse.Parser.create ~max_event_size:10 () in
+  print "sse cap: %b"
+    (Sse.Parser.feed p_cap "data: 0123456789abcdef\n\n" = Error (`Too_large 10))

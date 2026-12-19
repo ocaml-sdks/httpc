@@ -4,6 +4,11 @@ module Make (C : Httpc.Client.S) = struct
   let return = C.Io.return
   let ( let* ) = C.Io.bind
 
+  type auth =
+    [ `Basic of string * string
+    | `Bearer of string
+    | `Headers of (string * string) list ]
+
   type prepared_body =
     [ `Empty
     | `String of string
@@ -20,16 +25,19 @@ module Make (C : Httpc.Client.S) = struct
     client : C.t;
     base_url : string option;
     headers : Headers.t;
-    auth : [ `Basic of string * string | `Bearer of string ] option;
+    auth : auth option;
     cookies : Cookie.Jar.jar option;
     redirects : Redirect.policy;
     retries : int;
     retry_base : float;
     retry_cap : float;
+    max_elapsed : float option;
     jitter : (float -> float) option;
     now : unit -> float;
     boundary : unit -> string;
     custom_boundary : bool;
+    on_response : (status:int -> headers:(string * string) list -> unit) option;
+    on_retry : (attempt:int -> delay:float -> unit) option;
     prepare : (request -> request C.io) option;
   }
 
@@ -44,22 +52,44 @@ module Make (C : Httpc.Client.S) = struct
       done;
       Bytes.unsafe_to_string b
 
-  let create ?base_url ?(headers = []) ?auth ?cookies
-      ?(redirects = Redirect.default) ?(retries = 2) ?(retry_base = 0.5)
-      ?(retry_cap = 30.) ?jitter ?(now = Unix.gettimeofday) ?boundary ?prepare
-      client =
-    if redirects.max < 0 then
-      invalid_arg "Httpc_session.create: redirects.max must be non-negative";
+  let validate_auth = function
+    | Some (`Headers hs) ->
+        List.iter
+          (fun (k, v) ->
+            if not (Headers.is_name k) then
+              invalid_arg
+                (Printf.sprintf "Httpc_session: invalid auth header name %S" k);
+            if not (Headers.is_value v) then
+              invalid_arg
+                (Printf.sprintf
+                   "Httpc_session: invalid auth header value for %S" k))
+          hs
+    | Some (`Basic _ | `Bearer _) | None -> ()
+
+  let validate_params ~redirects ~retries ~retry_base ~retry_cap ~max_elapsed
+      ~auth =
+    if redirects.Redirect.max < 0 then
+      invalid_arg "Httpc_session: redirects.max must be non-negative";
     if retries < 0 then
-      invalid_arg "Httpc_session.create: retries must be non-negative";
+      invalid_arg "Httpc_session: retries must be non-negative";
     if (not (Float.is_finite retry_base)) || retry_base < 0. then
-      invalid_arg
-        "Httpc_session.create: retry_base must be finite and non-negative";
+      invalid_arg "Httpc_session: retry_base must be finite and non-negative";
     if (not (Float.is_finite retry_cap)) || retry_cap < 0. || retry_cap >= 1e9
     then
       invalid_arg
-        "Httpc_session.create: retry_cap must be finite, non-negative, and < \
-         1e9";
+        "Httpc_session: retry_cap must be finite, non-negative, and < 1e9";
+    (match max_elapsed with
+    | Some d when (not (Float.is_finite d)) || d < 0. ->
+        invalid_arg "Httpc_session: max_elapsed must be finite and non-negative"
+    | _ -> ());
+    validate_auth auth
+
+  let create ?base_url ?(headers = []) ?auth ?cookies
+      ?(redirects = Redirect.default) ?(retries = 2) ?(retry_base = 0.5)
+      ?(retry_cap = 30.) ?max_elapsed ?jitter ?(now = Unix.gettimeofday)
+      ?boundary ?on_response ?on_retry ?prepare client =
+    validate_params ~redirects ~retries ~retry_base ~retry_cap ~max_elapsed
+      ~auth;
     let custom_boundary, boundary =
       match boundary with
       | Some b -> (true, b)
@@ -75,10 +105,64 @@ module Make (C : Httpc.Client.S) = struct
       retries;
       retry_base;
       retry_cap;
+      max_elapsed;
       jitter;
       now;
       boundary;
       custom_boundary;
+      on_response;
+      on_retry;
+      prepare;
+    }
+
+  let chain_opt combine a b =
+    match (a, b) with
+    | None, x | x, None -> x
+    | Some f, Some g -> Some (combine f g)
+
+  let with_ ?base_url ?headers ?auth ?redirects ?retries ?retry_base ?retry_cap
+      ?max_elapsed ?on_response ?on_retry ?prepare t =
+    let base_url = Option.value base_url ~default:t.base_url in
+    let headers =
+      match headers with
+      | None -> t.headers
+      | Some hs -> Headers.with_defaults ~defaults:t.headers hs
+    in
+    let auth = Option.value auth ~default:t.auth in
+    let redirects = Option.value redirects ~default:t.redirects in
+    let retries = Option.value retries ~default:t.retries in
+    let retry_base = Option.value retry_base ~default:t.retry_base in
+    let retry_cap = Option.value retry_cap ~default:t.retry_cap in
+    let max_elapsed = Option.value max_elapsed ~default:t.max_elapsed in
+    validate_params ~redirects ~retries ~retry_base ~retry_cap ~max_elapsed
+      ~auth;
+    let on_response =
+      chain_opt
+        (fun f g ~status ~headers ->
+          f ~status ~headers;
+          g ~status ~headers)
+        t.on_response on_response
+    in
+    let on_retry =
+      chain_opt
+        (fun f g ~attempt ~delay ->
+          f ~attempt ~delay;
+          g ~attempt ~delay)
+        t.on_retry on_retry
+    in
+    let prepare = match prepare with Some _ -> prepare | None -> t.prepare in
+    {
+      t with
+      base_url;
+      headers;
+      auth;
+      redirects;
+      retries;
+      retry_base;
+      retry_cap;
+      max_elapsed;
+      on_response;
+      on_retry;
       prepare;
     }
 
@@ -147,11 +231,12 @@ module Make (C : Httpc.Client.S) = struct
     | _ -> false
 
   (* Ensure Host and known Content-Length match what httpc sends on the wire
-     before [prepare] runs. *)
+     before [prepare] runs, and strip hop-by-hop Connection headers. *)
   let finalize_headers_for_prepare ~meth ~url ~body headers =
     let headers =
-      (headers |> fun h -> Headers.remove h "content-length") |> fun h ->
-      Headers.remove h "transfer-encoding"
+      let h = Headers.remove headers "content-length" in
+      let h = Headers.remove h "transfer-encoding" in
+      Headers.remove h "connection"
     in
     let headers =
       match Url.parse url with
@@ -168,9 +253,19 @@ module Make (C : Httpc.Client.S) = struct
         Headers.set headers "Content-Length" "0"
     | `Empty | `Stream (None, _) -> headers
 
-  let retryable_reason = function
-    | `Url _ | `Invalid_request _ -> false
-    | _ -> true
+  let auth_header_names = function
+    | Some (`Headers hs) -> List.map (fun (k, _) -> String.lowercase_ascii k) hs
+    | Some (`Basic _ | `Bearer _) | None -> []
+
+  let strip_custom_auth_if_cross_origin t ~from_url ~to_url headers =
+    match auth_header_names t.auth with
+    | [] -> headers
+    | names ->
+        if Url.same_origin from_url to_url then headers
+        else
+          List.filter
+            (fun (k, _) -> not (List.mem (String.lowercase_ascii k) names))
+            headers
 
   let resolve_url t target =
     match Url.parse target with
@@ -183,31 +278,42 @@ module Make (C : Httpc.Client.S) = struct
             | Some resolved -> Ok resolved
             | None -> Error target))
 
-  let request t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout
-      ?decompress meth target f =
+  let setup_call t ~query ~headers ~body ~timeout ~deadline ~target =
     (match timeout with
     | Some d when (not (Float.is_finite d)) || d < 0. ->
-        invalid_arg
-          "Httpc_session.request: timeout must be finite and non-negative"
+        invalid_arg "Httpc_session: timeout must be finite and non-negative"
+    | _ -> ());
+    (match deadline with
+    | Some d when (not (Float.is_finite d)) || d < 0. ->
+        invalid_arg "Httpc_session: deadline must be finite and non-negative"
     | _ -> ());
     let start_mono = C.Io.now () in
-    let remaining_timeout () =
-      match timeout with
+    let min_opt a b =
+      match (a, b) with
+      | None, x | x, None -> x
+      | Some x, Some y -> Some (Float.min x y)
+    in
+    let effective_budget = min_opt (min_opt timeout deadline) t.max_elapsed in
+    let remaining_budget () =
+      match effective_budget with
       | None -> None
-      | Some d ->
-          let elapsed = C.Io.now () -. start_mono in
-          Some (Float.max 0. (d -. elapsed))
+      | Some d -> Some (Float.max 0. (d -. (C.Io.now () -. start_mono)))
+    in
+    let remaining_head_timeout = remaining_budget in
+    let remaining_deadline () =
+      match deadline with
+      | None -> None
+      | Some d -> Some (Float.max 0. (d -. (C.Io.now () -. start_mono)))
     in
     match resolve_url t target with
     | Error _ ->
-        return
-          (Error
-             (`Http
-                {
-                  Httpc.Client.sent = false;
-                  reused = false;
-                  reason = `Invalid_request "cannot resolve URL";
-                }))
+        Error
+          (`Http
+             {
+               Httpc.Client.sent = false;
+               reused = false;
+               reason = `Invalid_request "cannot resolve URL";
+             })
     | Ok base_resolved ->
         let initial_url =
           match query with
@@ -235,56 +341,163 @@ module Make (C : Httpc.Client.S) = struct
                 Headers.with_defaults
                   ~defaults:[ ("Authorization", Auth.bearer tok) ]
                   h
+            | Some (`Headers hs) -> Headers.with_defaults ~defaults:hs h
           in
           Headers.with_defaults ~defaults:t.headers h
         in
+        Ok
+          ( initial_url,
+            initial_headers,
+            initial_body,
+            remaining_head_timeout,
+            remaining_deadline,
+            remaining_budget )
+
+  let notify_response t (resp : C.response) =
+    match t.on_response with
+    | Some f -> f ~status:resp.status ~headers:resp.headers
+    | None -> ()
+
+  let notify_retry t ~attempt ~delay =
+    match t.on_retry with Some f -> f ~attempt ~delay | None -> ()
+
+  let classify_response t ~redirects_left ~attempt ~idempotent ~remaining_budget
+      ~(prepared : request) ~orig_headers ~orig_body (resp : C.response) =
+    (match t.cookies with
+    | Some jar ->
+        Cookie.Jar.store jar ~now:(t.now ()) ~url:prepared.url resp.headers
+    | None -> ());
+    notify_response t resp;
+    let redir_decision =
+      if t.redirects.max = 0 then Ok None
+      else
+        let redir_req : prepared_body Redirect.request =
+          {
+            meth = prepared.meth;
+            url = prepared.url;
+            headers = orig_headers;
+            body = (match orig_body with `Empty -> None | b -> Some b);
+          }
+        in
+        Redirect.next t.redirects redir_req ~status:resp.status
+          ~headers:resp.headers
+    in
+    match redir_decision with
+    | Error `Downgrade ->
+        `Stop (Error (`Redirect_refused "https-to-http downgrade refused"))
+    | Error (`Bad_location loc) ->
+        `Stop (Error (`Redirect_refused ("bad Location header: " ^ loc)))
+    | Ok (Some next_req) ->
+        if redirects_left <= 0 then
+          `Stop (Error (`Too_many_redirects next_req.url))
+        else
+          let next_body = Option.value next_req.body ~default:`Empty in
+          if is_stream next_body then
+            `Stop
+              (Error
+                 (`Redirect_refused "cannot redirect a streamed request body"))
+          else
+            let next_headers =
+              strip_custom_auth_if_cross_origin t ~from_url:prepared.url
+                ~to_url:next_req.url next_req.headers
+            in
+            `Redirect ({ next_req with headers = next_headers }, next_body)
+    | Ok None ->
+        let is_retryable_status =
+          (resp.status = 429 || resp.status = 503)
+          && attempt < t.retries && idempotent
+          && not (is_stream orig_body)
+        in
+        if is_retryable_status then
+          let ra = Retry.retry_after_headers ~now:(t.now ()) resp.headers in
+          let wait =
+            Retry.delay ?jitter:t.jitter ?retry_after:ra ~base:t.retry_base
+              ~cap:t.retry_cap attempt
+          in
+          let within_budget =
+            Float.is_finite wait && wait <= t.retry_cap
+            &&
+            match remaining_budget () with
+            | None -> true
+            | Some rem -> wait < rem
+          in
+          if within_budget then `Retry wait else `Deliver
+        else `Deliver
+
+  let can_retry_error t ~attempt ~orig_body ~remaining_budget
+      (e : Httpc.Client.error) =
+    let retryable =
+      (Httpc.Client.is_retryable_unsent e || e.reason = `Refused)
+      && attempt < t.retries
+      && not (is_stream orig_body)
+    in
+    if not retryable then None
+    else
+      let wait =
+        Retry.backoff ?jitter:t.jitter ~base:t.retry_base ~cap:t.retry_cap
+          attempt
+      in
+      let within_budget =
+        Float.is_finite wait && wait <= t.retry_cap
+        &&
+        match remaining_budget () with
+        | None -> true
+        | Some rem -> wait < rem
+      in
+      if within_budget then Some wait else None
+
+  let prepare_attempt t ~meth ~url ~headers ~body =
+    let hdrs_with_cookies =
+      match t.cookies with
+      | None -> headers
+      | Some jar -> (
+          match Cookie.Jar.header jar ~now:(t.now ()) ~url with
+          | None -> headers
+          | Some cookie_val ->
+              if Headers.mem headers "cookie" then headers
+              else Headers.add headers "Cookie" cookie_val)
+    in
+    let pre =
+      {
+        meth;
+        url;
+        headers =
+          finalize_headers_for_prepare ~meth ~url ~body hdrs_with_cookies;
+        body;
+      }
+    in
+    match t.prepare with Some p -> p pre | None -> return pre
+
+  let timeout_error =
+    Error
+      (`Http { Httpc.Client.sent = false; reused = false; reason = `Timeout })
+
+  let request t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
+      ?idempotent ?decompress meth target f =
+    match setup_call t ~query ~headers ~body ~timeout ~deadline ~target with
+    | Error _ as e -> return e
+    | Ok
+        ( initial_url,
+          initial_headers,
+          initial_body,
+          remaining_head_timeout,
+          remaining_deadline,
+          remaining_budget ) ->
         let rec step ~redirects_left ~attempt ~meth ~url ~headers ~body =
-          let attempt_timeout = remaining_timeout () in
-          match attempt_timeout with
-          | Some rem when rem <= 0. ->
-              return
-                (Error
-                   (`Http
-                      {
-                        Httpc.Client.sent = false;
-                        reused = false;
-                        reason = `Timeout;
-                      }))
+          match remaining_head_timeout () with
+          | Some rem when rem <= 0. -> return timeout_error
           | _ -> (
-              let hdrs_with_cookies =
-                match t.cookies with
-                | None -> headers
-                | Some jar -> (
-                    match Cookie.Jar.header jar ~now:(t.now ()) ~url with
-                    | None -> headers
-                    | Some cookie_val ->
-                        if Headers.mem headers "cookie" then headers
-                        else Headers.add headers "Cookie" cookie_val)
+              let* prepared = prepare_attempt t ~meth ~url ~headers ~body in
+              let eff_idem =
+                match idempotent with
+                | Some b -> b
+                | None -> Method.is_idempotent prepared.meth
               in
-              let pre =
-                {
-                  meth;
-                  url;
-                  headers =
-                    finalize_headers_for_prepare ~meth ~url ~body
-                      hdrs_with_cookies;
-                  body;
-                }
-              in
-              let* prepared =
-                match t.prepare with Some p -> p pre | None -> return pre
-              in
-              let attempt_timeout = remaining_timeout () in
-              match attempt_timeout with
-              | Some rem when rem <= 0. ->
-                  return
-                    (Error
-                       (`Http
-                          {
-                            Httpc.Client.sent = false;
-                            reused = false;
-                            reason = `Timeout;
-                          }))
+              let attempt_timeout = remaining_head_timeout () in
+              let attempt_deadline = remaining_deadline () in
+              match (attempt_timeout, attempt_deadline) with
+              | Some rem, _ when rem <= 0. -> return timeout_error
+              | _, Some rem when rem <= 0. -> return timeout_error
               | _ -> (
                   let c_req : C.request =
                     {
@@ -296,108 +509,28 @@ module Make (C : Httpc.Client.S) = struct
                   in
                   let* outcome =
                     C.with_response t.client ?timeout:attempt_timeout
+                      ?deadline:attempt_deadline ~idempotent:eff_idem
                       ?decompress c_req (fun (resp : C.response) ->
-                        (match t.cookies with
-                        | Some jar ->
-                            Cookie.Jar.store jar ~now:(t.now ())
-                              ~url:prepared.url resp.headers
-                        | None -> ());
-                        let redir_decision =
-                          if t.redirects.max = 0 then Ok None
-                          else
-                            let redir_req : prepared_body Redirect.request =
-                              {
-                                meth = prepared.meth;
-                                url = prepared.url;
-                                headers;
-                                body =
-                                  (match body with
-                                  | `Empty -> None
-                                  | b -> Some b);
-                              }
+                        match
+                          classify_response t ~redirects_left ~attempt
+                            ~idempotent:eff_idem ~remaining_budget ~prepared
+                            ~orig_headers:headers ~orig_body:body resp
+                        with
+                        | `Stop err -> return (`Done err)
+                        | `Redirect (next_req, next_body) ->
+                            return (`Redirect (next_req, next_body))
+                        | `Retry wait -> return (`Retry wait)
+                        | `Deliver ->
+                            let* v =
+                              f
+                                {
+                                  status = resp.status;
+                                  headers = resp.headers;
+                                  body = resp.body;
+                                  url = prepared.url;
+                                }
                             in
-                            Redirect.next t.redirects redir_req
-                              ~status:resp.status ~headers:resp.headers
-                        in
-                        match redir_decision with
-                        | Error `Downgrade ->
-                            return
-                              (`Done
-                                 (Error
-                                    (`Redirect_refused
-                                       "https-to-http downgrade refused")))
-                        | Error (`Bad_location loc) ->
-                            return
-                              (`Done
-                                 (Error
-                                    (`Redirect_refused
-                                       ("bad Location header: " ^ loc))))
-                        | Ok (Some next_req) ->
-                            if redirects_left <= 0 then
-                              return
-                                (`Done
-                                   (Error (`Too_many_redirects next_req.url)))
-                            else
-                              let next_body =
-                                Option.value next_req.body ~default:`Empty
-                              in
-                              if is_stream next_body then
-                                return
-                                  (`Done
-                                     (Error
-                                        (`Redirect_refused
-                                           "cannot redirect a streamed request \
-                                            body")))
-                              else return (`Redirect (next_req, next_body))
-                        | Ok None ->
-                            let is_retryable_status =
-                              (resp.status = 429 || resp.status = 503)
-                              && attempt < t.retries
-                              && Method.is_idempotent prepared.meth
-                              && not (is_stream body)
-                            in
-                            if is_retryable_status then
-                              let ra =
-                                match
-                                  Headers.get resp.headers "retry-after"
-                                with
-                                | Some v -> Date.retry_after ~now:(t.now ()) v
-                                | None -> None
-                              in
-                              let wait =
-                                Retry.delay ?jitter:t.jitter ?retry_after:ra
-                                  ~base:t.retry_base ~cap:t.retry_cap attempt
-                              in
-                              let within_budget =
-                                Float.is_finite wait && wait <= t.retry_cap
-                                &&
-                                match remaining_timeout () with
-                                | None -> true
-                                | Some rem -> wait < rem
-                              in
-                              if within_budget then return (`Retry wait)
-                              else
-                                let* v =
-                                  f
-                                    {
-                                      status = resp.status;
-                                      headers = resp.headers;
-                                      body = resp.body;
-                                      url = prepared.url;
-                                    }
-                                in
-                                return (`Done (Ok v))
-                            else
-                              let* v =
-                                f
-                                  {
-                                    status = resp.status;
-                                    headers = resp.headers;
-                                    body = resp.body;
-                                    url = prepared.url;
-                                  }
-                              in
-                              return (`Done (Ok v)))
+                            return (`Done (Ok v)))
                   in
                   match outcome with
                   | Ok (`Done res) -> return res
@@ -406,33 +539,111 @@ module Make (C : Httpc.Client.S) = struct
                         ~meth:next_req.meth ~url:next_req.url
                         ~headers:next_req.headers ~body:next_body
                   | Ok (`Retry wait) ->
+                      notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                       let* () = C.Io.sleep t.client wait in
                       step ~redirects_left ~attempt:(attempt + 1) ~meth ~url
                         ~headers ~body
-                  | Error e ->
-                      let can_retry =
-                        ((not e.sent) || e.reason = `Refused)
-                        && retryable_reason e.reason && attempt < t.retries
-                        && not (is_stream body)
-                      in
-                      if not can_retry then return (Error (`Http e))
-                      else
-                        let wait =
-                          Retry.backoff ?jitter:t.jitter ~base:t.retry_base
-                            ~cap:t.retry_cap attempt
-                        in
-                        let within_budget =
-                          Float.is_finite wait && wait <= t.retry_cap
-                          &&
-                          match remaining_timeout () with
-                          | None -> true
-                          | Some rem -> wait < rem
-                        in
-                        if not within_budget then return (Error (`Http e))
-                        else
+                  | Error e -> (
+                      match
+                        can_retry_error t ~attempt ~orig_body:body
+                          ~remaining_budget e
+                      with
+                      | None -> return (Error (`Http e))
+                      | Some wait ->
+                          notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                           let* () = C.Io.sleep t.client wait in
                           step ~redirects_left ~attempt:(attempt + 1) ~meth ~url
-                            ~headers ~body))
+                            ~headers ~body)))
+        in
+        step ~redirects_left:t.redirects.max ~attempt:0 ~meth ~url:initial_url
+          ~headers:initial_headers ~body:initial_body
+
+  let send t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
+      ?idempotent ?decompress meth target =
+    match setup_call t ~query ~headers ~body ~timeout ~deadline ~target with
+    | Error _ as e -> return e
+    | Ok
+        ( initial_url,
+          initial_headers,
+          initial_body,
+          remaining_head_timeout,
+          remaining_deadline,
+          remaining_budget ) ->
+        let rec step ~redirects_left ~attempt ~meth ~url ~headers ~body =
+          match remaining_head_timeout () with
+          | Some rem when rem <= 0. -> return timeout_error
+          | _ -> (
+              let* prepared = prepare_attempt t ~meth ~url ~headers ~body in
+              let eff_idem =
+                match idempotent with
+                | Some b -> b
+                | None -> Method.is_idempotent prepared.meth
+              in
+              let attempt_timeout = remaining_head_timeout () in
+              let attempt_deadline = remaining_deadline () in
+              match (attempt_timeout, attempt_deadline) with
+              | Some rem, _ when rem <= 0. -> return timeout_error
+              | _, Some rem when rem <= 0. -> return timeout_error
+              | _ -> (
+                  let c_req : C.request =
+                    {
+                      meth = prepared.meth;
+                      url = prepared.url;
+                      headers = prepared.headers;
+                      body = to_client_body prepared.body;
+                    }
+                  in
+                  let* res =
+                    C.send t.client ?timeout:attempt_timeout
+                      ?deadline:attempt_deadline ~idempotent:eff_idem
+                      ?decompress c_req
+                  in
+                  match res with
+                  | Ok (resp : C.response) -> (
+                      let decision =
+                        try
+                          classify_response t ~redirects_left ~attempt
+                            ~idempotent:eff_idem ~remaining_budget ~prepared
+                            ~orig_headers:headers ~orig_body:body resp
+                        with exn ->
+                          C.Body.abort resp.body;
+                          raise exn
+                      in
+                      match decision with
+                      | `Stop err ->
+                          C.Body.abort resp.body;
+                          return err
+                      | `Redirect (next_req, next_body) ->
+                          C.Body.abort resp.body;
+                          step ~redirects_left:(redirects_left - 1) ~attempt:0
+                            ~meth:next_req.meth ~url:next_req.url
+                            ~headers:next_req.headers ~body:next_body
+                      | `Retry wait ->
+                          C.Body.abort resp.body;
+                          notify_retry t ~attempt:(attempt + 1) ~delay:wait;
+                          let* () = C.Io.sleep t.client wait in
+                          step ~redirects_left ~attempt:(attempt + 1) ~meth ~url
+                            ~headers ~body
+                      | `Deliver ->
+                          return
+                            (Ok
+                               {
+                                 status = resp.status;
+                                 headers = resp.headers;
+                                 body = resp.body;
+                                 url = prepared.url;
+                               }))
+                  | Error e -> (
+                      match
+                        can_retry_error t ~attempt ~orig_body:body
+                          ~remaining_budget e
+                      with
+                      | None -> return (Error (`Http e))
+                      | Some wait ->
+                          notify_retry t ~attempt:(attempt + 1) ~delay:wait;
+                          let* () = C.Io.sleep t.client wait in
+                          step ~redirects_left ~attempt:(attempt + 1) ~meth ~url
+                            ~headers ~body)))
         in
         step ~redirects_left:t.redirects.max ~attempt:0 ~meth ~url:initial_url
           ~headers:initial_headers ~body:initial_body

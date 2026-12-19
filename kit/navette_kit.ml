@@ -24,5 +24,6 @@ module Multipart = Multipart
 module Cookie = Cookie
 module Redirect = Redirect
 module Retry = Retry
+module Sse = Sse
 
 let retry_after = Date.retry_after

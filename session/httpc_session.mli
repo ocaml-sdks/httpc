@@ -7,16 +7,30 @@
     ]}
 
     Sessions layer base URL resolution, default headers, credentials, RFC 6265
-    cookies, safe redirect following, idempotent retries with [Retry-After],
-    encoded bodies (form, JSON, multipart), and a per-attempt [prepare] hook
-    (for request signers such as AWS SigV4) on top of {!Httpc.Client.S} and
-    {!Navette_kit}. URLs are plain strings so nothing is re-encoded behind
-    the caller's back; if you use the [uri] opam package, pass
-    [Uri.to_string u] (without [userinfo] credentials). *)
+    cookies, safe redirect following, idempotent retries with [Retry-After] /
+    [retry-after-ms], encoded bodies (form, JSON, multipart), observability
+    hooks, and a per-attempt [prepare] hook (for request signers such as AWS
+    SigV4) on top of {!Httpc.Client.S} and {!Navette_kit}. URLs are plain
+    strings so nothing is re-encoded behind the caller's back; if you use the
+    [uri] opam package, pass [Uri.to_string u] (without [userinfo]
+    credentials). *)
 
 module Make (C : Httpc.Client.S) : sig
   type t
   (** A configured session wrapping a {!C.t} client pool. *)
+
+  type auth =
+    [ `Basic of string * string
+    | `Bearer of string
+    | `Headers of (string * string) list ]
+  (** Session credentials:
+      - [`Basic (user, password)] sets [Authorization: Basic ...];
+      - [`Bearer token] sets [Authorization: Bearer ...];
+      - [`Headers hs] sets custom credential headers (such as [x-api-key] or
+        [api-key]).
+
+      All credential headers — including custom [`Headers] — are automatically
+      stripped on cross-origin redirects. *)
 
   type prepared_body =
     [ `Empty
@@ -38,15 +52,18 @@ module Make (C : Httpc.Client.S) : sig
   val create :
     ?base_url:string ->
     ?headers:(string * string) list ->
-    ?auth:[ `Basic of string * string | `Bearer of string ] ->
+    ?auth:auth ->
     ?cookies:Navette_kit.Cookie.Jar.jar ->
     ?redirects:Navette_kit.Redirect.policy ->
     ?retries:int ->
     ?retry_base:float ->
     ?retry_cap:float ->
+    ?max_elapsed:float ->
     ?jitter:(float -> float) ->
     ?now:(unit -> float) ->
     ?boundary:(unit -> string) ->
+    ?on_response:(status:int -> headers:(string * string) list -> unit) ->
+    ?on_retry:(attempt:int -> delay:float -> unit) ->
     ?prepare:(request -> request C.io) ->
     C.t ->
     t
@@ -55,9 +72,8 @@ module Make (C : Httpc.Client.S) : sig
       - [base_url]: optional absolute base URL used to resolve relative URLs.
       - [headers]: default headers merged into every request (per-request
         headers win).
-      - [auth]: [`Basic (user, password)] or [`Bearer token] credentials sent
-        as an [Authorization] header (automatically stripped across origins on
-        redirects).
+      - [auth]: credentials sent with requests and automatically stripped
+        across origins on redirects.
       - [cookies]: optional {!Navette_kit.Cookie.Jar.jar}; cookies are stored
         from every response (redirects included) and attached to matching
         requests.
@@ -67,15 +83,46 @@ module Make (C : Httpc.Client.S) : sig
       - [retries]: maximum number of retries on unsent errors and idempotent
         [429]/[503] responses (default [2]).
       - [retry_base] / [retry_cap]: exponential backoff parameters in seconds
-        (defaults [0.5] and [30.]). A [Retry-After] delay longer than
-        [retry_cap] is not slept; the [429]/[503] response is returned
-        immediately.
+        (defaults [0.5] and [30.]). A [Retry-After] / [retry-after-ms] delay
+        longer than [retry_cap] is not slept; the [429]/[503] response is
+        returned immediately.
+      - [max_elapsed]: optional total time budget in seconds across all
+        attempts and retry sleeps (no retry starts once exceeded).
       - [jitter]: optional backoff jitter function (defaults to full jitter).
       - [now]: wall-clock Unix timestamp source for cookies and HTTP-date
         [Retry-After] (defaults to [Unix.gettimeofday]).
       - [boundary]: generator for multipart boundaries (random by default).
+      - [on_response]: callback invoked with the status and headers of every
+        received HTTP response (redirects and retries included).
+      - [on_retry]: callback invoked before sleeping for a retry, with the
+        1-based attempt number that failed and the delay in seconds.
       - [prepare]: hook run last on every attempt, after redirect and retry
         decisions, for request signing or token refresh. *)
+
+  val with_ :
+    ?base_url:string option ->
+    ?headers:(string * string) list ->
+    ?auth:auth option ->
+    ?redirects:Navette_kit.Redirect.policy ->
+    ?retries:int ->
+    ?retry_base:float ->
+    ?retry_cap:float ->
+    ?max_elapsed:float option ->
+    ?on_response:(status:int -> headers:(string * string) list -> unit) ->
+    ?on_retry:(attempt:int -> delay:float -> unit) ->
+    ?prepare:(request -> request C.io) ->
+    t ->
+    t
+  (** [with_ session] derives a lightweight session sharing [session]'s
+      underlying {!C.t} connection pool and cookie jar with overridden
+      settings.
+
+      - [base_url] and [auth] take [option] values so callers can clear them
+        (for example, [~auth:None] for pre-signed URLs).
+      - [headers] are merged on top of [session]'s headers (same-named headers
+        replace the parent's).
+      - [on_response] and [on_retry] compose on top of [session]'s callbacks
+        (parent runs first, then child). *)
 
   type body =
     | Empty
@@ -109,6 +156,8 @@ module Make (C : Httpc.Client.S) : sig
     ?headers:(string * string) list ->
     ?body:body ->
     ?timeout:float ->
+    ?deadline:float ->
+    ?idempotent:bool ->
     ?decompress:bool ->
     Httpc.Client.meth ->
     string ->
@@ -116,7 +165,27 @@ module Make (C : Httpc.Client.S) : sig
     ('a, error) result C.io
   (** [request t meth url f] executes a scoped request (releasing redirect
       bodies and the final body automatically) and passes the final response
-      to [f]. *)
+      to [f]. [idempotent] overrides {!Navette_kit.Method.is_idempotent} (for
+      example, [~idempotent:true] on a [POST] with an [Idempotency-Key]
+      header). [deadline] caps the entire operation (retries, redirects,
+      headers, and reading the body). *)
+
+  val send :
+    t ->
+    ?query:(string * string) list ->
+    ?headers:(string * string) list ->
+    ?body:body ->
+    ?timeout:float ->
+    ?deadline:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    Httpc.Client.meth ->
+    string ->
+    (response, error) result C.io
+  (** [send t meth url] follows redirects and retries as {!val-request} does
+      (aborting intermediate redirect/retry bodies automatically), then returns
+      the final {!response} with its body open for streaming. The caller owns
+      [resp.body] and must read it to its end or call {!C.Body.abort}. *)
 
   val get_string :
     t ->

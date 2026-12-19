@@ -38,3 +38,13 @@ prepare PROPFIND CL: 0
 invalid_request not retried: err=true dt=0.0s
 timeout=0 immediate: err=true hits_delta=0
 timeout=nan rejected: true
+== new client & session APIs
+retryable_unsent: url=false conn=true sent=false
+prefix trunc: "0123456789" trunc=true aborted=true
+prefix exact: "0123456789ABCDEF" trunc=false aborted=false
+deadline during body: timeout
+post retry-after-ms: 200 post-ok retries=1:0.2
+custom auth cross-origin: 200 landed leaked=false derived_kept=true
+with_ auth=None: has_key=false
+on_response count: 5
+session.send sse: hello,world

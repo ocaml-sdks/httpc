@@ -11,14 +11,18 @@ The first version.
   (`Media_type`), HTTP dates and `Retry-After` (`Date`, `retry_after`),
   `Link` headers, Basic/Bearer authentication, challenges &
   `constant_time_equal` (`Auth`), `Content-Disposition`, `Form`, `Multipart`,
-  RFC 6265 `Cookie` & `Jar`, `Redirect` policy, and `Retry` backoff. Depends
+  RFC 6265 `Cookie` & `Jar`, `Redirect` policy, `Retry` backoff (including
+  `retry-after-ms`), and incremental Server-Sent Events (`Sse`). Depends
   on nothing but the standard library, and works with OCaml 4.14+,
   js_of_ocaml and wasm_of_ocaml.
 - `httpc-session`, `Httpc_session`: high-level client sessions over any
   `Httpc.Client.S` driver (`Make`), with base URLs, default headers,
-  credentials, cookie jar, safe redirect following, idempotent retries with
-  `Retry-After`, JSON/form/multipart bodies, and a per-attempt `~prepare`
-  signing hook (verified with AWS SigV4 vectors and end-to-end tests).
+  credentials (Basic, Bearer, and custom auth headers stripped on cross-origin
+  redirects), cookie jar, derived sessions (`with_`), safe redirect following,
+  idempotent retries with `Retry-After`/`retry-after-ms` and `max_elapsed`,
+  `on_response`/`on_retry` hooks, non-scoped streaming `send`,
+  JSON/form/multipart bodies, and a per-attempt `~prepare` signing hook
+  (verified with AWS SigV4 vectors and end-to-end tests).
 - `httpd-router`, `Httpd_router`: high-level server counterpart over any
   `Httpd.Server.S` driver (`Make`), with path routing (`:param`, `*wildcard`,
   `scope`, automatic `HEAD`/`OPTIONS`/`405 Allow`), `Req` and `Resp`

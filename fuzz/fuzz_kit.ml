@@ -86,6 +86,41 @@ let check input =
   | Some d ->
       if (not (Float.is_finite d)) || d < 0. then
         abort "retry_after invalid delay: %f" d);
+  (match Retry.retry_after_ms input with
+  | None -> ()
+  | Some d ->
+      if (not (Float.is_finite d)) || d < 0. then
+        abort "retry_after_ms invalid delay: %f" d);
+
+  (* 5b. Sse parser whole vs chunked invariance + roundtrip *)
+  let run_sse ~chunk_size s =
+    let p = Sse.Parser.create ~max_event_size:4096 () in
+    let len = String.length s in
+    let acc = ref [] in
+    let rec go i =
+      if i >= len then
+        match Sse.Parser.finish p with
+        | Ok tail -> Ok (List.rev !acc, tail, Sse.Parser.last_event_id p)
+        | Error e -> Error e
+      else
+        let n = min chunk_size (len - i) in
+        match Sse.Parser.feed p (String.sub s i n) with
+        | Error e -> Error e
+        | Ok evs ->
+            acc := List.rev_append evs !acc;
+            go (i + n)
+    in
+    go 0
+  in
+  let sse_whole = run_sse ~chunk_size:(max 1 (String.length input)) input in
+  let sse_split = run_sse ~chunk_size:3 input in
+  if sse_whole <> sse_split then abort "Sse whole vs chunked mismatch";
+  (if String.length input <= 1024 then
+     let enc = Sse.encode input in
+     match run_sse ~chunk_size:7 enc with
+     | Ok ([ _ ], None, _) -> ()
+     | Error (`Too_large _) -> ()
+     | _ -> abort "Sse.encode roundtrip did not produce single event");
 
   (* 6. Link *)
   let links = Link.parse input in

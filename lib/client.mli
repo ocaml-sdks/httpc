@@ -560,6 +560,13 @@ type error = {
 
 val error_to_string : error -> string
 
+val is_retryable_unsent : error -> bool
+(** [is_retryable_unsent e] is [true] iff [e.sent] is [false] and retrying
+    the request is meaningful — i.e., excluding permanent local validation
+    errors ([`Url _] and [`Invalid_request _]). A request that failed this
+    way was never processed by the server and may safely be retried regardless
+    of HTTP method. *)
+
 (** {1 Counters} *)
 
 type stats = {
@@ -656,11 +663,24 @@ module type S = sig
         Over HTTP/2, it resets the request's stream, and the connection
         carries on. A body already read to its end is not affected. *)
 
+    val is_aborted : t -> bool
+    (** [is_aborted b] is [true] iff {!abort} ended [b] before it finished
+        cleanly. Useful to distinguish a locally aborted transfer from a
+        complete EOF when {!val-next} returns [Ok None]. *)
+
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
         fails with [`Too_large], and the request ends, as with {!abort}.
         It is a way, for instance, to keep the body of an error response
         without reading all that a server sends. *)
+
+    val to_string_prefix : max:int -> t -> (string * bool, error) result io
+    (** [to_string_prefix ~max b] reads at most [max] bytes of [b] and returns
+        [(prefix, truncated)]. When the body fits within [max] bytes,
+        [truncated] is [false] and the connection returns to the pool. When
+        more than [max] bytes arrive, the first [max] bytes are returned with
+        [truncated = true] and the rest of the body is aborted as with
+        {!abort}. Raises [Invalid_argument] if [max < 0]. *)
 
     val trailers : t -> (string * string) list
     (** The response's trailers: headers that the server sends after the
@@ -691,6 +711,7 @@ module type S = sig
     ?timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
+    ?deadline:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
     request ->
@@ -713,7 +734,10 @@ module type S = sig
       a connection to the end of its response's headers.
       [response_timeout] and [read_timeout] replace the configuration's
       for this request: they limit the time without progress, not the
-      total.
+      total. [deadline], when given (in seconds from the call), caps the
+      entire transfer — pool queueing, connection, response headers, and
+      reading the body — failing with [`Timeout] once it expires. Raises
+      [Invalid_argument] if [deadline] is negative or [nan].
 
       [idempotent] says whether [r] may be sent twice. By default it is
       [true] for GET, HEAD, PUT, DELETE, OPTIONS and TRACE. A request that
@@ -734,6 +758,7 @@ module type S = sig
     ?timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
+    ?deadline:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
     request ->
@@ -827,18 +852,35 @@ module type S = sig
       switch closes them all. *)
 
   (** Concurrency primitives of this driver, for higher-level layers such as
-      [Httpc_session]. *)
+      [Httpc_session] and SDK runners. *)
   module Io : sig
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val fail : exn -> 'a io
     val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
+
     val now : unit -> float
+    (** Monotonic clock in seconds (for measuring durations and deadlines, not
+        Unix epoch wall-clock time). *)
 
     val sleep : t -> float -> unit io
     (** [sleep t d] waits [d] seconds on [t]'s clock (returning at once if
         [d <= 0.]). Raises [Invalid_argument] if [d] is non-finite or
         [>= 1e9]. *)
+
+    (** Counting semaphore for bounded concurrency across any driver. *)
+    module Semaphore : sig
+      type t
+
+      val create : int -> t
+      (** [create n] creates a semaphore with [n] permits. Raises
+          [Invalid_argument] if [n <= 0]. *)
+
+      val use : t -> (unit -> 'a io) -> 'a io
+      (** Acquires a permit, runs [f ()], and releases the permit when [f ()]
+          returns, raises, or is cancelled. *)
+    end
   end
 end
 

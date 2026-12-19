@@ -359,9 +359,12 @@ module type S = sig
   module Io : sig
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val fail : exn -> 'a io
     val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
+
     val now : unit -> float
+    (** Monotonic clock in seconds. *)
   end
 end
 

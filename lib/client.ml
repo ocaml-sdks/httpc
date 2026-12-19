@@ -278,6 +278,15 @@ let error_to_string e =
   ^ (if e.sent || e.reason = `Refused then "" else " (the request was not sent)")
   ^ if e.reused then " (on a reused connection)" else ""
 
+let is_retryable_unsent e =
+  (not e.sent)
+  &&
+  match e.reason with
+  | `Url _ | `Invalid_request _ -> false
+  | `Connect _ | `Timeout | `Closed_before_response | `Malformed_response _
+  | `Failed _ | `Refused | `Body _ | `Decompression _ | `Too_large _ ->
+      true
+
 module type S = sig
   type 'a io
   type t
@@ -304,7 +313,9 @@ module type S = sig
     val next_slice : t -> (slice option, error) result io
     val iter_slices : t -> (slice -> unit) -> (unit, error) result io
     val abort : t -> unit
+    val is_aborted : t -> bool
     val to_string : ?max:int -> t -> (string, error) result io
+    val to_string_prefix : max:int -> t -> (string * bool, error) result io
     val trailers : t -> (string * string) list
   end
 
@@ -319,6 +330,7 @@ module type S = sig
     ?timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
+    ?deadline:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
     request ->
@@ -330,6 +342,7 @@ module type S = sig
     ?timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
+    ?deadline:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
     request ->
@@ -362,10 +375,18 @@ module type S = sig
   module Io : sig
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val fail : exn -> 'a io
     val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
     val now : unit -> float
     val sleep : t -> float -> unit io
+
+    module Semaphore : sig
+      type t
+
+      val create : int -> t
+      val use : t -> (unit -> 'a io) -> 'a io
+    end
   end
 end
 
@@ -1844,9 +1865,11 @@ module Make (R : RUNNER) = struct
       r : Connection.request;
       mutable error : error option; (* the response failed *)
       mutable ended : bool;
+      mutable aborted : bool;
       mutable complete : bool; (* the end given to the caller, no error *)
       reused : bool;
       read_timeout : float;
+      deadline_at : float option;
       timer : float -> (unit -> unit) -> unit -> unit;
       stalled : unit -> unit; (* after a read's timeout *)
       mutable decoder : decoder_instance option; (* the body is decompressed *)
@@ -1863,12 +1886,26 @@ module Make (R : RUNNER) = struct
 
     let abort b =
       if not b.ended then (
+        b.aborted <- true;
         b.ended <- true;
         close_decoder b;
         (* Over HTTP/1.1, the connection closes with the request. *)
         if Connection.protocol b.conn.c <> Some `Http2 then b.conn.shut <- true;
         Connection.abort b.r;
         maybe_close_socket b.conn)
+
+    let is_aborted b = b.aborted
+
+    let deadline_remaining b =
+      match b.deadline_at with None -> infinity | Some at -> at -. R.now ()
+
+    let effective_wait b ~last_progress =
+      let by_read =
+        if Float.is_finite b.read_timeout then
+          b.read_timeout -. (R.now () -. last_progress)
+        else infinity
+      in
+      Float.min by_read (deadline_remaining b)
 
     type slice = { buf : Bigstringaf.t; off : int; len : int }
 
@@ -1878,6 +1915,11 @@ module Make (R : RUNNER) = struct
       | Some e -> return (Error e)
       | None ->
           if b.ended then return (Ok None)
+          else if deadline_remaining b <= 0. then (
+            let e = { sent = true; reused = b.reused; reason = `Timeout } in
+            abort b;
+            b.error <- Some e;
+            return (Error e))
           else
             R.wait (fun k ->
                 let settled = ref false and cancel_timer = ref ignore in
@@ -1897,10 +1939,14 @@ module Make (R : RUNNER) = struct
                         b.ended <- true;
                         if b.decoder = None then b.complete <- true;
                         settle (Ok None));
-                (* The time without a byte, while the caller waits. *)
-                if (not !settled) && Float.is_finite b.read_timeout then
+                (* The time without a byte, while the caller waits, or until
+                   the overall transfer deadline. *)
+                let wait_for =
+                  Float.min b.read_timeout (Float.max 0. (deadline_remaining b))
+                in
+                if (not !settled) && Float.is_finite wait_for then
                   cancel_timer :=
-                    b.timer b.read_timeout (fun () ->
+                    b.timer wait_for (fun () ->
                         if not !settled then (
                           settled := true;
                           let e =
@@ -1912,7 +1958,7 @@ module Make (R : RUNNER) = struct
                           in
                           abort b;
                           b.error <- Some e;
-                          b.stalled ();
+                          if deadline_remaining b > 0. then b.stalled ();
                           k (Error e)));
                 fun () ->
                   settled := true;
@@ -1979,6 +2025,7 @@ module Make (R : RUNNER) = struct
       match (b.decoder, b.error) with
       | _, Some e -> return (Error e)
       | None, None when b.ended -> return (Ok ())
+      | None, None when deadline_remaining b <= 0. -> fail b `Timeout
       | None, None -> (
           let* res =
             R.wait (fun k ->
@@ -2017,7 +2064,7 @@ module Make (R : RUNNER) = struct
                       b.timer d (fun () ->
                           if not !settled then
                             let remaining =
-                              b.read_timeout -. (R.now () -. !last_progress)
+                              effective_wait b ~last_progress:!last_progress
                             in
                             if remaining > 1e-6 then arm_timer remaining
                             else (
@@ -2031,10 +2078,10 @@ module Make (R : RUNNER) = struct
                               in
                               abort b;
                               b.error <- Some e;
-                              b.stalled ();
+                              if deadline_remaining b > 0. then b.stalled ();
                               k (`Error e)))
                 in
-                arm_timer b.read_timeout;
+                arm_timer (effective_wait b ~last_progress:!last_progress);
                 fun () ->
                   settled := true;
                   !cancel_timer ();
@@ -2092,6 +2139,7 @@ module Make (R : RUNNER) = struct
         match (b.decoder, b.error) with
         | _, Some e -> return (Error e)
         | None, None when b.ended -> return (Ok "")
+        | None, None when deadline_remaining b <= 0. -> fail b `Timeout
         | None, None ->
             let initial_cap =
               match Connection.expected_length b.r with
@@ -2155,7 +2203,7 @@ module Make (R : RUNNER) = struct
                       b.timer d (fun () ->
                           if not !settled then
                             let remaining =
-                              b.read_timeout -. (R.now () -. !last_progress)
+                              effective_wait b ~last_progress:!last_progress
                             in
                             if remaining > 1e-6 then arm_timer remaining
                             else (
@@ -2169,10 +2217,10 @@ module Make (R : RUNNER) = struct
                               in
                               abort b;
                               b.error <- Some e;
-                              b.stalled ();
+                              if deadline_remaining b > 0. then b.stalled ();
                               k (Error e)))
                 in
-                arm_timer b.read_timeout;
+                arm_timer (effective_wait b ~last_progress:!last_progress);
                 fun () ->
                   settled := true;
                   !cancel_timer ();
@@ -2197,6 +2245,45 @@ module Make (R : RUNNER) = struct
               | Error e -> return (Error e)
             in
             go ()
+
+    let to_string_prefix ~max b =
+      if max < 0 then
+        invalid_arg
+          "Httpc.Client.Body.to_string_prefix: max must be non-negative";
+      match b.error with
+      | Some e -> return (Error e)
+      | None when b.ended && b.decoder = None -> return (Ok ("", false))
+      | None ->
+          let dst =
+            ref (if max = 0 then Bytes.empty else Bytes.create (min max 1024))
+          in
+          let pos = ref 0 in
+          let rec go () =
+            let* chunk = next_slice b in
+            match chunk with
+            | Ok None -> return (Ok (bytes_result !dst !pos, false))
+            | Error e -> return (Error e)
+            | Ok (Some { len = 0; _ }) -> go ()
+            | Ok (Some { buf = s; off; len }) ->
+                let rem = max - !pos in
+                if rem = 0 then (
+                  abort b;
+                  return (Ok (bytes_result !dst max, true)))
+                else if len > rem then (
+                  let d = grow_bytes !dst !pos rem in
+                  dst := d;
+                  Bigstringaf.blit_to_bytes s ~src_off:off d ~dst_off:!pos
+                    ~len:rem;
+                  abort b;
+                  return (Ok (bytes_result !dst max, true)))
+                else
+                  let d = grow_bytes !dst !pos len in
+                  dst := d;
+                  Bigstringaf.blit_to_bytes s ~src_off:off d ~dst_off:!pos ~len;
+                  pos := !pos + len;
+                  go ()
+          in
+          go ()
 
     let trailers b =
       if b.complete && b.error = None then Connection.trailers b.r else []
@@ -2310,338 +2397,368 @@ module Make (R : RUNNER) = struct
               | _ -> false)
             req.headers)
 
-  let perform t h conn ?timeout ~response_timeout ~read_timeout ~gzip ~upgrade
-      (u : Url.t) (req : request) =
+  let perform t h conn ?timeout ~response_timeout ~read_timeout ~deadline_at
+      ~gzip ~upgrade (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
-    conn.served <- conn.served + 1;
-    count t (fun s ->
-        {
-          s with
-          requests = s.requests + 1;
-          reused = (s.reused + if reused then 1 else 0);
-        });
-    let headers = strip [ "content-length"; "transfer-encoding" ] req.headers in
-    let headers =
-      if List.exists (fun (n, _) -> String.lowercase_ascii n = "host") headers
-      then headers
-      else ("Host", u.authority) :: headers
+    let effective_head_timeout =
+      match (timeout, deadline_at) with
+      | None, None -> None
+      | Some d, None -> Some d
+      | None, Some at -> Some (Float.max 0. (at -. R.now ()))
+      | Some d, Some at -> Some (Float.min d (Float.max 0. (at -. R.now ())))
     in
-    let headers =
-      if gzip then headers @ [ ("Accept-Encoding", t.accept_encoding) ]
-      else headers
-    in
-    let headers =
-      match upgrade with
-      | Some p ->
-          strip [ "connection"; "upgrade" ] headers
-          @ [ ("Connection", "Upgrade"); ("Upgrade", p) ]
-      | None -> headers
-    in
-    (* Through a proxy, an http request goes in absolute form (RFC 9112
-       §3.2.2), with the proxy's credentials. *)
-    let target, headers =
-      match h.route with
-      | Forward p ->
-          ( "http://" ^ u.authority ^ u.target,
-            match p.authorization with
-            | Some v ->
-                strip [ "proxy-authorization" ] headers
-                @ [ ("Proxy-Authorization", v) ]
-            | None -> headers )
-      | Direct | Tunnel _ | Socks _ -> (u.target, headers)
-    in
-    let length =
-      match req.body with
-      | Empty when no_content_expected (meth_to_string req.meth) -> `None
-      | Empty -> `Fixed 0L
-      | String s -> `Fixed (Int64.of_int (String.length s))
-      | Stream { length = Some n; _ } -> `Fixed n
-      | Stream { length = None; _ } -> `Chunked
-    in
-    let wait_continue =
-      (match req.body with Empty -> false | String _ | Stream _ -> true)
-      && expects_continue req.headers
-    in
-    let inline_body =
-      if wait_continue then None
-      else
-        match req.body with
-        | String s when String.length s <= body_piece -> Some s
-        | Empty | String _ | Stream _ -> None
-    in
-    let body_ref = ref None in
-    let settled = ref false in
-    let* result =
-      R.wait (fun k ->
-          let cancel_timer = ref ignore in
-          let cancel_progress_timer = ref ignore in
-          let settle v =
-            if not !settled then (
-              settled := true;
-              !cancel_timer ();
-              !cancel_progress_timer ();
-              k v)
-          in
-          let r =
-            Connection.request conn.c ~upgrade:(upgrade <> None)
-              ?body:inline_body ~meth:(meth_to_string req.meth) ~target ~headers
-              ~length
-              ~on_response:(fun (resp : Connection.response) ->
-                keep_alive t conn resp.headers;
-                settle (Ok resp))
-              ~on_error:(fun e ->
-                let e = of_connection_error ~reused e in
-                (match !body_ref with
-                | Some (b : Body.t) when b.error = None -> b.error <- Some e
-                | _ -> ());
-                settle (Error e))
-          in
-          busy t h conn;
-          let b =
+    match effective_head_timeout with
+    | Some d when d <= 0. ->
+        changed t h conn;
+        return (Error { sent = false; reused; reason = `Timeout })
+    | _ -> (
+        conn.served <- conn.served + 1;
+        count t (fun s ->
             {
-              Body.conn;
-              r;
-              error = None;
-              ended = false;
-              complete = false;
-              reused;
-              read_timeout;
-              timer = deadline t;
-              stalled = (fun () -> check_alive t h conn);
-              decoder = None;
-              max_decompressed = t.config.max_decompressed;
-              decompressed = 0;
-            }
-          in
-          body_ref := Some b;
-          (* Before the response's head, the request fails; after it, the
+              s with
+              requests = s.requests + 1;
+              reused = (s.reused + if reused then 1 else 0);
+            });
+        let headers =
+          strip [ "content-length"; "transfer-encoding" ] req.headers
+        in
+        let headers =
+          if
+            List.exists
+              (fun (n, _) -> String.lowercase_ascii n = "host")
+              headers
+          then headers
+          else ("Host", u.authority) :: headers
+        in
+        let headers =
+          if gzip then headers @ [ ("Accept-Encoding", t.accept_encoding) ]
+          else headers
+        in
+        let headers =
+          match upgrade with
+          | Some p ->
+              strip [ "connection"; "upgrade" ] headers
+              @ [ ("Connection", "Upgrade"); ("Upgrade", p) ]
+          | None -> headers
+        in
+        (* Through a proxy, an http request goes in absolute form (RFC 9112
+       §3.2.2), with the proxy's credentials. *)
+        let target, headers =
+          match h.route with
+          | Forward p ->
+              ( "http://" ^ u.authority ^ u.target,
+                match p.authorization with
+                | Some v ->
+                    strip [ "proxy-authorization" ] headers
+                    @ [ ("Proxy-Authorization", v) ]
+                | None -> headers )
+          | Direct | Tunnel _ | Socks _ -> (u.target, headers)
+        in
+        let length =
+          match req.body with
+          | Empty when no_content_expected (meth_to_string req.meth) -> `None
+          | Empty -> `Fixed 0L
+          | String s -> `Fixed (Int64.of_int (String.length s))
+          | Stream { length = Some n; _ } -> `Fixed n
+          | Stream { length = None; _ } -> `Chunked
+        in
+        let wait_continue =
+          (match req.body with Empty -> false | String _ | Stream _ -> true)
+          && expects_continue req.headers
+        in
+        let inline_body =
+          if wait_continue then None
+          else
+            match req.body with
+            | String s when String.length s <= body_piece -> Some s
+            | Empty | String _ | Stream _ -> None
+        in
+        let body_ref = ref None in
+        let settled = ref false in
+        let* result =
+          R.wait (fun k ->
+              let cancel_timer = ref ignore in
+              let cancel_progress_timer = ref ignore in
+              let settle v =
+                if not !settled then (
+                  settled := true;
+                  !cancel_timer ();
+                  !cancel_progress_timer ();
+                  k v)
+              in
+              let r =
+                Connection.request conn.c ~upgrade:(upgrade <> None)
+                  ?body:inline_body ~meth:(meth_to_string req.meth) ~target
+                  ~headers ~length
+                  ~on_response:(fun (resp : Connection.response) ->
+                    keep_alive t conn resp.headers;
+                    settle (Ok resp))
+                  ~on_error:(fun e ->
+                    let e = of_connection_error ~reused e in
+                    (match !body_ref with
+                    | Some (b : Body.t) when b.error = None -> b.error <- Some e
+                    | _ -> ());
+                    settle (Error e))
+              in
+              busy t h conn;
+              let b =
+                {
+                  Body.conn;
+                  r;
+                  error = None;
+                  ended = false;
+                  aborted = false;
+                  complete = false;
+                  reused;
+                  read_timeout;
+                  deadline_at;
+                  timer = deadline t;
+                  stalled = (fun () -> check_alive t h conn);
+                  decoder = None;
+                  max_decompressed = t.config.max_decompressed;
+                  decompressed = 0;
+                }
+              in
+              body_ref := Some b;
+              (* Before the response's head, the request fails; after it, the
              response's body, if it is still coming, ends with the error:
              the server may wait for the rest of the request. *)
-          let fail_with e =
-            if not !settled then (
-              settle (Error e);
-              Body.abort b)
-            else if b.error = None && not b.ended then (
-              b.error <- Some e;
-              Body.abort b)
-          in
-          (* [response_timeout]: no progress for that long before the
+              let fail_with e =
+                if not !settled then (
+                  settle (Error e);
+                  Body.abort b)
+                else if b.error = None && not b.ended then (
+                  b.error <- Some e;
+                  Body.abort b)
+              in
+              (* [response_timeout]: no progress for that long before the
              response's head, where progress is a piece of the body written
              to the socket. *)
-          let progress () =
-            if (not !settled) && Float.is_finite response_timeout then (
-              !cancel_progress_timer ();
-              cancel_progress_timer :=
-                deadline t response_timeout (fun () ->
-                    if not !settled then (
-                      fail_with
-                        { sent = Connection.sent r; reused; reason = `Timeout };
-                      check_alive t h conn)))
-          in
-          progress ();
-          (match timeout with
-          | Some d when Float.is_finite d ->
-              cancel_timer :=
-                deadline t d (fun () ->
-                    if not !settled then (
-                      fail_with
-                        { sent = Connection.sent r; reused; reason = `Timeout };
-                      check_alive t h conn))
-          | _ -> ());
-          let send_body () =
-            if inline_body <> None then ()
-            else
-              match req.body with
-              | Empty -> Connection.close_body r
-              | String s when String.length s <= body_piece ->
-                  Connection.write r s;
-                  Connection.close_body r
-              | String s ->
-                  (* In pieces, each one progress once written. *)
-                  let n = String.length s in
-                  let stop_sending () =
-                    b.ended || Connection.body_closed r
-                    || (!settled && b.error <> None)
-                  in
-                  let rec pump off =
-                    if off >= n then (
-                      Connection.close_body r;
-                      return ())
-                    else if stop_sending () then return ()
-                    else
-                      let len = min body_piece (n - off) in
-                      Connection.write r (String.sub s off len);
-                      let* () =
-                        R.wait (fun k ->
-                            Connection.flush r k;
-                            ignore)
+              let progress () =
+                if (not !settled) && Float.is_finite response_timeout then (
+                  !cancel_progress_timer ();
+                  cancel_progress_timer :=
+                    deadline t response_timeout (fun () ->
+                        if not !settled then (
+                          fail_with
+                            {
+                              sent = Connection.sent r;
+                              reused;
+                              reason = `Timeout;
+                            };
+                          check_alive t h conn)))
+              in
+              progress ();
+              (match effective_head_timeout with
+              | Some d when Float.is_finite d ->
+                  cancel_timer :=
+                    deadline t d (fun () ->
+                        if not !settled then (
+                          fail_with
+                            {
+                              sent = Connection.sent r;
+                              reused;
+                              reason = `Timeout;
+                            };
+                          check_alive t h conn))
+              | _ -> ());
+              let send_body () =
+                if inline_body <> None then ()
+                else
+                  match req.body with
+                  | Empty -> Connection.close_body r
+                  | String s when String.length s <= body_piece ->
+                      Connection.write r s;
+                      Connection.close_body r
+                  | String s ->
+                      (* In pieces, each one progress once written. *)
+                      let n = String.length s in
+                      let stop_sending () =
+                        b.ended || Connection.body_closed r
+                        || (!settled && b.error <> None)
                       in
-                      progress ();
-                      if stop_sending () then return () else pump (off + len)
-                  in
-                  R.spawn t.scope (fun () -> pump 0)
-              | Stream { next; length } ->
-                  let written = ref 0L in
-                  let body_error m =
-                    fail_with
-                      { sent = Connection.sent r; reused; reason = `Body m }
-                  in
-                  let stop_sending () =
-                    b.ended || Connection.body_closed r
-                    || (!settled && b.error <> None)
-                  in
-                  let rec pump () =
-                    if stop_sending () then return ()
-                    else
-                      let* chunk =
-                        R.catch
-                          (fun () ->
-                            let* c = next () in
-                            return (Ok c))
-                          (fun e -> return (Error e))
+                      let rec pump off =
+                        if off >= n then (
+                          Connection.close_body r;
+                          return ())
+                        else if stop_sending () then return ()
+                        else
+                          let len = min body_piece (n - off) in
+                          Connection.write r (String.sub s off len);
+                          let* () =
+                            R.wait (fun k ->
+                                Connection.flush r k;
+                                ignore)
+                          in
+                          progress ();
+                          if stop_sending () then return () else pump (off + len)
                       in
-                      if stop_sending () then return ()
-                      else
-                        match chunk with
-                        | Error e ->
-                            fail_with
-                              {
-                                sent = Connection.sent r;
-                                reused;
-                                reason =
-                                  `Body
-                                    (match e with
-                                    | Failure m -> m
-                                    | e -> Printexc.to_string e);
-                              };
-                            return ()
-                        | Ok None -> (
-                            match length with
-                            | Some n when !written < n ->
+                      R.spawn t.scope (fun () -> pump 0)
+                  | Stream { next; length } ->
+                      let written = ref 0L in
+                      let body_error m =
+                        fail_with
+                          { sent = Connection.sent r; reused; reason = `Body m }
+                      in
+                      let stop_sending () =
+                        b.ended || Connection.body_closed r
+                        || (!settled && b.error <> None)
+                      in
+                      let rec pump () =
+                        if stop_sending () then return ()
+                        else
+                          let* chunk =
+                            R.catch
+                              (fun () ->
+                                let* c = next () in
+                                return (Ok c))
+                              (fun e -> return (Error e))
+                          in
+                          if stop_sending () then return ()
+                          else
+                            match chunk with
+                            | Error e ->
+                                fail_with
+                                  {
+                                    sent = Connection.sent r;
+                                    reused;
+                                    reason =
+                                      `Body
+                                        (match e with
+                                        | Failure m -> m
+                                        | e -> Printexc.to_string e);
+                                  };
+                                return ()
+                            | Ok None -> (
+                                match length with
+                                | Some n when !written < n ->
+                                    body_error
+                                      (Printf.sprintf
+                                         "shorter than its length (%Ld of %Ld \
+                                          bytes)"
+                                         !written n);
+                                    return ()
+                                | _ ->
+                                    Connection.close_body r;
+                                    return ())
+                            | Ok (Some "") ->
+                                (* Nothing to send; yield so a producer cannot starve
+                             other tasks. *)
+                                let* () = R.yield () in
+                                pump ()
+                            | Ok (Some s)
+                              when match length with
+                                   | Some n ->
+                                       Int64.of_int (String.length s)
+                                       > Int64.sub n !written
+                                   | None -> false ->
                                 body_error
                                   (Printf.sprintf
-                                     "shorter than its length (%Ld of %Ld \
-                                      bytes)"
-                                     !written n);
+                                     "longer than its length (%Ld bytes)"
+                                     (Option.get length));
                                 return ()
-                            | _ ->
-                                Connection.close_body r;
-                                return ())
-                        | Ok (Some "") ->
-                            (* Nothing to send; yield so a producer cannot starve
-                             other tasks. *)
-                            let* () = R.yield () in
-                            pump ()
-                        | Ok (Some s)
-                          when match length with
-                               | Some n ->
-                                   Int64.of_int (String.length s)
-                                   > Int64.sub n !written
-                               | None -> false ->
-                            body_error
-                              (Printf.sprintf
-                                 "longer than its length (%Ld bytes)"
-                                 (Option.get length));
-                            return ()
-                        | Ok (Some s) ->
-                            written :=
-                              Int64.add !written
-                                (Int64.of_int (String.length s));
-                            Connection.write r s;
-                            let* () =
-                              R.wait (fun k ->
-                                  Connection.flush r k;
-                                  ignore)
-                            in
-                            progress ();
-                            pump ()
-                  in
-                  R.spawn t.scope pump
-          in
-          (* [Expect: 100-continue]: over HTTP/1.1, the body waits for the
+                            | Ok (Some s) ->
+                                written :=
+                                  Int64.add !written
+                                    (Int64.of_int (String.length s));
+                                Connection.write r s;
+                                let* () =
+                                  R.wait (fun k ->
+                                      Connection.flush r k;
+                                      ignore)
+                                in
+                                progress ();
+                                pump ()
+                      in
+                      R.spawn t.scope pump
+              in
+              (* [Expect: 100-continue]: over HTTP/1.1, the body waits for the
              server's 100, for a second at most, as curl does. When its
              response comes first, the body is not sent, and the
              connection closes after the response. *)
-          if wait_continue then (
-            let started = ref false and cancel_wait = ref ignore in
-            let start v =
-              if not !started then (
-                started := true;
-                !cancel_wait ();
-                match v with `Continue -> send_body () | `Final -> ())
-            in
-            Connection.on_continue r start;
-            if not !started then
-              cancel_wait :=
-                R.timer t.scope continue_wait (fun () -> start `Continue))
-          else send_body ();
-          (* Cancelled: over HTTP/2, the connection is checked as after a
+              if wait_continue then (
+                let started = ref false and cancel_wait = ref ignore in
+                let start v =
+                  if not !started then (
+                    started := true;
+                    !cancel_wait ();
+                    match v with `Continue -> send_body () | `Final -> ())
+                in
+                Connection.on_continue r start;
+                if not !started then
+                  cancel_wait :=
+                    R.timer t.scope continue_wait (fun () -> start `Continue))
+              else send_body ();
+              (* Cancelled: over HTTP/2, the connection is checked as after a
              timeout, which is how a runner may time a request out. *)
-          fun () ->
-            let before_response = not !settled in
-            settled := true;
-            !cancel_timer ();
-            !cancel_progress_timer ();
-            Body.abort b;
-            if before_response then check_alive t h conn)
-    in
-    match (result, !body_ref) with
-    | Ok { status = 101; headers }, Some body -> (
-        (* The server switched: the connection is the caller's, out of the
-           pool. Its [Upgrade] says to what (RFC 9110 §7.8). *)
-        leave t h conn;
-        conn.lifetime_timer ();
-        conn.lifetime_timer <- ignore;
-        let asked = Option.get upgrade in
-        let names =
-          List.concat_map
-            (fun (n, v) ->
-              if String.lowercase_ascii n = "upgrade" then
-                List.filter_map
-                  (fun s ->
-                    let s = String.trim s in
-                    if s = "" then None else Some s)
-                  (String.split_on_char ',' v)
-              else [])
-            headers
+              fun () ->
+                let before_response = not !settled in
+                settled := true;
+                !cancel_timer ();
+                !cancel_progress_timer ();
+                Body.abort b;
+                if before_response then check_alive t h conn)
         in
-        match names with
-        | [ p ] when String.lowercase_ascii p = String.lowercase_ascii asked ->
-            return (Ok { status = 101; headers; body })
-        | _ ->
-            Body.abort body;
-            return
-              (Error
-                 {
-                   sent = true;
-                   reused;
-                   reason =
-                     `Malformed_response
-                       (Printf.sprintf "a 101 to %s, when %s was asked for"
-                          (if names = [] then "no protocol named"
-                           else String.concat ", " names)
-                          asked);
-                 }))
-    | Ok (resp : Connection.response), Some body ->
-        (* A body that the server compressed with gzip, as asked, is
+        match (result, !body_ref) with
+        | Ok { status = 101; headers }, Some body -> (
+            (* The server switched: the connection is the caller's, out of the
+           pool. Its [Upgrade] says to what (RFC 9110 §7.8). *)
+            leave t h conn;
+            conn.lifetime_timer ();
+            conn.lifetime_timer <- ignore;
+            let asked = Option.get upgrade in
+            let names =
+              List.concat_map
+                (fun (n, v) ->
+                  if String.lowercase_ascii n = "upgrade" then
+                    List.filter_map
+                      (fun s ->
+                        let s = String.trim s in
+                        if s = "" then None else Some s)
+                      (String.split_on_char ',' v)
+                  else [])
+                headers
+            in
+            match names with
+            | [ p ] when String.lowercase_ascii p = String.lowercase_ascii asked
+              ->
+                return (Ok { status = 101; headers; body })
+            | _ ->
+                Body.abort body;
+                return
+                  (Error
+                     {
+                       sent = true;
+                       reused;
+                       reason =
+                         `Malformed_response
+                           (Printf.sprintf "a 101 to %s, when %s was asked for"
+                              (if names = [] then "no protocol named"
+                               else String.concat ", " names)
+                              asked);
+                     }))
+        | Ok (resp : Connection.response), Some body ->
+            (* A body that the server compressed with gzip, as asked, is
            decompressed, and its headers no longer describe it: they go.
            Not a body that cannot be there (204, 304), nor one with other
            codings, which comes as it is. *)
-        let headers =
-          if gzip && resp.status <> 204 && resp.status <> 304 then
-            match content_codings resp.headers with
-            | [ coding ] -> (
-                match find_decoder t.config.decoders coding with
-                | Some make_dec ->
-                    body.decoder <- Some (make_dec ());
-                    strip [ "content-encoding"; "content-length" ] resp.headers
-                | None -> resp.headers)
-            | _ -> resp.headers
-          else resp.headers
-        in
-        return (Ok { status = resp.status; headers; body })
-    | Error e, _ -> return (Error e)
-    | Ok _, None -> assert false
+            let headers =
+              if gzip && resp.status <> 204 && resp.status <> 304 then
+                match content_codings resp.headers with
+                | [ coding ] -> (
+                    match find_decoder t.config.decoders coding with
+                    | Some make_dec ->
+                        body.decoder <- Some (make_dec ());
+                        strip
+                          [ "content-encoding"; "content-length" ]
+                          resp.headers
+                    | None -> resp.headers)
+                | _ -> resp.headers
+              else resp.headers
+            in
+            return (Ok { status = resp.status; headers; body })
+        | Error e, _ -> return (Error e)
+        | Ok _, None -> assert false)
 
   (* Whether a request that failed so can go again at once: the server did
      not process it ([Refused]), or a connection that had carried requests
@@ -2677,8 +2794,16 @@ module Make (R : RUNNER) = struct
              ^ ": not a local host: refused in cleartext (http://) through a \
                 proxy")
 
-  let rec send_ ~upgrade t ?timeout ?response_timeout ?read_timeout ?idempotent
-      ?decompress (req : request) =
+  let rec send_ ~upgrade t ?timeout ?response_timeout ?read_timeout ?deadline
+      ?idempotent ?decompress (req : request) =
+    let deadline_at =
+      match deadline with
+      | None -> None
+      | Some d ->
+          if Float.is_nan d || d < 0. then
+            invalid_arg "Httpc.Client: deadline must be non-negative";
+          if Float.is_finite d then Some (R.now () +. d) else None
+    in
     let idempotent =
       match idempotent with
       | Some i -> i
@@ -2697,17 +2822,20 @@ module Make (R : RUNNER) = struct
            req
     in
     (* One wait for a place for both attempts. *)
-    let queued_until = R.now () +. t.config.queue_timeout in
+    let queued_until =
+      let q = R.now () +. t.config.queue_timeout in
+      match deadline_at with Some at -> Float.min q at | None -> q
+    in
     let* r =
-      attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~upgrade
-        ~queued_until ~idempotent ~unused_only:false req
+      attempt t ?timeout ~response_timeout ~read_timeout ~deadline_at ~gzip
+        ~upgrade ~queued_until ~idempotent ~unused_only:false req
     in
     match r with
     | Error e when send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
-          attempt t ?timeout ~response_timeout ~read_timeout ~gzip ~upgrade
-            ~queued_until ~idempotent ~unused_only:true req
+          attempt t ?timeout ~response_timeout ~read_timeout ~deadline_at ~gzip
+            ~upgrade ~queued_until ~idempotent ~unused_only:true req
         in
         match r with
         | Error e' ->
@@ -2717,7 +2845,8 @@ module Make (R : RUNNER) = struct
     | r -> return r
 
   and attempt ?(check_down = true) t ?timeout ~response_timeout ~read_timeout
-      ~gzip ~upgrade ~queued_until ~idempotent ~unused_only (req : request) =
+      ~deadline_at ~gzip ~upgrade ~queued_until ~idempotent ~unused_only
+      (req : request) =
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -2837,7 +2966,7 @@ module Make (R : RUNNER) = struct
                         conn.reserved <- conn.reserved - 1;
                         if Connection.can_take conn.c then
                           perform t h conn ?timeout ~response_timeout
-                            ~read_timeout ~gzip ~upgrade u req
+                            ~read_timeout ~deadline_at ~gzip ~upgrade u req
                         else (
                           (* It went away, filled up, or closed since it was
                              given. If it is still open (e.g. HTTP/2
@@ -2856,12 +2985,14 @@ module Make (R : RUNNER) = struct
                           in
                           if not unusable then
                             attempt ~check_down:false t ?timeout
-                              ~response_timeout ~read_timeout ~gzip ~upgrade
-                              ~queued_until ~idempotent ~unused_only req
+                              ~response_timeout ~read_timeout ~deadline_at ~gzip
+                              ~upgrade ~queued_until ~idempotent ~unused_only
+                              req
                           else if conn.served > 0 && not unused_only then
                             attempt ~check_down:false t ?timeout
-                              ~response_timeout ~read_timeout ~gzip ~upgrade
-                              ~queued_until ~idempotent ~unused_only:true req
+                              ~response_timeout ~read_timeout ~deadline_at ~gzip
+                              ~upgrade ~queued_until ~idempotent
+                              ~unused_only:true req
                           else
                             let reason =
                               if Connection.handshake_refused conn.c then
@@ -2887,11 +3018,11 @@ module Make (R : RUNNER) = struct
 
   let send t = send_ ~upgrade:None t
 
-  let with_response t ?timeout ?response_timeout ?read_timeout ?idempotent
-      ?decompress req f =
+  let with_response t ?timeout ?response_timeout ?read_timeout ?deadline
+      ?idempotent ?decompress req f =
     let* r =
-      send t ?timeout ?response_timeout ?read_timeout ?idempotent ?decompress
-        req
+      send t ?timeout ?response_timeout ?read_timeout ?deadline ?idempotent
+        ?decompress req
     in
     match r with
     | Error e -> return (Error e)
@@ -3045,6 +3176,7 @@ module Make (R : RUNNER) = struct
   module Io = struct
     let return = R.return
     let bind = R.bind
+    let fail = R.fail
     let catch = R.catch
     let protect = R.protect
     let now = R.now
@@ -3054,5 +3186,35 @@ module Make (R : RUNNER) = struct
         invalid_arg "Httpc.Client.Io.sleep: duration must be finite and < 1e9"
       else if not (d > 0.) then R.return ()
       else R.wait (fun k -> R.timer t.scope d k)
+
+    module Semaphore = struct
+      type waiter = { mutable cancelled : bool; wake : unit -> unit }
+      type t = { mutable avail : int; waiters : waiter Queue.t }
+
+      let create n =
+        if n <= 0 then
+          invalid_arg "Httpc.Client.Io.Semaphore.create: count must be positive";
+        { avail = n; waiters = Queue.create () }
+
+      let acquire s =
+        if s.avail > 0 then (
+          s.avail <- s.avail - 1;
+          R.return ())
+        else
+          R.wait (fun k ->
+              let w = { cancelled = false; wake = k } in
+              Queue.push w s.waiters;
+              fun () -> w.cancelled <- true)
+
+      let rec release s =
+        match Queue.take_opt s.waiters with
+        | None -> s.avail <- s.avail + 1
+        | Some w when w.cancelled -> release s
+        | Some w -> w.wake ()
+
+      let use s f =
+        let* () = acquire s in
+        R.protect f ~finally:(fun () -> release s)
+    end
   end
 end

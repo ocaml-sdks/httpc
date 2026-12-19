@@ -252,6 +252,7 @@ module type S = sig
   module Io : sig
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val fail : exn -> 'a io
     val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
     val now : unit -> float
@@ -267,6 +268,7 @@ module Make (R : RUNNER) = struct
   module Io = struct
     let return = R.return
     let bind = R.bind
+    let fail = R.fail
     let catch = R.catch
     let protect = R.protect
     let now = R.now

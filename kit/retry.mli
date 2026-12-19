@@ -1,5 +1,5 @@
-(** Retry timing helpers: idempotence check, [Retry-After], and exponential
-    backoff with jitter. *)
+(** Retry timing helpers: idempotence check, [Retry-After] / [retry-after-ms],
+    and exponential backoff with jitter. *)
 
 val idempotent : Method.t -> bool
 (** Whether [meth] is safe to retry on an ambiguous failure
@@ -7,6 +7,14 @@ val idempotent : Method.t -> bool
 
 val retry_after : now:float -> string -> float option
 (** Alias for {!Date.retry_after}. *)
+
+val retry_after_ms : string -> float option
+(** Parses a [retry-after-ms] header value (non-negative finite milliseconds,
+    integer or decimal) into seconds. Returns [None] if invalid or negative. *)
+
+val retry_after_headers : now:float -> Headers.t -> float option
+(** Extracts the server-requested retry delay in seconds from response headers,
+    checking [retry-after-ms] first and falling back to [Retry-After]. *)
 
 val backoff :
   ?jitter:(float -> float) -> base:float -> cap:float -> int -> float

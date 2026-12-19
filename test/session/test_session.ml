@@ -545,4 +545,201 @@ let () =
       print "timeout=nan rejected: %b" nan_rejected;
       Client.close client;
       return ());
+  Vrun.settle ();
+
+  (* 10. New Layer 1 & Layer 2 APIs: is_retryable_unsent, Body.to_string_prefix,
+         Body.is_aborted, deadline, Session.with_, auth `Headers cross-origin
+         stripping, idempotent override + retry-after-ms, max_elapsed, hooks,
+         non-scoped Session.send + Sse. *)
+  print "== new client & session APIs";
+  Vrun.reset ();
+  let post_attempts = ref 0 in
+  let other_host_headers = ref [] in
+  let srv_new =
+    S.create () (fun req ->
+        match req.target with
+        | "/prefix" -> return (S.response 200 (String "0123456789ABCDEF"))
+        | "/slow-body" ->
+            let n = ref 0 in
+            let next () =
+              incr n;
+              if !n = 1 then return (Some "chunk1-")
+              else
+                let* () =
+                  Vrun.wait (fun k -> Vrun.timer () 2. (fun () -> k ()))
+                in
+                return (Some "chunk2")
+            in
+            return (S.response 200 (Stream { length = None; next }))
+        | "/post-retry-ms" ->
+            incr post_attempts;
+            if !post_attempts = 1 then
+              return
+                (S.response
+                   ~headers:[ ("retry-after-ms", "200") ]
+                   429 (String "slow down"))
+            else return (S.response 200 (String "post-ok"))
+        | "/redir-custom" ->
+            return
+              (S.response
+                 ~headers:[ ("Location", "http://other.example.test/landing") ]
+                 302 Empty)
+        | "/landing" ->
+            other_host_headers := req.headers;
+            return (S.response 200 (String "landed"))
+        | "/sse" ->
+            let body =
+              Sse.encode ~event_type:"tok" ~id:"1" "hello"
+              ^ Sse.encode ~event_type:"tok" ~id:"2" "world"
+            in
+            return
+              (S.response
+                 ~headers:[ ("Content-Type", "text/event-stream") ]
+                 200 (String body))
+        | _ -> return (S.response 404 (String "not found")))
+  in
+  (Vrun.hosts :=
+     fun _ ->
+       Vrun.Pipe (fun sock -> Vrun.spawn () (fun () -> S.serve srv_new sock)));
+  Vrun.run (fun () ->
+      let client =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with cleartext = C.Cleartext_anywhere }
+          ()
+      in
+      (* is_retryable_unsent *)
+      let e_url = { C.sent = false; reused = false; reason = `Url "bad" } in
+      let e_conn =
+        { C.sent = false; reused = false; reason = `Connect "refused" }
+      in
+      let e_sent = { C.sent = true; reused = false; reason = `Timeout } in
+      print "retryable_unsent: url=%b conn=%b sent=%b"
+        (C.is_retryable_unsent e_url)
+        (C.is_retryable_unsent e_conn)
+        (C.is_retryable_unsent e_sent);
+
+      (* Body.to_string_prefix + is_aborted *)
+      let* r_pref =
+        Client.with_response client
+          {
+            meth = `GET;
+            url = "http://api.example.test/prefix";
+            headers = [];
+            body = Empty;
+          } (fun resp ->
+            let* p = Client.Body.to_string_prefix ~max:10 resp.body in
+            return (p, Client.Body.is_aborted resp.body))
+      in
+      (match r_pref with
+      | Ok (Ok (s, trunc), ab) ->
+          print "prefix trunc: %S trunc=%b aborted=%b" s trunc ab
+      | _ -> print "prefix trunc: err");
+      let* r_full =
+        Client.with_response client
+          {
+            meth = `GET;
+            url = "http://api.example.test/prefix";
+            headers = [];
+            body = Empty;
+          } (fun resp ->
+            let* p = Client.Body.to_string_prefix ~max:16 resp.body in
+            return (p, Client.Body.is_aborted resp.body))
+      in
+      (match r_full with
+      | Ok (Ok (s, trunc), ab) ->
+          print "prefix exact: %S trunc=%b aborted=%b" s trunc ab
+      | _ -> print "prefix exact: err");
+
+      (* Whole-transfer deadline expires during body streaming *)
+      let* r_dl =
+        Client.with_response client ~deadline:0.5 ~read_timeout:10.
+          {
+            meth = `GET;
+            url = "http://api.example.test/slow-body";
+            headers = [];
+            body = Empty;
+          } (fun resp -> Client.Body.to_string resp.body)
+      in
+      print "deadline during body: %s"
+        (match r_dl with
+        | Ok (Error { reason = `Timeout; _ }) -> "timeout"
+        | _ -> "other");
+
+      (* Session.with_, auth `Headers cross-origin stripping, hooks, retry-after-ms, idempotent:true *)
+      let resp_statuses = ref [] in
+      let retry_log = ref [] in
+      let base_s =
+        Session.create ~base_url:"http://api.example.test"
+          ~auth:(`Headers [ ("X-Api-Key", "secret-key") ])
+          ~retries:2 ~retry_base:0.5 ~retry_cap:5. ~jitter:Fun.id ~now:Vrun.now
+          ~on_response:(fun ~status ~headers:_ ->
+            resp_statuses := status :: !resp_statuses)
+          client
+      in
+      let derived =
+        Session.with_
+          ~headers:[ ("X-Derived", "yes") ]
+          ~on_retry:(fun ~attempt ~delay ->
+            retry_log := (attempt, delay) :: !retry_log)
+          base_s
+      in
+      let* r_post =
+        Session.request derived ~idempotent:true `POST "/post-retry-ms"
+          (fun resp ->
+            let* b = Client.Body.to_string resp.body in
+            return (resp.status, b))
+      in
+      (match r_post with
+      | Ok (st, Ok b) ->
+          print "post retry-after-ms: %d %s retries=%s" st b
+            (String.concat ","
+               (List.map
+                  (fun (a, d) -> Printf.sprintf "%d:%.1f" a d)
+                  (List.rev !retry_log)))
+      | _ -> print "post retry-after-ms: err");
+      (* Custom auth `Headers stripped on cross-origin redirect *)
+      let* r_red = Session.get_string derived "/redir-custom" in
+      (match r_red with
+      | Ok (st, b) ->
+          print "custom auth cross-origin: %d %s leaked=%b derived_kept=%b" st b
+            (Headers.mem !other_host_headers "x-api-key")
+            (Headers.get !other_host_headers "x-derived" = Some "yes")
+      | Error e -> print "custom auth err: %s" (Session.error_to_string e));
+      (* with_ ~auth:None clears auth for signed URLs *)
+      let no_auth = Session.with_ ~auth:None derived in
+      let* _ = Session.get_string no_auth "/landing" in
+      print "with_ auth=None: has_key=%b"
+        (Headers.mem !other_host_headers "x-api-key");
+      print "on_response count: %d" (List.length !resp_statuses);
+
+      (* Non-scoped Session.send + Sse.Parser *)
+      let* r_sse = Session.send derived `GET "/sse" in
+      (match r_sse with
+        | Error e ->
+            print "sse err: %s" (Session.error_to_string e);
+            return ()
+        | Ok resp ->
+            let p = Sse.Parser.create () in
+            let evs = ref [] in
+            let rec drain () =
+              let* ch = Client.Body.next resp.body in
+              match ch with
+              | Ok (Some s) -> (
+                  match Sse.Parser.feed p s with
+                  | Ok xs ->
+                      evs := List.rev_append xs !evs;
+                      drain ()
+                  | Error _ -> return ())
+              | Ok None | Error _ -> return ()
+            in
+            let* () = drain () in
+            print "session.send sse: %s"
+              (String.concat ","
+                 (List.map (fun (e : Sse.event) -> e.data) (List.rev !evs)));
+            return ())
+      |> fun io ->
+      let* () = io in
+      Client.close client;
+      S.close srv_new;
+      return ());
   Vrun.settle ()

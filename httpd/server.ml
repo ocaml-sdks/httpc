@@ -655,9 +655,9 @@ module Make (R : RUNNER) = struct
       when (not suppress)
            && Connection.request_protocol r = `Http1
            && String.length s > 0x3c00 ->
-        (* Stream large HTTP/1.1 string responses in 16 KiB slices so httpun's
-           Faraday writer reuses its 16 KiB buffer instead of allocating a
-           single Bigstring for the full body. *)
+        (* Stream large HTTP/1.1 string responses in 64 KiB slices using the
+           connection's reusable staging bigstring so httpun's Faraday writer
+           does zero per-slice bigstring allocations. *)
         Connection.respond r ~status ~headers;
         let total = String.length s in
         let rec loop off =
@@ -665,7 +665,7 @@ module Make (R : RUNNER) = struct
             if Connection.ended r = None then Connection.close_body r;
             return ())
           else
-            let len = min 0x4000 (total - off) in
+            let len = min 0x10000 (total - off) in
             Connection.write_substring r s ~off ~len;
             let* () =
               R.wait (fun k ->

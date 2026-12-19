@@ -143,6 +143,8 @@ and t = {
   mutable shut : bool; (* [shutdown] was called *)
   mutable tls_close_sent : bool; (* a TLS close_notify was already queued *)
   mutable h1_head : int option;
+  mutable h1_wbuf : Bigstringaf.t option;
+  mutable h1_wbuf_busy : bool;
       (* HTTP/1.1: bytes of the next request's head scanned so far *)
   mutable h1_body : H.Body.Reader.t option;
       (* HTTP/1.1: request body of the latest request, if not yet closed *)
@@ -883,11 +885,25 @@ let close_upgraded r =
         wake_writer r.conn)
   | _ -> ()
 
+let h1_stage_size = 0x10000
+
 let write_substring r s ~off ~len =
   match r.writer with
   | W1 w ->
       r.conn.writer_at_yield <- false;
-      H.Body.Writer.write_string w ~off ~len s
+      if len > 0 && len <= h1_stage_size && not r.conn.h1_wbuf_busy then (
+        let buf =
+          match r.conn.h1_wbuf with
+          | Some b -> b
+          | None ->
+              let b = Bigstringaf.create h1_stage_size in
+              r.conn.h1_wbuf <- Some b;
+              b
+        in
+        Bigstringaf.blit_from_string s ~src_off:off buf ~dst_off:0 ~len;
+        r.conn.h1_wbuf_busy <- true;
+        H.Body.Writer.schedule_bigstring w buf ~off:0 ~len)
+      else H.Body.Writer.write_string w ~off ~len s
   | W2 w ->
       r.conn.writer_at_yield <- false;
       H2.Body.Writer.write_string w ~off ~len s
@@ -940,7 +956,9 @@ let flush r k =
   match r.writer with
   | W1 w when r.ended = None ->
       r.flushes <- once :: r.flushes;
-      H.Body.Writer.flush w (fun _ -> once ())
+      H.Body.Writer.flush w (fun _ ->
+          r.conn.h1_wbuf_busy <- false;
+          once ())
   | W2 w when r.ended = None ->
       r.flushes <- once :: r.flushes;
       H2.Body.Writer.flush w (fun _ -> once ())
@@ -1755,6 +1773,8 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       shut = false;
       tls_close_sent = false;
       h1_head = None;
+      h1_wbuf = None;
+      h1_wbuf_busy = false;
       h1_body = None;
     }
   in

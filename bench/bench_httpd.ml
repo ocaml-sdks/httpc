@@ -348,14 +348,24 @@ let run_lwt ~duration mode =
       | Error e -> failwith (C.error_to_string e)
       | Ok resp ->
           if resp.status <> 200 then failwith (string_of_int resp.status);
-          let rec drain n =
-            let* s = Httpc_lwt_ssl.Body.next_slice resp.body in
-            match s with
-            | Ok (Some { len; _ }) -> drain (n + len)
-            | Ok None -> Lwt.return n
+          if !use_iter then
+            let n = ref 0 in
+            let* res =
+              Httpc_lwt_ssl.Body.iter_slices resp.body (fun { len; _ } ->
+                  n := !n + len)
+            in
+            match res with
+            | Ok () -> Lwt.return !n
             | Error e -> failwith (C.error_to_string e)
-          in
-          drain 0
+          else
+            let rec drain n =
+              let* s = Httpc_lwt_ssl.Body.next_slice resp.body in
+              match s with
+              | Ok (Some { len; _ }) -> drain (n + len)
+              | Ok None -> Lwt.return n
+              | Error e -> failwith (C.error_to_string e)
+            in
+            drain 0
     in
     let rec warmup n =
       if n = 0 then Lwt.return ()
@@ -470,14 +480,24 @@ let run_async ~duration modes =
       | Error e -> failwith (C.error_to_string e)
       | Ok resp ->
           if resp.status <> 200 then failwith (string_of_int resp.status);
-          let rec drain n =
-            let* s = Httpc_async.Body.next_slice resp.body in
-            match s with
-            | Ok (Some { len; _ }) -> drain (n + len)
-            | Ok None -> Deferred.return n
+          if !use_iter then
+            let n = ref 0 in
+            let* res =
+              Httpc_async.Body.iter_slices resp.body (fun { len; _ } ->
+                  n := !n + len)
+            in
+            match res with
+            | Ok () -> Deferred.return !n
             | Error e -> failwith (C.error_to_string e)
-          in
-          drain 0
+          else
+            let rec drain n =
+              let* s = Httpc_async.Body.next_slice resp.body in
+              match s with
+              | Ok (Some { len; _ }) -> drain (n + len)
+              | Ok None -> Deferred.return n
+              | Error e -> failwith (C.error_to_string e)
+            in
+            drain 0
     in
     let rec warmup n =
       if n = 0 then Deferred.return ()

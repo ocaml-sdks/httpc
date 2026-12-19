@@ -1597,7 +1597,9 @@ module Make (R : RUNNER) = struct
           conn.yield_on_handover <- true;
         if n > 0 then conn.last_heard <- R.now ();
         if n >= 0 then Connection.read_done conn.c n;
-        if Connection.handed_over conn.c && conn.yield_on_handover then
+        let head_handed = Connection.response_head_handed conn.c in
+        let slice_handed = Connection.handed_over conn.c in
+        if head_handed || (slice_handed && conn.yield_on_handover) then
           let* () = R.yield () in
           read_loop conn
         else read_loop conn

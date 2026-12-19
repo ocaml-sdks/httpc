@@ -86,6 +86,11 @@ val has_pinned : t -> bool
 (** Whether any caller still holds an unconsumed in-place slice of the
     connection's input buffer. *)
 
+val response_head_handed : t -> bool
+(** Whether a new response head with an unfinished multi-frame body was
+    delivered since the last check. Yielding once lets the caller's fiber
+    schedule its first in-place read before the next socket read. *)
+
 val read_failed : t -> string -> unit
 (** The socket failed while reading. *)
 

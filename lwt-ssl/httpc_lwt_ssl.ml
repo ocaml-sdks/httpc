@@ -131,62 +131,103 @@ module Openssl = struct
         if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
         ignore (drain_errors () : Ssl.Error.t);
         Lwt.map
-          (fun s ->
+          (fun _s ->
             check_peer ssl;
+            Lwt_unix.set_blocking fd false;
             let fatal = ref false in
             let rec write b off len =
               if len = 0 then Lwt.return ()
               else
-                Lwt.catch
-                  (fun () ->
-                    Lwt.bind (Lwt_ssl.write s b off len) (fun n ->
-                        if n = 0 then Lwt.fail (Failure "the connection closed")
-                        else write b (off + n) (len - n)))
-                  (fun exn ->
-                    (match exn with
-                    | Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) ->
-                        fatal := true;
-                        ignore (drain_errors () : Ssl.Error.t)
-                    | _ -> ());
-                    Lwt.fail exn)
+                match Ssl.write ssl b off len with
+                | n ->
+                    if n = 0 then Lwt.fail (Failure "the connection closed")
+                    else if n = len then Lwt.return ()
+                    else write b (off + n) (len - n)
+                | exception Ssl.Write_error Ssl.Error_want_write ->
+                    Lwt.bind (Lwt_unix.wait_write fd) (fun () ->
+                        write b off len)
+                | exception Ssl.Write_error Ssl.Error_want_read ->
+                    Lwt.bind (Lwt_unix.wait_read fd) (fun () -> write b off len)
+                | exception
+                    (Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn)
+                  ->
+                    fatal := true;
+                    ignore (drain_errors () : Ssl.Error.t);
+                    Lwt.fail exn
+                | exception exn -> Lwt.fail exn
             in
             let rec write_bigstring b off len =
               if len = 0 then Lwt.return ()
               else
-                Lwt.catch
-                  (fun () ->
-                    Lwt.bind (Lwt_ssl.write_bytes s b off len) (fun n ->
-                        if n = 0 then Lwt.fail (Failure "the connection closed")
-                        else write_bigstring b (off + n) (len - n)))
-                  (fun exn ->
-                    (match exn with
-                    | Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) ->
-                        fatal := true;
-                        ignore (drain_errors () : Ssl.Error.t)
-                    | _ -> ());
-                    Lwt.fail exn)
+                match Ssl.write_bigarray ssl b off len with
+                | n ->
+                    if n = 0 then Lwt.fail (Failure "the connection closed")
+                    else if n = len then Lwt.return ()
+                    else write_bigstring b (off + n) (len - n)
+                | exception Ssl.Write_error Ssl.Error_want_write ->
+                    Lwt.bind (Lwt_unix.wait_write fd) (fun () ->
+                        write_bigstring b off len)
+                | exception Ssl.Write_error Ssl.Error_want_read ->
+                    Lwt.bind (Lwt_unix.wait_read fd) (fun () ->
+                        write_bigstring b off len)
+                | exception
+                    (Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn)
+                  ->
+                    fatal := true;
+                    ignore (drain_errors () : Ssl.Error.t);
+                    Lwt.fail exn
+                | exception exn -> Lwt.fail exn
             in
             (* Reads raise [Handshake_refused] for a refusal. *)
             let heard = ref false in
             let read buf ~off ~len =
-              Lwt.catch
-                (fun () ->
-                  Lwt.map
-                    (fun n ->
-                      if n > 0 then heard := true;
-                      n)
-                    (Lwt_ssl.read_bytes s buf off len))
-                (function
-                  | Ssl.Read_error Ssl.Error_ssl as exn -> (
+              let rec drain_more total =
+                if total >= len then total
+                else
+                  match
+                    Ssl.read_into_bigarray ssl buf (off + total) (len - total)
+                  with
+                  | n when n > 0 ->
+                      let total = total + n in
+                      if n >= 16384 && total < len then drain_more total
+                      else total
+                  | _ -> total
+                  | exception
+                      Ssl.Read_error
+                        ( Ssl.Error_want_read | Ssl.Error_want_write
+                        | Ssl.Error_zero_return ) ->
+                      total
+              in
+              let rec loop () =
+                if len = 0 then Lwt.return 0
+                else
+                  match Ssl.read_into_bigarray ssl buf off len with
+                  | n ->
+                      if n > 0 then (
+                        heard := true;
+                        let total =
+                          if n >= 16384 && n < len then drain_more n else n
+                        in
+                        Lwt.return total)
+                      else Lwt.return 0
+                  | exception Ssl.Read_error Ssl.Error_zero_return ->
+                      Lwt.return 0
+                  | exception Ssl.Read_error Ssl.Error_want_read ->
+                      Lwt.bind (Lwt_unix.wait_read fd) loop
+                  | exception Ssl.Read_error Ssl.Error_want_write ->
+                      Lwt.bind (Lwt_unix.wait_write fd) loop
+                  | exception (Ssl.Read_error Ssl.Error_ssl as exn) -> (
                       fatal := true;
                       match refusal ssl ~heard:!heard (drain_errors ()) with
                       | Some refused -> Lwt.fail refused
                       | None -> Lwt.fail exn)
-                  | Ssl.Read_error Ssl.Error_syscall as exn ->
+                  | exception (Ssl.Read_error Ssl.Error_syscall as exn) ->
                       fatal := true;
                       ignore (drain_errors () : Ssl.Error.t);
                       Lwt.fail exn
-                  | exn -> Lwt.fail exn)
+                  | exception exn -> Lwt.fail exn
+              in
+              loop ()
             in
             ( {
                 Httpc_lwt.read;

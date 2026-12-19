@@ -178,6 +178,7 @@ and t = {
       (* previous [plain] buffer still pinned by callers, with its pin count *)
   mutable spare : Bigstringaf.t option; (* reusable buffer for pinned swaps *)
   mutable handed : bool; (* see [handed_over] *)
+  mutable response_head : bool; (* see [response_head_handed] *)
   mutable writing : int option; (* the codec's bytes in the write in flight *)
   mutable taken : int; (* the codec's bytes taken for writing *)
   mutable codec_read : int; (* bytes the codec has taken *)
@@ -593,6 +594,7 @@ let create
       prev_plain = None;
       spare = None;
       handed = false;
+      response_head = false;
       writing = None;
       taken = 0;
       codec_read = 0;
@@ -1023,6 +1025,11 @@ let handed_over t =
   handed
 
 let has_pinned t = t.pins > 0 || t.prev_plain <> None
+
+let response_head_handed t =
+  let h = t.response_head in
+  t.response_head <- false;
+  h
 
 let close_tls t =
   match t.tls with
@@ -1630,6 +1637,18 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
           | None ->
               r.responded <- true;
               r.reader <- Some (R1 body);
+              (if not (H.Body.Reader.is_closed body) then
+                 let small_fixed =
+                   r.meth = "HEAD"
+                   ||
+                   match H.Headers.get resp.headers "content-length" with
+                   | Some v -> (
+                       match Int64.of_string_opt (String.trim v) with
+                       | Some n -> n <= 16384L
+                       | None -> false)
+                   | None -> false
+                 in
+                 if not small_fixed then t.response_head <- true);
               r.on_response { status = H.Status.to_code resp.status; headers }
       in
       match body with
@@ -1709,7 +1728,7 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
                  place: no yield for it. *)
               (match r.expected with
               | Some n when n <= 16384L -> ()
-              | _ -> if not r.server_ended then t.handed <- true);
+              | _ -> if not r.server_ended then t.response_head <- true);
               r.on_response { status; headers }
       in
       (* h2 gives the trailers before the end of the body, which the caller

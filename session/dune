@@ -1,0 +1,4 @@
+(library
+ (name httpc_session)
+ (public_name httpc-session)
+ (libraries httpc navette-kit unix))

@@ -148,3 +148,117 @@ let parse url =
       Error
         (if is_scheme then "not an http or https URL: " ^ scheme ^ "://"
          else "not an http or https URL")
+
+let origin url =
+  match parse url with
+  | Ok u -> Some ((if u.https then "https" else "http"), u.host, u.port)
+  | Error _ -> None
+
+let same_origin a b =
+  match (origin a, origin b) with Some o1, Some o2 -> o1 = o2 | _ -> false
+
+(* RFC 3986 §5.2.4 remove_dot_segments. *)
+let remove_dot_segments path =
+  let len = String.length path in
+  let out = ref [] in
+  let starts_with i prefix =
+    let plen = String.length prefix in
+    i + plen <= len && String.sub path i plen = prefix
+  in
+  let rec loop i =
+    if i >= len then ()
+    else if starts_with i "../" then loop (i + 3)
+    else if starts_with i "./" then loop (i + 2)
+    else if starts_with i "/./" then loop (i + 2)
+    else if i + 2 = len && starts_with i "/." then out := "/" :: !out
+    else if starts_with i "/../" then (
+      (match !out with _ :: rest -> out := rest | [] -> ());
+      loop (i + 3))
+    else if i + 3 = len && starts_with i "/.." then (
+      (match !out with _ :: rest -> out := rest | [] -> ());
+      out := "/" :: !out)
+    else if
+      (i + 1 = len && path.[i] = '.') || (i + 2 = len && starts_with i "..")
+    then ()
+    else
+      let start = i in
+      let j =
+        let k = if path.[i] = '/' then i + 1 else i in
+        match String.index_from_opt path k '/' with Some s -> s | None -> len
+      in
+      out := String.sub path start (j - start) :: !out;
+      loop j
+  in
+  loop 0;
+  let res = String.concat "" (List.rev !out) in
+  if res = "" then "/" else res
+
+let split_target_path_query target =
+  match String.index_opt target '?' with
+  | Some i ->
+      ( String.sub target 0 i,
+        Some (String.sub target (i + 1) (String.length target - i - 1)) )
+  | None -> (target, None)
+
+let has_scheme_prefix s =
+  let n = String.length s in
+  if n = 0 then false
+  else
+    match s.[0] with
+    | 'a' .. 'z' | 'A' .. 'Z' ->
+        let rec go i =
+          if i >= n then false
+          else
+            match s.[i] with
+            | ':' -> true
+            | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '+' | '-' | '.' ->
+                go (i + 1)
+            | _ -> false
+        in
+        go 1
+    | _ -> false
+
+let resolve ~base ref_str =
+  match parse base with
+  | Error _ -> None
+  | Ok b -> (
+      let ref_no_frag, ref_frag =
+        match String.index_opt ref_str '#' with
+        | Some i ->
+            ( String.sub ref_str 0 i,
+              Some (String.sub ref_str i (String.length ref_str - i)) )
+        | None -> (ref_str, None)
+      in
+      let frag = Option.value ref_frag ~default:"" in
+      let scheme_str = if b.https then "https" else "http" in
+      let resolved =
+        if has_scheme_prefix ref_no_frag then
+          (* Absolute URI reference *)
+          ref_no_frag ^ frag
+        else if
+          String.length ref_no_frag >= 2
+          && ref_no_frag.[0] = '/'
+          && ref_no_frag.[1] = '/'
+        then
+          (* Scheme-relative reference: //authority/path *)
+          scheme_str ^ ":" ^ ref_no_frag ^ frag
+        else
+          let base_path, base_query = split_target_path_query b.target in
+          let r_path, r_query = split_target_path_query ref_no_frag in
+          let path, query =
+            if r_path = "" then
+              (base_path, if r_query <> None then r_query else base_query)
+            else
+              let merged =
+                if r_path.[0] = '/' then r_path
+                else
+                  match String.rindex_opt base_path '/' with
+                  | Some i -> String.sub base_path 0 (i + 1) ^ r_path
+                  | None -> "/" ^ r_path
+              in
+              (remove_dot_segments merged, r_query)
+          in
+          let q = match query with Some q -> "?" ^ q | None -> "" in
+          scheme_str ^ "://" ^ b.authority ^ path ^ q ^ frag
+      in
+      match parse resolved with Ok _ -> Some resolved | Error _ -> None)

@@ -86,3 +86,78 @@ http://[::1]extra/: bad host in the URL
 http://[foo!bar]/: bad host in the URL
 http://::1/: bad host in the URL
 https://: the URL's host has characters that a URL does not allow there: a host in another script goes in its ASCII form (punycode)
+== Headers.with_defaults
+with_defaults: [Accept: application/json; X-Custom: 1; User-Agent: navette; X-Default: 2]
+== Pct
+unreserved: a-z._~%201%2F2%3F3%3D4%265%2B6%25
+path_segment: a%2Fb%20c:d@e
+form: a+b%2Bc*d%7Ee
+decode ok: hello world//
+decode plus: a b+b
+decode bad1: true, bad2: true
+== Query
+encode pct: a%20b=1%2F2&k=v%2B1
+encode plus: a+b=1+2&k=v%2B1
+decode: a=1 2, b=3 4, flag=
+decode bad: true
+append no-q: https://example.test/p?a=1#frag
+append existing-q: https://example.test/p?raw=a|b&c=2#frag
+split_target: path=/users q=a=1&b=2
+== Url origin & resolve
+same_origin default port: true
+same_origin diff scheme: false
+resolve https://example.test/a/b/c?x=1 + d = https://example.test/a/b/d
+resolve https://example.test/a/b/c?x=1 + ../d = https://example.test/a/d
+resolve https://example.test/a/b/c?x=1 + /root?y=2 = https://example.test/root?y=2
+resolve https://example.test/a/b/c?x=1 + ?y=2 = https://example.test/a/b/c?y=2
+resolve https://example.test/a/b/c?x=1 + //other.test/p = https://other.test/p
+resolve https://example.test/a/b/c?x=1 + http://other.test:8080/x = http://other.test:8080/x
+resolve https://example.test/a/b/c?x=1 + ftp://other.test/x = NONE
+== Media_type
+application/json; charset=utf-8 -> application/json charset=utf-8 json=true fmt=application/json; charset=utf-8
+application/problem+json; charset="UTF-8" -> application/problem+json charset=UTF-8 json=true fmt=application/problem+json; charset=UTF-8
+text/plain; note="a; b\"c" -> text/plain charset=- json=false fmt=text/plain; note="a; b\"c"
+not-a-media-type -> NONE
+== Date & retry_after
+Sun, 06 Nov 1994 08:49:37 GMT -> 784111777 -> Sun, 06 Nov 1994 08:49:37 GMT
+Sunday, 06-Nov-94 08:49:37 GMT -> 784111777 -> Sun, 06 Nov 1994 08:49:37 GMT
+Sun Nov  6 08:49:37 1994 -> 784111777 -> Sun, 06 Nov 1994 08:49:37 GMT
+Thu, 01 Jan 1970 00:00:00 GMT -> 0 -> Thu, 01 Jan 1970 00:00:00 GMT
+Sun, 31 Feb 2024 00:00:00 GMT -> NONE
+retry_after delta: 120
+retry_after date: 77
+retry_after past: 0
+== Link
+link next=https://api.example/items?page=2 last=https://api.example/items?page=5 prev=https://api.example/items?page=5 count=2
+link fmt: <https://api.example/items?page=2>; rel="next", <https://api.example/items?page=5>; rel="last prev"; title="end, page"
+== Auth
+basic: Basic YWxpY2U6czplY3JldA== -> alice/s:ecret
+bearer: Bearer tok123 -> tok123
+challenge: basic (realm=api) -> Basic realm="api"
+challenge: bearer (realm=oauth; error=invalid_token) -> Bearer realm="oauth", error="invalid_token"
+challenge: custom (=abc123==) -> Custom abc123==
+== Content_disposition
+attachment; filename="report.pdf" -> report.pdf
+attachment; filename="fallback.txt"; filename*=UTF-8''caf%C3%A9.txt -> café.txt
+inline -> -
+cd build ascii: attachment; filename="a.txt"
+cd build utf8: attachment; filename="caf__.txt"; filename*=UTF-8''caf%C3%A9.txt
+== Form & Multipart
+form: name=Jane+Doe&q=a%2Bb -> name=Jane Doe, q=a+b
+multipart boundary: BOUND123
+part: name=field fn=- ct=- data="val"
+part: name=file fn=doc.txt ct=text/plain data="hello\r\nworld"
+== Cookie & Jar
+jar https /api/x @1005: sid=abc; dom=ignored; short=1
+jar http /api/x @1005: dom=ignored; short=1
+jar other host @1005: -
+jar expired @1020: sid=abc; dom=ignored
+psl_jar sub.example.test: ok=1
+parse_header: a=1, b=two
+set_cookie: sid=xyz; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax
+== Redirect & Retry
+303 cross-origin: GET https://b.example.test/done body=false hdrs=[X-Trace: t1]
+307 same-origin: POST https://a.example.test/other body=true hdrs=[Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1; Content-Type: application/json; Content-Length: 2]
+downgrade refused: true
+retry backoff deterministic: 0.50 1.00 1.50
+retry delay ra: 4.0

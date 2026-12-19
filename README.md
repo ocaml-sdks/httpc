@@ -37,10 +37,26 @@ async_ssl does not build with OpenSSL 4. `navette-eio-ssl` also needs a
 development version of eio-ssl: see [Building](#building).
 
 Each of these pulls in `httpc`, `navette-kit` and `navette-wire`, which
-httpc shares with the server, httpd. `navette-kit` holds methods,
-headers as a list of pairs, and the parser of URLs; `navette-wire`,
-httpc's copies of httpun and h2, and the signature of the drivers'
-runners.
+httpc shares with the server, httpd. `navette-kit` holds HTTP's vocabulary
+with zero external dependencies (OCaml 4.14+, js_of_ocaml and
+wasm_of_ocaml): methods, headers, URLs (`resolve`, `same_origin`),
+percent-encoding, query strings, media types, HTTP dates & `Retry-After`,
+`Link`, Basic/Bearer auth & challenges, `Content-Disposition`, forms,
+multipart bodies, RFC 6265 cookies, redirect rules, and retry backoff.
+`navette-wire` holds httpc's copies of httpun and h2, and the signature of
+the drivers' runners.
+
+For higher-level APIs over any driver (`Httpc_*` / `Httpd_*`):
+- `httpc-session` (`Httpc_session.Make`): client sessions with base URLs,
+  default headers, Basic/Bearer credentials, RFC 6265 cookie jar, safe
+  redirects, idempotent retries with `Retry-After`, JSON/form/multipart
+  bodies, and a per-attempt `~prepare` hook for request signers (such as
+  AWS SigV4).
+- `httpd-router` (`Httpd_router.Make`): path routing with `:param` and
+  `*wildcard` segments, route groups (`scope`), automatic `HEAD` fallback,
+  `OPTIONS` and `405 Allow`, request/response helpers (`Req`, `Resp`), and
+  composable middleware (`CORS`, Basic/Bearer auth, error recovery, body
+  limits, logging, conditional `ETag`/`304`, compression).
 
 This program fetches a page with Eio and prints it:
 

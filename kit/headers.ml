@@ -40,6 +40,10 @@ let set h name value =
   in
   go false h
 
+let with_defaults ~defaults h =
+  let missing = List.filter (fun (n, _) -> not (mem h n)) defaults in
+  match missing with [] -> h | _ -> h @ missing
+
 let tchar_table =
   String.init 256 (fun code ->
       match Char.chr code with

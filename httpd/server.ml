@@ -228,6 +228,14 @@ module type S = sig
   val connections : t -> int
   val drain : ?timeout:float -> t -> unit io
   val close : t -> unit
+
+  module Io : sig
+    val return : 'a -> 'a io
+    val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+    val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
+    val now : unit -> float
+  end
 end
 
 module Make (R : RUNNER) = struct
@@ -235,6 +243,14 @@ module Make (R : RUNNER) = struct
 
   let return = R.return
   let ( let* ) = R.bind
+
+  module Io = struct
+    let return = R.return
+    let bind = R.bind
+    let catch = R.catch
+    let protect = R.protect
+    let now = R.now
+  end
 
   module Body = struct
     type slice = { buf : Bigstringaf.t; off : int; len : int }

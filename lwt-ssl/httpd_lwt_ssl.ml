@@ -127,6 +127,8 @@ type handler = S.handler
 let compress_response = S.compress_response
 let compress = S.compress
 
+module Io = S.Io
+
 type t = {
   server : S.t;
   config : Httpd.Server.config;

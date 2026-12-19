@@ -792,6 +792,17 @@ module type S = sig
       at once: requests in progress carry on, and their connections close
       when they end. Nothing waits for them, but with Eio, the end of the
       switch closes them all. *)
+
+  (** Concurrency primitives of this driver, for higher-level layers such as
+      [Httpc_session]. *)
+  module Io : sig
+    val return : 'a -> 'a io
+    val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+    val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
+    val now : unit -> float
+    val sleep : t -> float -> unit io
+  end
 end
 
 (** {1 Writing your own driver}

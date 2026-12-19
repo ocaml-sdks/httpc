@@ -140,3 +140,266 @@ let () =
       "http://::1/";
       "https://";
     ]
+
+let () =
+  print "== Headers.with_defaults";
+  let h = [ ("Accept", "application/json"); ("X-Custom", "1") ] in
+  let defaults =
+    [ ("accept", "text/plain"); ("User-Agent", "navette"); ("X-Default", "2") ]
+  in
+  print "with_defaults: %s" (show (Headers.with_defaults ~defaults h));
+
+  print "== Pct";
+  print "unreserved: %s" (Pct.encode Pct.unreserved "a-z._~ 1/2?3=4&5+6%");
+  print "path_segment: %s" (Pct.encode Pct.path_segment "a/b c:d@e");
+  print "form: %s" (Pct.encode ~space_as_plus:true Pct.form "a b+c*d~e");
+  print "decode ok: %s"
+    (Option.value (Pct.decode "hello%20world%2F%2f") ~default:"NONE");
+  print "decode plus: %s"
+    (Option.value (Pct.decode ~plus_as_space:true "a+b%2Bb") ~default:"NONE");
+  print "decode bad1: %b, bad2: %b"
+    (Pct.decode "a%2" = None)
+    (Pct.decode "a%ZZ" = None);
+
+  print "== Query";
+  print "encode pct: %s" (Query.encode [ ("a b", "1/2"); ("k", "v+1") ]);
+  print "encode plus: %s"
+    (Query.encode ~space:`Plus [ ("a b", "1 2"); ("k", "v+1") ]);
+  (match Query.decode "?a=1+2&b=3%204&flag" with
+  | Some ps ->
+      print "decode: %s"
+        (String.concat ", " (List.map (fun (k, v) -> k ^ "=" ^ v) ps))
+  | None -> print "decode: NONE");
+  print "decode bad: %b" (Query.decode "a=%ZZ" = None);
+  print "append no-q: %s"
+    (Query.append "https://example.test/p#frag" [ ("a", "1") ]);
+  print "append existing-q: %s"
+    (Query.append "https://example.test/p?raw=a|b#frag" [ ("c", "2") ]);
+  let p, q = Query.split_target "/users?a=1&b=2" in
+  print "split_target: path=%s q=%s" p (Option.value q ~default:"-");
+
+  print "== Url origin & resolve";
+  print "same_origin default port: %b"
+    (Url.same_origin "https://Example.COM:443/a" "https://example.com/b");
+  print "same_origin diff scheme: %b"
+    (Url.same_origin "https://example.com/a" "http://example.com/a");
+  List.iter
+    (fun (base, ref_) ->
+      print "resolve %s + %s = %s" base ref_
+        (Option.value (Url.resolve ~base ref_) ~default:"NONE"))
+    [
+      ("https://example.test/a/b/c?x=1", "d");
+      ("https://example.test/a/b/c?x=1", "../d");
+      ("https://example.test/a/b/c?x=1", "/root?y=2");
+      ("https://example.test/a/b/c?x=1", "?y=2");
+      ("https://example.test/a/b/c?x=1", "//other.test/p");
+      ("https://example.test/a/b/c?x=1", "http://other.test:8080/x");
+      ("https://example.test/a/b/c?x=1", "ftp://other.test/x");
+    ];
+
+  print "== Media_type";
+  List.iter
+    (fun s ->
+      match Media_type.parse s with
+      | Some mt ->
+          print "%s -> %s/%s charset=%s json=%b fmt=%s" s mt.typ mt.subtype
+            (Option.value (Media_type.charset mt) ~default:"-")
+            (Media_type.is_json mt) (Media_type.to_string mt)
+      | None -> print "%s -> NONE" s)
+    [
+      "application/json; charset=utf-8";
+      "application/problem+json; charset=\"UTF-8\"";
+      "text/plain; note=\"a; b\\\"c\"";
+      "not-a-media-type";
+    ];
+
+  print "== Date & retry_after";
+  List.iter
+    (fun s ->
+      match Date.parse s with
+      | Some ts -> print "%s -> %.0f -> %s" s ts (Date.to_string ts)
+      | None -> print "%s -> NONE" s)
+    [
+      "Sun, 06 Nov 1994 08:49:37 GMT";
+      "Sunday, 06-Nov-94 08:49:37 GMT";
+      "Sun Nov  6 08:49:37 1994";
+      "Thu, 01 Jan 1970 00:00:00 GMT";
+      "Sun, 31 Feb 2024 00:00:00 GMT";
+    ];
+  print "retry_after delta: %s"
+    (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
+       (retry_after ~now:1000. "120"));
+  print "retry_after date: %s"
+    (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
+       (retry_after ~now:784111700. "Sun, 06 Nov 1994 08:49:37 GMT"));
+  print "retry_after past: %s"
+    (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
+       (retry_after ~now:800000000. "Sun, 06 Nov 1994 08:49:37 GMT"));
+
+  print "== Link";
+  let links =
+    Link.parse
+      "<https://api.example/items?page=2>; rel=\"next\", \
+       <https://api.example/items?page=5>; rel=\"last prev\"; title=\"end, \
+       page\""
+  in
+  print "link next=%s last=%s prev=%s count=%d"
+    (Option.value (Link.find ~rel:"next" links) ~default:"-")
+    (Option.value (Link.find ~rel:"LAST" links) ~default:"-")
+    (Option.value (Link.find ~rel:"prev" links) ~default:"-")
+    (List.length links);
+  print "link fmt: %s" (Link.to_string links);
+
+  print "== Auth";
+  let b = Auth.basic ~user:"alice" ~password:"s:ecret" in
+  print "basic: %s -> %s" b
+    (match Auth.parse_basic b with
+    | Some (u, p) -> u ^ "/" ^ p
+    | None -> "NONE");
+  let br = Auth.bearer "tok123" in
+  print "bearer: %s -> %s" br
+    (Option.value (Auth.parse_bearer br) ~default:"NONE");
+  let chs =
+    Auth.challenges
+      "Basic realm=\"api\", Bearer realm=\"oauth\", error=\"invalid_token\", \
+       Custom abc123=="
+  in
+  List.iter
+    (fun (c : Auth.challenge) ->
+      print "challenge: %s (%s) -> %s" c.scheme
+        (String.concat "; " (List.map (fun (k, v) -> k ^ "=" ^ v) c.params))
+        (Auth.challenge_to_string c))
+    chs;
+
+  print "== Content_disposition";
+  List.iter
+    (fun s ->
+      print "%s -> %s" s
+        (Option.value (Content_disposition.filename s) ~default:"-"))
+    [
+      "attachment; filename=\"report.pdf\"";
+      "attachment; filename=\"fallback.txt\"; filename*=UTF-8''caf%C3%A9.txt";
+      "inline";
+    ];
+  print "cd build ascii: %s"
+    (Content_disposition.attachment ~filename:"a.txt" ());
+  print "cd build utf8: %s"
+    (Content_disposition.attachment ~filename:"caf\195\169.txt" ());
+
+  print "== Form & Multipart";
+  let fenc = Form.encode [ ("name", "Jane Doe"); ("q", "a+b") ] in
+  print "form: %s -> %s" fenc
+    (match Form.decode fenc with
+    | Some ps -> String.concat ", " (List.map (fun (k, v) -> k ^ "=" ^ v) ps)
+    | None -> "NONE");
+  let ct, mbody =
+    Multipart.encode ~boundary:"BOUND123"
+      [
+        { name = "field"; filename = None; content_type = None; data = "val" };
+        {
+          name = "file";
+          filename = Some "doc.txt";
+          content_type = Some "text/plain";
+          data = "hello\r\nworld";
+        };
+      ]
+  in
+  print "multipart boundary: %s"
+    (Option.value (Multipart.boundary_of_content_type ct) ~default:"-");
+  (match Multipart.parse ~boundary:"BOUND123" mbody with
+  | Ok parts ->
+      List.iter
+        (fun (p : Multipart.part) ->
+          print "part: name=%s fn=%s ct=%s data=%S" p.name
+            (Option.value p.filename ~default:"-")
+            (Option.value p.content_type ~default:"-")
+            p.data)
+        parts
+  | Error m -> print "multipart error: %s" m);
+
+  print "== Cookie & Jar";
+  let jar = Cookie.Jar.create () in
+  Cookie.Jar.store jar ~now:1000. ~url:"https://app.example.test/api/v1"
+    [
+      ("Set-Cookie", "sid=abc; Path=/api; HttpOnly; Secure");
+      ("Set-Cookie", "dom=ignored; Domain=example.test; Path=/");
+      ("Set-Cookie", "short=1; Max-Age=10; Path=/");
+    ];
+  print "jar https /api/x @1005: %s"
+    (Option.value
+       (Cookie.Jar.header jar ~now:1005. ~url:"https://app.example.test/api/x")
+       ~default:"-");
+  print "jar http /api/x @1005: %s"
+    (Option.value
+       (Cookie.Jar.header jar ~now:1005. ~url:"http://app.example.test/api/x")
+       ~default:"-");
+  print "jar other host @1005: %s"
+    (Option.value
+       (Cookie.Jar.header jar ~now:1005. ~url:"https://other.example.test/api/x")
+       ~default:"-");
+  print "jar expired @1020: %s"
+    (Option.value
+       (Cookie.Jar.header jar ~now:1020. ~url:"https://app.example.test/api/x")
+       ~default:"-");
+  let psl_jar =
+    Cookie.Jar.create ~public_suffix:(fun d -> d = "co.uk" || d = "test") ()
+  in
+  Cookie.Jar.store psl_jar ~now:1000. ~url:"https://a.example.test/"
+    [
+      ("Set-Cookie", "ok=1; Domain=example.test; Path=/");
+      ("Set-Cookie", "bad=2; Domain=test; Path=/");
+    ];
+  print "psl_jar sub.example.test: %s"
+    (Option.value
+       (Cookie.Jar.header psl_jar ~now:1001. ~url:"https://b.example.test/")
+       ~default:"-");
+  print "parse_header: %s"
+    (String.concat ", "
+       (List.map (fun (k, v) -> k ^ "=" ^ v) (Cookie.parse_header "a=1; b=two")));
+  print "set_cookie: %s"
+    (Cookie.set_cookie ~max_age:3600 ~path:"/" ~secure:true ~http_only:true
+       ~same_site:`Lax "sid" "xyz");
+
+  print "== Redirect & Retry";
+  let rreq : string Redirect.request =
+    {
+      meth = `POST;
+      url = "https://a.example.test/submit";
+      headers =
+        [
+          ("Host", "a.example.test");
+          ("Authorization", "Bearer s3cr3t");
+          ("X-Api-Key", "k");
+          ("X-Trace", "t1");
+          ("Content-Type", "application/json");
+          ("Content-Length", "2");
+        ];
+      body = Some "{}";
+    }
+  in
+  (match
+     Redirect.next Redirect.default rreq ~status:303
+       ~headers:[ ("Location", "https://b.example.test/done") ]
+   with
+  | Ok (Some n) ->
+      print "303 cross-origin: %s %s body=%b hdrs=%s" (Method.to_string n.meth)
+        n.url (n.body <> None) (show n.headers)
+  | _ -> print "303 unexpected");
+  (match
+     Redirect.next Redirect.default rreq ~status:307
+       ~headers:[ ("Location", "/other") ]
+   with
+  | Ok (Some n) ->
+      print "307 same-origin: %s %s body=%b hdrs=%s" (Method.to_string n.meth)
+        n.url (n.body <> None) (show n.headers)
+  | _ -> print "307 unexpected");
+  print "downgrade refused: %b"
+    (Redirect.next Redirect.default rreq ~status:302
+       ~headers:[ ("Location", "http://a.example.test/insec") ]
+    = Error `Downgrade);
+  print "retry backoff deterministic: %.2f %.2f %.2f"
+    (Retry.backoff ~jitter:Fun.id ~base:0.5 ~cap:1.5 0)
+    (Retry.backoff ~jitter:Fun.id ~base:0.5 ~cap:1.5 1)
+    (Retry.backoff ~jitter:Fun.id ~base:0.5 ~cap:1.5 2);
+  print "retry delay ra: %.1f"
+    (Retry.delay ~jitter:Fun.id ~retry_after:4.0 ~base:0.5 ~cap:10. 0)

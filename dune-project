@@ -247,3 +247,42 @@
   (ssl
    (>= 0.7.0))
   x509))
+
+(package
+ (name httpc-session)
+ (synopsis "High-level HTTP client sessions over httpc")
+ (description
+  "Opinionated HTTP client sessions built over any httpc driver (Eio, Lwt, Async, OpenSSL): base URLs, default headers, Basic/Bearer credentials, RFC 6265 cookies, safe redirects, idempotent retries with Retry-After, form/JSON/multipart bodies, and a per-attempt prepare hook for request signers such as AWS SigV4.")
+ (depends
+  (ocaml
+   (>= 4.14))
+  (httpc
+   (= :version))
+  (navette-kit
+   (= :version))
+  (httpd
+   (and
+    :with-test
+    (= :version)))
+  (digestif :with-test)))
+
+(package
+ (name httpd-router)
+ (synopsis "High-level HTTP routing, request/response helpers, and middleware over httpd")
+ (description
+  "Server counterpart to httpc-session, built over any httpd driver (Eio, Lwt, Async, OpenSSL): path routing with named parameters and wildcards, route groups, automatic 405 Allow and HEAD/OPTIONS handling, query/cookie/auth/form/multipart request helpers, typed response builders, and composable middleware (CORS, Basic/Bearer auth, error recovery, body limits, logging, conditional ETag/304, compression).")
+ (depends
+  (ocaml
+   (>= 4.14))
+  (httpd
+   (= :version))
+  (navette-kit
+   (= :version))
+  (httpc
+   (and
+    :with-test
+    (= :version)))
+  (httpc-session
+   (and
+    :with-test
+    (= :version)))))

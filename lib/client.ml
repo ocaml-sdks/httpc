@@ -306,6 +306,15 @@ module type S = sig
   val opened : t -> int
   val stats : t -> stats
   val close : t -> unit
+
+  module Io : sig
+    val return : 'a -> 'a io
+    val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+    val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
+    val now : unit -> float
+    val sleep : t -> float -> unit io
+  end
 end
 
 (* What httpc asks of a server's TLS on top of the authenticator, with
@@ -2966,4 +2975,16 @@ module Make (R : RUNNER) = struct
                       }))
           | Ok resp -> return (Ok (`Response resp))
           | Error e -> return (Error e))
+
+  module Io = struct
+    let return = R.return
+    let bind = R.bind
+    let catch = R.catch
+    let protect = R.protect
+    let now = R.now
+
+    let sleep t d =
+      if not (d > 0.) then R.return ()
+      else R.wait (fun k -> R.timer t.scope d k)
+  end
 end

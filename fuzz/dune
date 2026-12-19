@@ -15,11 +15,11 @@
   (:standard -open Navette_wire))
  (libraries unix navette-wire angstrom faraday bigstringaf))
 
-; navette-kit's URL parser and header helpers.
+; navette-kit's URL parser, header helpers, and HTTP vocabulary parsers.
 
-(executable
- (name fuzz_url)
- (modules fuzz_url)
+(executables
+ (names fuzz_url fuzz_kit)
+ (modules fuzz_url fuzz_kit)
  (libraries unix navette-kit))
 
 ; httpc's gzip decoder, private to the library: its source is copied
@@ -128,6 +128,7 @@
    (run %{exe:fuzz_hpack.exe} corpus/hpack)
    (run %{exe:fuzz_h2_tap.exe} corpus/h2_tap)
    (run %{exe:fuzz_url.exe} corpus/url)
+   (run %{exe:fuzz_kit.exe} corpus/kit)
    (run %{exe:fuzz_client.exe} corpus/client)
    (run %{exe:fuzz_streams.exe} corpus/streams)
    (run %{exe:fuzz_happy_eyeballs.exe} corpus/happy_eyeballs)

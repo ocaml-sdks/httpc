@@ -314,6 +314,16 @@ module type S = sig
   val close : t -> unit
   (** Closes the connections at once, and those that come after. The
       requests in progress end, as if their clients had left. *)
+
+  (** Concurrency primitives of this driver, for higher-level layers such as
+      [Httpd_router]. *)
+  module Io : sig
+    val return : 'a -> 'a io
+    val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+    val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
+    val now : unit -> float
+  end
 end
 
 (** {1 Writing your own driver} *)

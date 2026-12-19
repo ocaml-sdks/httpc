@@ -1,0 +1,31 @@
+== wire guarantees (HTTP/1.1 raw bytes)
+h1 resp: ok
+h1 wire:
+PUT /a/./b//c%2Fd?z=1&a=2|3 HTTP/1.1
+Host: sig.example.test:8080
+X-Dup: first
+X-Case: Val
+X-Dup: second
+Content-Length: 4
+
+abcd
+== wire guarantees (HTTP/2)
+h2 resp: ok
+h2 seen: POST /a/./b//c%2Fd?z=1&a=2|3 [host:sig.example.test:8080, x-dup:first, x-dup:second, content-length:4] body=body
+== session basics & bodies
+get_string: 200 GET /v1/items?q=a%20b auth=Bearer my-tok ua=navette-test ct=- body=
+post_json: 200 POST /v1/items auth=Bearer my-tok ua=navette-test ct=application/json body={"x":1}
+form: 200 ct=text/plain; charset=utf-8 next=https://api.example.test/items?page=2 POST /v1/form auth=Bearer my-tok ua=navette-test ct=application/x-www-form-urlencoded body=k=v+1
+multipart: 200 "POST /v1/upload auth=Bearer my-tok ua=navette-test ct=multipart/form-data; boundary=TESTBOUND body=--TESTBOUND\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--TESTBOUND--\r\n"
+== redirects & cookies
+303 cross: url=http://b.example.test/final GET /final auth=- key=- ck=- trace=ok
+307 same: url=http://a.example.test/target POST auth=Bearer tok cookie=from_a=1; sid=keep body={"a":1}
+loop: too many redirects (last target: http://a.example.test/loop)
+bad-loc: redirect refused: bad Location header: ftp://bad/x
+stream-307: redirect refused: cannot redirect a streamed request body
+== retries & prepare hook
+flaky-get: 200 ok attempt=3 (dt=4.0s)
+post-503 (not retried): 503 no-retry-post
+long-ra (skipped): 429 too-long (dt=0.0s)
+== retry on unsent error
+recover: 200 recovered attempts=3 dt=1.5s

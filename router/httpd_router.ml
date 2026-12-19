@@ -1,0 +1,525 @@
+open Navette_kit
+
+module Make (S : Httpd.Server.S) = struct
+  let return = S.Io.return
+  let ( let* ) = S.Io.bind
+
+  module Req = struct
+    type t = {
+      raw : S.request;
+      params : (string * string) list;
+      path : string;
+      query : (string * string) list Lazy.t;
+    }
+
+    let of_request ?(params = []) (raw : S.request) =
+      let path, _ = Query.split_target raw.target in
+      let query = lazy (Query.of_target raw.target) in
+      { raw; params; path; query }
+
+    let raw t = t.raw
+    let meth t = t.raw.meth
+    let target t = t.raw.target
+    let path t = t.path
+    let params t = t.params
+    let param t name = List.assoc_opt name t.params
+    let query_params t = Lazy.force t.query
+    let query t name = List.assoc_opt name (Lazy.force t.query)
+
+    let query_all t name =
+      List.filter_map
+        (fun (k, v) -> if k = name then Some v else None)
+        (Lazy.force t.query)
+
+    let headers t = t.raw.headers
+    let header t name = Headers.get t.raw.headers name
+
+    let media_type t =
+      match Headers.get t.raw.headers "content-type" with
+      | Some ct -> Media_type.parse ct
+      | None -> None
+
+    let cookies t =
+      List.concat_map Cookie.parse_header
+        (Headers.get_all t.raw.headers "cookie")
+
+    let cookie t name = List.assoc_opt name (cookies t)
+
+    let bearer_token t =
+      match Headers.get t.raw.headers "authorization" with
+      | Some v -> Auth.parse_bearer v
+      | None -> None
+
+    let basic_auth t =
+      match Headers.get t.raw.headers "authorization" with
+      | Some v -> Auth.parse_basic v
+      | None -> None
+
+    let body_string ?(max = 1024 * 1024) t = S.Body.to_string ~max t.raw.body
+
+    let body_form ?(max = 1024 * 1024) t =
+      match media_type t with
+      | Some mt
+        when mt.typ = "application" && mt.subtype = "x-www-form-urlencoded" -> (
+          let* res = S.Body.to_string ~max t.raw.body in
+          match res with
+          | Error e -> return (Error (`Body e))
+          | Ok s -> (
+              match Form.decode s with
+              | Some fields -> return (Ok fields)
+              | None -> return (Error `Malformed)))
+      | _ -> return (Error `Bad_media_type)
+
+    let body_multipart ?(max = 10 * 1024 * 1024) t =
+      match Headers.get t.raw.headers "content-type" with
+      | None -> return (Error `Bad_media_type)
+      | Some ct -> (
+          match Multipart.boundary_of_content_type ct with
+          | None -> return (Error `Bad_media_type)
+          | Some boundary -> (
+              let* res = S.Body.to_string ~max t.raw.body in
+              match res with
+              | Error e -> return (Error (`Body e))
+              | Ok body -> (
+                  match Multipart.parse ~boundary body with
+                  | Ok parts -> return (Ok parts)
+                  | Error m -> return (Error (`Malformed m)))))
+  end
+
+  module Resp = struct
+    let with_default_ct ct headers =
+      Headers.with_defaults ~defaults:[ ("content-type", ct) ] headers
+
+    let text ?(status = 200) ?(headers = []) body =
+      S.response
+        ~headers:(with_default_ct "text/plain; charset=utf-8" headers)
+        status (String body)
+
+    let html ?(status = 200) ?(headers = []) body =
+      S.response
+        ~headers:(with_default_ct "text/html; charset=utf-8" headers)
+        status (String body)
+
+    let json ?(status = 200) ?(headers = []) body =
+      S.response
+        ~headers:(with_default_ct "application/json; charset=utf-8" headers)
+        status (String body)
+
+    let bytes ?(status = 200) ?(content_type = "application/octet-stream")
+        ?(headers = []) body =
+      S.response
+        ~headers:(with_default_ct content_type headers)
+        status (String body)
+
+    let empty ?(status = 204) ?(headers = []) () =
+      S.response ~headers status Empty
+
+    let redirect ?(status = 302) ?(headers = []) location =
+      S.response ~headers:(Headers.set headers "location" location) status Empty
+
+    let not_found ?(headers = []) ?(body = "Not Found") () =
+      text ~status:404 ~headers body
+
+    let method_not_allowed ~allow ?(headers = []) () =
+      let allow_val = String.concat ", " (List.map Method.to_string allow) in
+      S.response
+        ~headers:(Headers.set headers "allow" allow_val)
+        405 (String "Method Not Allowed")
+
+    let with_header name value (resp : S.response) =
+      { resp with headers = Headers.set resp.headers name value }
+
+    let add_header name value (resp : S.response) =
+      { resp with headers = Headers.add resp.headers name value }
+
+    let with_cookie ?max_age ?expires ?domain ?path ?secure ?http_only
+        ?same_site name value resp =
+      let sc =
+        Cookie.set_cookie ?max_age ?expires ?domain ?path ?secure ?http_only
+          ?same_site name value
+      in
+      add_header "set-cookie" sc resp
+
+    let clear_cookie ?domain ?path name resp =
+      with_cookie ~max_age:0 ?domain ?path name "" resp
+
+    let with_content_disposition v resp =
+      with_header "content-disposition" v resp
+
+    let with_etag v resp = with_header "etag" v resp
+    let with_links links resp = with_header "link" (Link.to_string links) resp
+  end
+
+  module Middleware = struct
+    type t = S.handler -> S.handler
+
+    let apply mws handler = List.fold_right (fun mw h -> mw h) mws handler
+    let compress ?level ?min_size = S.compress ?level ?min_size
+
+    let default_headers defaults handler req =
+      let* (resp : S.response) = handler req in
+      return
+        { resp with headers = Headers.with_defaults ~defaults resp.headers }
+
+    let add_vary_origin headers =
+      let existing = Headers.get_all headers "vary" in
+      let has_star =
+        List.exists
+          (fun v ->
+            List.exists
+              (fun s -> String.trim s = "*")
+              (String.split_on_char ',' v))
+          existing
+      in
+      let has_origin =
+        List.exists
+          (fun v ->
+            List.exists
+              (fun s -> String.lowercase_ascii (String.trim s) = "origin")
+              (String.split_on_char ',' v))
+          existing
+      in
+      if has_star || has_origin then headers
+      else
+        match Headers.get headers "vary" with
+        | None -> Headers.add headers "vary" "Origin"
+        | Some v ->
+            let v = String.trim v in
+            Headers.set headers "vary"
+              (if v = "" then "Origin" else v ^ ", Origin")
+
+    let cors ?(origins = `Any)
+        ?(methods = [ `GET; `HEAD; `POST; `PUT; `PATCH; `DELETE ])
+        ?(headers = []) ?(expose_headers = []) ?(credentials = false) ?max_age
+        () handler (req : S.request) =
+      match Headers.get req.headers "origin" with
+      | None -> handler req
+      | Some origin -> (
+          let allowed_origin =
+            match origins with
+            | `Any -> Some (if credentials then origin else "*")
+            | `List allowed ->
+                if List.mem origin allowed then Some origin else None
+          in
+          let is_preflight =
+            req.meth = `OPTIONS
+            && Headers.mem req.headers "access-control-request-method"
+          in
+          match allowed_origin with
+          | None ->
+              if is_preflight then return (Resp.empty ~status:403 ())
+              else handler req
+          | Some ao ->
+              let add_common hs =
+                let hs = Headers.set hs "access-control-allow-origin" ao in
+                let hs =
+                  if credentials then
+                    Headers.set hs "access-control-allow-credentials" "true"
+                  else hs
+                in
+                if ao <> "*" then add_vary_origin hs else hs
+              in
+              if is_preflight then
+                let hs = add_common [] in
+                let hs =
+                  Headers.set hs "access-control-allow-methods"
+                    (String.concat ", " (List.map Method.to_string methods))
+                in
+                let allow_hdrs =
+                  match headers with
+                  | [] ->
+                      Headers.get req.headers "access-control-request-headers"
+                  | hs -> Some (String.concat ", " hs)
+                in
+                let hs =
+                  match allow_hdrs with
+                  | Some v -> Headers.set hs "access-control-allow-headers" v
+                  | None -> hs
+                in
+                let hs =
+                  match max_age with
+                  | Some s ->
+                      Headers.set hs "access-control-max-age" (string_of_int s)
+                  | None -> hs
+                in
+                return (Resp.empty ~status:204 ~headers:hs ())
+              else
+                let* (resp : S.response) = handler req in
+                let hs = add_common resp.headers in
+                let hs =
+                  match expose_headers with
+                  | [] -> hs
+                  | es ->
+                      Headers.set hs "access-control-expose-headers"
+                        (String.concat ", " es)
+                in
+                return { resp with headers = hs })
+
+    let basic_auth ~realm ~check handler (req : S.request) =
+      let unauthorized () =
+        let chall =
+          Auth.challenge_to_string
+            { scheme = "basic"; params = [ ("realm", realm) ] }
+        in
+        return
+          (Resp.text ~status:401
+             ~headers:[ ("www-authenticate", chall) ]
+             "Unauthorized")
+      in
+      match Headers.get req.headers "authorization" with
+      | None -> unauthorized ()
+      | Some v -> (
+          match Auth.parse_basic v with
+          | None -> unauthorized ()
+          | Some (user, password) ->
+              let* ok = check ~user ~password in
+              if ok then handler req else unauthorized ())
+
+    let bearer_auth ?realm ~check handler (req : S.request) =
+      let unauthorized () =
+        let params =
+          match realm with Some r -> [ ("realm", r) ] | None -> []
+        in
+        let chall = Auth.challenge_to_string { scheme = "bearer"; params } in
+        return
+          (Resp.text ~status:401
+             ~headers:[ ("www-authenticate", chall) ]
+             "Unauthorized")
+      in
+      match Headers.get req.headers "authorization" with
+      | None -> unauthorized ()
+      | Some v -> (
+          match Auth.parse_bearer v with
+          | None -> unauthorized ()
+          | Some token ->
+              let* ok = check token in
+              if ok then handler req else unauthorized ())
+
+    let recover on_exn handler req =
+      S.Io.catch (fun () -> handler req) (fun e -> on_exn req e)
+
+    let max_body_size limit =
+      if limit < 0 then
+        invalid_arg
+          "Httpd_router.Middleware.max_body_size: limit must be non-negative";
+      let limit64 = Int64.of_int limit in
+      fun handler (req : S.request) ->
+        match Headers.get req.headers "content-length" with
+        | Some v -> (
+            match Int64.of_string_opt (String.trim v) with
+            | Some n when n > limit64 ->
+                return (Resp.text ~status:413 "Payload Too Large")
+            | _ -> handler req)
+        | None -> handler req
+
+    let logger log handler req =
+      let t0 = S.Io.now () in
+      let* resp = handler req in
+      let elapsed = S.Io.now () -. t0 in
+      log req resp elapsed;
+      return resp
+
+    (* RFC 9110 §8.8.3.2 weak ETag comparison. *)
+    let strip_weak tag =
+      let t = String.trim tag in
+      if String.length t >= 2 && t.[0] = 'W' && t.[1] = '/' then
+        String.sub t 2 (String.length t - 2)
+      else t
+
+    let etag_matches inm etag =
+      let target = strip_weak etag in
+      List.exists
+        (fun item ->
+          let item = String.trim item in
+          item = "*" || (target <> "" && strip_weak item = target))
+        (String.split_on_char ',' inm)
+
+    let is_304_preserved name =
+      match String.lowercase_ascii name with
+      | "cache-control" | "content-location" | "date" | "etag" | "expires"
+      | "last-modified" | "vary" ->
+          true
+      | _ -> false
+
+    let conditional handler (req : S.request) =
+      let* (resp : S.response) = handler req in
+      if (req.meth <> `GET && req.meth <> `HEAD) || resp.status <> 200 then
+        return resp
+      else
+        let not_modified =
+          match Headers.get req.headers "if-none-match" with
+          | Some inm -> (
+              match Headers.get resp.headers "etag" with
+              | Some etag -> etag_matches inm etag
+              | None -> false)
+          | None -> (
+              match
+                ( Headers.get req.headers "if-modified-since",
+                  Headers.get resp.headers "last-modified" )
+              with
+              | Some ims, Some lm -> (
+                  match (Date.parse ims, Date.parse lm) with
+                  | Some t_ims, Some t_lm -> t_lm <= t_ims
+                  | _ -> false)
+              | _ -> false)
+        in
+        if not not_modified then return resp
+        else
+          let headers =
+            List.filter (fun (n, _) -> is_304_preserved n) resp.headers
+          in
+          return (S.response ~headers 304 Empty)
+  end
+
+  type segment = Literal of string | Param of string | Wildcard of string
+  type route_handler = Req.t -> S.response S.io
+
+  type leaf = {
+    methods : Method.t list option; (* None = any method *)
+    pattern : segment list;
+    handler : route_handler;
+  }
+
+  type route = leaf list
+
+  let parse_pattern pat =
+    let pat =
+      if String.length pat > 0 && pat.[0] = '/' then
+        String.sub pat 1 (String.length pat - 1)
+      else pat
+    in
+    if pat = "" then []
+    else
+      let raw = String.split_on_char '/' pat in
+      let rec go = function
+        | [] -> []
+        | [ s ] when String.length s > 1 && s.[0] = '*' ->
+            [ Wildcard (String.sub s 1 (String.length s - 1)) ]
+        | s :: _ when String.length s > 1 && s.[0] = '*' ->
+            invalid_arg
+              "Httpd_router.route: wildcard segment must be last in pattern"
+        | s :: rest when String.length s > 1 && s.[0] = ':' ->
+            Param (String.sub s 1 (String.length s - 1)) :: go rest
+        | s :: rest -> Literal s :: go rest
+      in
+      go raw
+
+  let route methods pattern handler =
+    [ { methods = Some methods; pattern = parse_pattern pattern; handler } ]
+
+  let get p h = route [ `GET ] p h
+  let head p h = route [ `HEAD ] p h
+  let post p h = route [ `POST ] p h
+  let put p h = route [ `PUT ] p h
+  let patch p h = route [ `PATCH ] p h
+  let delete p h = route [ `DELETE ] p h
+  let options p h = route [ `OPTIONS ] p h
+  let any p h = [ { methods = None; pattern = parse_pattern p; handler = h } ]
+
+  let scope ?(middlewares = []) prefix routes =
+    let prefix_segs = parse_pattern prefix in
+    if List.exists (function Wildcard _ -> true | _ -> false) prefix_segs then
+      invalid_arg "Httpd_router.scope: prefix cannot contain a wildcard segment";
+    let leaves = List.concat routes in
+    List.map
+      (fun leaf ->
+        let handler =
+          match middlewares with
+          | [] -> leaf.handler
+          | mws ->
+              fun ctx ->
+                let wrapped =
+                  Middleware.apply mws (fun req ->
+                      leaf.handler (Req.of_request ~params:(Req.params ctx) req))
+                in
+                wrapped (Req.raw ctx)
+        in
+        { leaf with pattern = prefix_segs @ leaf.pattern; handler })
+      leaves
+
+  let split_path path =
+    let p =
+      if String.length path > 0 && path.[0] = '/' then
+        String.sub path 1 (String.length path - 1)
+      else path
+    in
+    if p = "" then [] else String.split_on_char '/' p
+
+  let match_pattern pattern segs =
+    let rec go acc pat segs =
+      match (pat, segs) with
+      | [], [] -> Some (List.rev acc)
+      | [ Wildcard name ], rest ->
+          let joined = String.concat "/" rest in
+          let decoded = Option.value (Pct.decode joined) ~default:joined in
+          Some (List.rev ((name, decoded) :: acc))
+      | Literal l :: pr, s :: sr when l = s -> go acc pr sr
+      | Param name :: pr, s :: sr when s <> "" -> (
+          match Pct.decode s with
+          | Some v -> go ((name, v) :: acc) pr sr
+          | None -> None)
+      | _ -> None
+    in
+    go [] pattern segs
+
+  let dedup_methods ms =
+    let rec go acc = function
+      | [] -> List.rev acc
+      | m :: rest -> if List.mem m acc then go acc rest else go (m :: acc) rest
+    in
+    go [] ms
+
+  let to_handler ?not_found routes =
+    let leaves = List.concat routes in
+    let not_found =
+      match not_found with
+      | Some nf -> nf
+      | None -> fun _ -> return (Resp.not_found ())
+    in
+    fun (req : S.request) ->
+      let path, _ = Query.split_target req.target in
+      let segs = split_path path in
+      let exact = ref None in
+      let head_fallback = ref None in
+      let allowed = ref [] in
+      let any_path_matched = ref false in
+      List.iter
+        (fun leaf ->
+          match match_pattern leaf.pattern segs with
+          | None -> ()
+          | Some params -> (
+              any_path_matched := true;
+              match leaf.methods with
+              | None ->
+                  if !exact = None then exact := Some (leaf.handler, params)
+              | Some ms ->
+                  allowed := !allowed @ ms;
+                  if List.mem req.meth ms then (
+                    if !exact = None then exact := Some (leaf.handler, params))
+                  else if req.meth = `HEAD && List.mem `GET ms then
+                    if !head_fallback = None then
+                      head_fallback := Some (leaf.handler, params)))
+        leaves;
+      match !exact with
+      | Some (h, params) -> h (Req.of_request ~params req)
+      | None -> (
+          match !head_fallback with
+          | Some (h, params) -> h (Req.of_request ~params req)
+          | None ->
+              if !any_path_matched then
+                let allow =
+                  let ms = !allowed in
+                  let ms = if List.mem `GET ms then ms @ [ `HEAD ] else ms in
+                  dedup_methods (ms @ [ `OPTIONS ])
+                in
+                if req.meth = `OPTIONS then
+                  let allow_val =
+                    String.concat ", " (List.map Method.to_string allow)
+                  in
+                  return
+                    (Resp.empty ~status:204
+                       ~headers:[ ("allow", allow_val) ]
+                       ())
+                else return (Resp.method_not_allowed ~allow ())
+              else not_found (Req.of_request req))
+end

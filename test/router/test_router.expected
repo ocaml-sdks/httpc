@@ -1,0 +1,25 @@
+== router: params, wildcards, scopes, HEAD/OPTIONS/405, Req & Resp
+home: 200 ct=text/plain; charset=utf-8 vary=- body=home
+user: 200 ct=application/json; charset=utf-8 vary=- body={"id":"john doe","tab":"bio","tags":"a,b","ck":"42"}
+user link=</users/john doe/posts>; rel="next" x-frame=DENY set-cookie=seen=john doe; Path=/; HttpOnly; SameSite=Lax
+304-etag: 304 ct=- vary=- body=
+304-ims: 304 ct=- vary=- body=
+200-inm-miss: 200 ct=application/json; charset=utf-8 vary=- body={"id":"1","tab":"-","tags":"","ck":"-"}
+head-fallback: 200 cl=4 body=""
+options: 204 allow=GET, POST, HEAD, OPTIONS
+405: 405 allow=GET, POST, HEAD, OPTIONS
+wildcard: 200 ct=text/plain vary=- body=file:docs/a b/readme.txt
+wildcard cd=attachment; filename="doc.txt"
+form: 200 k=hello world,n=1
+multipart: 200 a(-)=1;f(x.txt)=hi
+max-body: 413 Payload Too Large
+recover: 500 ct=application/json; charset=utf-8 vary=- body={"error":"Failure(\"kaboom\")"}
+compress: 200 ct=text/plain; charset=utf-8 vary=Accept-Encoding body=<512 bytes>
+not-found: 404 ct=text/plain; charset=utf-8 vary=- body=missing:/nope
+bearer-401: 401 wa=Bearer realm="admin"
+bearer-ok: 200 ct=text/plain; charset=utf-8 vary=- body=admin:secret-tok
+basic-401: 401 wa=Basic realm="basic"
+basic-ok: 200 ct=text/plain; charset=utf-8 vary=- body=hi bob
+cors-preflight-ok: 204 acao=https://app.example.test cred=true max-age=600
+cors-preflight-denied: 403
+logged requests: 21

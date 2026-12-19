@@ -1,0 +1,33 @@
+; High-level server router, request/response helpers, and middleware tests.
+
+(copy_files# ../vrun.ml)
+
+(executable
+ (name test_router)
+ (modules vrun test_router)
+ (flags
+  (:standard -open Navette_wire))
+ (libraries
+  httpc
+  httpc-session
+  httpd
+  httpd-router
+  navette-kit
+  navette-wire
+  httpc_test_support
+  ipaddr
+  tls
+  x509
+  ptime
+  ptime.clock.os
+  mirage-crypto-rng.unix))
+
+(rule
+ (alias runtest)
+ (package httpd-router)
+ (action
+  (progn
+   (with-stdout-to
+    test_router.output
+    (run %{exe:test_router.exe}))
+   (diff test_router.expected test_router.output))))

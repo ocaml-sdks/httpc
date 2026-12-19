@@ -30,3 +30,19 @@ val is_target : string -> bool
 (** No space or ASCII control character (bytes [<= 0x20] or [0x7F]): what a
     request's target may hold without ending its line. Bytes from [0x80] are
     allowed, matching {!Headers.is_value}. *)
+
+val origin : string -> (string * string * int) option
+(** [(scheme, host, port)] of an http or https URL, with [scheme] and [host]
+    in lowercase and [port] defaulting to 80 or 443. [None] if the URL is
+    not a valid http or https URL. *)
+
+val same_origin : string -> string -> bool
+(** Whether two URLs share the same scheme, host and port. [false] if either
+    URL is invalid. *)
+
+val resolve : base:string -> string -> string option
+(** [resolve ~base ref] resolves a URI reference [ref] (such as a [Location]
+    header or a relative path against a session's base URL) against an
+    absolute http or https [base] URL, following RFC 3986 §5.2. Returns
+    [None] if [base] is invalid or the resolved URL is not a valid http or
+    https URL. Preserves percent-encoding without re-encoding. *)

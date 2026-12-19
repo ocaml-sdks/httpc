@@ -1,0 +1,14 @@
+== AWS SigV4 official vector (IAM ListUsers)
+canonical_request hash matches AWS vector: true
+string_to_sign non-empty: true
+signature matches AWS vector: true
+== SigV4 end-to-end (HTTP/1.1)
+tricky-path: 200 VERIFIED GET /bucket/./dir//file%2Fname?z=9&a=1 date=20261219T120001Z len=0
+redirect-resign: 200 VERIFIED GET /landed date=20261219T120003Z len=0
+retry-resign: 200 VERIFIED GET /retry date=20261219T120005Z len=0
+aws-chunked: 200 VERIFIED PUT /bucket/stream date=20261219T120006Z len=56
+== SigV4 end-to-end (HTTP/2)
+tricky-path: 200 VERIFIED GET /bucket/./dir//file%2Fname?z=9&a=1 date=20261219T120001Z len=0
+redirect-resign: 200 VERIFIED GET /landed date=20261219T120003Z len=0
+retry-resign: 200 VERIFIED GET /retry date=20261219T120005Z len=0
+aws-chunked: 200 VERIFIED PUT /bucket/stream date=20261219T120006Z len=56

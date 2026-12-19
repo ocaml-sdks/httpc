@@ -25,6 +25,11 @@ val add : t -> string -> string -> t
 val remove : t -> string -> t
 (** Without the headers of this name. *)
 
+val with_defaults : defaults:t -> t -> t
+(** [with_defaults ~defaults h] appends any header from [defaults] whose
+    name is not already present in [h] (comparing names case-insensitively),
+    keeping [h] in its original order and case. *)
+
 val is_name : string -> bool
 (** A token (RFC 9110, section 5.1): what a header's name, or a method, may
     be. *)

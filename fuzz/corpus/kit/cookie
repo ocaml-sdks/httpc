@@ -1,0 +1,1 @@
+sid=abc; Max-Age=3600; Path=/api; Domain=.example.test; Secure; HttpOnly; SameSite=Lax

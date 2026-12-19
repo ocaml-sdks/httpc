@@ -4,11 +4,27 @@
 
 The first version.
 
-- `navette-kit`, `Navette_kit`: what httpc and httpd share. Methods
-  (`Method`, whose type is httpc's `meth`), headers as a list of pairs
-  (`Headers`), and the parser of absolute http and https URLs (`Url`),
-  which keeps the target as written. It depends on nothing but the
-  standard library, and works with js_of_ocaml and wasm_of_ocaml.
+- `navette-kit`, `Navette_kit`: HTTP's vocabulary shared by httpc, httpd,
+  sessions, routers and SDK runners. Methods (`Method`), headers
+  (`Headers`), URLs (`Url`, including `origin`, `same_origin`, `resolve`),
+  percent-encoding (`Pct`), query strings (`Query`), media types
+  (`Media_type`), HTTP dates and `Retry-After` (`Date`, `retry_after`),
+  `Link` headers, Basic/Bearer authentication & challenges (`Auth`),
+  `Content-Disposition`, `Form`, `Multipart`, RFC 6265 `Cookie` & `Jar`,
+  `Redirect` policy, and `Retry` backoff. Depends on nothing but the
+  standard library, and works with OCaml 4.14+, js_of_ocaml and
+  wasm_of_ocaml.
+- `httpc-session`, `Httpc_session`: high-level client sessions over any
+  `Httpc.Client.S` driver (`Make`), with base URLs, default headers,
+  credentials, cookie jar, safe redirect following, idempotent retries with
+  `Retry-After`, JSON/form/multipart bodies, and a per-attempt `~prepare`
+  signing hook (verified with AWS SigV4 vectors and end-to-end tests).
+- `httpd-router`, `Httpd_router`: high-level server counterpart over any
+  `Httpd.Server.S` driver (`Make`), with path routing (`:param`, `*wildcard`,
+  `scope`, automatic `HEAD`/`OPTIONS`/`405 Allow`), `Req` and `Resp`
+  helpers, and composable `Middleware` (CORS, Basic/Bearer auth, error
+  recovery, `max_body_size`, logging, conditional `ETag`/`304`,
+  compression).
 - `navette-wire`: httpc's copies of httpun and h2, from forks with fixes
   not released upstream, under other names, the signature of the
   drivers' runners (`Runner.S`), and a reader of the HTTP/2 frames that

@@ -1,0 +1,37 @@
+; High-level client session tests (including wire guarantees and SigV4).
+
+(copy_files# ../vrun.ml)
+
+(executables
+ (names test_session test_sigv4)
+ (modules vrun test_session test_sigv4)
+ (flags
+  (:standard -open Navette_wire))
+ (libraries
+  httpc
+  httpc-session
+  httpd
+  navette-kit
+  navette-wire
+  httpc_test_support
+  digestif.ocaml
+  ipaddr
+  tls
+  x509
+  ptime
+  ptime.clock.os
+  mirage-crypto-rng.unix))
+
+(rule
+ (alias runtest)
+ (package httpc-session)
+ (action
+  (progn
+   (with-stdout-to
+    test_session.output
+    (run %{exe:test_session.exe}))
+   (diff test_session.expected test_session.output)
+   (with-stdout-to
+    test_sigv4.output
+    (run %{exe:test_sigv4.exe}))
+   (diff test_sigv4.expected test_sigv4.output))))

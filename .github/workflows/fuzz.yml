@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [h1, h2, h1_server, h2_server, hpack, h2_tap, url, kit, client, streams, happy_eyeballs, httpd, httpd_streams, gunzip, zstd, proxy, x509, tls_client, tls_server, tls_reader]
+        target: [h1, h2, h1_server, h2_server, hpack, h2_tap, url, kit, client, streams, happy_eyeballs, httpd, httpd_streams, gunzip, zstd, ws, proxy, x509, tls_client, tls_server, tls_reader]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -27,7 +27,7 @@ jobs:
           ocaml-compiler: ocaml-variants.5.4.0+options,ocaml-option-afl
       - run: sudo apt-get install -y afl++
       - run: |
-          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./navette-zstd.opam
+          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./navette-zstd.opam ./navette-ws.opam
           opam exec -- dune build fuzz/fuzz_${{ matrix.target }}.exe
       - env:
           TARGET: ${{ matrix.target }}

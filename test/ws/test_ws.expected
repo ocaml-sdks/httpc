@@ -1,0 +1,74 @@
+== handshake
+rfc6455 accept=s3pPLMBiTxaQ9kYGzzhZRbK+xOo= ok=true
+valid keys: rfc=true padded=true zeros=true
+invalid keys: short=false long=false no_pad=false bad_char=false non_zero_pad=false
+protocols ok: chat;superchat;v2
+protocols dup: duplicate Sec-WebSocket-Protocol token
+protocols bad: invalid Sec-WebSocket-Protocol token
+== close codes
+valid=true invalid=true
+close decode: empty=true len1=protocol:close frame payload has length 1 badcode=protocol:invalid close status code 1005 badutf8=invalid_utf8 good=true
+encode_close guards: reason_no_code=true bad_code=true too_long=true bad_utf8=true
+== frame codec & parser
+boundary roundtrips (0..70000, masked+unmasked): true
+byte-by-byte coalesced: true
+  rsv1: protocol:reserved RSV bit set
+  rsv2: protocol:reserved RSV bit set
+  rsv3: protocol:reserved RSV bit set
+  reserved_op3: protocol:reserved opcode 0x3
+  reserved_opB: protocol:reserved opcode 0xb
+  server_unmasked: protocol:client frame is not masked
+  client_masked: protocol:server frame is masked
+  frag_ping: protocol:fragmented control frame
+  big_ping: protocol:control frame payload exceeds 125 bytes
+  msb64: protocol:64-bit payload length has most significant bit set
+  huge64_before_alloc: message_too_big
+  over_cap_16bit: message_too_big
+  over_cap_7bit: message_too_big
+== e2e ws cleartext
+  connected proto=superchat x-server=navette-ws
+  m1=true m2=true m3_len=true m4=true pongs=keepalive bad_send=invalid_utf8
+  after_close_send=closed eof=true again=true close2=true code=1000
+  server proto=superchat close=(1000,done)
+== e2e wss tls
+  connected proto=superchat x-server=navette-ws
+  m1=true m2=true m3_len=true m4=true pongs=keepalive bad_send=invalid_utf8
+  after_close_send=closed eof=true again=true close2=true code=1000
+  server proto=superchat close=(1000,done)
+== httpd-router integration
+  unauth: status=401 body_nonempty=true
+  auth: msg=Text(12,"joined:lobby") eof=true code=1000 reason=bye
+== server handshake rejections
+  post: 405 ver=-
+  no_upgrade: 426 ver=-
+  bad_version: 426 ver=13
+  bad_key: 400 ver=-
+  dup_proto: 400 ver=-
+  with_body: 400 ver=-
+== client handshake rejections
+  bad_accept: handshake(missing or invalid Sec-WebSocket-Accept)
+  missing_accept: handshake(missing or invalid Sec-WebSocket-Accept)
+  unexpected_ext: handshake(unexpected Sec-WebSocket-Extensions)
+  unoffered_proto: handshake(server selected unoffered protocol "b")
+  proto_when_none_offered: handshake(server selected unoffered protocol "a")
+== fragmentation, interleaved ping, coalesced frames
+  m1=true m2=true m3=true code=1001 reason=going
+  client sent back: pong(2),close(2)
+== abrupt EOF
+  fin: m1=true recv=closed send=closed close=true recv_after_close=true
+== empty close & auto_pong=false
+  eof=true code=true reason=true
+  client echoed: close(0)
+== concurrent close while receiving
+  close=true recv_unblocked_none=true
+== http2 upgrade rejection
+  h2 status=426
+== peer protocol violations
+  invalid_utf8_text: err=invalid_utf8 sent_close=1007
+  invalid_utf8_frag: err=invalid_utf8 sent_close=1007
+  frag_too_big: err=message_too_big sent_close=1009
+  unexpected_continuation: err=protocol_error sent_close=1002
+  interleaved_data: err=protocol_error sent_close=1002
+  bad_close_code_1005: err=protocol_error sent_close=1002
+  close_len_1: err=protocol_error sent_close=1002
+done

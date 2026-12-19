@@ -98,3 +98,31 @@
     test_session_router_async.output
     (run %{exe:test_session_router_async.exe}))
    (diff test_session_router_async.expected test_session_router_async.output))))
+
+(executable
+ (name test_ws_async)
+ (modules test_ws_async)
+ (libraries
+  httpc
+  httpd
+  navette-ws
+  navette-async.httpc
+  navette-async.httpd
+  httpc_test_support
+  tls
+  x509
+  ptime.clock.os
+  async_kernel
+  async_unix
+  core
+  unix))
+
+(rule
+ (alias runtest)
+ (package navette-async)
+ (action
+  (progn
+   (with-stdout-to
+    test_ws_async.output
+    (run %{exe:test_ws_async.exe}))
+   (diff test_ws_async.expected test_ws_async.output))))

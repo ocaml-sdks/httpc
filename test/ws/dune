@@ -1,0 +1,35 @@
+; Tests for navette-ws (RFC 6455 handshake, frame codec/parser, and end-to-end
+; client/server/router tests over Vrun in clear and over TLS).
+
+(copy_files# ../vrun.ml)
+
+(executable
+ (name test_ws)
+ (modules vrun test_ws)
+ (flags
+  (:standard -open Navette_wire))
+ (libraries
+  httpc
+  httpd
+  httpd-router
+  navette-kit
+  navette-wire
+  navette-ws
+  httpc_test_support
+  bigstringaf
+  ipaddr
+  tls
+  x509
+  ptime
+  ptime.clock.os
+  mirage-crypto-rng.unix))
+
+(rule
+ (alias runtest)
+ (package navette-ws)
+ (action
+  (progn
+   (with-stdout-to
+    test_ws.output
+    (run %{exe:test_ws.exe}))
+   (diff test_ws.expected test_ws.output))))

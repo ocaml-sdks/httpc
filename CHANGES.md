@@ -30,6 +30,13 @@ The first version.
   by `libzstd` (`conf-zstd`), with multi-frame support and
   `ZSTD_d_windowLogMax` DoS capping; plugs into `Httpc.Client.config.decoders`
   and `Httpd.Server.S.compress ~encoders` across all drivers.
+- `navette-ws`, `Navette_ws`: optional RFC 6455 WebSocket client and server
+  (`Client.Make`, `Server.Make`) built on top of `httpc` and `httpd`'s
+  HTTP/1.1 `Upgrade` handover across all drivers (Eio, Lwt, Async, OpenSSL):
+  opening handshake validation, subprotocol negotiation, incremental frame
+  parsing and serialization, client masking, fragmentation reassembly with
+  message size caps, UTF-8 validation, automatic ping/pong, and graceful
+  close handshakes.
 - `navette-wire`: httpc's copies of httpun and h2, from forks with fixes
   not released upstream, under other names, the signature of the
   drivers' runners (`Runner.S`), and a reader of the HTTP/2 frames that

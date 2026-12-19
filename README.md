@@ -61,6 +61,12 @@ For higher-level APIs over any driver (`Httpc_*` / `Httpd_*`):
   RFC 8878) streaming decoder and encoder backed directly by `libzstd`
   (`conf-zstd`), plugging into `Httpc.Client.config.decoders` and
   `Httpd.Server.S.compress ~encoders` across all drivers.
+- `navette-ws` (`Navette_ws`): optional RFC 6455 WebSocket client and server
+  (`Client.Make`, `Server.Make`) built on top of `httpc`'s and `httpd`'s
+  `101 Switching Protocols` handover across all drivers, with handshake
+  validation, subprotocol negotiation, incremental frame parsing, client
+  masking, fragmentation reassembly with message size caps, UTF-8 validation,
+  automatic ping/pong, and graceful close handshakes.
 
 URLs are plain strings across all packages so nothing is normalized or
 re-encoded behind the caller's back (which would break signed requests such

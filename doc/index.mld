@@ -60,7 +60,10 @@ For higher-level client sessions and server routing on top of any driver:
 - {{:../navette-zstd/Navette_zstd/index.html}[Navette_zstd]}, in
   [navette-zstd]: optional streaming Zstandard ([Content-Encoding: zstd])
   decoder and encoder plugging into {!Httpc.Client.config.decoders} and
-  [Httpd.Server.S.compress ~encoders].
+  [Httpd.Server.S.compress ~encoders];
+- {{:../navette-ws/Navette_ws/index.html}[Navette_ws]}, in [navette-ws]:
+  optional RFC 6455 WebSocket client and server over any {!Httpc} or
+  [Httpd] driver.
 
 This program fetches a page with Eio and prints it:
 

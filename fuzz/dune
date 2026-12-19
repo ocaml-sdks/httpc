@@ -38,6 +38,11 @@
  (modules fuzz_zstd)
  (libraries unix bigstringaf navette-zstd))
 
+(executable
+ (name fuzz_ws)
+ (modules fuzz_ws)
+ (libraries unix bigstringaf navette-ws))
+
 ; The whole client and server, over the tests' virtual runner.
 
 (copy_files# ../test/vrun.ml)
@@ -163,3 +168,11 @@
   (source_tree corpus/zstd))
  (action
   (run %{exe:fuzz_zstd.exe} corpus/zstd)))
+
+(rule
+ (alias runtest)
+ (package navette-ws)
+ (deps
+  (source_tree corpus/ws))
+ (action
+  (run %{exe:fuzz_ws.exe} corpus/ws)))

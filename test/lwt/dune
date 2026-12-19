@@ -88,3 +88,30 @@
     test_session_router_lwt.output
     (run %{exe:test_session_router_lwt.exe}))
    (diff test_session_router_lwt.expected test_session_router_lwt.output))))
+
+(executable
+ (name test_ws_lwt)
+ (modules test_ws_lwt)
+ (libraries
+  httpc
+  httpd
+  navette-ws
+  navette-lwt.httpc
+  navette-lwt.httpd
+  httpc_test_support
+  tls
+  x509
+  ptime.clock.os
+  lwt
+  lwt.unix
+  unix))
+
+(rule
+ (alias runtest)
+ (package navette-lwt)
+ (action
+  (progn
+   (with-stdout-to
+    test_ws_lwt.output
+    (run %{exe:test_ws_lwt.exe}))
+   (diff test_ws_lwt.expected test_ws_lwt.output))))

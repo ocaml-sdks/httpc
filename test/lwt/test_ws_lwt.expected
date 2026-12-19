@@ -1,0 +1,4 @@
+== lwt ws
+proto=realtime.v1 msgs_ok=true pongs=4 close_code=1000
+== lwt wss
+proto=realtime.v1 msgs_ok=true pongs=4 close_code=1000

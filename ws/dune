@@ -1,0 +1,10 @@
+(library
+ (name navette_ws)
+ (public_name navette-ws)
+ (libraries
+  navette-kit
+  httpc
+  httpd
+  bigstringaf
+  mirage-crypto-rng
+  mirage-crypto-rng.unix))

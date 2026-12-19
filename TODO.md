@@ -21,16 +21,14 @@ is not worth it.
   does, with its password); a certificate for each host or each request,
   which the pool would then have to key by. With OpenSSL, a context of
   one's own already takes encrypted keys.
-- **WebSockets** (milestone 5): httpc hands a connection over after
-  `101 Switching Protocols` (`Client.upgrade`), and leaves the frames to
-  the caller. The OpenAI SDK's WebSocket transports, which open their own
-  TLS connections, can move onto it, keeping the `websocket` library for
-  the frames; they check `Sec-WebSocket-Accept` themselves. Over HTTP/2
-  (RFC 8441), sessions would share a connection, but only with servers
-  that send `SETTINGS_ENABLE_CONNECT_PROTOCOL`, h2 knows neither that
-  setting nor the `:protocol` pseudo-header, and a session would share
-  its connection's flow control, GOAWAY and lifetime: worth it only for
-  many sessions to one host.
+- **WebSockets** (milestone 5): HTTP/1.1 RFC 6455 WebSocket client and server
+  support now lives in the optional `navette-ws` package (`Navette_ws`),
+  built on top of `Client.upgrade` / `Server.upgrade` across Eio, Lwt, Async,
+  and OpenSSL. The OpenAI SDK's WebSocket transports can move directly onto
+  `navette-ws`. Remaining optional future work: `permessage-deflate`
+  (RFC 7692) and WebSockets over HTTP/2 (RFC 8441 Extended `CONNECT`, which
+  would require `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `:protocol` in `h2`,
+  and is worth it only for many sessions to one host).
 - **gRPC** (milestone 5): moving gcloud's gRPC client onto httpc. httpc
   gives the response's trailers (`Body.trailers`), and sends
   PINGs while streams are busy (`http2_busy_ping`); the move itself may

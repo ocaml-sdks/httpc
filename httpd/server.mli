@@ -143,6 +143,32 @@ type error =
 
 val error_to_string : error -> string
 
+type encoder_stream = {
+  feed : string -> string option;
+      (** Feeds a chunk of uncompressed bytes, returning any compressed bytes
+          ready to emit. *)
+  finish : unit -> string option;
+      (** Flushes and finalizes the compressed stream, releasing resources. *)
+  close : unit -> unit;
+      (** Releases underlying resources early (e.g. if the stream fails).
+          Must be idempotent. *)
+}
+(** A running incremental content-encoding compressor for {!S.compress} /
+    {!S.compress_response}. Used by pluggable encodings such as [zstd]
+    ([navette-zstd]). *)
+
+type encoder = {
+  encoding : string;
+      (** HTTP content-coding token (case-insensitive), e.g. ["zstd"]. Must
+          be a valid HTTP token and neither ["identity"] nor ["*"]. *)
+  compress_string : string -> string;
+      (** One-shot compression for {!S.String} bodies. *)
+  create_stream : unit -> encoder_stream;
+      (** Incremental compressor for {!S.Stream} bodies. *)
+}
+(** A pluggable [Content-Encoding] encoder passed to {!S.compress} or
+    {!S.compress_response}. *)
+
 (** {1 The server} *)
 
 (** What every driver gives. *)
@@ -190,7 +216,7 @@ module type S = sig
 
   (** A connection handed over after [101 Switching Protocols], for a
       WebSocket for instance. It carries the bytes of the new protocol,
-      both ways, as they are, until {!close} or until the upgrade callback
+      both ways, as they are, until {!Upgraded.close} or until the upgrade callback
       returns. *)
   module Upgraded : sig
     type t
@@ -282,25 +308,32 @@ module type S = sig
   type handler = request -> response io
 
   val compress_response :
-    ?level:int -> ?min_size:int -> request -> response -> response
-  (** [compress_response ?level ?min_size req resp] compresses [resp] with
-      [gzip] or [deflate] when [req]'s [Accept-Encoding] header accepts one
-      (preferring [gzip] on equal quality), updating [Content-Encoding],
-      merging [Vary: Accept-Encoding], and weakening any strong [ETag] to
-      [W/...].
+    ?level:int ->
+    ?min_size:int ->
+    ?encoders:encoder list ->
+    request ->
+    response ->
+    response
+  (** [compress_response ?level ?min_size ?encoders req resp] compresses
+      [resp] with the best encoding accepted by [req]'s [Accept-Encoding]
+      header — preferring any custom [encoders] (such as [zstd] from
+      [navette-zstd]) in list order, then built-in [gzip], then [deflate] on
+      equal quality — updating [Content-Encoding], merging
+      [Vary: Accept-Encoding], and weakening any strong [ETag] to [W/...].
 
       Responses with [Empty] or [Upgrade] bodies, [1xx]/[204]/[304] statuses,
       an existing [Content-Encoding] or [Content-Range] header,
       [Cache-Control: no-transform], or bodies shorter than [min_size] bytes
       (256 by default) are returned unchanged. Eligible responses whose
-      client did not accept [gzip] or [deflate] keep their body and receive
+      client did not accept any offered encoding keep their body and receive
       [Vary: Accept-Encoding]. [Stream] responses are compressed
       incrementally without buffering the whole body. [level] defaults to 6
-      (must be in [1..9], and [min_size] must be non-negative, or
-      [Invalid_argument] is raised). *)
+      (for built-in gzip/deflate; must be in [1..9], and [min_size] must be
+      non-negative, or [Invalid_argument] is raised). *)
 
-  val compress : ?level:int -> ?min_size:int -> handler -> handler
-  (** [compress ?level ?min_size handler] wraps [handler] with
+  val compress :
+    ?level:int -> ?min_size:int -> ?encoders:encoder list -> handler -> handler
+  (** [compress ?level ?min_size ?encoders handler] wraps [handler] with
       {!compress_response}. *)
 
   val connections : t -> int
@@ -314,7 +347,7 @@ module type S = sig
       active responses that have not yet started include [Connection: close]
       and connections close once the current response finishes. If
       connections remain after [timeout] seconds (30 by default; [infinity]
-      waits without limit; [0.] closes immediately), calls {!close}. Raises
+      waits without limit; [0.] closes immediately), calls {!val-close}. Raises
       [Invalid_argument] if [timeout] is negative or [nan]. *)
 
   val close : t -> unit

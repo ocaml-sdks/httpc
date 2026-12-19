@@ -1,0 +1,35 @@
+; Tests for navette-zstd (streaming zstd codec + Httpc / Httpd / Session / Router integration).
+
+(copy_files# ../vrun.ml)
+
+(executable
+ (name test_zstd)
+ (modules vrun test_zstd)
+ (flags
+  (:standard -open Navette_wire))
+ (libraries
+  httpc
+  httpd
+  httpc-session
+  httpd-router
+  navette-kit
+  navette-wire
+  navette-zstd
+  httpc_test_support
+  bigstringaf
+  ipaddr
+  tls
+  x509
+  ptime
+  ptime.clock.os
+  mirage-crypto-rng.unix))
+
+(rule
+ (alias runtest)
+ (package navette-zstd)
+ (action
+  (progn
+   (with-stdout-to
+    test_zstd.output
+    (run %{exe:test_zstd.exe}))
+   (diff test_zstd.expected test_zstd.output))))

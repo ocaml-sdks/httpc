@@ -56,7 +56,11 @@ For higher-level client sessions and server routing on top of any driver:
   [httpd-router]: path routing ([:param], [*wildcard], [scope], automatic
   [HEAD]/[OPTIONS]/[405 Allow]), [Req]/[Resp] helpers, and composable
   middleware (CORS, Basic/Bearer auth, error recovery, [max_body_size],
-  logging, conditional [ETag]/[304], compression).
+  logging, conditional [ETag]/[304], compression);
+- {{:../navette-zstd/Navette_zstd/index.html}[Navette_zstd]}, in
+  [navette-zstd]: optional streaming Zstandard ([Content-Encoding: zstd])
+  decoder and encoder plugging into {!Httpc.Client.config.decoders} and
+  [Httpd.Server.S.compress ~encoders].
 
 This program fetches a page with Eio and prints it:
 

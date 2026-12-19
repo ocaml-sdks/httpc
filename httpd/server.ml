@@ -27,6 +27,18 @@ let default_config =
 
 type error = [ `Ended of string | `Too_large ]
 
+type encoder_stream = Compress.encoder_stream = {
+  feed : string -> string option;
+  finish : unit -> string option;
+  close : unit -> unit;
+}
+
+type encoder = Compress.encoder = {
+  encoding : string;
+  compress_string : string -> string;
+  create_stream : unit -> encoder_stream;
+}
+
 let error_to_string = function
   | `Ended m -> m
   | `Too_large -> "the request's body is too large"
@@ -223,9 +235,16 @@ module type S = sig
   type handler = request -> response io
 
   val compress_response :
-    ?level:int -> ?min_size:int -> request -> response -> response
+    ?level:int ->
+    ?min_size:int ->
+    ?encoders:encoder list ->
+    request ->
+    response ->
+    response
 
-  val compress : ?level:int -> ?min_size:int -> handler -> handler
+  val compress :
+    ?level:int -> ?min_size:int -> ?encoders:encoder list -> handler -> handler
+
   val connections : t -> int
   val drain : ?timeout:float -> t -> unit io
   val close : t -> unit
@@ -536,9 +555,9 @@ module Make (R : RUNNER) = struct
 
   let is_bodiless status = status / 100 = 1 || status = 204 || status = 304
 
-  let compress_response ?(level = 6) ?(min_size = 256) (req : request)
-      (resp : response) =
-    Compress.validate_options ~level ~min_size;
+  let compress_response ?(level = 6) ?(min_size = 256) ?(encoders = [])
+      (req : request) (resp : response) =
+    Compress.validate_options ~level ~min_size ~encoders;
     let eligible =
       (not (is_bodiless resp.status))
       && (not (Compress.has_header resp.headers "content-encoding"))
@@ -553,38 +572,44 @@ module Make (R : RUNNER) = struct
     in
     if not eligible then resp
     else
-      match Compress.negotiate req.headers with
+      let all_encoders =
+        encoders
+        @ [
+            Compress.builtin_encoder ~level Gzip;
+            Compress.builtin_encoder ~level Deflate;
+          ]
+      in
+      match Compress.negotiate_encoders all_encoders req.headers with
       | None ->
           { resp with headers = Compress.add_vary_accept_encoding resp.headers }
-      | Some encoding -> (
+      | Some enc -> (
           let headers =
-            Compress.update_headers_compressed encoding resp.headers
+            Compress.update_headers_compressed enc.encoding resp.headers
           in
           match resp.body with
           | Empty | Upgrade _ -> assert false
           | String s ->
-              let body = String (Compress.compress_string ~level encoding s) in
+              let body = String (enc.compress_string s) in
               { resp with headers; body }
           | Stream { length; next } ->
               let state = ref None in
+              let done_ = ref false in
               let written = ref 0L in
               let get_state () =
                 match !state with
                 | Some st -> st
                 | None ->
-                    let st = Compress.create_stream ~level encoding in
+                    let st = enc.create_stream () in
                     state := Some st;
                     st
               in
               let cleanup () =
-                match !state with
-                | Some st -> Compress.end_stream st
-                | None -> ()
+                match !state with Some st -> st.close () | None -> ()
               in
               let rec compressed_next () =
-                let st = get_state () in
-                if st.done_ then return None
+                if !done_ then return None
                 else
+                  let st = get_state () in
                   R.catch
                     (fun () ->
                       let* piece = next () in
@@ -598,7 +623,9 @@ module Make (R : RUNNER) = struct
                                    "Httpd.Server: response body shorter than \
                                     its length (%Ld of %Ld bytes)"
                                    !written n)
-                          | _ -> return (Compress.stream_finish st))
+                          | _ ->
+                              done_ := true;
+                              return (st.finish ()))
                       | Some "" -> return (Some "")
                       | Some s -> (
                           match length with
@@ -615,7 +642,7 @@ module Make (R : RUNNER) = struct
                               written :=
                                 Int64.add !written
                                   (Int64.of_int (String.length s));
-                              match Compress.stream_feed st s with
+                              match st.feed s with
                               | Some chunk -> return (Some chunk)
                               | None -> compressed_next ())))
                     (fun e ->
@@ -628,11 +655,11 @@ module Make (R : RUNNER) = struct
                 body = Stream { length = None; next = compressed_next };
               })
 
-  let compress ?(level = 6) ?(min_size = 256) handler =
-    Compress.validate_options ~level ~min_size;
+  let compress ?(level = 6) ?(min_size = 256) ?(encoders = []) handler =
+    Compress.validate_options ~level ~min_size ~encoders;
     fun req ->
       let* resp = handler req in
-      return (compress_response ~level ~min_size req resp)
+      return (compress_response ~level ~min_size ~encoders req resp)
 
   type conn_entry = {
     c : Connection.t;

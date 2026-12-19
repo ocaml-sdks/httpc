@@ -386,3 +386,45 @@
    (and
     :with-test
     (>= 1.2.0)))))
+
+(package
+ (name navette-zstd)
+ (synopsis "Optional Zstandard (Content-Encoding: zstd) compression for httpc and httpd")
+ (description
+  "Streaming Zstandard (RFC 8878) decoder and encoder for httpc and httpd backed directly by libzstd (conf-zstd): supports multi-frame streams, window-size DoS caps (ZSTD_d_windowLogMax), and works across all Eio, Lwt, and Async drivers.")
+ (depends
+  (ocaml
+   (>= 4.14))
+  (dune-configurator :build)
+  (bigstringaf
+   (>= 0.9.0))
+  (httpc
+   (= :version))
+  (httpd
+   (= :version))
+  (conf-zstd
+   (>= 1.3.8))
+  (navette-kit
+   (and
+    :with-test
+    (= :version)))
+  (navette-wire
+   (and
+    :with-test
+    (= :version)))
+  (httpc-session
+   (and
+    :with-test
+    (= :version)))
+  (httpd-router
+   (and
+    :with-test
+    (= :version)))
+  (ipaddr :with-test)
+  (tls :with-test)
+  (x509 :with-test)
+  (ptime :with-test)
+  (mirage-crypto-rng
+   (and
+    :with-test
+    (>= 1.2.0)))))

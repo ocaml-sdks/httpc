@@ -157,7 +157,9 @@ module Make (S : Httpd.Server.S) = struct
     type t = S.handler -> S.handler
 
     let apply mws handler = List.fold_right (fun mw h -> mw h) mws handler
-    let compress ?level ?min_size = S.compress ?level ?min_size
+
+    let compress ?level ?min_size ?encoders =
+      S.compress ?level ?min_size ?encoders
 
     let default_headers defaults handler req =
       let* (resp : S.response) = handler req in

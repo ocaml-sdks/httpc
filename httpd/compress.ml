@@ -3,6 +3,18 @@
 
 type encoding = Gzip | Deflate
 
+type encoder_stream = {
+  feed : string -> string option;
+  finish : unit -> string option;
+  close : unit -> unit;
+}
+
+type encoder = {
+  encoding : string;
+  compress_string : string -> string;
+  create_stream : unit -> encoder_stream;
+}
+
 let encoding_name = function Gzip -> "gzip" | Deflate -> "deflate"
 
 let equal_lower a b =
@@ -52,18 +64,23 @@ let parse_q params =
   in
   loop params
 
-(* Negotiate gzip or deflate from all Accept-Encoding request headers.
-   Returns None if no Accept-Encoding header is present or neither coding
-   is acceptable (q > 0). Prefers gzip on equal quality. *)
-let negotiate headers =
+(* Negotiate the best supported encoding from all Accept-Encoding request
+   headers, following RFC 9110 §12.5.3. Returns None if no Accept-Encoding
+   header is present or no offered encoder is acceptable (q > 0). Ties are
+   broken by server preference order (earlier in [encoders] wins). *)
+let negotiate_encoders encoders headers =
   let has_ae = ref false in
-  let q_gzip = ref None in
-  let q_deflate = ref None in
+  let qs = Hashtbl.create 8 in
   let q_star = ref None in
-  let set r q =
-    match !r with
-    | None -> r := Some q
-    | Some prev -> r := Some (Float.max prev q)
+  let set_q name q =
+    match Hashtbl.find_opt qs name with
+    | None -> Hashtbl.replace qs name q
+    | Some prev -> Hashtbl.replace qs name (Float.max prev q)
+  in
+  let set_star q =
+    match !q_star with
+    | None -> q_star := Some q
+    | Some prev -> q_star := Some (Float.max prev q)
   in
   List.iter
     (fun (name, value) ->
@@ -80,20 +97,27 @@ let negotiate headers =
                   | None -> ()
                   | Some q -> (
                       match coding with
-                      | "gzip" | "x-gzip" -> set q_gzip q
-                      | "deflate" -> set q_deflate q
-                      | "*" -> set q_star q
-                      | _ -> ())))
+                      | "*" -> set_star q
+                      | "x-gzip" -> set_q "gzip" q
+                      | c -> set_q c q)))
           (String.split_on_char ',' value)))
     headers;
   if not !has_ae then None
   else
     let fallback = match !q_star with Some q -> q | None -> 0. in
-    let eg = match !q_gzip with Some q -> q | None -> fallback in
-    let ed = match !q_deflate with Some q -> q | None -> fallback in
-    if eg > 0. && eg >= ed then Some Gzip
-    else if ed > 0. then Some Deflate
-    else None
+    let best = ref None in
+    let best_q = ref 0. in
+    List.iter
+      (fun (enc : encoder) ->
+        let lc = String.lowercase_ascii enc.encoding in
+        let q =
+          match Hashtbl.find_opt qs lc with Some q -> q | None -> fallback
+        in
+        if q > !best_q then (
+          best_q := q;
+          best := Some enc))
+      encoders;
+    !best
 
 let has_header headers lower_name =
   List.exists (fun (n, _) -> equal_lower n lower_name) headers
@@ -142,7 +166,7 @@ let weaken_etag value =
   let v = String.trim value in
   if String.length v > 0 && v.[0] = '"' then "W/" ^ v else value
 
-let update_headers_compressed encoding headers =
+let update_headers_compressed encoding_name headers =
   let headers =
     List.filter_map
       (fun (n, v) ->
@@ -152,7 +176,7 @@ let update_headers_compressed encoding headers =
       headers
   in
   let headers = add_vary_accept_encoding headers in
-  headers @ [ ("content-encoding", encoding_name encoding) ]
+  headers @ [ ("content-encoding", String.lowercase_ascii encoding_name) ]
 
 (* RFC 1952 gzip 10-byte header: ID1=1f ID2=8b CM=08 FLG=00 MTIME=0 XFL=0 OS=ff *)
 let gzip_header = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
@@ -289,8 +313,30 @@ let stream_finish st =
     Some chunk)
   else None
 
-let validate_options ~level ~min_size =
+let builtin_encoder ~level encoding =
+  {
+    encoding = encoding_name encoding;
+    compress_string = (fun s -> compress_string ~level encoding s);
+    create_stream =
+      (fun () ->
+        let st = create_stream ~level encoding in
+        {
+          feed = (fun s -> stream_feed st s);
+          finish = (fun () -> stream_finish st);
+          close = (fun () -> end_stream st);
+        });
+  }
+
+let validate_options ~level ~min_size ~encoders =
   if level < 1 || level > 9 then
     invalid_arg "Httpd.Server.compress: level must be between 1 and 9";
   if min_size < 0 then
-    invalid_arg "Httpd.Server.compress: min_size must be non-negative"
+    invalid_arg "Httpd.Server.compress: min_size must be non-negative";
+  List.iter
+    (fun (e : encoder) ->
+      let lc = String.lowercase_ascii e.encoding in
+      if (not (Navette_kit.Headers.is_name e.encoding)) || lc = "identity" then
+        invalid_arg
+          (Printf.sprintf "Httpd.Server.compress: invalid encoder encoding %S"
+             e.encoding))
+    encoders

@@ -104,6 +104,17 @@ type proxy = Proxy.config =
 type cleartext = Cleartext_anywhere | Cleartext_local | No_cleartext
 type protocol = [ `Http1 | `Http2 | `Http2_cleartext ]
 
+type decoder_instance = {
+  next :
+    unit ->
+    [ `Output of Bigstringaf.t * int * int | `Await | `End | `Error of string ];
+  input : Bigstringaf.t -> off:int -> len:int -> unit;
+  finish : unit -> unit;
+  close : unit -> unit;
+}
+
+type decoder = { encoding : string; create : unit -> decoder_instance }
+
 type config = {
   max_connections : int;
   idle_timeout : float;
@@ -121,6 +132,7 @@ type config = {
   read_timeout : float;
   fail_fast : float;
   decompress : bool;
+  decoders : decoder list;
   max_decompressed : int;
   proxy : proxy;
   cleartext : cleartext;
@@ -145,6 +157,7 @@ let default_config =
     read_timeout = 60.;
     fail_fast = 0.;
     decompress = false;
+    decoders = [];
     max_decompressed = 64 * 1024 * 1024;
     proxy = From_env;
     cleartext = Cleartext_local;
@@ -159,6 +172,45 @@ let default_config =
         "session";
       ];
   }
+
+let gunzip_decoder () =
+  let g = Gunzip.create () in
+  {
+    next = (fun () -> Gunzip.next g);
+    input = (fun buf ~off ~len -> Gunzip.input g buf ~off ~len);
+    finish = (fun () -> Gunzip.finish g);
+    close = (fun () -> Gunzip.close g);
+  }
+
+let validate_and_build_accept_encoding decoders =
+  let rec dedup acc = function
+    | [] -> List.rev acc
+    | name :: rest ->
+        let lc = String.lowercase_ascii name in
+        if List.mem lc acc then dedup acc rest else dedup (lc :: acc) rest
+  in
+  List.iter
+    (fun (d : decoder) ->
+      let lc = String.lowercase_ascii d.encoding in
+      if (not (Navette_kit.Headers.is_name d.encoding)) || lc = "identity" then
+        invalid_arg
+          (Printf.sprintf "Httpc.Client.create: invalid decoder encoding %S"
+             d.encoding))
+    decoders;
+  let names =
+    dedup [] (List.map (fun (d : decoder) -> d.encoding) decoders @ [ "gzip" ])
+  in
+  String.concat ", " names
+
+let find_decoder decoders coding =
+  match
+    List.find_opt
+      (fun (d : decoder) -> String.lowercase_ascii d.encoding = coding)
+      decoders
+  with
+  | Some d -> Some d.create
+  | None -> (
+      match coding with "gzip" | "x-gzip" -> Some gunzip_decoder | _ -> None)
 
 type error = {
   sent : bool;
@@ -465,6 +517,7 @@ module Make (R : RUNNER) = struct
   type t = {
     config : config;
     sensitive : string list; (* [config.sensitive_headers] in lowercase *)
+    accept_encoding : string;
     tls : tls;
     certificate : certificate option;
     proxy : https:bool -> host:string -> (Proxy.t option, string) result;
@@ -487,9 +540,11 @@ module Make (R : RUNNER) = struct
     then
       invalid_arg
         "Httpc.Client.create: http2_idle_ping_interval must be positive";
+    let accept_encoding = validate_and_build_accept_encoding config.decoders in
     {
       config;
       sensitive = List.map String.lowercase_ascii config.sensitive_headers;
+      accept_encoding;
       tls;
       certificate;
       proxy = Proxy.resolve config.proxy;
@@ -1794,15 +1849,22 @@ module Make (R : RUNNER) = struct
       read_timeout : float;
       timer : float -> (unit -> unit) -> unit -> unit;
       stalled : unit -> unit; (* after a read's timeout *)
-      mutable gunzip : Gunzip.t option; (* the body is decompressed *)
+      mutable decoder : decoder_instance option; (* the body is decompressed *)
       max_decompressed : int;
       mutable decompressed : int; (* bytes given so far, decompressed *)
     }
 
+    let close_decoder b =
+      match b.decoder with
+      | Some d ->
+          b.decoder <- None;
+          d.close ()
+      | None -> ()
+
     let abort b =
       if not b.ended then (
         b.ended <- true;
-        Option.iter Gunzip.close b.gunzip;
+        close_decoder b;
         (* Over HTTP/1.1, the connection closes with the request. *)
         if Connection.protocol b.conn.c <> Some `Http2 then b.conn.shut <- true;
         Connection.abort b.r;
@@ -1833,7 +1895,7 @@ module Make (R : RUNNER) = struct
                     | Some e -> settle (Error e)
                     | None ->
                         b.ended <- true;
-                        if b.gunzip = None then b.complete <- true;
+                        if b.decoder = None then b.complete <- true;
                         settle (Ok None));
                 (* The time without a byte, while the caller waits. *)
                 if (not !settled) && Float.is_finite b.read_timeout then
@@ -1870,7 +1932,9 @@ module Make (R : RUNNER) = struct
             ~on_chunk:(fun _ ~off:_ ~len -> if !now then chunk := len)
             ~on_eof:(fun () -> if !now then at_end := true);
           now := false;
-          if !at_end && b.error = None then b.ended <- true
+          if !at_end && b.error = None then (
+            b.ended <- true;
+            close_decoder b)
           else if !chunk > 0 && !chunk <= left then drop (left - !chunk)
           else abort b
       in
@@ -1885,17 +1949,18 @@ module Make (R : RUNNER) = struct
       return (Error e)
 
     let rec next_slice b =
-      match (b.gunzip, b.error) with
+      match (b.decoder, b.error) with
       | None, _ -> raw_slice b
       | Some _, Some e -> return (Error e)
-      | Some g, None -> (
-          match Gunzip.next g with
+      | Some d, None -> (
+          match d.next () with
           | `Output (buf, off, len) ->
               b.decompressed <- b.decompressed + len;
               if b.decompressed > b.max_decompressed then
                 fail b (`Too_large b.max_decompressed)
               else return (Ok (Some { buf; off; len }))
           | `End ->
+              close_decoder b;
               b.complete <- true;
               return (Ok None)
           | `Error m -> fail b (`Decompression m)
@@ -1903,15 +1968,15 @@ module Make (R : RUNNER) = struct
               let* chunk = raw_slice b in
               match chunk with
               | Ok (Some { buf; off; len }) ->
-                  Gunzip.input g buf ~off ~len;
+                  d.input buf ~off ~len;
                   next_slice b
               | Ok None ->
-                  Gunzip.finish g;
+                  d.finish ();
                   next_slice b
               | Error e -> return (Error e)))
 
     let iter_slices b f =
-      match (b.gunzip, b.error) with
+      match (b.decoder, b.error) with
       | _, Some e -> return (Error e)
       | None, None when b.ended -> return (Ok ())
       | None, None -> (
@@ -2024,7 +2089,7 @@ module Make (R : RUNNER) = struct
     let to_string ?(max = max_int) b =
       if max < 0 then fail b (`Too_large max)
       else
-        match (b.gunzip, b.error) with
+        match (b.decoder, b.error) with
         | _, Some e -> return (Error e)
         | None, None when b.ended -> return (Ok "")
         | None, None ->
@@ -2262,7 +2327,8 @@ module Make (R : RUNNER) = struct
       else ("Host", u.authority) :: headers
     in
     let headers =
-      if gzip then headers @ [ ("Accept-Encoding", "gzip") ] else headers
+      if gzip then headers @ [ ("Accept-Encoding", t.accept_encoding) ]
+      else headers
     in
     let headers =
       match upgrade with
@@ -2342,7 +2408,7 @@ module Make (R : RUNNER) = struct
               read_timeout;
               timer = deadline t;
               stalled = (fun () -> check_alive t h conn);
-              gunzip = None;
+              decoder = None;
               max_decompressed = t.config.max_decompressed;
               decompressed = 0;
             }
@@ -2562,15 +2628,15 @@ module Make (R : RUNNER) = struct
            Not a body that cannot be there (204, 304), nor one with other
            codings, which comes as it is. *)
         let headers =
-          if
-            gzip && resp.status <> 204 && resp.status <> 304
-            &&
+          if gzip && resp.status <> 204 && resp.status <> 304 then
             match content_codings resp.headers with
-            | [ ("gzip" | "x-gzip") ] -> true
-            | _ -> false
-          then (
-            body.gunzip <- Some (Gunzip.create ());
-            strip [ "content-encoding"; "content-length" ] resp.headers)
+            | [ coding ] -> (
+                match find_decoder t.config.decoders coding with
+                | Some make_dec ->
+                    body.decoder <- Some (make_dec ());
+                    strip [ "content-encoding"; "content-length" ] resp.headers
+                | None -> resp.headers)
+            | _ -> resp.headers
           else resp.headers
         in
         return (Ok { status = resp.status; headers; body })

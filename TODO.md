@@ -61,7 +61,8 @@ is not worth it.
 (`navette-eio-ssl`, `navette-lwt-ssl`), with `Expect: 100-continue`,
 HTTP/1.1 `101` protocol upgrades, HTTP/1.1 and HTTP/2 response trailers,
 optional gzip/deflate response compression (`S.compress` /
-`S.compress_response`), per-body cumulative byte caps (`Body.set_limit`),
+`S.compress_response`) and pluggable encoders (such as `navette-zstd` for
+`Content-Encoding: zstd`), per-body cumulative byte caps (`Body.set_limit`),
 default TLS 1.3 session resumption (`Httpd.Server.ticket_cache` for
 ocaml-tls; built-in for OpenSSL), HTTP/2 control/reset rate limiting,
 conformance tests, external `curl` / `openssl` / `h2spec` interop checks

@@ -273,6 +273,7 @@ let run_seed seed =
     {
       C.max_connections = 1 + Random.State.int rng 4;
       decompress = false;
+      decoders = [];
       max_decompressed = C.default_config.max_decompressed;
       idle_timeout = 1. +. Random.State.float rng 30.;
       http2_idle_timeout = 0.;

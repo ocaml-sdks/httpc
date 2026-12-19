@@ -25,6 +25,11 @@ The first version.
   helpers, and composable `Middleware` (CORS, Basic/Bearer auth, error
   recovery, `max_body_size`, logging, conditional `ETag`/`304`,
   compression).
+- `navette-zstd`, `Navette_zstd`: optional streaming Zstandard
+  (`Content-Encoding: zstd`, RFC 8878) decoder and encoder backed directly
+  by `libzstd` (`conf-zstd`), with multi-frame support and
+  `ZSTD_d_windowLogMax` DoS capping; plugs into `Httpc.Client.config.decoders`
+  and `Httpd.Server.S.compress ~encoders` across all drivers.
 - `navette-wire`: httpc's copies of httpun and h2, from forks with fixes
   not released upstream, under other names, the signature of the
   drivers' runners (`Runner.S`), and a reader of the HTTP/2 frames that

@@ -33,6 +33,11 @@
  (modules gunzip fuzz_gunzip)
  (libraries unix bigstringaf camlzip))
 
+(executable
+ (name fuzz_zstd)
+ (modules fuzz_zstd)
+ (libraries unix bigstringaf navette-zstd))
+
 ; The whole client and server, over the tests' virtual runner.
 
 (copy_files# ../test/vrun.ml)
@@ -150,3 +155,11 @@
    (run %{exe:fuzz_httpd.exe} corpus/httpd)
    (run %{exe:fuzz_httpd_streams.exe} corpus/httpd_streams)
    (run %{exe:fuzz_tls_server.exe} corpus/tls_server))))
+
+(rule
+ (alias runtest)
+ (package navette-zstd)
+ (deps
+  (source_tree corpus/zstd))
+ (action
+  (run %{exe:fuzz_zstd.exe} corpus/zstd)))

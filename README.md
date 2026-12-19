@@ -57,6 +57,10 @@ For higher-level APIs over any driver (`Httpc_*` / `Httpd_*`):
   `OPTIONS` and `405 Allow`, request/response helpers (`Req`, `Resp`), and
   composable middleware (`CORS`, Basic/Bearer auth, error recovery, body
   limits, logging, conditional `ETag`/`304`, compression).
+- `navette-zstd` (`Navette_zstd`): optional Zstandard (`Content-Encoding: zstd`,
+  RFC 8878) streaming decoder and encoder backed directly by `libzstd`
+  (`conf-zstd`), plugging into `Httpc.Client.config.decoders` and
+  `Httpd.Server.S.compress ~encoders` across all drivers.
 
 URLs are plain strings across all packages so nothing is normalized or
 re-encoded behind the caller's back (which would break signed requests such

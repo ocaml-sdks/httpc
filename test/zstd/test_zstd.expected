@@ -1,0 +1,26 @@
+== navette-zstd unit & framing
+zstd major >= 1: true
+empty raw: true
+empty frame roundtrip: true
+small: oneshot=true stream=true splits=true smaller=true
+big-repeat: oneshot=true stream=true splits=true smaller=true
+binary: oneshot=true stream=true splits=true smaller=true
+multi-frame: true
+truncated err=true
+garbage err=true
+trailing garbage err=true
+max cap enforced=true
+window_log_max cap enforced=true default_ok=true
+invalid args level=true wlog=true buf=true
+== e2e HTTP/1.1
+auto-zstd str: 200 ok=true
+auto-zstd stream: 200 ok=true
+raw zstd: 200 ce=zstd vary=Accept-Encoding etag=W/"s1" dec=true
+gzip fallback: 200 ok=true
+bomb capped: Too_large 8192
+== e2e HTTP/2
+auto-zstd str: 200 ok=true
+auto-zstd stream: 200 ok=true
+raw zstd: 200 ce=zstd vary=Accept-Encoding etag=W/"s1" dec=true
+gzip fallback: 200 ok=true
+bomb capped: Too_large 8192

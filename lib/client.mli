@@ -247,6 +247,35 @@ type proxy =
           the hosts in [no_proxy], a list in the format of [NO_PROXY]. The
           environment is not read. *)
 
+type decoder_instance = {
+  next :
+    unit ->
+    [ `Output of Bigstringaf.t * int * int | `Await | `End | `Error of string ];
+      (** - [`Output (buf, off, len)]: [len] bytes of decoded output (at least
+            one), valid until the next call to [next] or [close];
+          - [`Await]: all input supplied so far has been consumed; call
+            [input] with the next slice or [finish] at EOF;
+          - [`End]: the stream ended cleanly;
+          - [`Error m]: malformed or truncated compressed data. *)
+  input : Bigstringaf.t -> off:int -> len:int -> unit;
+      (** Supplies the next compressed slice after [`Await]. The bytes remain
+          valid until [next] returns [`Await] again. *)
+  finish : unit -> unit;  (** Signals EOF after [`Await]. *)
+  close : unit -> unit;  (** Frees underlying resources. Must be idempotent. *)
+}
+(** A running incremental content-encoding decoder, taking compressed slices
+    as they arrive and yielding decompressed slices of at most a fixed buffer
+    size. Used by {!decoder} for pluggable encodings such as [zstd]
+    ([navette-zstd]). *)
+
+type decoder = {
+  encoding : string;
+      (** HTTP content-coding token (case-insensitive), e.g. ["zstd"]. Must
+          be a valid HTTP token and neither ["identity"] nor ["*"]. *)
+  create : unit -> decoder_instance;
+}
+(** A pluggable [Content-Encoding] decoder registered in {!config.decoders}. *)
+
 type config = {
   max_connections : int;
       (** The most connections to one host, open or opening. A connection
@@ -359,21 +388,25 @@ type config = {
           connection that opens ends it, and requests already waiting are
           not affected. [0.] turns it off. *)
   decompress : bool;
-      (** Whether requests ask for gzip, and decompress what comes back. A
-          request can decide for itself (see {!S.with_response}). A request
-          does not ask for gzip when it has its own [Accept-Encoding]
-          header, in which case the caller gets the body as the server sent
-          it, nor when it has a [Range] header, nor for HEAD.
+      (** Whether requests ask for decompression, and decompress what comes
+          back. A request can decide for itself (see {!S.with_response}). A
+          request does not ask when it has its own [Accept-Encoding] header,
+          in which case the caller gets the body as the server sent it, nor
+          when it has a [Range] header, nor for HEAD.
 
-          A response whose only [Content-Encoding] is [gzip] (or [x-gzip])
-          is decompressed as its body is read. Its headers then lose
-          [Content-Encoding] and [Content-Length], which describe the
-          compressed body. A response with another encoding, such as [br],
-          or [gzip, gzip], comes as it is, and so do 204 and 304 responses.
-          A body may hold several gzip members, one after the other.
-          Anything else after them, a member cut short, or a wrong checksum
-          fails the body with [`Decompression]. An empty body stays
-          empty. *)
+          By default httpc advertises [Accept-Encoding: gzip] and decodes
+          [gzip] / [x-gzip]. Additional encodings registered in {!decoders}
+          (such as [zstd] from [navette-zstd]) are advertised ahead of [gzip]
+          and decoded the same way. A response whose single [Content-Encoding]
+          matches a supported coding is decompressed as its body is read, and
+          its [Content-Encoding] and [Content-Length] headers are removed. A
+          response with an unsupported or stacked coding (such as
+          [gzip, gzip]) comes as it is, and so do 204 and 304 responses. *)
+  decoders : decoder list;
+      (** Additional pluggable [Content-Encoding] decoders (empty by default).
+          When [decompress] is enabled, their coding names are advertised in
+          [Accept-Encoding] ahead of the built-in [gzip] decoder, and matching
+          responses are decompressed subject to {!max_decompressed}. *)
   max_decompressed : int;
       (** The most bytes that a decompressed body may give. Past that, the
           body fails with [`Too_large], and the request ends, as with
@@ -605,8 +638,8 @@ module type S = sig
     (** [len] bytes of [buf], from [off]. *)
 
     val next_slice : t -> (slice option, error) result io
-    (** As {!next}, without copying the piece. The slice stays valid until
-        the next call on this body ({!next}, {!next_slice}, {!iter_slices},
+    (** As {!val-next}, without copying the piece. The slice stays valid until
+        the next call on this body ({!val-next}, {!next_slice}, {!iter_slices},
         {!abort} or {!to_string}). A decompressed body gives slices of at most
         16 KiB. *)
 
@@ -631,7 +664,7 @@ module type S = sig
 
     val trailers : t -> (string * string) list
     (** The response's trailers: headers that the server sends after the
-        body, such as gRPC's [grpc-status]. They are known once {!next},
+        body, such as gRPC's [grpc-status]. They are known once {!val-next},
         {!next_slice} or {!to_string} has reached the body's end. Before
         that, after an error or {!abort}, and for a response without
         trailers, this is [[]].
@@ -720,7 +753,7 @@ module type S = sig
   (** A connection handed over after [101 Switching Protocols], for a
       WebSocket for instance. It carries the bytes of the new protocol,
       both ways, as they are. The connection is yours, out of the pool,
-      until {!close}. *)
+      until {!Upgraded.close}. *)
   module Upgraded : sig
     type t
 

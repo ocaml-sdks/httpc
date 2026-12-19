@@ -148,7 +148,8 @@ module Make (S : Httpd.Server.S) : sig
     val apply : t list -> S.handler -> S.handler
     (** [apply [m1; m2] h] is [m1 (m2 h)] ([m1] runs outermost). *)
 
-    val compress : ?level:int -> ?min_size:int -> t
+    val compress :
+      ?level:int -> ?min_size:int -> ?encoders:Httpd.Server.encoder list -> t
     (** Wraps {!S.compress}. *)
 
     val default_headers : Navette_kit.Headers.t -> t

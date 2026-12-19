@@ -55,41 +55,45 @@ is not worth it.
   over http:// after the handshake, cache them, and choose what a failed
   fetch means. Worth doing as an option if someone asks.
 
+## Server (`httpd`)
+
+`httpd` serves HTTP/1.1 and HTTP/2 across Eio, Lwt, Async, and OpenSSL
+(`navette-eio-ssl`, `navette-lwt-ssl`), with `Expect: 100-continue`,
+HTTP/1.1 `101` protocol upgrades, default TLS 1.3 session resumption
+(`Httpd.Server.ticket_cache` for ocaml-tls; built-in for OpenSSL),
+HTTP/2 control/reset rate limiting, conformance tests, and AFL++ fuzzing.
+Remaining items:
+
+- **HTTP/1.1 response trailers**: currently dropped over HTTP/1.1 (sent over
+  HTTP/2); emit a chunked trailer section when a handler supplies trailers.
+- **Response compression**: optional gzip/deflate helper for handlers that
+  want automatic `Accept-Encoding` negotiation.
+- **External interop checks**: run `h2spec` / `curl` / `nghttp` against
+  `httpd` in addition to the built-in conformance suite.
+
 ## Performance
 
-- **ocaml-ssl's release.** Session resumption and read-ahead
+- **ocaml-ssl's release.** Client session resumption and read-ahead
   (`Ssl.set_read_ahead`; a large HTTP/1.1 download takes about 11% less
   CPU) with OpenSSL need functions merged in ocaml-ssl
   (savonet/ocaml-ssl#190, #199) but not released. The drivers had them,
   with ocaml-ssl pinned: the branch `openssl-unreleased` keeps that code,
   to merge back once ocaml-ssl is released.
-- **One copy fewer when reading.** With OpenSSL or plain TCP, the bytes
-  a socket gives now go straight to httpun's or h2's buffer, and a
-  download allocates 1.3 bytes for each byte of body, down from 2.3
-  (`bench/run.sh` prints it). With ocaml-tls it allocates 7.6, mostly
-  in ocaml-tls's decryption. `Body.next_slice` gives each chunk as a
-  slice of the codec's bigstring, without the string that `Body.next`
-  makes. In the bench, which drops the body
-  (`BENCH_READ=next_slice bench/run.sh`), a download with OpenSSL then
-  allocates 0.3 bytes for each byte, and takes 1.8 user instructions a
-  byte instead of 4.3 over HTTP/1.1, 3.8 instead of 8.9 over HTTP/2:
-  about half the CPU. With ocaml-tls, it allocates 6.7 bytes a byte, and
-  takes 11% fewer instructions. A 1 KiB response allocates 1.1 KB less,
-  for the same instructions.
-- **Received HTTP/2 data without a copy.** h2 copied each DATA frame's
-  payload out of its read buffer, since its body reader lets the
-  application read when it likes. The fork's `pr/data-view` adds
-  `Body.Reader.schedule_read_in_place`: a frame that comes while a read
-  waits is handed over as a slice of the bytes read, and httpc leaves those
-  bytes where they are until the caller reads again. For the caller to be
-  waiting, the reading task yields (`RUNNER.yield`) after handing a caller
-  its response or a chunk. A 64 MiB download from lighttpd over OpenSSL
-  and HTTP/2 then takes 2.3 user instructions a byte instead of 4.0, with
-  2 major collections instead of 62; with ocaml-tls, 3% fewer. Against
-  Go's server (`bench/run_h2.sh`, 1 MiB downloads), user instructions go
-  from 27% fewer (100 at once, in clear, Eio) to 8% more (one at a time,
-  OpenSSL, Eio), and major collections nearly vanish but with ocaml-tls.
-  To do: propose the branch upstream, then pin its release. (Adaptive
-  yielding on handover, lazy deadline timer reuse across requests, reusable
-  spare buffers for pinned swaps, and synchronous zero-copy `Body.to_string`
-  / `Body.iter_slices` are now implemented.)
+- **Upstreaming vendored `httpun` and `ocaml-h2` patches.** The conformance
+  and performance branches (`pr/*` on `ocaml-sdks/httpun` and
+  `ocaml-sdks/ocaml-h2`, with drafts in `~/tmp/upstreaming/`) cover
+  `Body.Reader.schedule_read_in_place`, direct `Fixed_body` and split-frame
+  fast paths, `Client_connection.request_with_string`, the reusable 80 KiB
+  DATA staging buffer + per-stream flush budget cap, FIFO cleanup queue,
+  and `Int.compare` in the scheduler. To do: open the remaining upstream PRs
+  and drop the corresponding fork patches once released.
+- **Zero-copy streaming and timer reuse (done, benchmarked).** `httpc` and
+  `httpd` now include direct-to-plain socket reads, reusable spare buffers
+  for pinned swaps, adaptive handover yielding, lazy per-duration deadline
+  timer reuse, zero-copy Lwt/OpenSSL `write_bigstring`, and synchronous
+  zero-copy `Body.to_string` / `Body.iter_slices` (reaching ~3.1 GiB/s `h2c`
+  and ~1.15 GiB/s `h2/openssl` on 1 MiB loopback `bench_httpd` runs).
+- **OpenSSL serial `n=1` latency.** On single-stream 1 KiB round-trips,
+  `eio-ssl` and `lwt_ssl` still spend extra overhead on optimistic
+  `SSL_read` → `SSL_ERROR_WANT_READ` → retry exception loops; worth
+  revisiting if `eio-ssl` / `lwt_ssl` expose a non-throwing poll path.

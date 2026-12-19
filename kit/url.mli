@@ -1,6 +1,14 @@
 (** Absolute http and https URLs, read to send a request, or to read the
     target of one that came in absolute form. A URL is not printed back
-    from its parts: the target is kept as it was written. *)
+    from its parts: the target is kept as it was written.
+
+    URLs are plain strings so that percent-encoding is never normalized behind
+    the caller's back (e.g. for signed requests) and {!Navette_kit} has no
+    external dependencies. Callers using the [uri] opam package can pass
+    [Uri.to_string u] (without [userinfo], which {!parse} refuses) and parse
+    results back with [Uri.of_string] (note that a server target starting with
+    ["//"] is treated as a scheme-relative host by [Uri.of_string]; use
+    {!Query} for server targets). *)
 
 type t = {
   https : bool;

@@ -10,7 +10,9 @@
     cookies, safe redirect following, idempotent retries with [Retry-After],
     encoded bodies (form, JSON, multipart), and a per-attempt [prepare] hook
     (for request signers such as AWS SigV4) on top of {!Httpc.Client.S} and
-    {!Navette_kit}. *)
+    {!Navette_kit}. URLs are plain strings so nothing is re-encoded behind
+    the caller's back; if you use the [uri] opam package, pass
+    [Uri.to_string u] (without [userinfo] credentials). *)
 
 module Make (C : Httpc.Client.S) : sig
   type t

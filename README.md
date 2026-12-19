@@ -58,6 +58,16 @@ For higher-level APIs over any driver (`Httpc_*` / `Httpd_*`):
   composable middleware (`CORS`, Basic/Bearer auth, error recovery, body
   limits, logging, conditional `ETag`/`304`, compression).
 
+URLs are plain strings across all packages so nothing is normalized or
+re-encoded behind the caller's back (which would break signed requests such
+as AWS SigV4) and so `navette-kit` stays free of external dependencies. If
+your code uses the `uri` opam package, convert at the boundary with
+`Uri.to_string` (stripping any `userinfo` credentials, which httpc refuses
+in favour of `Authorization` headers) and `Uri.of_string` (note that raw
+server targets starting with `//` are parsed as scheme-relative hosts by
+`Uri.of_string`; prefer `Req.path` / `Req.query_params` or
+`Navette_kit.Query` for server targets).
+
 This program fetches a page with Eio and prints it:
 
 ```ocaml

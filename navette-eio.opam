@@ -22,6 +22,8 @@ depends: [
   "fmt"
   "ca-certs"
   "mirage-crypto-rng" {>= "1.2.0"}
+  "httpc-session" {with-test & = version}
+  "httpd-router" {with-test & = version}
   "eio_main" {with-test}
   "odoc" {with-doc}
 ]

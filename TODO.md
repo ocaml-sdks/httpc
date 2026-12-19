@@ -61,10 +61,37 @@ is not worth it.
 (`navette-eio-ssl`, `navette-lwt-ssl`), with `Expect: 100-continue`,
 HTTP/1.1 `101` protocol upgrades, HTTP/1.1 and HTTP/2 response trailers,
 optional gzip/deflate response compression (`S.compress` /
-`S.compress_response`), default TLS 1.3 session resumption
-(`Httpd.Server.ticket_cache` for ocaml-tls; built-in for OpenSSL),
-HTTP/2 control/reset rate limiting, conformance tests, external `curl` /
-`openssl` / `h2spec` interop checks (`checks/interop/`), and AFL++ fuzzing.
+`S.compress_response`), per-body cumulative byte caps (`Body.set_limit`),
+default TLS 1.3 session resumption (`Httpd.Server.ticket_cache` for
+ocaml-tls; built-in for OpenSSL), HTTP/2 control/reset rate limiting,
+conformance tests, external `curl` / `openssl` / `h2spec` interop checks
+(`checks/interop/`), and AFL++ fuzzing.
+
+## High-level API (`navette-kit`, `httpc-session`, `httpd-router`)
+
+Implemented across all three layers:
+
+- **`navette-kit`** (stdlib-only, OCaml 4.14+, JSOO/Wasm-safe): methods,
+  headers, URLs & RFC 3986 resolution, percent-encoding, query strings,
+  forms, media types, RFC 9110 dates & `Retry-After`, RFC 8288 `Link`,
+  Basic/Bearer auth & challenges + `constant_time_equal`,
+  `Content-Disposition` (RFC 6266/8187), `multipart/form-data`, RFC 6265
+  cookies & lock-free `Jar`, redirect rules, and retry backoff — with
+  unit tests and AFL++ target `fuzz_kit`.
+- **`httpc-session`** (`Httpc_session.Make`): base URLs, default headers,
+  credentials, cookie jar, safe redirects, idempotent retries with
+  `Retry-After` and timeout budgets, typed bodies, and last-step
+  `~prepare` signing hook (verified with AWS SigV4 test vectors and
+  HTTP/1.1 & HTTP/2 wire-guarantee tests).
+- **`httpd-router`** (`Httpd_router.Make`): path router (`:param`,
+  `*wildcard`, `scope`, automatic `HEAD`/`OPTIONS`/`405 Allow`), `Req` /
+  `Resp` helpers, and composable middleware (`cors`, `basic_auth`,
+  `bearer_auth`, `recover`, `max_body_size`, `default_headers`, `logger`,
+  `conditional` ETag/304, `compress`), with `Vrun` and real-socket
+  Eio/Lwt/Async integration tests.
+- **Not yet included (add if needed):** static file serving with range
+  requests (`206 Partial Content`), streaming multipart body encoding for
+  very large uploads, and `SameSite` enforcement in `Cookie.Jar`.
 
 ## Performance
 

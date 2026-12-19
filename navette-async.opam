@@ -23,6 +23,8 @@ depends: [
   "bigstringaf"
   "ca-certs"
   "mirage-crypto-rng" {>= "1.2.0"}
+  "httpc-session" {with-test & = version}
+  "httpd-router" {with-test & = version}
   "odoc" {with-doc}
 ]
 build: [

@@ -145,6 +145,14 @@
   ca-certs
   (mirage-crypto-rng
    (>= 1.2.0))
+  (httpc-session
+   (and
+    :with-test
+    (= :version)))
+  (httpd-router
+   (and
+    :with-test
+    (= :version)))
   (eio_main :with-test)))
 
 (package
@@ -169,7 +177,15 @@
   bigstringaf
   ca-certs
   (mirage-crypto-rng
-   (>= 1.2.0))))
+   (>= 1.2.0))
+  (httpc-session
+   (and
+    :with-test
+    (= :version)))
+  (httpd-router
+   (and
+    :with-test
+    (= :version)))))
 
 (package
  (name navette-async)
@@ -199,7 +215,15 @@
   bigstringaf
   ca-certs
   (mirage-crypto-rng
-   (>= 1.2.0))))
+   (>= 1.2.0))
+  (httpc-session
+   (and
+    :with-test
+    (= :version)))
+  (httpd-router
+   (and
+    :with-test
+    (= :version)))))
 
 (package
  (name navette-eio-ssl)

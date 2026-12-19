@@ -60,3 +60,31 @@
     test_httpd_eio.output
     (run %{exe:test_httpd_eio.exe}))
    (diff test_httpd_eio.expected test_httpd_eio.output))))
+
+(executable
+ (name test_session_router_eio)
+ (modules test_session_router_eio)
+ (libraries
+  httpc
+  httpd
+  httpc-session
+  httpd-router
+  navette-eio.httpc
+  navette-eio.httpd
+  httpc_test_support
+  session_router_suite
+  tls
+  x509
+  ptime.clock.os
+  eio
+  eio_main))
+
+(rule
+ (alias runtest)
+ (package navette-eio)
+ (action
+  (progn
+   (with-stdout-to
+    test_session_router_eio.output
+    (run %{exe:test_session_router_eio.exe}))
+   (diff test_session_router_eio.expected test_session_router_eio.output))))

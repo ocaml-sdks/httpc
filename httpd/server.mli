@@ -66,7 +66,7 @@
 
     {1 Trailers}
 
-    Response trailers supplied via {!S.response} are sent as trailing [HEADERS]
+    Response trailers supplied via {!S.val-response} are sent as trailing [HEADERS]
     over HTTP/2 and as a chunked trailer section over HTTP/1.1 (which switches
     the response to [Transfer-Encoding: chunked]). Over HTTP/1.0, response
     trailers are dropped. *)

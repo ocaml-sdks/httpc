@@ -1,0 +1,18 @@
+== lwt http1
+hello: 200 {"hello":"alice","proto":"http1"}
+304: 304 set-cookie=true body=""
+login->whoami: 200 http1:tok42
+flaky-retry: 200 recovered
+secret: get=401 opt=401 ok=200:classified
+multipart: 200 k=v
+stream-limit: 413 stream too large
+cors: ok=204:https://ok.test denied=403
+== lwt https h2
+hello: 200 {"hello":"alice","proto":"http2"}
+304: 304 set-cookie=true body=""
+login->whoami: 200 http2:tok42
+flaky-retry: 200 recovered
+secret: get=401 opt=401 ok=200:classified
+multipart: 200 k=v
+stream-limit: 413 stream too large
+cors: ok=204:https://ok.test denied=403

@@ -2,6 +2,11 @@
 
 (copy_files# ../vrun.ml)
 
+(library
+ (name session_router_suite)
+ (modules session_router_suite)
+ (libraries httpc httpd httpc-session httpd-router navette-kit))
+
 (executable
  (name test_router)
  (modules vrun test_router)

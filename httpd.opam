@@ -15,11 +15,11 @@ depends: [
   "navette-wire" {= version}
   "bigstringaf" {>= "0.9.0"}
   "tls" {>= "2.0"}
+  "ptime"
   "httpc" {with-test & = version}
   "angstrom" {with-test}
   "x509" {with-test}
   "ipaddr" {with-test}
-  "ptime" {with-test}
   "mirage-crypto-rng" {with-test & >= "1.2.0"}
   "odoc" {with-doc}
 ]

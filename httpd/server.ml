@@ -31,6 +31,105 @@ let error_to_string = function
   | `Ended m -> m
   | `Too_large -> "the request's body is too large"
 
+type ticket_entry = {
+  id : string;
+  psk : Tls.Core.psk13;
+  epoch : Tls.Core.epoch_data;
+  exp : float;
+  mutable prev : ticket_entry option;
+  mutable next : ticket_entry option;
+}
+
+let ticket_cache ?(max_tickets = 1024) ?(lifetime = 3600l) ~now () =
+  if max_tickets < 1 then
+    invalid_arg "Httpd.Server.ticket_cache: max_tickets must be positive";
+  if lifetime <= 0l || lifetime > 604800l then
+    invalid_arg
+      "Httpd.Server.ticket_cache: lifetime must be between 1 and 604800 seconds";
+  let table : (string, ticket_entry) Hashtbl.t =
+    Hashtbl.create (min max_tickets 64)
+  in
+  let head = ref None in
+  let tail = ref None in
+  let lifetime_f = Int32.to_float lifetime in
+  let unlink e =
+    (match e.prev with None -> head := e.next | Some p -> p.next <- e.next);
+    (match e.next with None -> tail := e.prev | Some n -> n.prev <- e.prev);
+    e.prev <- None;
+    e.next <- None
+  in
+  let push_back e =
+    e.prev <- !tail;
+    e.next <- None;
+    (match !tail with None -> head := Some e | Some t -> t.next <- Some e);
+    tail := Some e
+  in
+  let rec evict_expired now_t =
+    match !head with
+    | Some e when e.exp <= now_t ->
+        unlink e;
+        Hashtbl.remove table e.id;
+        evict_expired now_t
+    | _ -> ()
+  in
+  let timestamp () =
+    Option.value (Ptime.of_float_s (now ())) ~default:Ptime.epoch
+  in
+  (* ocaml-tls calls [lookup] twice synchronously while processing a single
+     ClientHello (once to filter candidate PSKs, then again to fetch the chosen
+     one, asserting [Some]). Keeping [lookup] pure ensures both calls agree
+     even on a clock boundary; ocaml-tls checks [lifetime] against
+     [timestamp ()], and [ticket_granted] prunes expired entries and enforces
+     [max_tickets]. *)
+  let lookup id =
+    match Hashtbl.find_opt table id with
+    | None -> None
+    | Some e -> Some (e.psk, e.epoch)
+  in
+  let ticket_granted (psk : Tls.Core.psk13) epoch =
+    let now_t = now () in
+    let exp = now_t +. lifetime_f in
+    evict_expired now_t;
+    (match Hashtbl.find_opt table psk.identifier with
+    | Some old ->
+        unlink old;
+        Hashtbl.remove table psk.identifier
+    | None -> ());
+    let rec evict_overflow () =
+      if Hashtbl.length table >= max_tickets then
+        match !head with
+        | None -> ()
+        | Some oldest ->
+            unlink oldest;
+            Hashtbl.remove table oldest.id;
+            evict_overflow ()
+    in
+    evict_overflow ();
+    let entry =
+      { id = psk.identifier; psk; epoch; exp; prev = None; next = None }
+    in
+    push_back entry;
+    Hashtbl.replace table psk.identifier entry
+  in
+  { Tls.Config.lookup; ticket_granted; lifetime; timestamp }
+
+let with_default_ticket_cache ~now tls =
+  let c = Tls.Config.of_server tls in
+  match c.ticket_cache with
+  | Some _ -> tls
+  | None -> (
+      let tc = ticket_cache ~now () in
+      match
+        Tls.Config.server ~ciphers:c.ciphers ~version:c.protocol_versions
+          ~signature_algorithms:c.signature_algorithms ~reneg:c.use_reneg
+          ~certificates:c.own_certificates ~acceptable_cas:c.acceptable_cas
+          ?authenticator:c.authenticator ~session_cache:c.session_cache
+          ~ticket_cache:tc ~alpn_protocols:c.alpn_protocols ~groups:c.groups
+          ~zero_rtt:c.zero_rtt ?ip:c.ip ()
+      with
+      | Ok tls' -> tls'
+      | Error _ -> tls)
+
 (* Zero-allocation ASCII case-insensitive comparison against a lowercase
    literal. *)
 let equal_lower s lower =
@@ -398,6 +497,7 @@ module Make (R : RUNNER) = struct
     check_timeout "idle_timeout" config.idle_timeout;
     check_timeout "read_timeout" config.read_timeout;
     check_timeout "write_timeout" config.write_timeout;
+    let tls = Option.map (with_default_ticket_cache ~now:R.now) tls in
     {
       handler;
       on_error;

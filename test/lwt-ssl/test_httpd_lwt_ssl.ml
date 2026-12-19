@@ -40,6 +40,12 @@ let handler ~on_slow (req : Httpd_lwt_ssl.request) =
                | Ok None | Error _ -> Lwt.return ()
              in
              loop ()))
+  | "/close" ->
+      Lwt.return
+        (Httpd_lwt_ssl.response
+           ~headers:[ ("connection", "close") ]
+           200
+           (String (tag ^ " close")))
   | target ->
       Lwt.return (Httpd_lwt_ssl.response 200 (String (tag ^ " " ^ target)))
 
@@ -261,57 +267,103 @@ let main ca_file cert_file key_file =
         Lwt.return ())
   in
   print "== OpenSSL upgrade wss://";
-  with_server ~context:ctx_h2 (fun ~port ~server ->
-      let c = Httpc_lwt_ssl.create ~context:client_ctx () in
-      let read_exact u n =
-        let buf = Buffer.create n in
-        let rec loop () =
-          if Buffer.length buf >= n then Lwt.return (Buffer.contents buf)
-          else
-            let* r = Httpc_lwt_ssl.Upgraded.read u in
-            match r with
-            | Ok (Some s) ->
-                Buffer.add_string buf s;
-                loop ()
-            | Ok None -> Lwt.return (Buffer.contents buf)
-            | Error e -> Lwt.fail_with (C.error_to_string e)
+  let* () =
+    with_server ~context:ctx_h2 (fun ~port ~server ->
+        let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+        let read_exact u n =
+          let buf = Buffer.create n in
+          let rec loop () =
+            if Buffer.length buf >= n then Lwt.return (Buffer.contents buf)
+            else
+              let* r = Httpc_lwt_ssl.Upgraded.read u in
+              match r with
+              | Ok (Some s) ->
+                  Buffer.add_string buf s;
+                  loop ()
+              | Ok None -> Lwt.return (Buffer.contents buf)
+              | Error e -> Lwt.fail_with (C.error_to_string e)
+          in
+          loop ()
         in
-        loop ()
+        let* r =
+          Httpc_lwt_ssl.upgrade c ~protocol:"websocket"
+            {
+              meth = `GET;
+              url = Printf.sprintf "wss://127.0.0.1:%d/ws" port;
+              headers = [];
+              body = Empty;
+            }
+        in
+        let* () =
+          match r with
+          | Ok (`Upgraded u) ->
+              let accept =
+                Option.value ~default:"none"
+                  (Navette_kit.Headers.get
+                     (Httpc_lwt_ssl.Upgraded.headers u)
+                     "sec-websocket-accept")
+              in
+              let* first = read_exact u 2 in
+              let* _ = Httpc_lwt_ssl.Upgraded.write u "hello" in
+              let* reply = read_exact u 10 in
+              Httpc_lwt_ssl.Upgraded.close u;
+              let* () = wait_conns server 0 100 in
+              print "accept=%s first=%s reply=%s conns=%d" accept first reply
+                (Httpd_lwt_ssl.connections server);
+              Lwt.return ()
+          | Ok (`Response resp) ->
+              print "unexpected %d" resp.status;
+              Lwt.return ()
+          | Error e ->
+              print "err: %s" (C.error_to_string e);
+              Lwt.return ()
+        in
+        Httpc_lwt_ssl.close c;
+        Lwt.return ())
+  in
+  print "== OpenSSL TLS 1.3 session resumption";
+  with_server ~context:ctx_h1
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
+    (fun ~port ~server:_ ->
+      let cert_checks = ref 0 in
+      let base_auth =
+        X509.Authenticator.chain_of_trust
+          ~time:(fun () -> Some (Ptime_clock.now ()))
+          [ Certs.ca ]
       in
-      let* r =
-        Httpc_lwt_ssl.upgrade c ~protocol:"websocket"
-          {
-            meth = `GET;
-            url = Printf.sprintf "wss://127.0.0.1:%d/ws" port;
-            headers = [];
-            body = Empty;
-          }
+      let auth ?ip ~host certs =
+        incr cert_checks;
+        base_auth ?ip ~host certs
       in
-      let* () =
+      let c =
+        Httpc_lwt.create ~tls:(Ocaml_tls auth)
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      in
+      let fetch_otls url =
+        let* r =
+          Httpc_lwt.send c { meth = `GET; url; headers = []; body = Empty }
+        in
         match r with
-        | Ok (`Upgraded u) ->
-            let accept =
-              Option.value ~default:"none"
-                (Navette_kit.Headers.get
-                   (Httpc_lwt_ssl.Upgraded.headers u)
-                   "sec-websocket-accept")
-            in
-            let* first = read_exact u 2 in
-            let* _ = Httpc_lwt_ssl.Upgraded.write u "hello" in
-            let* reply = read_exact u 10 in
-            Httpc_lwt_ssl.Upgraded.close u;
-            let* () = wait_conns server 0 100 in
-            print "accept=%s first=%s reply=%s conns=%d" accept first reply
-              (Httpd_lwt_ssl.connections server);
-            Lwt.return ()
-        | Ok (`Response resp) ->
-            print "unexpected %d" resp.status;
-            Lwt.return ()
         | Error e ->
             print "err: %s" (C.error_to_string e);
             Lwt.return ()
+        | Ok resp -> (
+            let* b = Httpc_lwt.Body.to_string resp.body in
+            match b with
+            | Ok s ->
+                print "%d %s" resp.status s;
+                Lwt.return ()
+            | Error e ->
+                print "body err: %s" (C.error_to_string e);
+                Lwt.return ())
       in
-      Httpc_lwt_ssl.close c;
+      let url = Printf.sprintf "https://127.0.0.1:%d/close" port in
+      let* () = fetch_otls url in
+      let* () = fetch_otls url in
+      let* () = fetch_otls url in
+      print "cert checks: %d" !cert_checks;
+      Httpc_lwt.close c;
       Lwt.return ())
 
 let () =

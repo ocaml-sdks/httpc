@@ -30,7 +30,9 @@
 
     Pass [~tls] (from [Tls.Config.server]) to {!create} for https with
     ocaml-tls; list [["h2"; "http/1.1"]] in its [alpn_protocols] to speak
-    both HTTP/2 and HTTP/1.1.
+    both HTTP/2 and HTTP/1.1. When [tls] has no [~ticket_cache], {!create}
+    attaches a default {!Httpd.Server.ticket_cache} so TLS 1.3 session
+    resumption works out of the box.
 
     {1 Shutdown}
 

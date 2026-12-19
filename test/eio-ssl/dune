@@ -37,11 +37,13 @@
  (libraries
   httpc
   httpd
+  navette-eio.httpc
   navette-eio-ssl.httpc
   navette-eio-ssl.httpd
   httpc_test_support
   tls
   x509
+  ptime.clock.os
   eio
   eio_main))
 

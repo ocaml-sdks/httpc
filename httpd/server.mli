@@ -107,6 +107,29 @@ type config = {
 
 val default_config : config
 
+val ticket_cache :
+  ?max_tickets:int ->
+  ?lifetime:int32 ->
+  now:(unit -> float) ->
+  unit ->
+  Tls.Config.ticket_cache
+(** [ticket_cache ~now ()] builds a bounded, expiring TLS 1.3 ticket cache
+    for [Tls.Config.server ~ticket_cache]. At most [max_tickets] entries
+    (1024 by default) are retained in FIFO order, each valid for [lifetime]
+    seconds (3600 by default, at most 604800 per RFC 8446 §4.6.1). ocaml-tls
+    enforces [lifetime] against [timestamp], and expired entries are also
+    pruned whenever a new ticket is granted. [lookup] is non-destructive so
+    ocaml-tls's handshake state machine can query it twice per [ClientHello].
+    [now] supplies a monotonic clock in seconds. Not safe for concurrent use
+    across domains.
+
+    {!Make.create} automatically attaches one of these caches to [tls] when
+    [tls] has no [ticket_cache] of its own; pass an explicit [~ticket_cache]
+    to [Tls.Config.server] to customize or disable resumption.
+
+    Raises [Invalid_argument] if [max_tickets < 1], or if [lifetime <= 0l]
+    or [lifetime > 604800l]. *)
+
 (** {1 Errors} *)
 
 type error =

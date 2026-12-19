@@ -103,6 +103,7 @@
    (>= 0.9.0))
   (tls
    (>= 2.0))
+  ptime
   (httpc
    (and
     :with-test
@@ -110,7 +111,6 @@
   (angstrom :with-test)
   (x509 :with-test)
   (ipaddr :with-test)
-  (ptime :with-test)
   (mirage-crypto-rng
    (and
     :with-test

@@ -35,6 +35,11 @@ let handler ~clock ~on_slow (req : Httpd_eio_ssl.request) =
           in
           ignore (Httpd_eio_ssl.Upgraded.write u "hi" : _ result);
           loop ())
+  | "/close" ->
+      Httpd_eio_ssl.response
+        ~headers:[ ("connection", "close") ]
+        200
+        (String (tag ^ " close"))
   | target -> Httpd_eio_ssl.response 200 (String (tag ^ " " ^ target))
 
 let fetch ?(meth = `GET) ?(body = Httpc_eio_ssl.Empty) client url =
@@ -281,4 +286,38 @@ let () =
             (Httpd_eio_ssl.connections server)
       | Ok (`Response resp) -> print "unexpected %d" resp.status
       | Error e -> print "err: %s" (C.error_to_string e));
-      Httpc_eio_ssl.close c)
+      Httpc_eio_ssl.close c);
+  print "== OpenSSL TLS 1.3 session resumption";
+  with_server ~net ~clock ~context:ctx_h1
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
+    (fun ~sw ~port ~server:_ ->
+      let cert_checks = ref 0 in
+      let base_auth =
+        X509.Authenticator.chain_of_trust
+          ~time:(fun () -> Some (Ptime_clock.now ()))
+          [ Certs.ca ]
+      in
+      let auth ?ip ~host certs =
+        incr cert_checks;
+        base_auth ?ip ~host certs
+      in
+      let c =
+        Httpc_eio.create ~tls:(Ocaml_tls auth)
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ~sw ~net ~clock ()
+      in
+      let fetch_otls url =
+        match
+          Httpc_eio.send c { meth = `GET; url; headers = []; body = Empty }
+        with
+        | Error e -> print "err: %s" (C.error_to_string e)
+        | Ok resp -> (
+            match Httpc_eio.Body.to_string resp.body with
+            | Ok b -> print "%d %s" resp.status b
+            | Error e -> print "body err: %s" (C.error_to_string e))
+      in
+      for _ = 1 to 3 do
+        fetch_otls (Printf.sprintf "https://127.0.0.1:%d/close" port)
+      done;
+      print "cert checks: %d" !cert_checks;
+      Httpc_eio.close c)

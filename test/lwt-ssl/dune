@@ -31,11 +31,13 @@
  (libraries
   httpc
   httpd
+  navette-lwt.httpc
   navette-lwt-ssl.httpc
   navette-lwt-ssl.httpd
   httpc_test_support
   tls
   x509
+  ptime.clock.os
   lwt
   lwt.unix
   unix))

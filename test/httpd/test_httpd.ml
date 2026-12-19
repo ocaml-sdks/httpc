@@ -2465,3 +2465,157 @@ let () =
       up2.eof <- true;
       let* () = serve2 in
       return ())
+
+let counting_authenticator count =
+ fun ?ip ~host certs ->
+  incr count;
+  authenticator ?ip ~host certs
+
+let () =
+  let close_handler (r : S.request) =
+    return
+      (S.response
+         ~headers:
+           [ ("x-protocol", protocol r.protocol); ("connection", "close") ]
+         200 (String r.target))
+  in
+  let cert_checks = ref 0 in
+  test "TLS 1.3 session resumption by default (HTTP/1.1)"
+    ~tls:(C.Ocaml_tls (counting_authenticator cert_checks))
+    ~server_tls:(server_tls [ "http/1.1" ])
+    close_handler
+    (fun client _ ->
+      (* ocaml-tls issues a ticket on full handshakes (conns 1 and 3) and not
+         on resumed ones (conns 2 and 4), so 4 connections do 2 cert checks. *)
+      let* () = fetch client (request "https://example.test/1") in
+      let* () = fetch client (request "https://example.test/2") in
+      let* () = fetch client (request "https://example.test/3") in
+      let* () = fetch client (request "https://example.test/4") in
+      print "cert checks: %d" !cert_checks;
+      return ());
+  let cert_checks_h2 = ref 0 in
+  test "TLS 1.3 session resumption by default (HTTP/2)"
+    ~tls:(C.Ocaml_tls (counting_authenticator cert_checks_h2))
+    ~server_tls:(server_tls [ "h2"; "http/1.1" ])
+    ~config:{ Httpd.Server.default_config with idle_timeout = 1. }
+    echo
+    (fun client server ->
+      let* () = fetch client (request "https://example.test/h2-1") in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 2. k;
+            ignore)
+      in
+      print "after idle: server conns=%d" (S.connections server);
+      let* () = fetch client (request "https://example.test/h2-2") in
+      print "cert checks: %d" !cert_checks_h2;
+      return ());
+  print "== Httpd.Server.ticket_cache validation";
+  let check_invalid label f =
+    match f () with
+    | _ -> print "%s: unexpected ok" label
+    | exception Invalid_argument _ -> print "%s: rejected" label
+  in
+  check_invalid "max_tickets=0" (fun () ->
+      Httpd.Server.ticket_cache ~max_tickets:0 ~now:Vrun.now ());
+  check_invalid "lifetime=0" (fun () ->
+      Httpd.Server.ticket_cache ~lifetime:0l ~now:Vrun.now ());
+  check_invalid "lifetime=604801" (fun () ->
+      Httpd.Server.ticket_cache ~lifetime:604801l ~now:Vrun.now ());
+  print "== Httpd.Server.ticket_cache eviction, expiry, and fallback";
+  Vrun.reset ();
+  let hits = ref 0 in
+  let misses = ref 0 in
+  let last_id = ref None in
+  let tc =
+    Httpd.Server.ticket_cache ~max_tickets:1 ~lifetime:120l ~now:Vrun.now ()
+  in
+  let tc_spy =
+    {
+      tc with
+      lookup =
+        (fun id ->
+          match tc.lookup id with
+          | None ->
+              incr misses;
+              None
+          | Some _ as r ->
+              incr hits;
+              r);
+      ticket_granted =
+        (fun psk epoch ->
+          last_id := Some psk.identifier;
+          tc.ticket_granted psk epoch);
+    }
+  in
+  let tls_capped =
+    Result.get_ok
+      (Tls.Config.server
+         ~certificates:(`Single ([ Certs.cert ], Certs.key))
+         ~alpn_protocols:[ "http/1.1" ] ~ticket_cache:tc_spy ())
+  in
+  let server_capped = S.create ~tls:tls_capped () close_handler in
+  serve server_capped;
+  let checks_a = ref 0 and checks_b = ref 0 in
+  let client_a =
+    Client.create ~tls:(C.Ocaml_tls (counting_authenticator checks_a)) ()
+  in
+  let client_b =
+    Client.create ~tls:(C.Ocaml_tls (counting_authenticator checks_b)) ()
+  in
+  Vrun.run (fun () ->
+      (* A gets T1; B gets T2 and evicts T1 (max_tickets=1). *)
+      let* () =
+        fetch ~label:"a1: " client_a (request "https://example.test/a1")
+      in
+      let* () =
+        fetch ~label:"b1: " client_b (request "https://example.test/b1")
+      in
+      (* B resumes with T2 (no cert check). *)
+      let* () =
+        fetch ~label:"b2: " client_b (request "https://example.test/b2")
+      in
+      (* A offers evicted T1 -> miss, clean fallback to full handshake, gets T3. *)
+      let* () =
+        fetch ~label:"a2: " client_a (request "https://example.test/a2")
+      in
+      let id_t3 = Option.get !last_id in
+      (* Advance past lifetime=120s: A falls back to a full handshake (issuing
+         T4), which also prunes expired T3 from the cache. *)
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 125. k;
+            ignore)
+      in
+      let* () =
+        fetch ~label:"a3: " client_a (request "https://example.test/a3")
+      in
+      let pruned = tc.lookup id_t3 = None in
+      print "checks_a=%d checks_b=%d hits=%d misses=%d pruned=%b" !checks_a
+        !checks_b !hits !misses pruned;
+      return ());
+  Vrun.settle ();
+  (* Explicit ~ticket_cache is not overwritten by S.create. *)
+  let noop_tc =
+    {
+      Tls.Config.lookup = (fun _ -> None);
+      ticket_granted = (fun _ _ -> ());
+      lifetime = 0l;
+      timestamp = (fun () -> Ptime.epoch);
+    }
+  in
+  let tls_disabled =
+    Result.get_ok
+      (Tls.Config.server
+         ~certificates:(`Single ([ Certs.cert ], Certs.key))
+         ~alpn_protocols:[ "http/1.1" ] ~ticket_cache:noop_tc ())
+  in
+  let checks_disabled = ref 0 in
+  test "explicit ticket_cache disables resumption when overridden"
+    ~tls:(C.Ocaml_tls (counting_authenticator checks_disabled))
+    ~server_tls:tls_disabled close_handler
+    (fun client _ ->
+      let* () = fetch client (request "https://example.test/d1") in
+      let* () = fetch client (request "https://example.test/d2") in
+      print "cert checks: %d" !checks_disabled;
+      return ())

@@ -4,4 +4,4 @@
  (private_modules connection)
  (flags
   (:standard -open Navette_wire))
- (libraries navette-kit navette-wire tls bigstringaf))
+ (libraries navette-kit navette-wire tls ptime bigstringaf))

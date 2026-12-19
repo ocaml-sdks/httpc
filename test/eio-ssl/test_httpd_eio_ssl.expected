@@ -32,3 +32,9 @@ listen stopped
 == OpenSSL upgrade wss://
 accept=eio-ssl-ok first=hi reply=echo:hello conns=0
 listen stopped
+== OpenSSL TLS 1.3 session resumption
+200 http1 https=true close
+200 http1 https=true close
+200 http1 https=true close
+cert checks: 1
+listen stopped

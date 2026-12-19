@@ -39,11 +39,6 @@ is not worth it.
   httpc carries its copies of httpun and h2 (`vendor/README.md`).
   `navette-eio-ssl` waits for eio-ssl's next release (Eio 1.4 and later).
 
-## httpd
-
-- **HTTP/1.1 `Upgrade` / WebSockets.** Support `101 Switching Protocols` on
-  `httpd` for server-side WebSockets (mirroring `Httpc.Client.upgrade`).
-
 ## Robustness
 
 - **Limits on what the server sends**: response heads are capped (see

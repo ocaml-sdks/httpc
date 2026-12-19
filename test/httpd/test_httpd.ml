@@ -1693,4 +1693,451 @@ let () =
       check_bad "drain(nan)" Float.nan;
       let* () = S.drain ~timeout:0. server in
       print "empty drain(0): ok, conns=%d" (S.connections server);
-      return ())
+      return ());
+
+  (* --- HTTP/1.1 Upgrade (101 Switching Protocols) --- *)
+  let read_exact_client u n =
+    let buf = Buffer.create n in
+    let rec loop () =
+      if Buffer.length buf >= n then return (Ok (Buffer.contents buf))
+      else
+        let* r = Client.Upgraded.read u in
+        match r with
+        | Error e -> return (Error e)
+        | Ok None -> return (Ok (Buffer.contents buf))
+        | Ok (Some s) ->
+            Buffer.add_string buf s;
+            loop ()
+    in
+    loop ()
+  in
+  let echo_upgrade ?(first = "") ?(headers = []) protocol =
+    S.upgrade ~protocol ~headers (fun u ->
+        let* () =
+          if first = "" then return ()
+          else
+            let* _ = S.Upgraded.write u first in
+            return ()
+        in
+        let rec loop () =
+          let* r = S.Upgraded.read u in
+          match r with
+          | Ok (Some s) -> (
+              let* w = S.Upgraded.write u ("echo:" ^ s) in
+              match w with Ok () -> loop () | Error _ -> return ())
+          | Ok None | Error _ -> return ()
+        in
+        loop ())
+  in
+
+  test "upgrade: bidirectional exchange with Httpc.Client.upgrade (ws://)"
+    (fun r ->
+      if r.target = "/chat" then
+        return
+          (echo_upgrade ~first:"hi"
+             ~headers:
+               [
+                 ("Sec-WebSocket-Accept", "abc");
+                 ("Connection", "keep-alive");
+                 ("Upgrade", "wrong");
+               ]
+             "websocket")
+      else return (S.response 401 (String "denied")))
+    (fun client server ->
+      let* r =
+        Client.upgrade client ~protocol:"websocket"
+          (request "ws://example.test/chat")
+      in
+      let* () =
+        match r with
+        | Error e ->
+            print "upgrade error: %s" (C.error_to_string e);
+            return ()
+        | Ok (`Response resp) ->
+            print "unexpected response: %d" resp.status;
+            return ()
+        | Ok (`Upgraded u) ->
+            print "accept=%s conns=%d"
+              (Option.value ~default:"none"
+                 (Navette_kit.Headers.get
+                    (Client.Upgraded.headers u)
+                    "sec-websocket-accept"))
+              (S.connections server);
+            let* first = read_exact_client u 2 in
+            print "first=%s"
+              (match first with Ok s -> s | Error e -> C.error_to_string e);
+            let* _ = Client.Upgraded.write u "hello" in
+            let* r1 = read_exact_client u 10 in
+            print "r1=%s"
+              (match r1 with Ok s -> s | Error e -> C.error_to_string e);
+            let* _ = Client.Upgraded.write u "again" in
+            let* r2 = read_exact_client u 10 in
+            print "r2=%s"
+              (match r2 with Ok s -> s | Error e -> C.error_to_string e);
+            Client.Upgraded.close u;
+            let* () = ticks 5 in
+            return ()
+      in
+      (* Declined upgrade returns an ordinary response *)
+      let* r2 =
+        Client.upgrade client ~protocol:"websocket"
+          (request "ws://example.test/denied")
+      in
+      match r2 with
+      | Ok (`Response resp) ->
+          let* body = Client.Body.to_string resp.body in
+          print "declined: %d %s" resp.status
+            (match body with Ok s -> s | Error _ -> "err");
+          Client.close client;
+          return ()
+      | _ ->
+          print "declined: unexpected";
+          return ());
+
+  test "upgrade: wss:// with ocaml-tls" ~tls:(C.Ocaml_tls authenticator)
+    ~server_tls:(server_tls [ "h2"; "http/1.1" ])
+    (fun r ->
+      print "handler protocol=%s https=%b" (protocol r.protocol) r.https;
+      return (echo_upgrade ~first:"tls!" "websocket"))
+    (fun client _ ->
+      let* r =
+        Client.upgrade client ~protocol:"websocket"
+          (request "wss://example.test/chat")
+      in
+      match r with
+      | Ok (`Upgraded u) ->
+          let* first = read_exact_client u 4 in
+          print "first=%s"
+            (match first with Ok s -> s | Error e -> C.error_to_string e);
+          let* _ = Client.Upgraded.write u "secret" in
+          let* r1 = read_exact_client u 11 in
+          print "r1=%s"
+            (match r1 with Ok s -> s | Error e -> C.error_to_string e);
+          Client.Upgraded.close u;
+          let* () = ticks 5 in
+          Client.close client;
+          return ()
+      | Ok (`Response resp) ->
+          print "unexpected %d" resp.status;
+          return ()
+      | Error e ->
+          print "error: %s" (C.error_to_string e);
+          return ());
+
+  test "upgrade: pipelined raw bytes after request head with FIN"
+    ~protocols:[ `Http1 ]
+    (fun _ ->
+      return
+        (S.upgrade ~protocol:"test" (fun u ->
+             let buf = Buffer.create 16 in
+             let rec drain_in () =
+               let* r = S.Upgraded.read_slice u in
+               match r with
+               | Ok (Some { buf = bs; off; len }) ->
+                   Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+                   drain_in ()
+               | Ok None -> return ()
+               | Error e ->
+                   print "server read err: %s" (Httpd.Server.error_to_string e);
+                   return ()
+             in
+             let* () = drain_in () in
+             print "server saw: %S" (Buffer.contents buf);
+             let* w = S.Upgraded.write u "reply" in
+             print "server write after client FIN: %s"
+               (match w with
+               | Ok () -> "ok"
+               | Error e -> Httpd.Server.error_to_string e);
+             return ())))
+    (fun _ server ->
+      let up : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      in
+      Buffer.add_string up.data
+        "GET /ws HTTP/1.1\r\n\
+         Host: example.test\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: test\r\n\
+         \r\n\
+         pipelined!";
+      up.eof <- true;
+      let sock : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      let* () = S.serve server sock in
+      print "raw wire: %S" (Buffer.contents down.data);
+      return ());
+
+  test "upgrade: quiet session has no read_timeout or idle_timeout"
+    ~config:
+      { Httpd.Server.default_config with read_timeout = 1.; idle_timeout = 1. }
+    (fun _ -> return (echo_upgrade "websocket"))
+    (fun client _ ->
+      let* r =
+        Client.upgrade client ~protocol:"websocket"
+          (request "ws://example.test/chat")
+      in
+      match r with
+      | Ok (`Upgraded u) ->
+          let* () =
+            Vrun.wait (fun k ->
+                Vrun.after 5. k;
+                ignore)
+          in
+          let* _ = Client.Upgraded.write u "late" in
+          let* r1 = read_exact_client u 9 in
+          print "at %.0fs: %s" (Vrun.now ())
+            (match r1 with Ok s -> s | Error e -> C.error_to_string e);
+          Client.Upgraded.close u;
+          let* () = ticks 5 in
+          Client.close client;
+          return ()
+      | _ ->
+          print "unexpected";
+          return ());
+
+  test "upgrade: cancelled read preserves bytes for next read"
+    (fun _ ->
+      return
+        (S.upgrade ~protocol:"test" (fun u ->
+             let p = S.Upgraded.read u in
+             Vrun.after 1. (fun () -> Vrun.cancel p);
+             let* () =
+               Vrun.catch
+                 (fun () ->
+                   let* _ = p in
+                   print "not cancelled?";
+                   return ())
+                 (fun _ ->
+                   print "read cancelled at %.0fs" (Vrun.now ());
+                   return ())
+             in
+             let* r = S.Upgraded.read u in
+             print "next read: %s"
+               (match r with
+               | Ok (Some s) -> s
+               | Ok None -> "eof"
+               | Error e -> Httpd.Server.error_to_string e);
+             let* _ = S.Upgraded.write u "got-it" in
+             return ())))
+    (fun client _ ->
+      let* r =
+        Client.upgrade client ~protocol:"test"
+          (request "ws://example.test/chat")
+      in
+      match r with
+      | Ok (`Upgraded u) ->
+          let* () =
+            Vrun.wait (fun k ->
+                Vrun.after 2. k;
+                ignore)
+          in
+          let* _ = Client.Upgraded.write u "kept" in
+          let* reply = read_exact_client u 6 in
+          print "client got: %s"
+            (match reply with Ok s -> s | Error e -> C.error_to_string e);
+          Client.Upgraded.close u;
+          let* () = ticks 5 in
+          Client.close client;
+          return ()
+      | _ ->
+          print "unexpected";
+          return ());
+
+  test
+    "upgrade: concurrent writes, close flushes queued write, late write fails"
+    (fun _ ->
+      return
+        (S.upgrade ~protocol:"test" (fun u ->
+             let w1 = S.Upgraded.write u "one-" in
+             let w2 = S.Upgraded.write u "two" in
+             S.Upgraded.close u;
+             let* r1 = w1 in
+             let* r2 = w2 in
+             let* r3 = S.Upgraded.write u "late" in
+             let show = function
+               | Ok () -> "ok"
+               | Error e -> Httpd.Server.error_to_string e
+             in
+             print "w1=%s w2=%s late=%s" (show r1) (show r2) (show r3);
+             return ())))
+    (fun client _ ->
+      let* r =
+        Client.upgrade client ~protocol:"test"
+          (request "ws://example.test/chat")
+      in
+      match r with
+      | Ok (`Upgraded u) ->
+          let* all = read_exact_client u 100 in
+          print "client received: %S"
+            (match all with Ok s -> s | Error e -> C.error_to_string e);
+          Client.Upgraded.close u;
+          let* () = ticks 5 in
+          Client.close client;
+          return ()
+      | _ ->
+          print "unexpected";
+          return ());
+
+  print "== upgrade: validation and protocol errors";
+  Vrun.reset ();
+  let errors = ref [] in
+  let check_bad_proto p =
+    match S.upgrade ~protocol:p (fun _ -> return ()) with
+    | _ -> print "proto %S: accepted" p
+    | exception Invalid_argument _ -> print "proto %S: rejected" p
+  in
+  check_bad_proto "web socket";
+  check_bad_proto "";
+  check_bad_proto "a/b/c";
+  (match S.upgrade ~protocol:"TLS/1.0" (fun _ -> return ()) with
+  | _ -> print "proto \"TLS/1.0\": accepted"
+  | exception Invalid_argument _ -> print "proto \"TLS/1.0\": rejected");
+  let server =
+    S.create
+      ~on_error:(fun e -> errors := Printexc.to_string e :: !errors)
+      ()
+      (fun r ->
+        match r.target with
+        | "/h2" -> return (S.upgrade ~protocol:"test" (fun _ -> return ()))
+        | "/h10" -> return (S.upgrade ~protocol:"test" (fun _ -> return ()))
+        | "/unread" -> return (S.upgrade ~protocol:"test" (fun _ -> return ()))
+        | "/read-then-upgrade" ->
+            let* body = S.Body.to_string r.body in
+            print "read body before upgrade: %s"
+              (match body with Ok s -> s | Error _ -> "err");
+            return
+              (S.upgrade ~protocol:"test" (fun u ->
+                   let* _ = S.Upgraded.write u "after-body" in
+                   return ()))
+        | "/bad-status" ->
+            return (S.response 200 (S.Upgrade (fun _ -> return ())))
+        | "/raise" ->
+            return
+              (S.upgrade ~protocol:"test" (fun _ -> failwith "boom in upgrade"))
+        | _ -> return (S.response 200 Empty))
+  in
+  serve server;
+  Vrun.run (fun () ->
+      (* 1. Upgrade on HTTP/2 -> 500 *)
+      let c_h2 =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+          ()
+      in
+      let* () = fetch ~label:"h2: " c_h2 (request "http://example.test/h2") in
+      Client.close c_h2;
+      (* 2. Upgrade on HTTP/1.0 -> 500 *)
+      let raw_req wire =
+        let up : Vrun.pipe =
+          { data = Buffer.create 128; eof = true; gone = false }
+        and down : Vrun.pipe =
+          { data = Buffer.create 128; eof = false; gone = false }
+        in
+        Buffer.add_string up.data wire;
+        let sock : Vrun.socket =
+          { server = Server.raw ignore; closed = false; link = Some (up, down) }
+        in
+        let* () = S.serve server sock in
+        return (Buffer.contents down.data)
+      in
+      let* out_h10 =
+        raw_req
+          "GET /h10 HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"
+      in
+      print "h10: %s" (List.hd (String.split_on_char '\r' out_h10));
+      (* 3. Upgrade with unread body -> 500 *)
+      let* out_unread =
+        raw_req
+          "POST /unread HTTP/1.1\r\n\
+           Host: example.test\r\n\
+           Content-Length: 5\r\n\
+           Connection: Upgrade\r\n\
+           Upgrade: test\r\n\
+           \r\n\
+           hello"
+      in
+      print "unread: %s" (List.hd (String.split_on_char '\r' out_unread));
+      (* 4. Upgrade after reading body -> 101 + "after-body" *)
+      let* out_read =
+        raw_req
+          "POST /read-then-upgrade HTTP/1.1\r\n\
+           Host: example.test\r\n\
+           Content-Length: 5\r\n\
+           Connection: Upgrade\r\n\
+           Upgrade: test\r\n\
+           \r\n\
+           hello"
+      in
+      print "read-then-upgrade: %S" out_read;
+      (* 5. Non-101 status with Upgrade body -> 500 *)
+      let c_h1 =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      in
+      let* () =
+        fetch ~label:"bad-status: " c_h1
+          (request "http://example.test/bad-status")
+      in
+      (* 6. Exception inside upgrade callback calls on_error and closes *)
+      let* r_raise =
+        Client.upgrade c_h1 ~protocol:"test" (request "ws://example.test/raise")
+      in
+      let* () =
+        match r_raise with
+        | Ok (`Upgraded u) ->
+            let* res = Client.Upgraded.read u in
+            print "after callback exn: %s"
+              (match res with
+              | Ok None -> "eof"
+              | Ok (Some s) -> s
+              | Error e -> C.error_to_string e);
+            Client.Upgraded.close u;
+            return ()
+        | _ ->
+            print "after callback exn: unexpected";
+            return ()
+      in
+      Client.close c_h1;
+      return ());
+  Vrun.settle ();
+  print "errors=%d conns=%d" (List.length !errors) (S.connections server);
+
+  test "upgrade: drain waits for active session, timeout forces close"
+    (fun _ ->
+      return
+        (S.upgrade ~protocol:"test" (fun u ->
+             let* r = S.Upgraded.read u in
+             print "server upgraded read on drain timeout: %s"
+               (match r with
+               | Ok None -> "eof"
+               | Ok (Some s) -> s
+               | Error e -> Httpd.Server.error_to_string e);
+             return ())))
+    (fun client server ->
+      let* r =
+        Client.upgrade client ~protocol:"test"
+          (request "ws://example.test/chat")
+      in
+      match r with
+      | Ok (`Upgraded u) ->
+          let* () = ticks 3 in
+          let t0 = Vrun.now () in
+          let* () = S.drain ~timeout:1. server in
+          let dt = Vrun.now () -. t0 in
+          print "drain finished in %.1fs, conns=%d" dt (S.connections server);
+          let* cr = Client.Upgraded.read u in
+          print "client read after drain: %s"
+            (match cr with
+            | Ok None -> "eof"
+            | Ok (Some s) -> s
+            | Error e -> C.error_to_string e);
+          Client.Upgraded.close u;
+          Client.close client;
+          return ()
+      | _ ->
+          print "unexpected";
+          return ())

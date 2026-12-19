@@ -52,14 +52,18 @@ let equal_lower s lower =
 let is_framing name =
   equal_lower name "content-length" || equal_lower name "transfer-encoding"
 
+(* RFC 9110 §7.8: protocol = protocol-name ["/" protocol-version], where both
+   parts are tokens. *)
+let is_protocol s =
+  match String.split_on_char '/' s with
+  | [ name ] -> Navette_kit.Headers.is_name name
+  | [ name; version ] ->
+      Navette_kit.Headers.is_name name && Navette_kit.Headers.is_name version
+  | _ -> false
+
 module type S = sig
   type 'a io
   type t
-
-  type body =
-    | Empty
-    | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
 
   module Body : sig
     type t
@@ -71,6 +75,21 @@ module type S = sig
     val to_string : ?max:int -> t -> (string, error) result io
     val trailers : t -> (string * string) list
   end
+
+  module Upgraded : sig
+    type t
+
+    val read : t -> (string option, error) result io
+    val read_slice : t -> (Body.slice option, error) result io
+    val write : t -> string -> (unit, error) result io
+    val close : t -> unit
+  end
+
+  type body =
+    | Empty
+    | String of string
+    | Stream of { length : int64 option; next : unit -> string option io }
+    | Upgrade of (Upgraded.t -> unit io)
 
   type request = {
     meth : Navette_kit.Method.t;
@@ -95,6 +114,12 @@ module type S = sig
     body ->
     response
 
+  val upgrade :
+    ?headers:(string * string) list ->
+    protocol:string ->
+    (Upgraded.t -> unit io) ->
+    response
+
   type handler = request -> response io
 
   val connections : t -> int
@@ -107,11 +132,6 @@ module Make (R : RUNNER) = struct
 
   let return = R.return
   let ( let* ) = R.bind
-
-  type body =
-    | Empty
-    | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
 
   module Body = struct
     type slice = { buf : Bigstringaf.t; off : int; len : int }
@@ -210,6 +230,91 @@ module Make (R : RUNNER) = struct
     let trailers b = Connection.trailers b.r
   end
 
+  module Upgraded = struct
+    type t = {
+      r : Connection.request;
+      mutable closed : bool;
+      mutable eof : bool;
+      mutable reading : bool;
+      mutable stash : Body.slice option;
+      mutable final : (Body.slice option, error) result option;
+      mutable waiter : ((Body.slice option, error) result -> unit) option;
+    }
+
+    let close u =
+      if not u.closed then (
+        u.closed <- true;
+        Connection.close_upgraded u.r)
+
+    let read_slice u =
+      match (u.stash, u.final) with
+      | Some s, _ ->
+          u.stash <- None;
+          return (Ok (Some s))
+      | None, Some v -> return v
+      | None, None when u.eof || u.closed -> return (Ok None)
+      | None, None ->
+          if u.waiter <> None then
+            invalid_arg "Httpd.Server.Upgraded.read: already reading";
+          R.wait (fun k ->
+              u.waiter <- Some k;
+              let give v =
+                match u.waiter with
+                | Some k ->
+                    u.waiter <- None;
+                    k v
+                | None -> (
+                    match v with Ok (Some s) -> u.stash <- Some s | _ -> ())
+              in
+              if not u.reading then (
+                u.reading <- true;
+                Connection.read_body u.r
+                  ~on_chunk:(fun buf ~off ~len ->
+                    u.reading <- false;
+                    give (Ok (Some { Body.buf; off; len })))
+                  ~on_eof:(fun () ->
+                    u.reading <- false;
+                    u.eof <- true;
+                    let v =
+                      match Connection.ended u.r with
+                      | None -> Ok None
+                      | Some m -> Error (`Ended m)
+                    in
+                    u.final <- Some v;
+                    give v));
+              fun () -> u.waiter <- None)
+
+    let read u =
+      let* s = read_slice u in
+      return
+        (Result.map
+           (Option.map (fun { Body.buf; off; len } ->
+                Bigstringaf.substring buf ~off ~len))
+           s)
+
+    let write u data =
+      if u.closed then return (Error (`Ended "the connection is closed"))
+      else
+        match Connection.ended u.r with
+        | Some m -> return (Error (`Ended m))
+        | None -> (
+            Connection.write u.r data;
+            let* () =
+              R.wait (fun k ->
+                  Connection.flush u.r k;
+                  ignore)
+            in
+            match Connection.ended u.r with
+            | Some m -> return (Error (`Ended m))
+            | None -> return (Ok ()))
+  end
+
+  type body =
+    | Empty
+    | String of string
+    | Stream of { length : int64 option; next : unit -> string option io }
+    | Upgrade of (Upgraded.t -> unit io)
+
   type request = {
     meth : Navette_kit.Method.t;
     target : string;
@@ -230,6 +335,19 @@ module Make (R : RUNNER) = struct
 
   let response ?(headers = []) ?(trailers = no_trailers) status body =
     { status; headers; body; trailers }
+
+  let upgrade ?(headers = []) ~protocol f =
+    if not (is_protocol protocol) then
+      invalid_arg
+        (Printf.sprintf "Httpd.Server.upgrade: invalid protocol %S" protocol);
+    let headers =
+      List.filter
+        (fun (n, _) ->
+          not (equal_lower n "connection" || equal_lower n "upgrade"))
+        headers
+      @ [ ("Connection", "Upgrade"); ("Upgrade", protocol) ]
+    in
+    { status = 101; headers; body = Upgrade f; trailers = no_trailers }
 
   type handler = request -> response io
 
@@ -356,6 +474,7 @@ module Make (R : RUNNER) = struct
     in
     match resp.body with
     | _ when bodiless -> headers
+    | Upgrade _ -> headers
     | Empty -> length 0L
     | String s -> length (Int64.of_int (String.length s))
     | Stream { length = Some n; _ } ->
@@ -402,6 +521,7 @@ module Make (R : RUNNER) = struct
              (if suppress then "" else s))
     | Stream _ when suppress ->
         return (Connection.respond_string r ~status ~headers "")
+    | Upgrade _ -> invalid_arg "Httpd.Server: unexpected Upgrade in send"
     | Stream { next; length } ->
         Connection.respond r ~status ~headers;
         let written = ref 0L in
@@ -501,38 +621,97 @@ module Make (R : RUNNER) = struct
                  ""
              with _ -> Connection.abort r);
             return ()
-        | Ok resp ->
-            let head = meth = `HEAD in
-            let suppress = head || is_bodiless resp.status in
-            let sync_send =
-              match resp.body with
-              | Empty | String _ ->
-                  suppress
-                  || resp.trailers == no_trailers
-                  || Connection.request_protocol r <> `Http2
-              | Stream _ -> suppress
-            in
-            if sync_send then (
-              (try
-                 let headers = head_of r resp in
-                 let body =
-                   match resp.body with
-                   | String s when not suppress -> s
-                   | Empty | String _ | Stream _ -> ""
-                 in
-                 Connection.respond_string r ~status:resp.status ~headers body
-               with e ->
-                 (try t.on_error e with _ -> ());
-                 Connection.abort r);
-              return ())
-            else
-              R.catch
-                (fun () -> send r ~head resp)
-                (fun e ->
-                  (try t.on_error e with _ -> ());
-                  (* The body failed: the client cannot take it for whole. *)
-                  Connection.abort r;
-                  return ()))
+        | Ok resp -> (
+            match resp.body with
+            | Upgrade f ->
+                let ready = ref None in
+                let waiter = ref None in
+                let started =
+                  try
+                    if resp.status <> 101 then
+                      invalid_arg "Httpd.Server: Upgrade requires status 101";
+                    let headers = head_of r resp in
+                    Connection.upgrade r ~headers ~on_ready:(fun ok ->
+                        match !waiter with
+                        | Some k ->
+                            waiter := None;
+                            k ok
+                        | None -> ready := Some ok);
+                    true
+                  with e ->
+                    (try t.on_error e with _ -> ());
+                    (try
+                       Connection.respond_string r ~status:500
+                         ~headers:[ ("content-length", "0") ]
+                         ""
+                     with _ -> Connection.abort r);
+                    false
+                in
+                if not started then return ()
+                else
+                  let* ok =
+                    match !ready with
+                    | Some ok -> return ok
+                    | None ->
+                        R.wait (fun k ->
+                            waiter := Some k;
+                            fun () -> waiter := None)
+                  in
+                  if not ok then return ()
+                  else
+                    let u =
+                      {
+                        Upgraded.r;
+                        closed = false;
+                        eof = false;
+                        reading = false;
+                        stash = None;
+                        final = None;
+                        waiter = None;
+                      }
+                    in
+                    R.catch
+                      (fun () ->
+                        R.protect
+                          (fun () -> f u)
+                          ~finally:(fun () -> Upgraded.close u))
+                      (fun e ->
+                        (try t.on_error e with _ -> ());
+                        return ())
+            | Empty | String _ | Stream _ ->
+                let head = meth = `HEAD in
+                let suppress = head || is_bodiless resp.status in
+                let sync_send =
+                  match resp.body with
+                  | Empty | String _ ->
+                      suppress
+                      || resp.trailers == no_trailers
+                      || Connection.request_protocol r <> `Http2
+                  | Stream _ -> suppress
+                  | Upgrade _ -> assert false
+                in
+                if sync_send then (
+                  (try
+                     let headers = head_of r resp in
+                     let body =
+                       match resp.body with
+                       | String s when not suppress -> s
+                       | Empty | String _ | Stream _ | Upgrade _ -> ""
+                     in
+                     Connection.respond_string r ~status:resp.status ~headers
+                       body
+                   with e ->
+                     (try t.on_error e with _ -> ());
+                     Connection.abort r);
+                  return ())
+                else
+                  R.catch
+                    (fun () -> send r ~head resp)
+                    (fun e ->
+                      (try t.on_error e with _ -> ());
+                      (* The body failed: the client cannot take it for whole. *)
+                      Connection.abort r;
+                      return ())))
 
   let rec read_loop c socket ~on_activity =
     match Connection.next_read c with

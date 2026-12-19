@@ -38,6 +38,20 @@ let handler ~clock ~on_slow ~on_hold ~release_hold ~on_big
             Some x
       in
       Httpd_eio.response 200 (Stream { length = None; next })
+  | "/ws" ->
+      Httpd_eio.upgrade ~protocol:"websocket"
+        ~headers:[ ("Sec-WebSocket-Accept", "eio-ok") ]
+        (fun u ->
+          let rec loop () =
+            match Httpd_eio.Upgraded.read u with
+            | Ok (Some s) -> (
+                match Httpd_eio.Upgraded.write u ("echo:" ^ s) with
+                | Ok () -> loop ()
+                | Error _ -> ())
+            | Ok None | Error _ -> ()
+          in
+          ignore (Httpd_eio.Upgraded.write u "hi" : _ result);
+          loop ())
   | target -> Httpd_eio.response 200 (String (tag ^ " " ^ target))
 
 let fetch ?(meth = `GET) ?(body = Httpc_eio.Empty) client url =
@@ -294,4 +308,57 @@ let () =
       Httpc_eio.close c1;
       wait_conns_zero ~clock server;
       fetch c2 (url "/after");
-      Httpc_eio.close c2)
+      Httpc_eio.close c2);
+  let test_upgrade ~label ?tls scheme =
+    print "== %s" label;
+    with_server ~net ~clock ?tls (fun ~sw ~port ~server ->
+        let c =
+          Httpc_eio.create
+            ~tls:(if tls = None then C.No_tls else client_tls)
+            ~sw ~net ~clock ()
+        in
+        let read_exact u n =
+          let buf = Buffer.create n in
+          let rec loop () =
+            if Buffer.length buf >= n then Buffer.contents buf
+            else
+              match Httpc_eio.Upgraded.read u with
+              | Ok (Some s) ->
+                  Buffer.add_string buf s;
+                  loop ()
+              | Ok None -> Buffer.contents buf
+              | Error e -> failwith (C.error_to_string e)
+          in
+          loop ()
+        in
+        (match
+           Httpc_eio.upgrade c ~protocol:"websocket"
+             {
+               meth = `GET;
+               url = Printf.sprintf "%s://127.0.0.1:%d/ws" scheme port;
+               headers = [];
+               body = Empty;
+             }
+         with
+        | Ok (`Upgraded u) ->
+            let accept =
+              Option.value ~default:"none"
+                (Navette_kit.Headers.get
+                   (Httpc_eio.Upgraded.headers u)
+                   "sec-websocket-accept")
+            in
+            let first = read_exact u 2 in
+            ignore (Httpc_eio.Upgraded.write u "hello" : _ result);
+            let reply = read_exact u 10 in
+            Httpc_eio.Upgraded.close u;
+            wait_conns_zero ~clock server;
+            print "accept=%s first=%s reply=%s conns=%d" accept first reply
+              (Httpd_eio.connections server)
+        | Ok (`Response resp) -> print "unexpected %d" resp.status
+        | Error e -> print "err: %s" (C.error_to_string e));
+        Httpc_eio.close c)
+  in
+  test_upgrade ~label:"upgrade ws:// (cleartext)" "ws";
+  test_upgrade ~label:"upgrade wss:// (ocaml-tls)"
+    ~tls:(server_tls [ "h2"; "http/1.1" ])
+    "wss"

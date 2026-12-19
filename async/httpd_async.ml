@@ -144,12 +144,14 @@ module S = Httpd.Server.Make (Runner)
 
 type 'a io = 'a Deferred.t
 
+module Body = S.Body
+module Upgraded = S.Upgraded
+
 type body = S.body =
   | Empty
   | String of string
   | Stream of { length : int64 option; next : unit -> string option io }
-
-module Body = S.Body
+  | Upgrade of (Upgraded.t -> unit io)
 
 type request = S.request = {
   meth : Navette_kit.Method.t;
@@ -168,6 +170,7 @@ type response = S.response = {
 }
 
 let response = S.response
+let upgrade = S.upgrade
 
 type handler = S.handler
 

@@ -29,3 +29,6 @@ listen stopped
 200 http2 https=true slow-ok
 openssl drained: conns=0
 listen stopped
+== OpenSSL upgrade wss://
+accept=lwt-ssl-ok first=hi reply=echo:hello conns=0
+listen stopped

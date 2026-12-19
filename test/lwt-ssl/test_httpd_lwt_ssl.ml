@@ -25,6 +25,21 @@ let handler ~on_slow (req : Httpd_lwt_ssl.request) =
           Lwt.return
             (Httpd_lwt_ssl.response 500
                (String (Httpd.Server.error_to_string e))))
+  | "/ws" ->
+      Lwt.return
+        (Httpd_lwt_ssl.upgrade ~protocol:"websocket"
+           ~headers:[ ("Sec-WebSocket-Accept", "lwt-ssl-ok") ]
+           (fun u ->
+             let* _ = Httpd_lwt_ssl.Upgraded.write u "hi" in
+             let rec loop () =
+               let* r = Httpd_lwt_ssl.Upgraded.read u in
+               match r with
+               | Ok (Some s) -> (
+                   let* w = Httpd_lwt_ssl.Upgraded.write u ("echo:" ^ s) in
+                   match w with Ok () -> loop () | Error _ -> Lwt.return ())
+               | Ok None | Error _ -> Lwt.return ()
+             in
+             loop ()))
   | target ->
       Lwt.return (Httpd_lwt_ssl.response 200 (String (tag ^ " " ^ target)))
 
@@ -227,20 +242,75 @@ let main ca_file cert_file key_file =
   in
   print "== OpenSSL graceful drain cancels handshake and finishes HTTP/2";
   let started, set_started = Lwt.wait () in
-  with_server ~context:ctx_h2
-    ~on_slow:(fun () -> Lwt.wakeup_later set_started ())
-    (fun ~port ~server ->
+  let* () =
+    with_server ~context:ctx_h2
+      ~on_slow:(fun () -> Lwt.wakeup_later set_started ())
+      (fun ~port ~server ->
+        let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+        let req = fetch c (Printf.sprintf "https://127.0.0.1:%d/slow" port) in
+        let* () = started in
+        let* raw = connect_raw port in
+        let* () = wait_conns server 2 100 in
+        let* () = Httpd_lwt_ssl.drain ~timeout:2. server in
+        let* () = req in
+        let* _ = read_all_fd raw in
+        let* () = Lwt_unix.close raw in
+        let* () = wait_conns server 0 100 in
+        print "openssl drained: conns=%d" (Httpd_lwt_ssl.connections server);
+        Httpc_lwt_ssl.close c;
+        Lwt.return ())
+  in
+  print "== OpenSSL upgrade wss://";
+  with_server ~context:ctx_h2 (fun ~port ~server ->
       let c = Httpc_lwt_ssl.create ~context:client_ctx () in
-      let req = fetch c (Printf.sprintf "https://127.0.0.1:%d/slow" port) in
-      let* () = started in
-      let* raw = connect_raw port in
-      let* () = wait_conns server 2 100 in
-      let* () = Httpd_lwt_ssl.drain ~timeout:2. server in
-      let* () = req in
-      let* _ = read_all_fd raw in
-      let* () = Lwt_unix.close raw in
-      let* () = wait_conns server 0 100 in
-      print "openssl drained: conns=%d" (Httpd_lwt_ssl.connections server);
+      let read_exact u n =
+        let buf = Buffer.create n in
+        let rec loop () =
+          if Buffer.length buf >= n then Lwt.return (Buffer.contents buf)
+          else
+            let* r = Httpc_lwt_ssl.Upgraded.read u in
+            match r with
+            | Ok (Some s) ->
+                Buffer.add_string buf s;
+                loop ()
+            | Ok None -> Lwt.return (Buffer.contents buf)
+            | Error e -> Lwt.fail_with (C.error_to_string e)
+        in
+        loop ()
+      in
+      let* r =
+        Httpc_lwt_ssl.upgrade c ~protocol:"websocket"
+          {
+            meth = `GET;
+            url = Printf.sprintf "wss://127.0.0.1:%d/ws" port;
+            headers = [];
+            body = Empty;
+          }
+      in
+      let* () =
+        match r with
+        | Ok (`Upgraded u) ->
+            let accept =
+              Option.value ~default:"none"
+                (Navette_kit.Headers.get
+                   (Httpc_lwt_ssl.Upgraded.headers u)
+                   "sec-websocket-accept")
+            in
+            let* first = read_exact u 2 in
+            let* _ = Httpc_lwt_ssl.Upgraded.write u "hello" in
+            let* reply = read_exact u 10 in
+            Httpc_lwt_ssl.Upgraded.close u;
+            let* () = wait_conns server 0 100 in
+            print "accept=%s first=%s reply=%s conns=%d" accept first reply
+              (Httpd_lwt_ssl.connections server);
+            Lwt.return ()
+        | Ok (`Response resp) ->
+            print "unexpected %d" resp.status;
+            Lwt.return ()
+        | Error e ->
+            print "err: %s" (C.error_to_string e);
+            Lwt.return ()
+      in
       Httpc_lwt_ssl.close c;
       Lwt.return ())
 

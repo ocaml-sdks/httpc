@@ -41,3 +41,9 @@ excess rejected
 200 http1 https=false held
 200 http1 https=false /after
 listen stopped
+== upgrade ws:// (cleartext)
+accept=lwt-ok first=hi reply=echo:hello conns=0
+listen stopped
+== upgrade wss:// (ocaml-tls)
+accept=lwt-ok first=hi reply=echo:hello conns=0
+listen stopped

@@ -57,10 +57,16 @@
     [CONTINUATION]). A client that exceeds these limits receives
     [GOAWAY(ENHANCE_YOUR_CALM)] and is disconnected.
 
+    {1 Protocol upgrades}
+
+    Over HTTP/1.1, a handler may switch a connection to another protocol (such
+    as WebSockets) by returning {!S.upgrade}, which sends [101 Switching
+    Protocols] and hands the raw connection ({!S.Upgraded.t}) to a callback
+    for full-duplex reading and writing.
+
     {1 Not yet}
 
-    Over HTTP/1.1, response trailers are dropped, and there is no [Upgrade]
-    yet. *)
+    Over HTTP/1.1, response trailers are dropped. *)
 
 (** {1 Configuration} *)
 
@@ -120,15 +126,6 @@ module type S = sig
   type t
   (** A server: a handler, and its connections. *)
 
-  (** A response's body. *)
-  type body =
-    | Empty
-    | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
-        (** [next] gives the body's pieces, then [None]. The server asks for
-            the next piece once the last one is written to the socket.
-            Without [length], the body is sent chunked over HTTP/1.1. *)
-
   (** A request's body. *)
   module Body : sig
     type t
@@ -158,6 +155,49 @@ module type S = sig
         (chunked trailers over HTTP/1.1, trailing [HEADERS] over HTTP/2).
         [[]] before the body has ended. *)
   end
+
+  (** A connection handed over after [101 Switching Protocols], for a
+      WebSocket for instance. It carries the bytes of the new protocol,
+      both ways, as they are, until {!close} or until the upgrade callback
+      returns. *)
+  module Upgraded : sig
+    type t
+
+    val read : t -> (string option, error) result io
+    (** The next bytes from the client, starting with those that came right
+        after the upgrade request, or [None] once the client has closed the
+        connection. The connection waits while no read is asked for. There
+        is no timeout, not even [read_timeout] or [idle_timeout], since a
+        session may stay quiet for long. A cancelled read leaves the
+        connection open, and the bytes it was waiting for go to the next
+        read. *)
+
+    val read_slice : t -> (Body.slice option, error) result io
+    (** As {!val-read}, without a copy, as {!Body.next_slice}. *)
+
+    val write : t -> string -> (unit, error) result io
+    (** Sends bytes, and returns once they are handed to the socket. Writes
+        go out in the order they are made, from any number of fibers, and
+        alongside a read in progress. *)
+
+    val close : t -> unit
+    (** Closes the connection at once. What was written and not sent yet is
+        sent first, and over TLS, the TLS closing message goes last. *)
+  end
+
+  (** A response's body. *)
+  type body =
+    | Empty
+    | String of string
+    | Stream of { length : int64 option; next : unit -> string option io }
+        (** [next] gives the body's pieces, then [None]. The server asks for
+            the next piece once the last one is written to the socket.
+            Without [length], the body is sent chunked over HTTP/1.1. *)
+    | Upgrade of (Upgraded.t -> unit io)
+        (** HTTP/1.1 only, with status [101] (see {!upgrade}). Once the [101
+            Switching Protocols] response is handed to the socket, the
+            callback receives the raw connection; the connection closes when
+            the callback returns or raises. *)
 
   type request = {
     meth : Navette_kit.Method.t;
@@ -191,6 +231,20 @@ module type S = sig
     body ->
     response
   (** [response status body], without trailers by default. *)
+
+  val upgrade :
+    ?headers:(string * string) list ->
+    protocol:string ->
+    (Upgraded.t -> unit io) ->
+    response
+  (** [upgrade ?headers ~protocol f] builds a [101 Switching Protocols]
+      response that switches an HTTP/1.1 connection to [protocol] (for
+      example ["websocket"]) and runs [f] on the upgraded connection.
+      [Connection: Upgrade] and [Upgrade: <protocol>] are set, replacing any
+      existing [Connection] or [Upgrade] headers in [headers]. The request
+      must be HTTP/1.1, and any request body must have been read to its end
+      before upgrading. Raises [Invalid_argument] if [protocol] is not a
+      valid RFC 9110 protocol token ([name] or [name/version]). *)
 
   type handler = request -> response io
 

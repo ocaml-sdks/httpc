@@ -41,6 +41,21 @@ let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_lwt.request) =
             Lwt.return (Some x)
       in
       Lwt.return (Httpd_lwt.response 200 (Stream { length = None; next }))
+  | "/ws" ->
+      Lwt.return
+        (Httpd_lwt.upgrade ~protocol:"websocket"
+           ~headers:[ ("Sec-WebSocket-Accept", "lwt-ok") ]
+           (fun u ->
+             let* _ = Httpd_lwt.Upgraded.write u "hi" in
+             let rec loop () =
+               let* r = Httpd_lwt.Upgraded.read u in
+               match r with
+               | Ok (Some s) -> (
+                   let* w = Httpd_lwt.Upgraded.write u ("echo:" ^ s) in
+                   match w with Ok () -> loop () | Error _ -> Lwt.return ())
+               | Ok None | Error _ -> Lwt.return ()
+             in
+             loop ()))
   | target -> Lwt.return (Httpd_lwt.response 200 (String (tag ^ " " ^ target)))
 
 let fetch ?(meth = `GET) ?(body = Httpc_lwt.Empty) client url =
@@ -344,44 +359,107 @@ let main () =
   print "== max_connections";
   let held, set_held = Lwt.wait () in
   let rel, set_rel = Lwt.wait () in
-  with_server
-    ~config:
-      {
-        Httpd.Server.default_config with
-        protocols = [ `Http1 ];
-        max_connections = 1;
-      }
-    ~on_hold:(fun () -> Lwt.wakeup_later set_held ())
-    ~release_hold:(fun () -> rel)
-    (fun ~port ~server ->
-      let url p = Printf.sprintf "http://127.0.0.1:%d%s" port p in
-      let c1 =
-        Httpc_lwt.create
-          ~config:{ C.default_config with protocols = [ `Http1 ] }
-          ()
-      in
-      let c2 =
-        Httpc_lwt.create
-          ~config:{ C.default_config with protocols = [ `Http1 ] }
-          ()
-      in
-      let p1 = fetch c1 (url "/hold") in
-      let* () = held in
-      print "while held: conns=%d" (Httpd_lwt.connections server);
-      let* r2 =
-        Httpc_lwt.send c2
-          { meth = `GET; url = url "/excess"; headers = []; body = Empty }
-      in
-      (match r2 with
-      | Error _ -> print "excess rejected"
-      | Ok _ -> print "excess unexpectedly succeeded");
-      Lwt.wakeup_later set_rel ();
-      let* () = p1 in
-      Httpc_lwt.close c1;
-      let* () = wait_conns_zero server 100 in
-      let* () = fetch c2 (url "/after") in
-      Httpc_lwt.close c2;
-      Lwt.return ())
+  let* () =
+    with_server
+      ~config:
+        {
+          Httpd.Server.default_config with
+          protocols = [ `Http1 ];
+          max_connections = 1;
+        }
+      ~on_hold:(fun () -> Lwt.wakeup_later set_held ())
+      ~release_hold:(fun () -> rel)
+      (fun ~port ~server ->
+        let url p = Printf.sprintf "http://127.0.0.1:%d%s" port p in
+        let c1 =
+          Httpc_lwt.create
+            ~config:{ C.default_config with protocols = [ `Http1 ] }
+            ()
+        in
+        let c2 =
+          Httpc_lwt.create
+            ~config:{ C.default_config with protocols = [ `Http1 ] }
+            ()
+        in
+        let p1 = fetch c1 (url "/hold") in
+        let* () = held in
+        print "while held: conns=%d" (Httpd_lwt.connections server);
+        let* r2 =
+          Httpc_lwt.send c2
+            { meth = `GET; url = url "/excess"; headers = []; body = Empty }
+        in
+        (match r2 with
+        | Error _ -> print "excess rejected"
+        | Ok _ -> print "excess unexpectedly succeeded");
+        Lwt.wakeup_later set_rel ();
+        let* () = p1 in
+        Httpc_lwt.close c1;
+        let* () = wait_conns_zero server 100 in
+        let* () = fetch c2 (url "/after") in
+        Httpc_lwt.close c2;
+        Lwt.return ())
+  in
+  let test_upgrade ~label ?tls scheme =
+    print "== %s" label;
+    with_server ?tls (fun ~port ~server ->
+        let c =
+          Httpc_lwt.create ~tls:(if tls = None then C.No_tls else client_tls) ()
+        in
+        let read_exact u n =
+          let buf = Buffer.create n in
+          let rec loop () =
+            if Buffer.length buf >= n then Lwt.return (Buffer.contents buf)
+            else
+              let* r = Httpc_lwt.Upgraded.read u in
+              match r with
+              | Ok (Some s) ->
+                  Buffer.add_string buf s;
+                  loop ()
+              | Ok None -> Lwt.return (Buffer.contents buf)
+              | Error e -> Lwt.fail_with (C.error_to_string e)
+          in
+          loop ()
+        in
+        let* r =
+          Httpc_lwt.upgrade c ~protocol:"websocket"
+            {
+              meth = `GET;
+              url = Printf.sprintf "%s://127.0.0.1:%d/ws" scheme port;
+              headers = [];
+              body = Empty;
+            }
+        in
+        let* () =
+          match r with
+          | Ok (`Upgraded u) ->
+              let accept =
+                Option.value ~default:"none"
+                  (Navette_kit.Headers.get
+                     (Httpc_lwt.Upgraded.headers u)
+                     "sec-websocket-accept")
+              in
+              let* first = read_exact u 2 in
+              let* _ = Httpc_lwt.Upgraded.write u "hello" in
+              let* reply = read_exact u 10 in
+              Httpc_lwt.Upgraded.close u;
+              let* () = wait_conns_zero server 100 in
+              print "accept=%s first=%s reply=%s conns=%d" accept first reply
+                (Httpd_lwt.connections server);
+              Lwt.return ()
+          | Ok (`Response resp) ->
+              print "unexpected %d" resp.status;
+              Lwt.return ()
+          | Error e ->
+              print "err: %s" (C.error_to_string e);
+              Lwt.return ()
+        in
+        Httpc_lwt.close c;
+        Lwt.return ())
+  in
+  let* () = test_upgrade ~label:"upgrade ws:// (cleartext)" "ws" in
+  test_upgrade ~label:"upgrade wss:// (ocaml-tls)"
+    ~tls:(server_tls [ "h2"; "http/1.1" ])
+    "wss"
 
 let () =
   Lwt_main.run (main ());

@@ -274,3 +274,50 @@ drain(-1): rejected
 drain(nan): rejected
 empty drain(0): ok, conns=0
 client connections: 0, server connections: 0
+== upgrade: bidirectional exchange with Httpc.Client.upgrade (ws://)
+accept=abc conns=1
+first=hi
+r1=echo:hello
+r2=echo:again
+declined: 401 denied
+client connections: 0, server connections: 0
+== upgrade: wss:// with ocaml-tls
+handler protocol=HTTP/1.1 https=true
+first=tls!
+r1=echo:secret
+client connections: 0, server connections: 0
+== upgrade: pipelined raw bytes after request head with FIN
+server saw: "pipelined!"
+server write after client FIN: ok
+raw wire: "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\nreply"
+client connections: 0, server connections: 0
+== upgrade: quiet session has no read_timeout or idle_timeout
+at 5s: echo:late
+client connections: 0, server connections: 0
+== upgrade: cancelled read preserves bytes for next read
+read cancelled at 1s
+next read: kept
+client got: got-it
+client connections: 0, server connections: 0
+== upgrade: concurrent writes, close flushes queued write, late write fails
+w1=ok w2=ok late=the connection is closed
+client received: "one-two"
+client connections: 0, server connections: 0
+== upgrade: validation and protocol errors
+proto "web socket": rejected
+proto "": rejected
+proto "a/b/c": rejected
+proto "TLS/1.0": accepted
+h2: 500 
+h10: HTTP/1.1 500 Internal Server Error
+unread: HTTP/1.1 500 Internal Server Error
+read body before upgrade: hello
+read-then-upgrade: "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\nafter-body"
+bad-status: 500 
+after callback exn: eof
+errors=5 conns=0
+== upgrade: drain waits for active session, timeout forces close
+server upgraded read on drain timeout: the connection closed
+drain finished in 1.0s, conns=0
+client read after drain: eof
+client connections: 0, server connections: 0

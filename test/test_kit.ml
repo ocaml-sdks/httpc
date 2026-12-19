@@ -691,4 +691,10 @@ let () =
   | _ -> print "sse roundtrip: FAIL");
   let p_cap = Sse.Parser.create ~max_event_size:10 () in
   print "sse cap: %b"
-    (Sse.Parser.feed p_cap "data: 0123456789abcdef\n\n" = Error (`Too_large 10))
+    (Sse.Parser.feed p_cap "data: 0123456789abcdef\n\n" = Error (`Too_large 10));
+  let mt_sse =
+    Option.get (Media_type.parse "Text/Event-Stream; charset=utf-8")
+  in
+  print "media_type essence=%s is_sse=%b"
+    (Media_type.essence mt_sse)
+    (Media_type.is_event_stream mt_sse)

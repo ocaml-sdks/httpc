@@ -83,6 +83,19 @@ module Make_runner (T : TLS) = struct
 
   (* A monotonic clock: setting the system's clock moves no deadline. *)
   let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
+
+  let with_timeout _scope d f =
+    let timer = Lwt_unix.sleep d in
+    let work = Lwt.apply f () in
+    Lwt.finalize
+      (fun () ->
+        Lwt.pick
+          [ Lwt.map (fun v -> `Ok v) work; Lwt.map (fun () -> `Timeout) timer ])
+      (fun () ->
+        Lwt.cancel timer;
+        Lwt.cancel work;
+        Lwt.return ())
+
   let yield = Lwt.pause
 
   type scope = { tls : T.config }

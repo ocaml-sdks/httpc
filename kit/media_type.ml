@@ -97,6 +97,7 @@ let parse s =
                     params;
                   }))
 
+let essence t = t.typ ^ "/" ^ t.subtype
 let charset t = List.assoc_opt "charset" t.params
 
 let is_json t =
@@ -104,6 +105,8 @@ let is_json t =
   ||
   let n = String.length t.subtype in
   n > 5 && String.sub t.subtype (n - 5) 5 = "+json"
+
+let is_event_stream t = t.typ = "text" && t.subtype = "event-stream"
 
 let quote_if_needed v =
   if Headers.is_name v then v

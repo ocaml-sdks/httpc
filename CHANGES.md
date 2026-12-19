@@ -69,8 +69,9 @@ The first version.
     a cap per host with a queue, idle ones closed, and over HTTP/2
     requests at once on one connection, up to the server's limit.
   - Timeouts: to connect, to wait for a connection, for the response's
-    head, for each read of a body, and for the whole request. Requests
-    can be cancelled, with the drivers' own cancellation.
+    head, for each read of a body, for idle pauses between reads
+    (`Body.set_idle_timeout`), and for the whole request (`?deadline`).
+    Requests can be cancelled, with the drivers' own cancellation.
   - Requests with a method from a variant (`` `GET ``, `` `POST ``, ...,
     `` `Other ``), and `with_response`, which gives the response to a
     function and then frees the connection whatever happened: a body

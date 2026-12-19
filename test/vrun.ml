@@ -122,6 +122,38 @@ let timer () d f =
   timers := (!clock +. Float.max 0. d, id, f) :: !timers;
   fun () -> timers := List.filter (fun (_, i, _) -> i <> id) !timers
 
+let with_timeout scope d f =
+  let q = { st = Pending []; cancel = ignore } in
+  let cancel_timer = ref ignore in
+  let work = try f () with e -> fail e in
+  let done_ = ref false in
+  let finish r =
+    if not !done_ then (
+      done_ := true;
+      !cancel_timer ();
+      resolve q r)
+  in
+  q.cancel <-
+    (fun () ->
+      if not !done_ then (
+        done_ := true;
+        !cancel_timer ();
+        work.cancel ();
+        resolve q (Error Cancelled)));
+  on_done work (function
+    | Ok v -> finish (Ok (`Ok v))
+    | Error e -> finish (Error e));
+  (match work.st with
+  | Done _ -> ()
+  | Pending _ ->
+      cancel_timer :=
+        timer scope d (fun () ->
+            if not !done_ then (
+              done_ := true;
+              work.cancel ();
+              resolve q (Ok `Timeout))));
+  q
+
 (* Calls [f] in [d] seconds of virtual time. *)
 let after d f = ignore (timer () d f : unit -> unit)
 

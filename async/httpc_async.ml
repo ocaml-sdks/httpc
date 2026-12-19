@@ -344,6 +344,23 @@ module Make_runner (T : TLS) = struct
       in
       fun () -> Async_kernel.Clock_ns.Event.abort_if_possible event ()
 
+  let with_timeout scope d f =
+    let stop = Ivar.create () in
+    let cancel_timer = timer scope d (fun () -> Ivar.fill_if_empty stop ()) in
+    let work = with_interrupt ~interrupt:(Ivar.read stop) f in
+    Deferred.bind
+      (Deferred.choose
+         [
+           Deferred.choice work (function
+             | `Ok v -> `Ok v
+             | `Interrupted -> `Timeout);
+           Deferred.choice (Ivar.read stop) (fun () -> `Timeout);
+         ])
+      ~f:(fun res ->
+        cancel_timer ();
+        Ivar.fill_if_empty stop ();
+        Deferred.return res)
+
   type socket = {
     fd : Fd.t;
     flow : flow;

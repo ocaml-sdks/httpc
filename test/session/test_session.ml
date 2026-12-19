@@ -739,7 +739,66 @@ let () =
             return ())
       |> fun io ->
       let* () = io in
+      (* Body.set_idle_timeout counts pauses between reads *)
+      let* r_idle =
+        Client.send client
+          {
+            meth = `GET;
+            url = "http://api.example.test/slow-body";
+            headers = [];
+            body = Empty;
+          }
+      in
+      let* () =
+        match r_idle with
+        | Ok resp ->
+            Client.Body.set_idle_timeout resp.body 0.5;
+            let* c1 = Client.Body.next resp.body in
+            (* Pause for 0.8s > 0.5s idle timeout without calling Body.next *)
+            let* () = Client.Io.sleep client 0.8 in
+            let ab_before_next = Client.Body.is_aborted resp.body in
+            let* c2 = Client.Body.next resp.body in
+            print "idle_timeout pause: c1=%b aborted_mid_pause=%b c2=%s"
+              (c1 = Ok (Some "chunk1-")) ab_before_next
+              (match c2 with
+              | Error { reason = `Timeout; _ } -> "timeout"
+              | _ -> "other");
+            return ()
+        | Error _ ->
+            print "idle_timeout err";
+            return ()
+      in
+      (* Io.with_timeout cancels slow task & returns `Ok for fast task *)
+      let* wt_slow =
+        Client.Io.with_timeout client 0.2 (fun () ->
+            let* () = Client.Io.sleep client 5. in
+            return "late")
+      in
+      let* wt_fast =
+        Client.Io.with_timeout client 5. (fun () ->
+            let* () = Client.Io.sleep client 0.1 in
+            return "fast")
+      in
+      print "io.with_timeout: slow=%b fast=%s" (wt_slow = `Timeout)
+        (match wt_fast with `Ok s -> s | `Timeout -> "timeout");
+      (* Io.Semaphore bounds concurrency *)
+      let sem = Client.Io.Semaphore.create 2 in
+      let active = ref 0 and peak = ref 0 and done_cnt = ref 0 in
+      for _ = 1 to 5 do
+        Vrun.spawn () (fun () ->
+            Client.Io.Semaphore.use sem (fun () ->
+                incr active;
+                if !active > !peak then peak := !active;
+                let* () = Client.Io.sleep client 0.05 in
+                decr active;
+                incr done_cnt;
+                return ()))
+      done;
+      let* () = Client.Io.sleep client 0.5 in
+      print "io.semaphore: done=%d peak=%d" !done_cnt !peak;
       Client.close client;
       S.close srv_new;
       return ());
-  Vrun.settle ()
+  Vrun.settle ~d:100. ();
+  if List.length !Vrun.timers <> 0 then
+    print "LEAKED TIMERS: %d" (List.length !Vrun.timers)

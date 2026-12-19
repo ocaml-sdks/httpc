@@ -668,6 +668,15 @@ module type S = sig
         cleanly. Useful to distinguish a locally aborted transfer from a
         complete EOF when {!val-next} returns [Ok None]. *)
 
+    val set_idle_timeout : t -> float -> unit
+    (** [set_idle_timeout b d] arms an inactivity timeout of [d] seconds on
+        [b] that counts time both while waiting for bytes and while paused
+        between reads (including when [b] is left unread). Each delivered
+        chunk resets the timer; if [d] seconds elapse without a chunk, [b] is
+        aborted immediately and subsequent reads fail with [`Timeout]. Passing
+        [infinity] cancels any active idle timeout. Raises [Invalid_argument]
+        if [d] is [nan] or [<= 0.]. *)
+
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
         fails with [`Too_large], and the request ends, as with {!abort}.
@@ -856,6 +865,7 @@ module type S = sig
   module Io : sig
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val map : ('a -> 'b) -> 'a io -> 'b io
     val fail : exn -> 'a io
     val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
@@ -868,6 +878,14 @@ module type S = sig
     (** [sleep t d] waits [d] seconds on [t]'s clock (returning at once if
         [d <= 0.]). Raises [Invalid_argument] if [d] is non-finite or
         [>= 1e9]. *)
+
+    val with_timeout :
+      t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+    (** [with_timeout t d f] runs [f ()] for at most [d] seconds on [t]'s
+        clock, cancelling/interrupting it and returning [`Timeout] if [d]
+        elapses first. Passing [infinity] runs [f ()] without a timer; passing
+        [0.] returns [`Timeout] immediately. Raises [Invalid_argument] if [d]
+        is [nan], negative, or finite and [>= 1e9]. *)
 
     (** Counting semaphore for bounded concurrency across any driver. *)
     module Semaphore : sig
@@ -909,6 +927,12 @@ module type RUNNER = sig
       too. A socket from {!start_tls} fails a read with
       {!Httpc.Client.Handshake_refused} when the server refused a TLS 1.3
       handshake that [start_tls] had seen end. *)
+
+  val with_timeout :
+    scope -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+  (** [with_timeout scope d f] runs [f ()] for at most [d] seconds (finite,
+      positive), cancelling or interrupting it and returning [`Timeout] if [d]
+      elapses first. *)
 
   val connect :
     scope ->

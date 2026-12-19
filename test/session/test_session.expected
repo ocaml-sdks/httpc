@@ -48,3 +48,6 @@ custom auth cross-origin: 200 landed leaked=false derived_kept=true
 with_ auth=None: has_key=false
 on_response count: 5
 session.send sse: hello,world
+idle_timeout pause: c1=true aborted_mid_pause=true c2=timeout
+io.with_timeout: slow=true fast=fast
+io.semaphore: done=5 peak=2

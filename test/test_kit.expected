@@ -191,3 +191,4 @@ sse whole=byte: true
   tail=trailing last_id=42
 sse roundtrip: ok=true
 sse cap: true
+media_type essence=text/event-stream is_sse=true

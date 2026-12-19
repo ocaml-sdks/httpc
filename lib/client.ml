@@ -1,6 +1,9 @@
 module type RUNNER = sig
   include Runner.S
 
+  val with_timeout :
+    scope -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+
   val connect :
     scope ->
     host:string ->
@@ -314,6 +317,7 @@ module type S = sig
     val iter_slices : t -> (slice -> unit) -> (unit, error) result io
     val abort : t -> unit
     val is_aborted : t -> bool
+    val set_idle_timeout : t -> float -> unit
     val to_string : ?max:int -> t -> (string, error) result io
     val to_string_prefix : max:int -> t -> (string * bool, error) result io
     val trailers : t -> (string * string) list
@@ -375,11 +379,15 @@ module type S = sig
   module Io : sig
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
+    val map : ('a -> 'b) -> 'a io -> 'b io
     val fail : exn -> 'a io
     val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
     val now : unit -> float
     val sleep : t -> float -> unit io
+
+    val with_timeout :
+      t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
 
     module Semaphore : sig
       type t
@@ -1870,6 +1878,10 @@ module Make (R : RUNNER) = struct
       reused : bool;
       read_timeout : float;
       deadline_at : float option;
+      mutable cancel_deadline : unit -> unit;
+      mutable idle_timeout : float;
+      mutable cancel_idle : unit -> unit;
+      mutable on_body_timeout : (error -> unit) option;
       timer : float -> (unit -> unit) -> unit -> unit;
       stalled : unit -> unit; (* after a read's timeout *)
       mutable decoder : decoder_instance option; (* the body is decompressed *)
@@ -1884,7 +1896,16 @@ module Make (R : RUNNER) = struct
           d.close ()
       | None -> ()
 
+    let cancel_body_timers b =
+      let f1 = b.cancel_deadline in
+      b.cancel_deadline <- ignore;
+      f1 ();
+      let f2 = b.cancel_idle in
+      b.cancel_idle <- ignore;
+      f2 ()
+
     let abort b =
+      cancel_body_timers b;
       if not b.ended then (
         b.aborted <- true;
         b.ended <- true;
@@ -1895,6 +1916,38 @@ module Make (R : RUNNER) = struct
         maybe_close_socket b.conn)
 
     let is_aborted b = b.aborted
+
+    let trigger_timeout b =
+      if (not b.ended) && b.error = None then (
+        let e = { sent = true; reused = b.reused; reason = `Timeout } in
+        b.error <- Some e;
+        abort b;
+        match b.on_body_timeout with
+        | Some wake ->
+            b.on_body_timeout <- None;
+            wake e
+        | None -> ())
+
+    let arm_deadline_timer b =
+      match b.deadline_at with
+      | Some at when (not b.ended) && b.error = None ->
+          let rem = Float.max 0. (at -. R.now ()) in
+          b.cancel_deadline <- b.timer rem (fun () -> trigger_timeout b)
+      | _ -> ()
+
+    let touch_idle b =
+      let prev = b.cancel_idle in
+      b.cancel_idle <- ignore;
+      prev ();
+      if (not b.ended) && b.error = None && Float.is_finite b.idle_timeout then
+        b.cancel_idle <- b.timer b.idle_timeout (fun () -> trigger_timeout b)
+
+    let set_idle_timeout b d =
+      if Float.is_nan d || d <= 0. then
+        invalid_arg
+          "Httpc.Client.Body.set_idle_timeout: duration must be positive";
+      b.idle_timeout <- d;
+      touch_idle b
 
     let deadline_remaining b =
       match b.deadline_at with None -> infinity | Some at -> at -. R.now ()
@@ -1926,17 +1979,21 @@ module Make (R : RUNNER) = struct
                 let settle v =
                   if not !settled then (
                     settled := true;
+                    b.on_body_timeout <- None;
                     !cancel_timer ();
                     k v)
                 in
+                b.on_body_timeout <- Some (fun e -> settle (Error e));
                 Connection.read_body_slice b.r
                   ~on_chunk:(fun buf ~off ~len ->
+                    if len > 0 then touch_idle b;
                     settle (Ok (Some { buf; off; len })))
                   ~on_eof:(fun () ->
                     match b.error with
                     | Some e -> settle (Error e)
                     | None ->
                         b.ended <- true;
+                        cancel_body_timers b;
                         if b.decoder = None then b.complete <- true;
                         settle (Ok None));
                 (* The time without a byte, while the caller waits, or until
@@ -1949,6 +2006,7 @@ module Make (R : RUNNER) = struct
                     b.timer wait_for (fun () ->
                         if not !settled then (
                           settled := true;
+                          b.on_body_timeout <- None;
                           let e =
                             {
                               sent = true;
@@ -1962,6 +2020,7 @@ module Make (R : RUNNER) = struct
                           k (Error e)));
                 fun () ->
                   settled := true;
+                  b.on_body_timeout <- None;
                   !cancel_timer ();
                   abort b)
 
@@ -1970,6 +2029,7 @@ module Make (R : RUNNER) = struct
        of a 204 or of a HEAD, keeps its connection; any other is aborted.
        Nothing waits: only the callbacks run at once count. *)
     let release b =
+      cancel_body_timers b;
       let rec drop left =
         if b.ended || b.error <> None then ()
         else
@@ -2034,19 +2094,23 @@ module Make (R : RUNNER) = struct
                 let settle v =
                   if not !settled then (
                     settled := true;
+                    b.on_body_timeout <- None;
                     !cancel_timer ();
                     k v)
                 in
+                b.on_body_timeout <- Some (fun e -> settle (`Error e));
                 Connection.read_body_into b.r
                   ~on_chunk:(fun s ~off ~len ->
                     if !settled then false
                     else if len = 0 then true
                     else (
                       last_progress := R.now ();
+                      touch_idle b;
                       match f { buf = s; off; len } with
                       | () -> true
                       | exception exn ->
                           settled := true;
+                          b.on_body_timeout <- None;
                           !cancel_timer ();
                           abort b;
                           k (`Exn exn);
@@ -2056,6 +2120,7 @@ module Make (R : RUNNER) = struct
                     | Some e -> settle (`Error e)
                     | None ->
                         b.ended <- true;
+                        cancel_body_timers b;
                         b.complete <- true;
                         settle `Ok);
                 let rec arm_timer d =
@@ -2069,6 +2134,7 @@ module Make (R : RUNNER) = struct
                             if remaining > 1e-6 then arm_timer remaining
                             else (
                               settled := true;
+                              b.on_body_timeout <- None;
                               let e =
                                 {
                                   sent = true;
@@ -2084,6 +2150,7 @@ module Make (R : RUNNER) = struct
                 arm_timer (effective_wait b ~last_progress:!last_progress);
                 fun () ->
                   settled := true;
+                  b.on_body_timeout <- None;
                   !cancel_timer ();
                   abort b)
           in
@@ -2161,14 +2228,17 @@ module Make (R : RUNNER) = struct
                 let settle v =
                   if not !settled then (
                     settled := true;
+                    b.on_body_timeout <- None;
                     !cancel_timer ();
                     k v)
                 in
+                b.on_body_timeout <- Some (fun e -> settle (Error e));
                 Connection.read_body_into b.r
                   ~on_chunk:(fun s ~off ~len ->
                     if !settled then false
                     else if len > max - !pos then (
                       settled := true;
+                      b.on_body_timeout <- None;
                       !cancel_timer ();
                       let e =
                         {
@@ -2184,6 +2254,7 @@ module Make (R : RUNNER) = struct
                     else (
                       if len > 0 then (
                         last_progress := R.now ();
+                        touch_idle b;
                         let d = grow_bytes !dst !pos len in
                         dst := d;
                         Bigstringaf.blit_to_bytes s ~src_off:off d ~dst_off:!pos
@@ -2195,6 +2266,7 @@ module Make (R : RUNNER) = struct
                     | Some e -> settle (Error e)
                     | None ->
                         b.ended <- true;
+                        cancel_body_timers b;
                         b.complete <- true;
                         settle (Ok (bytes_result !dst !pos)));
                 let rec arm_timer d =
@@ -2208,6 +2280,7 @@ module Make (R : RUNNER) = struct
                             if remaining > 1e-6 then arm_timer remaining
                             else (
                               settled := true;
+                              b.on_body_timeout <- None;
                               let e =
                                 {
                                   sent = true;
@@ -2223,6 +2296,7 @@ module Make (R : RUNNER) = struct
                 arm_timer (effective_wait b ~last_progress:!last_progress);
                 fun () ->
                   settled := true;
+                  b.on_body_timeout <- None;
                   !cancel_timer ();
                   abort b)
         | Some _, None ->
@@ -2512,6 +2586,10 @@ module Make (R : RUNNER) = struct
                   reused;
                   read_timeout;
                   deadline_at;
+                  cancel_deadline = ignore;
+                  idle_timeout = infinity;
+                  cancel_idle = ignore;
+                  on_body_timeout = None;
                   timer = deadline t;
                   stalled = (fun () -> check_alive t h conn);
                   decoder = None;
@@ -2756,6 +2834,7 @@ module Make (R : RUNNER) = struct
                 | _ -> resp.headers
               else resp.headers
             in
+            Body.arm_deadline_timer body;
             return (Ok { status = resp.status; headers; body })
         | Error e, _ -> return (Error e)
         | Ok _, None -> assert false)
@@ -3176,6 +3255,7 @@ module Make (R : RUNNER) = struct
   module Io = struct
     let return = R.return
     let bind = R.bind
+    let map f m = R.bind m (fun x -> R.return (f x))
     let fail = R.fail
     let catch = R.catch
     let protect = R.protect
@@ -3186,6 +3266,15 @@ module Make (R : RUNNER) = struct
         invalid_arg "Httpc.Client.Io.sleep: duration must be finite and < 1e9"
       else if not (d > 0.) then R.return ()
       else R.wait (fun k -> R.timer t.scope d k)
+
+    let with_timeout t d f =
+      if Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9) then
+        invalid_arg
+          "Httpc.Client.Io.with_timeout: duration must be non-negative and < \
+           1e9"
+      else if d = 0. then R.return `Timeout
+      else if not (Float.is_finite d) then map (fun v -> `Ok v) (f ())
+      else R.with_timeout t.scope d f
 
     module Semaphore = struct
       type waiter = { mutable cancelled : bool; wake : unit -> unit }

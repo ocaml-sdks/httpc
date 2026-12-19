@@ -61,6 +61,12 @@ module Make_runner (T : TLS) = struct
 
   (* A monotonic clock: setting the system's clock moves no deadline. *)
   let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
+
+  let with_timeout scope d f =
+    match Eio.Time.with_timeout scope.clock d (fun () -> Ok (f ())) with
+    | Ok v -> `Ok v
+    | Error `Timeout -> `Timeout
+
   let yield = Eio.Fiber.yield
 
   let spawn { sw; _ } f =

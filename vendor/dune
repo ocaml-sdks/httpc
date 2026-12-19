@@ -3,3 +3,11 @@
 ; under other names, in the navette-wire package (see vendor/README.md).
 
 (vendored_dirs httpun ocaml-h2)
+
+(install
+ (package navette-wire)
+ (section doc)
+ (files
+  (httpun/LICENSE as LICENSE.httpun)
+  (ocaml-h2/LICENSE as LICENSE.ocaml-h2)
+  (ocaml-h2/httpaf.LICENSE as LICENSE.httpaf)))

@@ -24,6 +24,10 @@ depends: [
   "mirage-crypto-rng" {>= "1.2.0"}
   "httpc-session" {with-test & = version}
   "httpd-router" {with-test & = version}
+  "navette-kit" {with-test & = version}
+  "navette-wire" {with-test & = version}
+  "x509" {with-test}
+  "ptime" {with-test}
   "eio_main" {with-test}
   "odoc" {with-doc}
 ]

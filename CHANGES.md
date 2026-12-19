@@ -9,11 +9,11 @@ The first version.
   (`Headers`), URLs (`Url`, including `origin`, `same_origin`, `resolve`),
   percent-encoding (`Pct`), query strings (`Query`), media types
   (`Media_type`), HTTP dates and `Retry-After` (`Date`, `retry_after`),
-  `Link` headers, Basic/Bearer authentication & challenges (`Auth`),
-  `Content-Disposition`, `Form`, `Multipart`, RFC 6265 `Cookie` & `Jar`,
-  `Redirect` policy, and `Retry` backoff. Depends on nothing but the
-  standard library, and works with OCaml 4.14+, js_of_ocaml and
-  wasm_of_ocaml.
+  `Link` headers, Basic/Bearer authentication, challenges &
+  `constant_time_equal` (`Auth`), `Content-Disposition`, `Form`, `Multipart`,
+  RFC 6265 `Cookie` & `Jar`, `Redirect` policy, and `Retry` backoff. Depends
+  on nothing but the standard library, and works with OCaml 4.14+,
+  js_of_ocaml and wasm_of_ocaml.
 - `httpc-session`, `Httpc_session`: high-level client sessions over any
   `Httpc.Client.S` driver (`Make`), with base URLs, default headers,
   credentials, cookie jar, safe redirect following, idempotent retries with
@@ -38,7 +38,8 @@ The first version.
   handling; HTTP/1.1 `101 Switching Protocols` upgrades (`upgrade`);
   optional gzip/deflate response compression (`compress` /
   `compress_response`, with `Accept-Encoding` negotiation, `Vary`, and
-  ETag weakening); default TLS 1.3 session resumption (`ticket_cache`);
+  ETag weakening); per-body cumulative byte caps (`Body.set_limit`); default
+  TLS 1.3 session resumption (`ticket_cache`);
   HTTP/2 control/reset rate limiting; graceful `drain` and `close`; a
   handler that fails gets a 500, and a body that fails ends its response.
 - `httpc`: the connections, the pool and the client, written once

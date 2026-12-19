@@ -19,6 +19,11 @@ depends: [
   "eio-ssl"
   "ssl" {>= "0.7.0"}
   "x509"
+  "navette-wire" {with-test & = version}
+  "ptime" {with-test}
+  "cstruct" {with-test}
+  "ipaddr" {with-test}
+  "mirage-crypto-rng" {with-test & >= "1.2.0"}
   "eio_main" {with-test}
   "odoc" {with-doc}
 ]

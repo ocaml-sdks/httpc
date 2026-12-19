@@ -19,6 +19,10 @@ depends: [
   "lwt_ssl" {>= "1.2.0"}
   "ssl" {>= "0.7.0"}
   "x509"
+  "navette-wire" {with-test & = version}
+  "ptime" {with-test}
+  "ipaddr" {with-test}
+  "mirage-crypto-rng" {with-test & >= "1.2.0"}
   "odoc" {with-doc}
 ]
 build: [

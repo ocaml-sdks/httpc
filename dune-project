@@ -153,6 +153,16 @@
    (and
     :with-test
     (= :version)))
+  (navette-kit
+   (and
+    :with-test
+    (= :version)))
+  (navette-wire
+   (and
+    :with-test
+    (= :version)))
+  (x509 :with-test)
+  (ptime :with-test)
   (eio_main :with-test)))
 
 (package
@@ -185,7 +195,17 @@
   (httpd-router
    (and
     :with-test
-    (= :version)))))
+    (= :version)))
+  (navette-kit
+   (and
+    :with-test
+    (= :version)))
+  (navette-wire
+   (and
+    :with-test
+    (= :version)))
+  (x509 :with-test)
+  (ptime :with-test)))
 
 (package
  (name navette-async)
@@ -223,7 +243,17 @@
   (httpd-router
    (and
     :with-test
-    (= :version)))))
+    (= :version)))
+  (navette-kit
+   (and
+    :with-test
+    (= :version)))
+  (navette-wire
+   (and
+    :with-test
+    (= :version)))
+  (x509 :with-test)
+  (ptime :with-test)))
 
 (package
  (name navette-eio-ssl)
@@ -247,6 +277,17 @@
   (ssl
    (>= 0.7.0))
   x509
+  (navette-wire
+   (and
+    :with-test
+    (= :version)))
+  (ptime :with-test)
+  (cstruct :with-test)
+  (ipaddr :with-test)
+  (mirage-crypto-rng
+   (and
+    :with-test
+    (>= 1.2.0)))
   (eio_main :with-test)))
 
 (package
@@ -271,7 +312,17 @@
    (>= 1.2.0))
   (ssl
    (>= 0.7.0))
-  x509))
+  x509
+  (navette-wire
+   (and
+    :with-test
+    (= :version)))
+  (ptime :with-test)
+  (ipaddr :with-test)
+  (mirage-crypto-rng
+   (and
+    :with-test
+    (>= 1.2.0)))))
 
 (package
  (name httpc-session)

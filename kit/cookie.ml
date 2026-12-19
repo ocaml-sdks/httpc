@@ -44,6 +44,7 @@ let is_ip_host host =
 let domain_matches ~host ~domain =
   host = domain
   || (not (is_ip_host host))
+     && (not (is_ip_host domain))
      &&
      let hlen = String.length host and dlen = String.length domain in
      hlen > dlen
@@ -58,18 +59,147 @@ let path_matches ~req_path ~cookie_path =
      && String.sub req_path 0 clen = cookie_path
      && (cookie_path.[clen - 1] = '/' || req_path.[clen] = '/')
 
-let parse_int_strict s =
+let parse_max_age ~now s =
   let n = String.length s in
   if n = 0 then None
   else
-    let start = if s.[0] = '-' then 1 else 0 in
+    let neg = s.[0] = '-' in
+    let start = if neg then 1 else 0 in
     if start >= n then None
     else
-      let ok =
+      let all_digits =
         let rec go i = i >= n || (s.[i] >= '0' && s.[i] <= '9' && go (i + 1)) in
         go start
       in
-      if not ok then None else int_of_string_opt s
+      if not all_digits then None
+      else if neg then Some Float.neg_infinity
+      else
+        let rec parse64 acc i =
+          if i >= n then acc
+          else
+            let d = Int64.of_int (Char.code s.[i] - Char.code '0') in
+            if acc > Int64.div (Int64.sub Int64.max_int d) 10L then
+              Int64.max_int
+            else parse64 (Int64.add (Int64.mul acc 10L) d) (i + 1)
+        in
+        let secs = parse64 0L start in
+        if secs = 0L then Some Float.neg_infinity
+        else Some (now +. Int64.to_float secs)
+
+(* RFC 6265 §5.1.1 flexible cookie-date parser. *)
+let is_cookie_date_delim c =
+  let code = Char.code c in
+  code = 0x09
+  || (code >= 0x20 && code <= 0x2f)
+  || (code >= 0x3b && code <= 0x40)
+  || (code >= 0x5b && code <= 0x60)
+  || (code >= 0x7b && code <= 0x7e)
+
+let cookie_date_tokens s =
+  let len = String.length s in
+  let rec go acc i =
+    if i >= len then List.rev acc
+    else if is_cookie_date_delim s.[i] then go acc (i + 1)
+    else
+      let rec stop j =
+        if j < len && not (is_cookie_date_delim s.[j]) then stop (j + 1) else j
+      in
+      let j = stop i in
+      go (String.sub s i (j - i) :: acc) j
+  in
+  go [] 0
+
+let parse_small_digits s i max_len =
+  let len = String.length s in
+  let rec go acc cnt j =
+    if j < len && cnt < max_len && s.[j] >= '0' && s.[j] <= '9' then
+      go ((acc * 10) + (Char.code s.[j] - Char.code '0')) (cnt + 1) (j + 1)
+    else (acc, cnt, j)
+  in
+  go 0 0 i
+
+let parse_cookie_time tok =
+  let len = String.length tok in
+  let h, hc, i = parse_small_digits tok 0 2 in
+  if hc = 0 || i >= len || tok.[i] <> ':' then None
+  else
+    let m, mc, i = parse_small_digits tok (i + 1) 2 in
+    if mc = 0 || i >= len || tok.[i] <> ':' then None
+    else
+      let sec, sc, i = parse_small_digits tok (i + 1) 2 in
+      if sc = 0 then None
+      else if i < len && tok.[i] >= '0' && tok.[i] <= '9' then None
+      else if h <= 23 && m <= 59 && sec <= 59 then Some (h, m, sec)
+      else None
+
+let parse_cookie_month tok =
+  if String.length tok < 3 then None
+  else
+    match String.lowercase_ascii (String.sub tok 0 3) with
+    | "jan" -> Some "Jan"
+    | "feb" -> Some "Feb"
+    | "mar" -> Some "Mar"
+    | "apr" -> Some "Apr"
+    | "may" -> Some "May"
+    | "jun" -> Some "Jun"
+    | "jul" -> Some "Jul"
+    | "aug" -> Some "Aug"
+    | "sep" -> Some "Sep"
+    | "oct" -> Some "Oct"
+    | "nov" -> Some "Nov"
+    | "dec" -> Some "Dec"
+    | _ -> None
+
+let parse_cookie_date s =
+  match Date.parse s with
+  | Some _ as r -> r
+  | None -> (
+      let time = ref None in
+      let day = ref None in
+      let month = ref None in
+      let year = ref None in
+      let handle_other tok =
+        let v, cnt, j = parse_small_digits tok 0 4 in
+        let rest_non_digit =
+          j >= String.length tok || tok.[j] < '0' || tok.[j] > '9'
+        in
+        if !day = None && (cnt = 1 || cnt = 2) && rest_non_digit then
+          day := Some v
+        else
+          let matched_month =
+            if !month = None then
+              match parse_cookie_month tok with
+              | Some m ->
+                  month := Some m;
+                  true
+              | None -> false
+            else false
+          in
+          if
+            (not matched_month) && !year = None
+            && (cnt = 2 || cnt = 4)
+            && rest_non_digit
+          then year := Some (v, cnt)
+      in
+      List.iter
+        (fun tok ->
+          if !time = None then
+            match parse_cookie_time tok with
+            | Some t -> time := Some t
+            | None -> handle_other tok
+          else handle_other tok)
+        (cookie_date_tokens s);
+      match (!time, !day, !month, !year) with
+      | Some (h, m, sec), Some d, Some mon, Some (y, ycnt) ->
+          let y =
+            if ycnt = 2 then if y >= 70 then 1900 + y else 2000 + y else y
+          in
+          if y < 1601 || y > 9999 || d < 1 || d > 31 then None
+          else
+            Date.parse
+              (Printf.sprintf "Thu, %02d %s %04d %02d:%02d:%02d GMT" d mon y h m
+                 sec)
+      | _ -> None)
 
 let parse ~now ~url header =
   match Url.parse url with
@@ -86,7 +216,11 @@ let parse ~now ~url header =
               let value =
                 String.trim (String.sub nv (eq + 1) (String.length nv - eq - 1))
               in
-              if name = "" || not (Headers.is_name name) then None
+              if
+                name = ""
+                || (not (Headers.is_name name))
+                || not (Headers.is_value value)
+              then None
               else
                 let max_age = ref None in
                 let expires_attr = ref None in
@@ -112,15 +246,11 @@ let parse ~now ~url header =
                       in
                       match (k, v) with
                       | "max-age", Some v -> (
-                          match parse_int_strict v with
-                          | Some secs ->
-                              max_age :=
-                                Some
-                                  (if secs <= 0 then Float.neg_infinity
-                                   else now +. float_of_int secs)
+                          match parse_max_age ~now v with
+                          | Some exp -> max_age := Some exp
                           | None -> ())
                       | "expires", Some v -> (
-                          match Date.parse v with
+                          match parse_cookie_date v with
                           | Some ts -> expires_attr := Some ts
                           | None -> ())
                       | "domain", Some v ->
@@ -134,6 +264,8 @@ let parse ~now ~url header =
                       | "path", Some v ->
                           if String.length v > 0 && v.[0] = '/' then
                             path_attr := Some v
+                          else path_attr := None
+                      | "path", None -> path_attr := None
                       | "secure", _ -> secure := true
                       | "httponly", _ -> http_only := true
                       | "samesite", Some v -> (
@@ -180,6 +312,10 @@ module Jar = struct
     seq : int Atomic.t;
   }
 
+  let max_cookie_bytes = 4096
+  let max_per_domain = 50
+  let max_total = 3000
+
   let create ?public_suffix () =
     { public_suffix; entries = Atomic.make []; seq = Atomic.make 0 }
 
@@ -191,50 +327,107 @@ module Jar = struct
   let is_expired ~now c =
     match c.expires with Some exp -> exp <= now | None -> false
 
-  let store_one jar ~now ~url (u : Url.t) raw =
-    match parse ~now ~url raw with
-    | None -> ()
-    | Some c -> (
-        (* Enforce public suffix / host-only policy. *)
-        let accepted =
-          match jar.public_suffix with
-          | None ->
-              (* Without a public suffix list, ignore Domain attribute -> host-only. *)
+  let accept_cookie jar (u : Url.t) c =
+    if String.length c.name + String.length c.value > max_cookie_bytes then None
+    else if c.secure && not u.https then None
+    else if
+      c.has_domain_attr && not (domain_matches ~host:u.host ~domain:c.domain)
+    then None
+    else if is_ip_host u.host then
+      Some { c with domain = u.host; host_only = true }
+    else
+      match jar.public_suffix with
+      | None -> Some { c with domain = u.host; host_only = true }
+      | Some is_psl ->
+          if not c.has_domain_attr then Some c
+          else if is_psl c.domain then
+            if c.domain = u.host then
               Some { c with domain = u.host; host_only = true }
-          | Some is_psl ->
-              if not c.has_domain_attr then Some c
-              else if is_psl c.domain then
-                if c.domain = u.host then
-                  Some { c with domain = u.host; host_only = true }
-                else None
-              else if domain_matches ~host:u.host ~domain:c.domain then Some c
-              else None
+            else None
+          else Some c
+
+  let drop_oldest pred excess entries =
+    if excess <= 0 then entries
+    else
+      let matching =
+        List.sort
+          (fun a b -> Int.compare a.created b.created)
+          (List.filter pred entries)
+      in
+      let rec take n acc = function
+        | _ when n <= 0 -> acc
+        | [] -> acc
+        | x :: xs -> take (n - 1) (x.created :: acc) xs
+      in
+      let victims = take excess [] matching in
+      List.filter (fun e -> not (List.mem e.created victims)) entries
+
+  let apply_one jar ~now (u : Url.t) entries c =
+    let existing =
+      List.find_opt
+        (fun e ->
+          (not (is_expired ~now e.cookie))
+          && e.cookie.name = c.name && e.cookie.domain = c.domain
+          && e.cookie.path = c.path)
+        entries
+    in
+    match existing with
+    | Some e when e.cookie.secure && not u.https ->
+        (* RFC 6265bis §5.6: insecure origins cannot overwrite Secure cookies. *)
+        entries
+    | _ ->
+        let filtered =
+          List.filter
+            (fun e ->
+              not
+                (is_expired ~now e.cookie
+                || e.cookie.name = c.name && e.cookie.domain = c.domain
+                   && e.cookie.path = c.path))
+            entries
         in
-        match accepted with
-        | None -> ()
-        | Some c ->
-            let seq = Atomic.fetch_and_add jar.seq 1 in
-            let expired = is_expired ~now c in
-            atomic_update jar.entries (fun entries ->
-                let filtered =
-                  List.filter
-                    (fun e ->
-                      not
-                        (is_expired ~now e.cookie
-                        || e.cookie.name = c.name && e.cookie.domain = c.domain
-                           && e.cookie.path = c.path))
-                    entries
-                in
-                if expired then filtered
-                else { cookie = c; created = seq } :: filtered))
+        if is_expired ~now c then filtered
+        else
+          let created =
+            match existing with
+            | Some e -> e.created
+            | None -> Atomic.fetch_and_add jar.seq 1
+          in
+          let entries = { cookie = c; created } :: filtered in
+          let dom_count =
+            List.fold_left
+              (fun acc e -> if e.cookie.domain = c.domain then acc + 1 else acc)
+              0 entries
+          in
+          let entries =
+            if dom_count > max_per_domain then
+              drop_oldest
+                (fun e -> e.cookie.domain = c.domain)
+                (dom_count - max_per_domain)
+                entries
+            else entries
+          in
+          let total = List.length entries in
+          if total > max_total then
+            drop_oldest (fun _ -> true) (total - max_total) entries
+          else entries
 
   let store jar ~now ~url headers =
     match Url.parse url with
     | Error _ -> ()
-    | Ok u ->
-        List.iter
-          (fun raw -> store_one jar ~now ~url u raw)
-          (Headers.get_all headers "set-cookie")
+    | Ok u -> (
+        let parsed =
+          List.filter_map
+            (fun raw ->
+              match parse ~now ~url raw with
+              | Some c -> accept_cookie jar u c
+              | None -> None)
+            (Headers.get_all headers "set-cookie")
+        in
+        match parsed with
+        | [] -> ()
+        | cookies ->
+            atomic_update jar.entries (fun entries ->
+                List.fold_left (apply_one jar ~now u) entries cookies))
 
   let header jar ~now ~url =
     match Url.parse url with
@@ -274,9 +467,10 @@ module Jar = struct
             in
             Some
               (String.concat "; "
-                 (List.map
-                    (fun e -> e.cookie.name ^ "=" ^ e.cookie.value)
-                    sorted)))
+                 (List.rev
+                    (List.rev_map
+                       (fun e -> e.cookie.name ^ "=" ^ e.cookie.value)
+                       sorted))))
 
   let clear jar = Atomic.set jar.entries []
 end
@@ -296,11 +490,39 @@ let parse_header s =
           if k = "" then None else Some (k, v))
     parts
 
+let is_cookie_octet c =
+  c >= '!' && c <= '~' && c <> '"' && c <> ',' && c <> ';' && c <> '\\'
+
+let is_cookie_value s =
+  let len = String.length s in
+  if len >= 2 && s.[0] = '"' && s.[len - 1] = '"' then
+    let rec go i = i >= len - 1 || (is_cookie_octet s.[i] && go (i + 1)) in
+    go 1
+  else String.for_all is_cookie_octet s
+
+let is_cookie_domain d =
+  let len = String.length d in
+  len > 0
+  && d.[0] <> '-'
+  && d.[len - 1] <> '-'
+  &&
+  let rec go prev_dot i =
+    if i >= len then not prev_dot
+    else
+      match d.[i] with
+      | '.' -> (not prev_dot) && go true (i + 1)
+      | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' -> go false (i + 1)
+      | _ -> false
+  in
+  (* Leading '.' is allowed by legacy RFC 6265 clients as long as another
+     label follows. *)
+  if d.[0] = '.' then len > 1 && go true 1 else go false 0
+
 let set_cookie ?max_age ?expires ?domain ?path ?(secure = false)
     ?(http_only = false) ?same_site name value =
   if not (Headers.is_name name) then
     invalid_arg "Navette_kit.Cookie.set_cookie: invalid cookie name";
-  if not (Headers.is_value value) then
+  if not (is_cookie_value value) then
     invalid_arg "Navette_kit.Cookie.set_cookie: invalid cookie value";
   let buf = Buffer.create 64 in
   Buffer.add_string buf name;
@@ -318,14 +540,14 @@ let set_cookie ?max_age ?expires ?domain ?path ?(secure = false)
   | None -> ());
   (match domain with
   | Some d ->
-      if not (Headers.is_value d) then
+      if not (is_cookie_domain d) then
         invalid_arg "Navette_kit.Cookie.set_cookie: invalid domain";
       Buffer.add_string buf "; Domain=";
       Buffer.add_string buf d
   | None -> ());
   (match path with
   | Some p ->
-      if not (Headers.is_value p) then
+      if (not (Headers.is_value p)) || String.contains p ';' then
         invalid_arg "Navette_kit.Cookie.set_cookie: invalid path";
       Buffer.add_string buf "; Path=";
       Buffer.add_string buf p

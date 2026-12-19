@@ -1,27 +1,33 @@
 (* Pure UTC calendar math (Howard Hinnant's civil/days algorithms). *)
 
 let days_from_civil ~year ~month ~day =
-  let y = if month <= 2 then year - 1 else year in
-  let era = (if y >= 0 then y else y - 399) / 400 in
-  let yoe = y - (era * 400) in
-  let doy =
-    (((153 * (month + if month > 2 then -3 else 9)) + 2) / 5) + day - 1
-  in
-  let doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy in
-  (era * 146097) + doe - 719468
+  let open Int64 in
+  let year = of_int year and month = of_int month and day = of_int day in
+  let y = if month <= 2L then sub year 1L else year in
+  let era = div (if y >= 0L then y else sub y 399L) 400L in
+  let yoe = sub y (mul era 400L) in
+  let m_adj = if month > 2L then sub month 3L else add month 9L in
+  let doy = sub (add (div (add (mul 153L m_adj) 2L) 5L) day) 1L in
+  let doe = add (sub (add (mul yoe 365L) (div yoe 4L)) (div yoe 100L)) doy in
+  sub (add (mul era 146097L) doe) 719468L
 
 let civil_from_days z =
-  let z = z + 719468 in
-  let era = (if z >= 0 then z else z - 146096) / 146097 in
-  let doe = z - (era * 146097) in
-  let yoe = (doe - (doe / 1460) + (doe / 36524) - (doe / 146096)) / 365 in
-  let y = yoe + (era * 400) in
-  let doy = doe - ((365 * yoe) + (yoe / 4) - (yoe / 100)) in
-  let mp = ((5 * doy) + 2) / 153 in
-  let d = doy - (((153 * mp) + 2) / 5) + 1 in
-  let m = mp + if mp < 10 then 3 else -9 in
-  let y = if m <= 2 then y + 1 else y in
-  (y, m, d)
+  let open Int64 in
+  let z = add z 719468L in
+  let era = div (if z >= 0L then z else sub z 146096L) 146097L in
+  let doe = sub z (mul era 146097L) in
+  let yoe =
+    div
+      (sub (add (sub doe (div doe 1460L)) (div doe 36524L)) (div doe 146096L))
+      365L
+  in
+  let y = add yoe (mul era 400L) in
+  let doy = sub doe (sub (add (mul 365L yoe) (div yoe 4L)) (div yoe 100L)) in
+  let mp = div (add (mul 5L doy) 2L) 153L in
+  let d = add (sub doy (div (add (mul 153L mp) 2L) 5L)) 1L in
+  let m = add mp (if mp < 10L then 3L else -9L) in
+  let y = if m <= 2L then add y 1L else y in
+  (to_int y, to_int m, to_int d)
 
 let is_leap year = (year mod 4 = 0 && year mod 100 <> 0) || year mod 400 = 0
 
@@ -76,6 +82,34 @@ let valid_dow_long = function
       true
   | _ -> false
 
+let trim_ows s =
+  let len = String.length s in
+  let rec left i =
+    if i < len && (s.[i] = ' ' || s.[i] = '\t') then left (i + 1) else i
+  in
+  let rec right j =
+    if j > 0 && (s.[j - 1] = ' ' || s.[j - 1] = '\t') then right (j - 1) else j
+  in
+  let l = left 0 in
+  let r = right len in
+  if l >= r then "" else String.sub s l (r - l)
+
+let parse_uint64 s =
+  let n = String.length s in
+  if n = 0 then None
+  else
+    let rec go acc i =
+      if i >= n then Some acc
+      else
+        let c = s.[i] in
+        if c >= '0' && c <= '9' then
+          let d = Int64.of_int (Char.code c - Char.code '0') in
+          if acc > Int64.div (Int64.sub Int64.max_int d) 10L then None
+          else go (Int64.add (Int64.mul acc 10L) d) (i + 1)
+        else None
+    in
+    go 0L 0
+
 let parse_uint s =
   let n = String.length s in
   if n = 0 then None
@@ -99,17 +133,17 @@ let parse_hms s =
         parse_uint (String.sub s 3 2),
         parse_uint (String.sub s 6 2) )
     with
-    | Some h, Some m, Some sec when h <= 23 && m <= 59 && sec <= 59 ->
-        Some (h, m, sec)
+    | Some h, Some m, Some sec when h <= 23 && m <= 59 && sec <= 60 ->
+        Some (h, m, min sec 59)
     | _ -> None
 
 let make_epoch ~year ~month ~day ~hour ~min ~sec =
-  if year < 1900 || year > 9999 then None
+  if year < 0 || year > 9999 then None
   else if day < 1 || day > days_in_month ~year ~month then None
   else
     let days = days_from_civil ~year ~month ~day in
     let secs =
-      (float_of_int days *. 86400.)
+      (Int64.to_float days *. 86400.)
       +. float_of_int ((hour * 3600) + (min * 60) + sec)
     in
     Some secs
@@ -164,7 +198,8 @@ let parse_rfc850 s =
               parse_hms (String.sub rest 11 8) )
           with
           | Some day, Some month, Some yy, Some (hour, min, sec) ->
-              (* RFC 9110 §5.6.7: 2-digit year; 00-69 -> 2000-2069, 70-99 -> 1970-1999 *)
+              (* Fixed 70/69 pivot (POSIX / RFC 6265 §5.1.1) so parsing is pure
+                 and independent of wall-clock time. *)
               let year = if yy >= 70 then 1900 + yy else 2000 + yy in
               make_epoch ~year ~month ~day ~hour ~min ~sec
           | _ -> None)
@@ -188,13 +223,21 @@ let parse_asctime s =
     | _ -> None
 
 let parse s =
-  let s = String.trim s in
+  let s = trim_ows s in
   match parse_imf s with
   | Some _ as r -> r
   | None -> (
       match parse_rfc850 s with Some _ as r -> r | None -> parse_asctime s)
 
+(* Year 0000-01-01T00:00:00Z .. 9999-12-31T23:59:59Z *)
+let min_ts = -62167219200.
+let max_ts = 253402300799.
+
 let to_string ts =
+  if (not (Float.is_finite ts)) || ts < min_ts || ts > max_ts then
+    invalid_arg
+      "Navette_kit.Date.to_string: timestamp out of IMF-fixdate range \
+       (0000..9999)";
   let total_sec = Int64.of_float (Float.floor ts) in
   let rem = Int64.rem total_sec 86400L in
   let days, sod =
@@ -202,10 +245,12 @@ let to_string ts =
       (Int64.sub (Int64.div total_sec 86400L) 1L, Int64.add rem 86400L)
     else (Int64.div total_sec 86400L, rem)
   in
-  let days_i = Int64.to_int days in
-  let year, month, day = civil_from_days days_i in
+  let year, month, day = civil_from_days days in
   (* 1970-01-01 was Thursday (dow = 4). *)
-  let dow = (((days_i + 4) mod 7) + 7) mod 7 in
+  let dow =
+    let r = Int64.to_int (Int64.rem (Int64.add days 4L) 7L) in
+    if r < 0 then r + 7 else r
+  in
   let sod_i = Int64.to_int sod in
   let hour = sod_i / 3600 in
   let min = sod_i mod 3600 / 60 in
@@ -214,10 +259,12 @@ let to_string ts =
     month_names.(month) year hour min sec
 
 let retry_after ~now s =
-  let s = String.trim s in
-  match parse_uint s with
-  | Some secs -> Some (float_of_int secs)
+  let s = trim_ows s in
+  match parse_uint64 s with
+  | Some secs -> Some (Int64.to_float secs)
   | None -> (
-      match parse s with
-      | Some target -> Some (Float.max 0. (target -. now))
-      | None -> None)
+      if not (Float.is_finite now) then None
+      else
+        match parse s with
+        | Some target -> Some (Float.max 0. (target -. now))
+        | None -> None)

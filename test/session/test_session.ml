@@ -429,4 +429,120 @@ let () =
       | Error e -> print "recover err: %s" (Session.error_to_string e));
       Client.close client;
       return ());
+  Vrun.settle ();
+
+  (* 6. Review edge cases: redirects.max=0, huge Retry-After, sleep infinity,
+     body Content-Type precedence, Other meth CL:0, local error not retried,
+     timeout=0 & NaN *)
+  print "== session edge cases";
+  Vrun.reset ();
+  let hits = ref 0 in
+  let edge_srv =
+    S.create () (fun req ->
+        incr hits;
+        match req.target with
+        | "/redir" ->
+            return
+              (S.response ~headers:[ ("location", "/never") ] 302 (String "go"))
+        | "/huge-ra" ->
+            return
+              (S.response
+                 ~headers:[ ("retry-after", "1000000000") ]
+                 429 (String "slow"))
+        | "/echo-ct" ->
+            let ct =
+              Option.value (Headers.get req.headers "content-type") ~default:"-"
+            in
+            let cl =
+              Option.value
+                (Headers.get req.headers "content-length")
+                ~default:"-"
+            in
+            return (S.response 200 (String (ct ^ "|" ^ cl)))
+        | _ -> return (S.response 200 (String "ok")))
+  in
+  (Vrun.hosts :=
+     fun _ ->
+       Vrun.Pipe (fun sock -> Vrun.spawn () (fun () -> S.serve edge_srv sock)));
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let sleep_inf_rejected =
+        try
+          ignore (Client.Io.sleep client Float.infinity);
+          false
+        with Invalid_argument _ -> true
+      in
+      print "sleep infinity rejected: %b" sleep_inf_rejected;
+      let s_noredir =
+        Session.create ~base_url:"http://edge.example.test"
+          ~redirects:{ Redirect.default with max = 0 }
+          ~retries:2 ~retry_base:0.5 ~retry_cap:5. ~jitter:Fun.id ~now:Vrun.now
+          ~headers:[ ("Content-Type", "application/json") ]
+          client
+      in
+      let* r_302 = Session.get_string s_noredir "/redir" in
+      (match r_302 with
+      | Ok (st, b) -> print "max=0 returns 302: %d %s" st b
+      | Error e -> print "max=0 err: %s" (Session.error_to_string e));
+      let t0 = Vrun.now () in
+      let* r_huge = Session.get_string s_noredir "/huge-ra" in
+      let dt = Vrun.now () -. t0 in
+      (match r_huge with
+      | Ok (st, b) ->
+          print "huge Retry-After (no timeout): %d %s dt=%.1fs" st b dt
+      | Error e -> print "huge Retry-After err: %s" (Session.error_to_string e));
+      (* Form body Content-Type must override session default Content-Type *)
+      let* r_form =
+        Session.request s_noredir
+          ~body:(Form [ ("a", "1") ])
+          `POST "/echo-ct"
+          (fun resp ->
+            let* b = Client.Body.to_string resp.body in
+            return (resp.status, b))
+      in
+      (match r_form with
+      | Ok (st, Ok b) -> print "form ct overrides default: %d %s" st b
+      | _ -> print "form ct err");
+      (* Prepare sees Content-Length: 0 for `Other "PROPFIND" *)
+      let saw_cl = ref "-" in
+      let s_prep =
+        Session.create ~base_url:"http://edge.example.test" ~retries:2
+          ~retry_base:0.5 ~retry_cap:5. ~jitter:Fun.id ~now:Vrun.now
+          ~prepare:(fun req ->
+            saw_cl :=
+              Option.value
+                (Headers.get req.headers "content-length")
+                ~default:"-";
+            return req)
+          client
+      in
+      let* _ =
+        Session.request s_prep
+          ~headers:[ ("Content-Length", "999") ]
+          (`Other "PROPFIND") "/echo-ct"
+          (fun _ -> return ())
+      in
+      print "prepare PROPFIND CL: %s" !saw_cl;
+      (* Permanent local Invalid_request is not retried *)
+      let t1 = Vrun.now () in
+      let* r_bad =
+        Session.get_string s_prep ~headers:[ ("X-Bad", "a\r\nb") ] "/echo-ct"
+      in
+      let dt1 = Vrun.now () -. t1 in
+      print "invalid_request not retried: err=%b dt=%.1fs"
+        (Result.is_error r_bad) dt1;
+      (* timeout=0 fails immediately without hitting server; NaN raises *)
+      let before_hits = !hits in
+      let* r_t0 = Session.get_string s_prep ~timeout:0. "/echo-ct" in
+      print "timeout=0 immediate: err=%b hits_delta=%d" (Result.is_error r_t0)
+        (!hits - before_hits);
+      let nan_rejected =
+        try
+          ignore (Session.get_string s_prep ~timeout:Float.nan "/echo-ct");
+          false
+        with Invalid_argument _ -> true
+      in
+      print "timeout=nan rejected: %b" nan_rejected;
+      Client.close client;
+      return ());
   Vrun.settle ()

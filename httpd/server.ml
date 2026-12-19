@@ -172,6 +172,7 @@ module type S = sig
     val next_slice : t -> (slice option, error) result io
     val abort : t -> unit
     val to_string : ?max:int -> t -> (string, error) result io
+    val set_limit : t -> int -> unit
     val trailers : t -> (string * string) list
   end
 
@@ -264,65 +265,92 @@ module Make (R : RUNNER) = struct
       mutable final : (slice option, error) result option;
       mutable waiter : ((slice option, error) result -> unit) option;
       mutable cancel_timer : unit -> unit;
+      mutable limit : int option;
+      mutable read : int;
     }
 
     let abort b = Connection.abort b.r
+
+    let set_limit b max =
+      if max < 0 then
+        invalid_arg "Httpd.Server.Body.set_limit: limit must be >= 0";
+      b.limit <-
+        Some (match b.limit with None -> max | Some cur -> Int.min cur max)
+
+    let check_slice b s =
+      match b.limit with
+      | Some m when b.read > m || s.len > m - b.read ->
+          b.final <- Some (Error `Too_large);
+          Error `Too_large
+      | _ ->
+          b.read <- b.read + s.len;
+          Ok (Some s)
 
     let next_slice b =
       match (b.stash, b.final) with
       | Some s, _ ->
           b.stash <- None;
-          return (Ok (Some s))
+          return (check_slice b s)
       | None, Some v -> return v
       | None, None when b.eof -> return (Ok None)
-      | None, None ->
-          if b.waiter <> None then
-            invalid_arg "Httpd.Server.Body.next_slice: already reading";
-          R.wait (fun k ->
-              let active = ref true in
-              let clear_timer () =
-                b.cancel_timer ();
-                b.cancel_timer <- ignore
-              in
-              b.waiter <- Some k;
-              let give v =
-                clear_timer ();
-                match b.waiter with
-                | Some k ->
-                    b.waiter <- None;
-                    k v
-                | None -> (
-                    match v with Ok (Some s) -> b.stash <- Some s | _ -> ())
-              in
-              if not b.reading then (
-                b.reading <- true;
-                Connection.read_body b.r
-                  ~on_chunk:(fun buf ~off ~len ->
-                    b.reading <- false;
-                    give (Ok (Some { buf; off; len })))
-                  ~on_eof:(fun () ->
-                    b.reading <- false;
-                    b.eof <- true;
-                    let v =
-                      match Connection.ended b.r with
-                      | None -> Ok None
-                      | Some m -> Error (`Ended m)
-                    in
-                    b.final <- Some v;
-                    give v));
-              if b.waiter <> None then (
-                clear_timer ();
-                b.cancel_timer <-
-                  b.start_timer (fun () ->
-                      if !active then (
-                        active := false;
-                        b.cancel_timer <- ignore;
-                        if b.waiter <> None then
-                          Connection.abort ~reason:"read timeout" b.r)));
-              fun () ->
-                active := false;
-                clear_timer ();
-                b.waiter <- None)
+      | None, None -> (
+          match b.limit with
+          | Some m when b.read > m ->
+              b.final <- Some (Error `Too_large);
+              return (Error `Too_large)
+          | _ ->
+              if b.waiter <> None then
+                invalid_arg "Httpd.Server.Body.next_slice: already reading";
+              R.wait (fun k ->
+                  let active = ref true in
+                  let clear_timer () =
+                    b.cancel_timer ();
+                    b.cancel_timer <- ignore
+                  in
+                  b.waiter <- Some k;
+                  let give v =
+                    clear_timer ();
+                    match b.waiter with
+                    | Some k ->
+                        b.waiter <- None;
+                        let v =
+                          match v with Ok (Some s) -> check_slice b s | _ -> v
+                        in
+                        k v
+                    | None -> (
+                        match v with
+                        | Ok (Some s) -> b.stash <- Some s
+                        | _ -> ())
+                  in
+                  if not b.reading then (
+                    b.reading <- true;
+                    Connection.read_body b.r
+                      ~on_chunk:(fun buf ~off ~len ->
+                        b.reading <- false;
+                        give (Ok (Some { buf; off; len })))
+                      ~on_eof:(fun () ->
+                        b.reading <- false;
+                        b.eof <- true;
+                        let v =
+                          match Connection.ended b.r with
+                          | None -> Ok None
+                          | Some m -> Error (`Ended m)
+                        in
+                        b.final <- Some v;
+                        give v));
+                  if b.waiter <> None then (
+                    clear_timer ();
+                    b.cancel_timer <-
+                      b.start_timer (fun () ->
+                          if !active then (
+                            active := false;
+                            b.cancel_timer <- ignore;
+                            if b.waiter <> None then
+                              Connection.abort ~reason:"read timeout" b.r)));
+                  fun () ->
+                    active := false;
+                    clear_timer ();
+                    b.waiter <- None))
 
     let next b =
       let* s = next_slice b in
@@ -896,6 +924,8 @@ module Make (R : RUNNER) = struct
             final = None;
             waiter = None;
             cancel_timer = ignore;
+            limit = None;
+            read = 0;
           }
         in
         let meth = Navette_kit.Method.of_string (Connection.meth r) in

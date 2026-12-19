@@ -32,13 +32,13 @@ let remove h name = List.filter (fun (n, _) -> not (same n name)) h
 let add h name value = h @ [ (name, value) ]
 
 let set h name value =
-  let rec go seen = function
-    | [] -> if seen then [] else [ (name, value) ]
+  let rec go acc seen = function
+    | [] -> List.rev (if seen then acc else (name, value) :: acc)
     | (n, _) :: rest when same n name ->
-        if seen then go seen rest else (name, value) :: go true rest
-    | header :: rest -> header :: go seen rest
+        if seen then go acc seen rest else go ((name, value) :: acc) true rest
+    | header :: rest -> go (header :: acc) seen rest
   in
-  go false h
+  go [] false h
 
 let with_defaults ~defaults h =
   let missing = List.filter (fun (n, _) -> not (mem h n)) defaults in

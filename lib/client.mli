@@ -801,7 +801,11 @@ module type S = sig
     val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
     val now : unit -> float
+
     val sleep : t -> float -> unit io
+    (** [sleep t d] waits [d] seconds on [t]'s clock (returning at once if
+        [d <= 0.]). Raises [Invalid_argument] if [d] is non-finite or
+        [>= 1e9]. *)
   end
 end
 

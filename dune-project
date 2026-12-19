@@ -15,9 +15,10 @@
 
 (package
  (name navette-kit)
- (synopsis "HTTP's vocabulary: methods, headers and URLs, as plain values")
+ (synopsis
+  "HTTP vocabulary: methods, headers, URLs, cookies, auth, dates, multipart, redirects, retry")
  (description
-  "What httpc and httpd share: methods, headers as a list of pairs, and a parser of absolute http and https URLs that keeps the target as written. It depends on nothing but the standard library, and works with js_of_ocaml and wasm_of_ocaml.")
+  "Shared HTTP vocabulary for httpc, httpd, httpc-session, and httpd-router: methods, headers, URLs (including RFC 3986 resolution), percent-encoding, query strings, forms, media types, RFC 9110 dates and Retry-After, RFC 8288 links, Basic/Bearer auth and challenges, Content-Disposition (RFC 6266/8187), multipart/form-data, RFC 6265 cookies and jar, redirect rules, and retry backoff. Depends only on the OCaml standard library and works with js_of_ocaml and wasm_of_ocaml.")
  (depends
   (ocaml
    (>= 4.14))))
@@ -264,7 +265,19 @@
    (and
     :with-test
     (= :version)))
-  (digestif :with-test)))
+  (navette-wire
+   (and
+    :with-test
+    (= :version)))
+  (digestif :with-test)
+  (ipaddr :with-test)
+  (tls :with-test)
+  (x509 :with-test)
+  (ptime :with-test)
+  (mirage-crypto-rng
+   (and
+    :with-test
+    (>= 1.2.0)))))
 
 (package
  (name httpd-router)
@@ -285,4 +298,16 @@
   (httpc-session
    (and
     :with-test
-    (= :version)))))
+    (= :version)))
+  (navette-wire
+   (and
+    :with-test
+    (= :version)))
+  (ipaddr :with-test)
+  (tls :with-test)
+  (x509 :with-test)
+  (ptime :with-test)
+  (mirage-crypto-rng
+   (and
+    :with-test
+    (>= 1.2.0)))))

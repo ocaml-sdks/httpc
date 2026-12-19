@@ -21,6 +21,8 @@ let scan_token s i len =
   let j = go i in
   if j = i then None else Some (String.sub s i (j - i), j)
 
+let is_qdchar c = (c >= ' ' && c <> '\127') || c = '\t'
+
 let scan_quoted s i len =
   let buf = Buffer.create 16 in
   let rec go j =
@@ -30,12 +32,17 @@ let scan_quoted s i len =
       | '"' -> Some (Buffer.contents buf, j + 1)
       | '\\' ->
           if j + 1 >= len then None
-          else (
-            Buffer.add_char buf s.[j + 1];
-            go (j + 2))
+          else
+            let c = s.[j + 1] in
+            if not (is_qdchar c) then None
+            else (
+              Buffer.add_char buf c;
+              go (j + 2))
       | c ->
-          Buffer.add_char buf c;
-          go (j + 1)
+          if not (is_qdchar c) then None
+          else (
+            Buffer.add_char buf c;
+            go (j + 1))
   in
   go (i + 1)
 
@@ -83,35 +90,34 @@ let parse s =
     else
       match String.index_from_opt s (i + 1) '>' with
       | None -> List.rev acc
-      | Some gt ->
+      | Some gt -> (
           let target = String.trim (String.sub s (i + 1) (gt - i - 1)) in
           let rec parse_params pacc i =
             let i = skip_ows s i len in
-            if i >= len then (List.rev pacc, i)
-            else if s.[i] = ',' then (List.rev pacc, i + 1)
-            else if s.[i] <> ';' then (List.rev pacc, skip_to_next_entry s i len)
+            if i >= len then Ok (List.rev pacc, i)
+            else if s.[i] = ',' then Ok (List.rev pacc, i + 1)
+            else if s.[i] <> ';' then Error (skip_to_next_entry s i len)
             else
               let i = skip_ows s (i + 1) len in
               if i >= len || s.[i] = ',' then
-                (List.rev pacc, if i < len then i + 1 else i)
+                Ok (List.rev pacc, if i < len then i + 1 else i)
               else if s.[i] = ';' then parse_params pacc i
               else
                 match scan_token s i len with
-                | None -> (List.rev pacc, skip_to_next_entry s i len)
+                | None -> Error (skip_to_next_entry s i len)
                 | Some (name, i) ->
                     let name = String.lowercase_ascii name in
                     let i = skip_ows s i len in
                     if i >= len || s.[i] = ',' || s.[i] = ';' then
                       parse_params ((name, "") :: pacc) i
-                    else if s.[i] <> '=' then
-                      (List.rev pacc, skip_to_next_entry s i len)
+                    else if s.[i] <> '=' then Error (skip_to_next_entry s i len)
                     else
                       let i = skip_ows s (i + 1) len in
-                      if i >= len then (List.rev pacc, i)
+                      if i >= len then Error i
                       else if s.[i] = '"' then
                         match scan_quoted s i len with
                         | Some (v, i) -> parse_params ((name, v) :: pacc) i
-                        | None -> (List.rev pacc, len)
+                        | None -> Error len
                       else
                         let rec scan_unquoted j =
                           if j < len && s.[j] <> ';' && s.[j] <> ',' then
@@ -120,16 +126,23 @@ let parse s =
                         in
                         let j = scan_unquoted i in
                         let v = String.trim (String.sub s i (j - i)) in
-                        parse_params ((name, v) :: pacc) j
+                        if not (Headers.is_value v) then
+                          Error (skip_to_next_entry s j len)
+                        else parse_params ((name, v) :: pacc) j
           in
-          let params, next_i = parse_params [] (gt + 1) in
-          (* RFC 8288 §3.3: only the first rel parameter is significant. *)
-          let rel =
-            match List.assoc_opt "rel" params with
-            | Some r -> split_rel r
-            | None -> []
-          in
-          parse_entries ({ target; rel; params } :: acc) next_i
+          if not (Url.is_target target) then
+            parse_entries acc (skip_to_next_entry s (gt + 1) len)
+          else
+            match parse_params [] (gt + 1) with
+            | Error next_i -> parse_entries acc next_i
+            | Ok (params, next_i) ->
+                (* RFC 8288 §3.3: only the first rel parameter is significant. *)
+                let rel =
+                  match List.assoc_opt "rel" params with
+                  | Some r -> split_rel r
+                  | None -> []
+                in
+                parse_entries ({ target; rel; params } :: acc) next_i)
   in
   parse_entries [] 0
 
@@ -151,21 +164,31 @@ let quote_value v =
   Buffer.contents buf
 
 let format_one l =
+  if (not (Url.is_target l.target)) || String.contains l.target '>' then
+    invalid_arg "Navette_kit.Link.to_string: invalid link target";
   let params =
-    let has_rel = List.exists (fun (k, _) -> k = "rel") l.params in
+    let has_rel =
+      List.exists (fun (k, _) -> String.lowercase_ascii k = "rel") l.params
+    in
     if (not has_rel) && l.rel <> [] then
       ("rel", String.concat " " l.rel) :: l.params
     else l.params
   in
   let pstr =
-    List.map
-      (fun (k, v) ->
-        if v = "" then "; " ^ k
-        else if k = "rel" || not (Headers.is_name v) then
-          "; " ^ k ^ "=" ^ quote_value v
-        else "; " ^ k ^ "=" ^ v)
-      params
+    List.rev
+      (List.rev_map
+         (fun (k, v) ->
+           if not (Headers.is_name k) then
+             invalid_arg "Navette_kit.Link.to_string: invalid parameter name";
+           if not (Headers.is_value v) then
+             invalid_arg "Navette_kit.Link.to_string: invalid parameter value";
+           if v = "" then "; " ^ k
+           else if String.lowercase_ascii k = "rel" || not (Headers.is_name v)
+           then "; " ^ k ^ "=" ^ quote_value v
+           else "; " ^ k ^ "=" ^ v)
+         params)
   in
   "<" ^ l.target ^ ">" ^ String.concat "" pstr
 
-let to_string links = String.concat ", " (List.map format_one links)
+let to_string links =
+  String.concat ", " (List.rev (List.rev_map format_one links))

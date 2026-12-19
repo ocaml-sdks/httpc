@@ -44,22 +44,31 @@ let next policy req ~status ~headers =
     | None -> Ok None
     | Some raw_loc -> (
         let loc = String.trim raw_loc in
-        match Url.resolve ~base:req.url loc with
-        | None -> Error (`Bad_location loc)
-        | Some target_url -> (
-            let src_origin = Url.origin req.url
-            and dst_origin = Url.origin target_url in
-            match (src_origin, dst_origin) with
-            | Some ("https", _, _), Some ("http", _, _)
-              when not policy.downgrade ->
-                Error `Downgrade
-            | _ ->
+        if loc = "" then Error (`Bad_location "")
+        else
+          match Url.resolve ~base:req.url loc with
+          | None -> Error (`Bad_location loc)
+          | Some target_url ->
+              let src_parsed = Url.parse req.url
+              and dst_parsed = Url.parse target_url in
+              let is_downgrade =
+                match (src_parsed, dst_parsed) with
+                | Ok s, Ok d -> s.https && not d.https
+                | _ -> false
+              in
+              if is_downgrade && not policy.downgrade then Error `Downgrade
+              else
                 let same_origin = Url.same_origin req.url target_url in
+                let same_authority =
+                  match (src_parsed, dst_parsed) with
+                  | Ok s, Ok d -> s.authority = d.authority
+                  | _ -> false
+                in
                 let drop_body =
-                  match (status, req.meth) with
-                  | 303, (`GET | `HEAD) -> false
+                  match (status, Method.to_string req.meth) with
+                  | 303, ("GET" | "HEAD") -> false
                   | 303, _ -> true
-                  | (301 | 302), `POST -> true
+                  | (301 | 302), "POST" -> true
                   | _ -> false
                 in
                 let meth = if drop_body then `GET else req.meth in
@@ -68,7 +77,8 @@ let next policy req ~status ~headers =
                   List.filter
                     (fun (name, _) ->
                       let lc = String.lowercase_ascii name in
-                      if lc = "host" then same_origin
+                      if lc = "host" then same_authority
+                      else if is_downgrade && lc = "referer" then false
                       else if drop_body && is_body_header name then false
                       else if
                         (not same_origin)
@@ -77,4 +87,4 @@ let next policy req ~status ~headers =
                       else true)
                     req.headers
                 in
-                Ok (Some { meth; url = target_url; headers; body })))
+                Ok (Some { meth; url = target_url; headers; body }))

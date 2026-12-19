@@ -29,10 +29,16 @@ module Jar : sig
   val create : ?public_suffix:(string -> bool) -> unit -> jar
   (** [create ?public_suffix ()] creates an empty cookie jar.
 
-      Without [public_suffix], the [Domain] attribute is ignored and every
-      cookie is stored as host-only (sent back only to the exact host that
-      set it), preventing a server from setting cookies for a public suffix
-      such as ["co.uk"]. *)
+      Without [public_suffix], the [Domain] attribute is still checked
+      against the request host and every accepted cookie is stored as
+      host-only (sent back only to the exact host that set it), preventing a
+      server from setting cookies for a public suffix such as ["co.uk"].
+
+      The jar enforces RFC 6265bis "leave Secure cookies alone" (plain
+      [http://] responses cannot set or overwrite [Secure] cookies) and
+      bounds memory to at most 4096 bytes per cookie, 50 cookies per domain,
+      and 3000 cookies total. [SameSite] is parsed and exposed on {!t} but
+      not enforced by this non-browser jar. *)
 
   val store : jar -> now:float -> url:string -> Headers.t -> unit
   (** Extracts all [Set-Cookie] headers from [headers] and stores them in
@@ -62,5 +68,8 @@ val set_cookie :
   string ->
   string
 (** [set_cookie name value] formats a [Set-Cookie] response header value.
-    Raises [Invalid_argument] if [name] is not a valid token or any value
-    contains CR, LF, or NUL. *)
+    Raises [Invalid_argument] if [name] is not a valid token, [value] is not
+    a valid RFC 6265 [cookie-value] (e.g. contains whitespace, [';'], [','],
+    ['\\'], or control characters), [domain] is not an ASCII hostname, [path]
+    contains [';'] or control characters, or [expires] is outside
+    {!Date.to_string}'s range. *)

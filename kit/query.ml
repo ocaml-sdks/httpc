@@ -2,17 +2,15 @@ let encode ?(space = `Pct) params =
   let space_as_plus = space = `Plus in
   let set = match space with `Plus -> Pct.form | `Pct -> Pct.unreserved in
   String.concat "&"
-    (List.map
-       (fun (k, v) ->
-         Pct.encode ~space_as_plus set k ^ "=" ^ Pct.encode ~space_as_plus set v)
-       params)
+    (List.rev
+       (List.rev_map
+          (fun (k, v) ->
+            Pct.encode ~space_as_plus set k
+            ^ "="
+            ^ Pct.encode ~space_as_plus set v)
+          params))
 
-let decode ?(plus_as_space = true) q =
-  let q =
-    if String.length q > 0 && q.[0] = '?' then
-      String.sub q 1 (String.length q - 1)
-    else q
-  in
+let decode_raw ~plus_as_space q =
   if q = "" then Some []
   else
     let parts = String.split_on_char '&' q in
@@ -34,6 +32,14 @@ let decode ?(plus_as_space = true) q =
           | _ -> None)
     in
     go [] parts
+
+let decode ?(plus_as_space = true) q =
+  let q =
+    if String.length q > 0 && q.[0] = '?' then
+      String.sub q 1 (String.length q - 1)
+    else q
+  in
+  decode_raw ~plus_as_space q
 
 let append ?space url params =
   match params with
@@ -68,4 +74,4 @@ let split_target target =
 let of_target target =
   match split_target target with
   | _, None -> []
-  | _, Some q -> Option.value (decode q) ~default:[]
+  | _, Some q -> Option.value (decode_raw ~plus_as_space:true q) ~default:[]

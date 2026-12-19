@@ -6,7 +6,13 @@ val basic : user:string -> password:string -> string
     value. Raises [Invalid_argument] if [user] contains [':']. *)
 
 val bearer : string -> string
-(** [bearer token] builds a [Bearer <token>] [Authorization] header value. *)
+(** [bearer token] builds a [Bearer <token>] [Authorization] header value.
+    Raises [Invalid_argument] if [token] is empty or contains whitespace or
+    control characters. *)
+
+val constant_time_equal : string -> string -> bool
+(** Compares two strings in time independent of where they differ (for
+    equal-length secrets). *)
 
 val parse_basic : string -> (string * string) option
 (** Parses a [Basic ...] [Authorization] header value into [(user, password)].

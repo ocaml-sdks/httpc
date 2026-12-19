@@ -161,3 +161,17 @@ set_cookie: sid=xyz; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax
 downgrade refused: true
 retry backoff deterministic: 0.50 1.00 1.50
 retry delay ra: 4.0
+== security & RFC edge cases
+reject crlf bearer=true challenge=true mt=true link=true sc_semi=true
+reject ctl mt_parse=true cookie_parse=true url_frag=true
+url resolve dots //=http://g/a/c abs=http://g/b
+date to_string rejects nan=true inf=true y10000=true
+auth pad_bits=true bearer_sp=true ct_eq=true/false ch_nocomma=1
+cd iso8859-1=£ rates.pdf ascii_hi=true
+form leading-q=?a=1 query_of_target=?a=1
+mp collision=true slash_boundary=true
+mp prefix+lwsp+valueless=true
+cookie rfc6265 exp=0 huge_neg_exp=true
+jar ip_sub=true unrelated=true sec_kept=sec=1
+redirect empty_loc=true other_post_302=GET auth_host_strip=true
+retry nan=0.0

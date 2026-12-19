@@ -21,6 +21,8 @@ let scan_token s i len =
   let j = go i in
   if j = i then None else Some (String.sub s i (j - i), j)
 
+let is_qdchar c = (c >= ' ' && c <> '\127') || c = '\t'
+
 let scan_quoted s i len =
   (* assumes s.[i] = '"' *)
   let buf = Buffer.create 16 in
@@ -31,12 +33,17 @@ let scan_quoted s i len =
       | '"' -> Some (Buffer.contents buf, j + 1)
       | '\\' ->
           if j + 1 >= len then None
-          else (
-            Buffer.add_char buf s.[j + 1];
-            go (j + 2))
+          else
+            let c = s.[j + 1] in
+            if not (is_qdchar c) then None
+            else (
+              Buffer.add_char buf c;
+              go (j + 2))
       | c ->
-          Buffer.add_char buf c;
-          go (j + 1)
+          if not (is_qdchar c) then None
+          else (
+            Buffer.add_char buf c;
+            go (j + 1))
   in
   go (i + 1)
 
@@ -112,10 +119,23 @@ let quote_if_needed v =
     Buffer.contents buf
 
 let to_string t =
+  if not (Headers.is_name t.typ && Headers.is_name t.subtype) then
+    invalid_arg "Navette_kit.Media_type.to_string: invalid type or subtype";
   let base = t.typ ^ "/" ^ t.subtype in
   match t.params with
   | [] -> base
   | ps ->
-      base ^ "; "
-      ^ String.concat "; "
-          (List.map (fun (k, v) -> k ^ "=" ^ quote_if_needed v) ps)
+      let parts =
+        List.rev
+          (List.rev_map
+             (fun (k, v) ->
+               if not (Headers.is_name k) then
+                 invalid_arg
+                   "Navette_kit.Media_type.to_string: invalid parameter name";
+               if not (Headers.is_value v) then
+                 invalid_arg
+                   "Navette_kit.Media_type.to_string: invalid parameter value";
+               k ^ "=" ^ quote_if_needed v)
+             ps)
+      in
+      base ^ "; " ^ String.concat "; " parts

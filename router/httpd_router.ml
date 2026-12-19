@@ -115,6 +115,8 @@ module Make (S : Httpd.Server.S) = struct
       S.response ~headers status Empty
 
     let redirect ?(status = 302) ?(headers = []) location =
+      if not (Headers.is_value location) then
+        invalid_arg "Httpd_router.Resp.redirect: invalid Location header value";
       S.response ~headers:(Headers.set headers "location" location) status Empty
 
     let not_found ?(headers = []) ?(body = "Not Found") () =
@@ -140,8 +142,9 @@ module Make (S : Httpd.Server.S) = struct
       in
       add_header "set-cookie" sc resp
 
-    let clear_cookie ?domain ?path name resp =
-      with_cookie ~max_age:0 ?domain ?path name "" resp
+    let clear_cookie ?domain ?path ?secure ?http_only ?same_site name resp =
+      with_cookie ~max_age:0 ~expires:0. ?domain ?path ?secure ?http_only
+        ?same_site name "" resp
 
     let with_content_disposition v resp =
       with_header "content-disposition" v resp
@@ -161,142 +164,171 @@ module Make (S : Httpd.Server.S) = struct
       return
         { resp with headers = Headers.with_defaults ~defaults resp.headers }
 
-    let add_vary_origin headers =
-      let existing = Headers.get_all headers "vary" in
-      let has_star =
-        List.exists
+    let add_vary tokens headers =
+      let existing_headers = Headers.get_all headers "vary" in
+      let existing_tokens =
+        List.concat_map
           (fun v ->
-            List.exists
-              (fun s -> String.trim s = "*")
+            List.filter_map
+              (fun s ->
+                let s = String.trim s in
+                if s = "" then None else Some s)
               (String.split_on_char ',' v))
-          existing
+          existing_headers
       in
-      let has_origin =
-        List.exists
-          (fun v ->
-            List.exists
-              (fun s -> String.lowercase_ascii (String.trim s) = "origin")
-              (String.split_on_char ',' v))
-          existing
-      in
-      if has_star || has_origin then headers
+      let has_star = List.exists (fun s -> s = "*") existing_tokens in
+      if has_star then headers
       else
-        match Headers.get headers "vary" with
-        | None -> Headers.add headers "vary" "Origin"
-        | Some v ->
-            let v = String.trim v in
+        let existing_lc = List.map String.lowercase_ascii existing_tokens in
+        let missing =
+          List.filter
+            (fun t -> not (List.mem (String.lowercase_ascii t) existing_lc))
+            tokens
+        in
+        match missing with
+        | [] -> headers
+        | _ ->
             Headers.set headers "vary"
-              (if v = "" then "Origin" else v ^ ", Origin")
+              (String.concat ", " (existing_tokens @ missing))
 
     let cors ?(origins = `Any)
         ?(methods = [ `GET; `HEAD; `POST; `PUT; `PATCH; `DELETE ])
         ?(headers = []) ?(expose_headers = []) ?(credentials = false) ?max_age
-        () handler (req : S.request) =
-      match Headers.get req.headers "origin" with
-      | None -> handler req
-      | Some origin -> (
-          let allowed_origin =
-            match origins with
-            | `Any -> Some (if credentials then origin else "*")
-            | `List allowed ->
-                if List.mem origin allowed then Some origin else None
-          in
-          let is_preflight =
-            req.meth = `OPTIONS
-            && Headers.mem req.headers "access-control-request-method"
-          in
-          match allowed_origin with
-          | None ->
-              if is_preflight then return (Resp.empty ~status:403 ())
-              else handler req
-          | Some ao ->
-              let add_common hs =
-                let hs = Headers.set hs "access-control-allow-origin" ao in
-                let hs =
-                  if credentials then
-                    Headers.set hs "access-control-allow-credentials" "true"
+        () =
+      if credentials && origins = `Any then
+        invalid_arg
+          "Httpd_router.Middleware.cors: credentials:true requires an explicit \
+           `List origin allowlist";
+      let vary_origin = origins <> `Any in
+      fun handler (req : S.request) ->
+        match Headers.get req.headers "origin" with
+        | None ->
+            let* (resp : S.response) = handler req in
+            if vary_origin then
+              return { resp with headers = add_vary [ "Origin" ] resp.headers }
+            else return resp
+        | Some origin -> (
+            let allowed_origin =
+              match origins with
+              | `Any -> Some "*"
+              | `List allowed ->
+                  if List.mem origin allowed then Some origin else None
+            in
+            let is_preflight =
+              req.meth = `OPTIONS
+              && Headers.mem req.headers "access-control-request-method"
+            in
+            match allowed_origin with
+            | None ->
+                if is_preflight then
+                  let hs = if vary_origin then [ ("vary", "Origin") ] else [] in
+                  return (Resp.empty ~status:403 ~headers:hs ())
+                else
+                  let* (resp : S.response) = handler req in
+                  if vary_origin then
+                    return
+                      { resp with headers = add_vary [ "Origin" ] resp.headers }
+                  else return resp
+            | Some ao ->
+                let add_common hs =
+                  let hs = Headers.set hs "access-control-allow-origin" ao in
+                  let hs =
+                    if credentials then
+                      Headers.set hs "access-control-allow-credentials" "true"
+                    else hs
+                  in
+                  if vary_origin || ao <> "*" then add_vary [ "Origin" ] hs
                   else hs
                 in
-                if ao <> "*" then add_vary_origin hs else hs
-              in
-              if is_preflight then
-                let hs = add_common [] in
-                let hs =
-                  Headers.set hs "access-control-allow-methods"
-                    (String.concat ", " (List.map Method.to_string methods))
-                in
-                let allow_hdrs =
-                  match headers with
-                  | [] ->
-                      Headers.get req.headers "access-control-request-headers"
-                  | hs -> Some (String.concat ", " hs)
-                in
-                let hs =
-                  match allow_hdrs with
-                  | Some v -> Headers.set hs "access-control-allow-headers" v
-                  | None -> hs
-                in
-                let hs =
-                  match max_age with
-                  | Some s ->
-                      Headers.set hs "access-control-max-age" (string_of_int s)
-                  | None -> hs
-                in
-                return (Resp.empty ~status:204 ~headers:hs ())
-              else
-                let* (resp : S.response) = handler req in
-                let hs = add_common resp.headers in
-                let hs =
-                  match expose_headers with
-                  | [] -> hs
-                  | es ->
-                      Headers.set hs "access-control-expose-headers"
-                        (String.concat ", " es)
-                in
-                return { resp with headers = hs })
+                if is_preflight then
+                  let hs = add_common [] in
+                  let preflight_vary =
+                    let base = [ "Access-Control-Request-Method" ] in
+                    if headers = [] then
+                      base @ [ "Access-Control-Request-Headers" ]
+                    else base
+                  in
+                  let hs = add_vary preflight_vary hs in
+                  let hs =
+                    Headers.set hs "access-control-allow-methods"
+                      (String.concat ", " (List.map Method.to_string methods))
+                  in
+                  let allow_hdrs =
+                    match headers with
+                    | [] ->
+                        Headers.get req.headers "access-control-request-headers"
+                    | hs -> Some (String.concat ", " hs)
+                  in
+                  let hs =
+                    match allow_hdrs with
+                    | Some v -> Headers.set hs "access-control-allow-headers" v
+                    | None -> hs
+                  in
+                  let hs =
+                    match max_age with
+                    | Some s ->
+                        Headers.set hs "access-control-max-age"
+                          (string_of_int s)
+                    | None -> hs
+                  in
+                  return (Resp.empty ~status:204 ~headers:hs ())
+                else
+                  let* (resp : S.response) = handler req in
+                  let hs = add_common resp.headers in
+                  let hs =
+                    match expose_headers with
+                    | [] -> hs
+                    | es ->
+                        Headers.set hs "access-control-expose-headers"
+                          (String.concat ", " es)
+                  in
+                  return { resp with headers = hs })
 
-    let basic_auth ~realm ~check handler (req : S.request) =
+    let basic_auth ~realm ~check =
+      let chall =
+        Auth.challenge_to_string
+          { scheme = "basic"; params = [ ("realm", realm) ] }
+      in
       let unauthorized () =
-        let chall =
-          Auth.challenge_to_string
-            { scheme = "basic"; params = [ ("realm", realm) ] }
-        in
         return
           (Resp.text ~status:401
              ~headers:[ ("www-authenticate", chall) ]
              "Unauthorized")
       in
-      match Headers.get req.headers "authorization" with
-      | None -> unauthorized ()
-      | Some v -> (
-          match Auth.parse_basic v with
-          | None -> unauthorized ()
-          | Some (user, password) ->
-              let* ok = check ~user ~password in
-              if ok then handler req else unauthorized ())
+      fun handler (req : S.request) ->
+        match Headers.get req.headers "authorization" with
+        | None -> unauthorized ()
+        | Some v -> (
+            match Auth.parse_basic v with
+            | None -> unauthorized ()
+            | Some (user, password) ->
+                let* ok = check ~user ~password in
+                if ok then handler req else unauthorized ())
 
-    let bearer_auth ?realm ~check handler (req : S.request) =
+    let bearer_auth ?realm ~check =
+      let params = match realm with Some r -> [ ("realm", r) ] | None -> [] in
+      let chall = Auth.challenge_to_string { scheme = "bearer"; params } in
       let unauthorized () =
-        let params =
-          match realm with Some r -> [ ("realm", r) ] | None -> []
-        in
-        let chall = Auth.challenge_to_string { scheme = "bearer"; params } in
         return
           (Resp.text ~status:401
              ~headers:[ ("www-authenticate", chall) ]
              "Unauthorized")
       in
-      match Headers.get req.headers "authorization" with
-      | None -> unauthorized ()
-      | Some v -> (
-          match Auth.parse_bearer v with
-          | None -> unauthorized ()
-          | Some token ->
-              let* ok = check token in
-              if ok then handler req else unauthorized ())
+      fun handler (req : S.request) ->
+        match Headers.get req.headers "authorization" with
+        | None -> unauthorized ()
+        | Some v -> (
+            match Auth.parse_bearer v with
+            | None -> unauthorized ()
+            | Some token ->
+                let* ok = check token in
+                if ok then handler req else unauthorized ())
 
     let recover on_exn handler req =
-      S.Io.catch (fun () -> handler req) (fun e -> on_exn req e)
+      S.Io.catch
+        (fun () -> handler req)
+        (function
+          | (Out_of_memory | Stack_overflow) as e -> raise e | e -> on_exn req e)
 
     let max_body_size limit =
       if limit < 0 then
@@ -309,8 +341,12 @@ module Make (S : Httpd.Server.S) = struct
             match Int64.of_string_opt (String.trim v) with
             | Some n when n > limit64 ->
                 return (Resp.text ~status:413 "Payload Too Large")
-            | _ -> handler req)
-        | None -> handler req
+            | _ ->
+                S.Body.set_limit req.body limit;
+                handler req)
+        | None ->
+            S.Body.set_limit req.body limit;
+            handler req
 
     let logger log handler req =
       let t0 = S.Io.now () in
@@ -326,18 +362,33 @@ module Make (S : Httpd.Server.S) = struct
         String.sub t 2 (String.length t - 2)
       else t
 
-    let etag_matches inm etag =
-      let target = strip_weak etag in
-      List.exists
-        (fun item ->
-          let item = String.trim item in
-          item = "*" || (target <> "" && strip_weak item = target))
-        (String.split_on_char ',' inm)
+    (* Quote-aware comma split for If-None-Match header values so commas inside
+       quoted entity-tags (e.g. ["v1,2"]) are not split. *)
+    let split_etag_list s =
+      let len = String.length s in
+      let rec go acc start in_q i =
+        if i >= len then
+          let item = String.trim (String.sub s start (len - start)) in
+          List.rev (if item = "" then acc else item :: acc)
+        else if in_q then
+          if s.[i] = '"' then go acc start false (i + 1)
+          else go acc start true (i + 1)
+        else
+          match s.[i] with
+          | '"' -> go acc start true (i + 1)
+          | ',' ->
+              let item = String.trim (String.sub s start (i - start)) in
+              let acc = if item = "" then acc else item :: acc in
+              go acc (i + 1) false (i + 1)
+          | _ -> go acc start false (i + 1)
+      in
+      go [] 0 false 0
 
-    let is_304_preserved name =
+    let is_304_omitted name =
       match String.lowercase_ascii name with
-      | "cache-control" | "content-location" | "date" | "etag" | "expires"
-      | "last-modified" | "vary" ->
+      | "content-type" | "content-length" | "content-encoding"
+      | "content-language" | "content-range" | "content-disposition"
+      | "transfer-encoding" ->
           true
       | _ -> false
 
@@ -346,13 +397,20 @@ module Make (S : Httpd.Server.S) = struct
       if (req.meth <> `GET && req.meth <> `HEAD) || resp.status <> 200 then
         return resp
       else
+        let inm_headers = Headers.get_all req.headers "if-none-match" in
         let not_modified =
-          match Headers.get req.headers "if-none-match" with
-          | Some inm -> (
-              match Headers.get resp.headers "etag" with
-              | Some etag -> etag_matches inm etag
-              | None -> false)
-          | None -> (
+          match inm_headers with
+          | _ :: _ -> (
+              let tags = List.concat_map split_etag_list inm_headers in
+              if List.exists (fun item -> item = "*") tags then true
+              else
+                match Headers.get resp.headers "etag" with
+                | Some etag ->
+                    let target = strip_weak etag in
+                    target <> ""
+                    && List.exists (fun item -> strip_weak item = target) tags
+                | None -> false)
+          | [] -> (
               match
                 ( Headers.get req.headers "if-modified-since",
                   Headers.get resp.headers "last-modified" )
@@ -366,7 +424,7 @@ module Make (S : Httpd.Server.S) = struct
         if not not_modified then return resp
         else
           let headers =
-            List.filter (fun (n, _) -> is_304_preserved n) resp.headers
+            List.filter (fun (n, _) -> not (is_304_omitted n)) resp.headers
           in
           return (S.response ~headers 304 Empty)
   end
@@ -378,6 +436,7 @@ module Make (S : Httpd.Server.S) = struct
     methods : Method.t list option; (* None = any method *)
     pattern : segment list;
     handler : route_handler;
+    scope_mw : Middleware.t;
   }
 
   type route = leaf list
@@ -405,7 +464,14 @@ module Make (S : Httpd.Server.S) = struct
       go raw
 
   let route methods pattern handler =
-    [ { methods = Some methods; pattern = parse_pattern pattern; handler } ]
+    [
+      {
+        methods = Some methods;
+        pattern = parse_pattern pattern;
+        handler;
+        scope_mw = Fun.id;
+      };
+    ]
 
   let get p h = route [ `GET ] p h
   let head p h = route [ `HEAD ] p h
@@ -414,27 +480,39 @@ module Make (S : Httpd.Server.S) = struct
   let patch p h = route [ `PATCH ] p h
   let delete p h = route [ `DELETE ] p h
   let options p h = route [ `OPTIONS ] p h
-  let any p h = [ { methods = None; pattern = parse_pattern p; handler = h } ]
+
+  let any p h =
+    [
+      {
+        methods = None;
+        pattern = parse_pattern p;
+        handler = h;
+        scope_mw = Fun.id;
+      };
+    ]
+
+  let trim_trailing_slashes s =
+    let rec go n = if n > 0 && s.[n - 1] = '/' then go (n - 1) else n in
+    let n = go (String.length s) in
+    if n = String.length s then s else String.sub s 0 n
 
   let scope ?(middlewares = []) prefix routes =
-    let prefix_segs = parse_pattern prefix in
+    let prefix_segs = parse_pattern (trim_trailing_slashes prefix) in
     if List.exists (function Wildcard _ -> true | _ -> false) prefix_segs then
       invalid_arg "Httpd_router.scope: prefix cannot contain a wildcard segment";
+    let outer_mw =
+      match middlewares with
+      | [] -> Fun.id
+      | mws -> fun h -> Middleware.apply mws h
+    in
     let leaves = List.concat routes in
     List.map
       (fun leaf ->
-        let handler =
-          match middlewares with
-          | [] -> leaf.handler
-          | mws ->
-              fun ctx ->
-                let wrapped =
-                  Middleware.apply mws (fun req ->
-                      leaf.handler (Req.of_request ~params:(Req.params ctx) req))
-                in
-                wrapped (Req.raw ctx)
+        let scope_mw =
+          if middlewares = [] then leaf.scope_mw
+          else fun h -> outer_mw (leaf.scope_mw h)
         in
-        { leaf with pattern = prefix_segs @ leaf.pattern; handler })
+        { leaf with pattern = prefix_segs @ leaf.pattern; scope_mw })
       leaves
 
   let split_path path =
@@ -445,17 +523,32 @@ module Make (S : Httpd.Server.S) = struct
     in
     if p = "" then [] else String.split_on_char '/' p
 
+  let decode_segment s =
+    match Pct.decode s with
+    | Some v when not (String.contains v '\000') -> Some v
+    | _ -> None
+
+  let decode_segments segs =
+    let rec go acc = function
+      | [] -> Some (String.concat "/" (List.rev acc))
+      | s :: rest -> (
+          match decode_segment s with
+          | Some v -> go (v :: acc) rest
+          | None -> None)
+    in
+    go [] segs
+
   let match_pattern pattern segs =
     let rec go acc pat segs =
       match (pat, segs) with
       | [], [] -> Some (List.rev acc)
-      | [ Wildcard name ], rest ->
-          let joined = String.concat "/" rest in
-          let decoded = Option.value (Pct.decode joined) ~default:joined in
-          Some (List.rev ((name, decoded) :: acc))
+      | [ Wildcard name ], rest -> (
+          match decode_segments rest with
+          | Some decoded -> Some (List.rev ((name, decoded) :: acc))
+          | None -> None)
       | Literal l :: pr, s :: sr when l = s -> go acc pr sr
       | Param name :: pr, s :: sr when s <> "" -> (
-          match Pct.decode s with
+          match decode_segment s with
           | Some v -> go ((name, v) :: acc) pr sr
           | None -> None)
       | _ -> None
@@ -481,6 +574,7 @@ module Make (S : Httpd.Server.S) = struct
       let segs = split_path path in
       let exact = ref None in
       let head_fallback = ref None in
+      let first_mw = ref None in
       let allowed = ref [] in
       let any_path_matched = ref false in
       List.iter
@@ -489,22 +583,27 @@ module Make (S : Httpd.Server.S) = struct
           | None -> ()
           | Some params -> (
               any_path_matched := true;
+              if !first_mw = None then first_mw := Some leaf.scope_mw;
               match leaf.methods with
               | None ->
-                  if !exact = None then exact := Some (leaf.handler, params)
+                  if !exact = None then
+                    exact := Some (leaf.scope_mw, leaf.handler, params)
               | Some ms ->
                   allowed := !allowed @ ms;
                   if List.mem req.meth ms then (
-                    if !exact = None then exact := Some (leaf.handler, params))
+                    if !exact = None then
+                      exact := Some (leaf.scope_mw, leaf.handler, params))
                   else if req.meth = `HEAD && List.mem `GET ms then
                     if !head_fallback = None then
-                      head_fallback := Some (leaf.handler, params)))
+                      head_fallback := Some (leaf.scope_mw, leaf.handler, params)
+              ))
         leaves;
       match !exact with
-      | Some (h, params) -> h (Req.of_request ~params req)
+      | Some (mw, h, params) -> mw (fun r -> h (Req.of_request ~params r)) req
       | None -> (
           match !head_fallback with
-          | Some (h, params) -> h (Req.of_request ~params req)
+          | Some (mw, h, params) ->
+              mw (fun r -> h (Req.of_request ~params r)) req
           | None ->
               if !any_path_matched then
                 let allow =
@@ -512,14 +611,18 @@ module Make (S : Httpd.Server.S) = struct
                   let ms = if List.mem `GET ms then ms @ [ `HEAD ] else ms in
                   dedup_methods (ms @ [ `OPTIONS ])
                 in
-                if req.meth = `OPTIONS then
-                  let allow_val =
-                    String.concat ", " (List.map Method.to_string allow)
-                  in
-                  return
-                    (Resp.empty ~status:204
-                       ~headers:[ ("allow", allow_val) ]
-                       ())
-                else return (Resp.method_not_allowed ~allow ())
+                let fallback_handler _req =
+                  if req.meth = `OPTIONS then
+                    let allow_val =
+                      String.concat ", " (List.map Method.to_string allow)
+                    in
+                    return
+                      (Resp.empty ~status:204
+                         ~headers:[ ("allow", allow_val) ]
+                         ())
+                  else return (Resp.method_not_allowed ~allow ())
+                in
+                let mw = Option.value !first_mw ~default:Fun.id in
+                mw fallback_handler req
               else not_found (Req.of_request req))
 end

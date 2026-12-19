@@ -40,11 +40,13 @@ let () =
             |> App.Resp.with_header "last-modified"
                  "Sun, 06 Nov 1994 08:49:37 GMT"
             |> App.Resp.with_cookie ~path:"/" ~http_only:true ~same_site:`Lax
-                 "seen" id
+                 "seen"
+                 (Pct.encode Pct.path_segment id)
             |> App.Resp.with_links
                  [
                    {
-                     Link.target = "/users/" ^ id ^ "/posts";
+                     Link.target =
+                       "/users/" ^ Pct.encode Pct.path_segment id ^ "/posts";
                      rel = [ "next" ];
                      params = [];
                    };
@@ -97,7 +99,7 @@ let () =
         ~middlewares:
           [
             App.Middleware.bearer_auth ~realm:"admin" ~check:(fun tok ->
-                return (tok = "secret-tok"));
+                return (Auth.constant_time_equal tok "secret-tok"));
           ]
         "/admin"
         [
@@ -110,7 +112,9 @@ let () =
           [
             App.Middleware.basic_auth ~realm:"basic"
               ~check:(fun ~user ~password ->
-                return (user = "bob" && password = "pw"));
+                return
+                  (Auth.constant_time_equal user "bob"
+                  && Auth.constant_time_equal password "pw"));
           ]
         "/basic"
         [
@@ -119,6 +123,24 @@ let () =
               | Some (u, _) -> return (App.Resp.text ("hi " ^ u))
               | None -> return (App.Resp.text "none"));
         ];
+      App.scope "/trailing/"
+        [
+          App.get "/ok" (fun _ ->
+              return
+                (App.Resp.text "trailing-ok"
+                |> App.Resp.clear_cookie ~path:"/" ~secure:true ~same_site:`None
+                     "old"));
+        ];
+      App.get "/comma-etag" (fun _ ->
+          return (App.Resp.text "v" |> App.Resp.with_etag "\"v1,2\""));
+      App.post "/stream-check" (fun ctx ->
+          let* r = App.Req.body_string ~max:1024 ctx in
+          match r with
+          | Ok s ->
+              return (App.Resp.text ("len:" ^ string_of_int (String.length s)))
+          | Error `Too_large ->
+              return (App.Resp.text ~status:413 "stream too large")
+          | Error (`Ended _) -> return (App.Resp.text ~status:400 "ended"));
     ]
   in
   let handler =
@@ -386,6 +408,81 @@ let () =
       | Ok st -> print "cors-preflight-denied: %d" st
       | _ -> print "cors-preflight-denied err");
       print "logged requests: %d" (List.length !logs);
+
+      (* Review regression checks *)
+      print "== router review edge cases";
+      let cors_any_cred_rejected =
+        try
+          ignore (App.Middleware.cors ~credentials:true () : App.Middleware.t);
+          false
+        with Invalid_argument _ -> true
+      in
+      print "cors Any+credentials rejected: %b" cors_any_cred_rejected;
+      (* Trailing slash scope + clear_cookie attributes *)
+      let* hs_tr = show_get "trailing-scope" "/trailing/ok" in
+      print "clear-cookie: %s"
+        (Option.value (Headers.get hs_tr "set-cookie") ~default:"-");
+      (* Scoped auth must NOT be bypassed by OPTIONS or 405 *)
+      let* r_admin_opt =
+        Session.request sess `OPTIONS "/admin/stats" (fun r -> return r.status)
+      in
+      let* r_admin_405 =
+        Session.request sess `POST "/admin/stats" (fun r -> return r.status)
+      in
+      print "scoped auth OPTIONS=%d POST=%d"
+        (Result.value r_admin_opt ~default:0)
+        (Result.value r_admin_405 ~default:0);
+      (* Conditional If-None-Match: * without ETag & quoted comma ETag & 304 keeps Set-Cookie *)
+      let* _ =
+        show_get "304-star-no-etag" ~headers:[ ("If-None-Match", "*") ] "/"
+      in
+      let* _ =
+        show_get "304-comma-etag"
+          ~headers:[ ("If-None-Match", "\"other\", \"v1,2\"") ]
+          "/comma-etag"
+      in
+      let* hs_304 =
+        show_get "304-keeps-cookie"
+          ~headers:[ ("If-None-Match", "\"u1\"") ]
+          "/users/1"
+      in
+      print "304 keeps set-cookie=%b link=%b"
+        (Headers.mem hs_304 "set-cookie")
+        (Headers.mem hs_304 "link");
+      (* Chunked body without Content-Length still capped by max_body_size 256 *)
+      let sent = ref false in
+      let* r_chunked_big =
+        Session.request sess
+          ~body:
+            (Stream
+               {
+                 content_type = "text/plain";
+                 length = None;
+                 next =
+                   (fun () ->
+                     if !sent then return None
+                     else (
+                       sent := true;
+                       return (Some (String.make 300 'y'))));
+               })
+          `POST "/stream-check"
+          (fun resp ->
+            let* b = Client.Body.to_string resp.body in
+            return (resp.status, b))
+      in
+      (match r_chunked_big with
+      | Ok (st, Ok b) -> print "chunked max-body: %d %s" st b
+      | _ -> print "chunked max-body err");
+      (* Wildcard rejects invalid % escape and %00 *)
+      let* r_bad_pct =
+        Session.request sess `GET "/files/a/%ZZ" (fun r -> return r.status)
+      in
+      let* r_nul_pct =
+        Session.request sess `GET "/files/a/%00" (fun r -> return r.status)
+      in
+      print "wildcard bad_pct=%d nul=%d"
+        (Result.value r_bad_pct ~default:0)
+        (Result.value r_nul_pct ~default:0);
       Client.close client;
       return ());
   Vrun.settle ()

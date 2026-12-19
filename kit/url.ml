@@ -218,6 +218,16 @@ let has_scheme_prefix s =
         go 1
     | _ -> false
 
+let normalize_url_dots url frag =
+  match parse url with
+  | Error _ -> None
+  | Ok u ->
+      let path, query = split_target_path_query u.target in
+      let path = remove_dot_segments path in
+      let q = match query with Some q -> "?" ^ q | None -> "" in
+      let scheme_str = if u.https then "https" else "http" in
+      Some (scheme_str ^ "://" ^ u.authority ^ path ^ q ^ frag)
+
 let resolve ~base ref_str =
   match parse base with
   | Error _ -> None
@@ -230,18 +240,19 @@ let resolve ~base ref_str =
         | None -> (ref_str, None)
       in
       let frag = Option.value ref_frag ~default:"" in
-      let scheme_str = if b.https then "https" else "http" in
-      let resolved =
+      if frag <> "" && not (is_target frag) then None
+      else
+        let scheme_str = if b.https then "https" else "http" in
         if has_scheme_prefix ref_no_frag then
           (* Absolute URI reference *)
-          ref_no_frag ^ frag
+          normalize_url_dots ref_no_frag frag
         else if
           String.length ref_no_frag >= 2
           && ref_no_frag.[0] = '/'
           && ref_no_frag.[1] = '/'
         then
           (* Scheme-relative reference: //authority/path *)
-          scheme_str ^ ":" ^ ref_no_frag ^ frag
+          normalize_url_dots (scheme_str ^ ":" ^ ref_no_frag) frag
         else
           let base_path, base_query = split_target_path_query b.target in
           let r_path, r_query = split_target_path_query ref_no_frag in
@@ -259,6 +270,5 @@ let resolve ~base ref_str =
               (remove_dot_segments merged, r_query)
           in
           let q = match query with Some q -> "?" ^ q | None -> "" in
-          scheme_str ^ "://" ^ b.authority ^ path ^ q ^ frag
-      in
-      match parse resolved with Ok _ -> Some resolved | Error _ -> None)
+          let resolved = scheme_str ^ "://" ^ b.authority ^ path ^ q ^ frag in
+          match parse resolved with Ok _ -> Some resolved | Error _ -> None)

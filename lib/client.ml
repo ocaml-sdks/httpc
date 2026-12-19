@@ -2984,7 +2984,9 @@ module Make (R : RUNNER) = struct
     let now = R.now
 
     let sleep t d =
-      if not (d > 0.) then R.return ()
+      if (not (Float.is_finite d)) || d >= 1e9 then
+        invalid_arg "Httpc.Client.Io.sleep: duration must be finite and < 1e9"
+      else if not (d > 0.) then R.return ()
       else R.wait (fun k -> R.timer t.scope d k)
   end
 end

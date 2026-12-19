@@ -65,7 +65,9 @@ module Make (C : Httpc.Client.S) : sig
       - [retries]: maximum number of retries on unsent errors and idempotent
         [429]/[503] responses (default [2]).
       - [retry_base] / [retry_cap]: exponential backoff parameters in seconds
-        (defaults [0.5] and [30.]).
+        (defaults [0.5] and [30.]). A [Retry-After] delay longer than
+        [retry_cap] is not slept; the [429]/[503] response is returned
+        immediately.
       - [jitter]: optional backoff jitter function (defaults to full jitter).
       - [now]: wall-clock Unix timestamp source for cookies and HTTP-date
         [Retry-After] (defaults to [Unix.gettimeofday]).

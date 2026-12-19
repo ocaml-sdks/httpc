@@ -176,6 +176,12 @@ module type S = sig
     (** The rest of the body. With [max], a body longer than [max] bytes
         fails with [`Too_large]. *)
 
+    val set_limit : t -> int -> unit
+    (** Caps the total number of bytes that may be read from this body (across
+        {!next}, {!next_slice}, and {!to_string}) at [max] bytes, failing with
+        [`Too_large] once exceeded. Calling [set_limit] again only tightens the
+        existing cap. Raises [Invalid_argument] if [max < 0]. *)
+
     val trailers : t -> (string * string) list
     (** The request's trailers, once its body has been read to its end
         (chunked trailers over HTTP/1.1, trailing [HEADERS] over HTTP/2).

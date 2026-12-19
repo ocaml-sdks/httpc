@@ -18,6 +18,8 @@ let scan_token s i len =
   let j = go i in
   if j = i then None else Some (String.sub s i (j - i), j)
 
+let is_qdchar c = (c >= ' ' && c <> '\127') || c = '\t'
+
 let scan_quoted s i len =
   let buf = Buffer.create 16 in
   let rec go j =
@@ -27,14 +29,31 @@ let scan_quoted s i len =
       | '"' -> Some (Buffer.contents buf, j + 1)
       | '\\' ->
           if j + 1 >= len then None
-          else (
-            Buffer.add_char buf s.[j + 1];
-            go (j + 2))
+          else
+            let c = s.[j + 1] in
+            if not (is_qdchar c) then None
+            else (
+              Buffer.add_char buf c;
+              go (j + 2))
       | c ->
-          Buffer.add_char buf c;
-          go (j + 1)
+          if not (is_qdchar c) then None
+          else (
+            Buffer.add_char buf c;
+            go (j + 1))
   in
   go (i + 1)
+
+let latin1_to_utf8 s =
+  let len = String.length s in
+  let buf = Buffer.create len in
+  for i = 0 to len - 1 do
+    let c = Char.code (String.unsafe_get s i) in
+    if c < 0x80 then Buffer.add_char buf (Char.unsafe_chr c)
+    else (
+      Buffer.add_char buf (Char.unsafe_chr (0xc0 lor (c lsr 6)));
+      Buffer.add_char buf (Char.unsafe_chr (0x80 lor (c land 0x3f))))
+  done;
+  Buffer.contents buf
 
 (* RFC 8187 ext-value: charset "'" [ language ] "'" value-chars *)
 let decode_ext_value v =
@@ -43,14 +62,20 @@ let decode_ext_value v =
   | Some i -> (
       match String.index_from_opt v (i + 1) '\'' with
       | None -> None
-      | Some j ->
+      | Some j -> (
           let charset = String.lowercase_ascii (String.sub v 0 i) in
           let encoded = String.sub v (j + 1) (String.length v - j - 1) in
-          if
-            charset = "utf-8" || charset = "utf8" || charset = "iso-8859-1"
-            || charset = "us-ascii"
-          then Pct.decode ~plus_as_space:false encoded
-          else None)
+          match charset with
+          | "utf-8" | "utf8" -> Pct.decode ~plus_as_space:false encoded
+          | "iso-8859-1" ->
+              Option.map latin1_to_utf8
+                (Pct.decode ~plus_as_space:false encoded)
+          | "us-ascii" -> (
+              match Pct.decode ~plus_as_space:false encoded with
+              | Some s when String.for_all (fun c -> Char.code c < 0x80) s ->
+                  Some s
+              | _ -> None)
+          | _ -> None))
 
 let parse_params s =
   let len = String.length s in

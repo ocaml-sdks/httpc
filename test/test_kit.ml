@@ -402,4 +402,153 @@ let () =
     (Retry.backoff ~jitter:Fun.id ~base:0.5 ~cap:1.5 1)
     (Retry.backoff ~jitter:Fun.id ~base:0.5 ~cap:1.5 2);
   print "retry delay ra: %.1f"
-    (Retry.delay ~jitter:Fun.id ~retry_after:4.0 ~base:0.5 ~cap:10. 0)
+    (Retry.delay ~jitter:Fun.id ~retry_after:4.0 ~base:0.5 ~cap:10. 0);
+
+  print "== security & RFC edge cases";
+  let raises_invalid f =
+    try
+      ignore (f ());
+      false
+    with Invalid_argument _ -> true
+  in
+  print "reject crlf bearer=%b challenge=%b mt=%b link=%b sc_semi=%b"
+    (raises_invalid (fun () -> Auth.bearer "a\r\nb"))
+    (raises_invalid (fun () ->
+         Auth.challenge_to_string
+           { scheme = "bearer"; params = [ ("realm", "a\r\nb") ] }))
+    (raises_invalid (fun () ->
+         Media_type.to_string
+           { typ = "text"; subtype = "plain"; params = [ ("a", "x\r\ny") ] }))
+    (raises_invalid (fun () ->
+         Link.to_string
+           [ { target = "https://a.test/>;x"; rel = []; params = [] } ]))
+    (raises_invalid (fun () -> Cookie.set_cookie "k" "v; Domain=evil.test"));
+  print "reject ctl mt_parse=%b cookie_parse=%b url_frag=%b"
+    (Media_type.parse "text/plain; a=\"x\r\ny\"" = None)
+    (Cookie.parse ~now:0. ~url:"https://a.test/" "a=1\r\nX: 2" = None)
+    (Url.resolve ~base:"https://a.test/x" "/y#a\r\nb" = None);
+  print "url resolve dots //=%s abs=%s"
+    (Option.value (Url.resolve ~base:"http://a/b" "//g/a/b/../c") ~default:"-")
+    (Option.value
+       (Url.resolve ~base:"http://a/b" "http://g/a/../b")
+       ~default:"-");
+  print "date to_string rejects nan=%b inf=%b y10000=%b"
+    (raises_invalid (fun () -> Date.to_string Float.nan))
+    (raises_invalid (fun () -> Date.to_string Float.infinity))
+    (raises_invalid (fun () -> Date.to_string 253402300800.));
+  print "auth pad_bits=%b bearer_sp=%b ct_eq=%b/%b ch_nocomma=%d"
+    (Auth.parse_basic "Basic YTq=" = None)
+    (Auth.parse_bearer "Bearer a b" = None)
+    (Auth.constant_time_equal "secret" "secret")
+    (Auth.constant_time_equal "secret" "secreX")
+    (List.length
+       (match Auth.challenges "Bearer a=1 b=2" with
+       | [ c ] -> c.params
+       | _ -> []));
+  print "cd iso8859-1=%s ascii_hi=%b"
+    (Option.value
+       (Content_disposition.filename
+          "attachment; filename*=ISO-8859-1''%A3%20rates.pdf")
+       ~default:"-")
+    (Content_disposition.filename "attachment; filename*=us-ascii''%A3" = None);
+  print "form leading-q=%s query_of_target=%s"
+    (match Form.decode "?a=1" with
+    | Some [ (k, v) ] -> k ^ "=" ^ v
+    | _ -> "ERR")
+    (match Query.of_target "/items??a=1" with
+    | [ (k, v) ] -> k ^ "=" ^ v
+    | _ -> "ERR");
+  print "mp collision=%b slash_boundary=%b"
+    (raises_invalid (fun () ->
+         Multipart.encode ~boundary:"B"
+           [
+             {
+               name = "a";
+               filename = None;
+               content_type = None;
+               data = "x\r\n--B\r\n";
+             };
+           ]))
+    (let ct, body =
+       Multipart.encode ~boundary:"a/b"
+         [
+           {
+             name = "k\\";
+             filename = Some "f.txt";
+             content_type = None;
+             data = "ok";
+           };
+         ]
+     in
+     Multipart.boundary_of_content_type ct = Some "a/b"
+     &&
+     match Multipart.parse ~boundary:"a/b" body with
+     | Ok [ p ] -> p.filename = Some "f.txt" && p.data = "ok"
+     | _ -> false);
+  print "mp prefix+lwsp+valueless=%b"
+    (let raw =
+       "--abc \t\r\n\
+        Content-Disposition: form-data; flag; name=\"x\"\r\n\
+        \r\n\
+        hi\r\n\
+        --abcdef\r\n\
+        bye\r\n\
+        --abc--\r\n"
+     in
+     match Multipart.parse ~boundary:"abc" raw with
+     | Ok [ p ] -> p.name = "x" && p.data = "hi\r\n--abcdef\r\nbye"
+     | _ -> false);
+  let ck_del =
+    Cookie.parse ~now:1700000000. ~url:"https://a.test/"
+      "sid=; Expires=Thu, 01-Jan-1970 00:00:00 GMT; Path=/"
+  in
+  let ck_huge_neg =
+    Cookie.parse ~now:1700000000. ~url:"https://a.test/"
+      "sid=1; Max-Age=-99999999999999999999; Path=/"
+  in
+  print "cookie rfc6265 exp=%.0f huge_neg_exp=%b"
+    (Option.value (Option.bind ck_del Cookie.expires) ~default:(-1.))
+    (Option.bind ck_huge_neg Cookie.expires = Some Float.neg_infinity);
+  let ip_jar = Cookie.Jar.create ~public_suffix:(fun _ -> false) () in
+  Cookie.Jar.store ip_jar ~now:1000. ~url:"https://127.0.0.1/"
+    [ ("Set-Cookie", "sid=secret; Domain=127.0.0.1; Path=/") ];
+  Cookie.Jar.store ip_jar ~now:1000. ~url:"https://a.example.test/"
+    [
+      ("Set-Cookie", "sec=1; Path=/; Secure");
+      ("Set-Cookie", "bad=1; Domain=unrelated.org; Path=/");
+    ];
+  Cookie.Jar.store ip_jar ~now:1000. ~url:"http://a.example.test/"
+    [ ("Set-Cookie", "sec=evil; Path=/") ];
+  print "jar ip_sub=%b unrelated=%b sec_kept=%s"
+    (Cookie.Jar.header ip_jar ~now:1001. ~url:"https://evil.127.0.0.1/" = None)
+    (Cookie.Jar.header ip_jar ~now:1001. ~url:"https://a.example.test/"
+    = Some "sec=1")
+    (Option.value
+       (Cookie.Jar.header ip_jar ~now:1001. ~url:"https://a.example.test/")
+       ~default:"-");
+  print "redirect empty_loc=%b other_post_302=%s auth_host_strip=%b"
+    (Redirect.next Redirect.default rreq ~status:302
+       ~headers:[ ("Location", "   ") ]
+    = Error (`Bad_location ""))
+    (match
+       Redirect.next Redirect.default
+         { rreq with meth = `Other "POST" }
+         ~status:302
+         ~headers:[ ("Location", "/x") ]
+     with
+    | Ok (Some n) -> Method.to_string n.meth
+    | _ -> "ERR")
+    (match
+       Redirect.next Redirect.default
+         {
+           rreq with
+           url = "https://a.test:443/x";
+           headers = [ ("Host", "a.test:443") ];
+         }
+         ~status:307
+         ~headers:[ ("Location", "https://a.test/y") ]
+     with
+    | Ok (Some n) -> not (Headers.mem n.headers "host")
+    | _ -> false);
+  print "retry nan=%.1f"
+    (Retry.backoff ~jitter:Fun.id ~base:Float.nan ~cap:10. 0)

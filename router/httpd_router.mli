@@ -89,7 +89,8 @@ module Make (S : Httpd.Server.S) : sig
     val redirect :
       ?status:int -> ?headers:Navette_kit.Headers.t -> string -> S.response
     (** [redirect ?status location] returns a redirect response (default
-        status [302]) with a [Location] header. *)
+        status [302]) with a [Location] header. Raises [Invalid_argument] if
+        [location] is not a valid header value. *)
 
     val not_found :
       ?headers:Navette_kit.Headers.t -> ?body:string -> unit -> S.response
@@ -121,7 +122,19 @@ module Make (S : Httpd.Server.S) : sig
       S.response
 
     val clear_cookie :
-      ?domain:string -> ?path:string -> string -> S.response -> S.response
+      ?domain:string ->
+      ?path:string ->
+      ?secure:bool ->
+      ?http_only:bool ->
+      ?same_site:Navette_kit.Cookie.same_site ->
+      string ->
+      S.response ->
+      S.response
+    (** Expires [name] immediately with [Max-Age=0] and
+        [Expires=Thu, 01 Jan 1970 00:00:00 GMT]. Pass matching [domain],
+        [path], [secure], and [same_site] attributes when clearing cookies set
+        with those attributes (e.g. [__Host-]/[__Secure-] or
+        [SameSite=None]). *)
 
     val with_content_disposition : string -> S.response -> S.response
     val with_etag : string -> S.response -> S.response
@@ -151,33 +164,49 @@ module Make (S : Httpd.Server.S) : sig
       unit ->
       t
     (** CORS middleware handling preflight [OPTIONS] requests and adding
-        [Access-Control-*] and [Vary: Origin] headers. *)
+        [Access-Control-*] and [Vary] headers. Raises [Invalid_argument] if
+        [credentials] is [true] with [origins = `Any] (supply an explicit
+        [`List] allowlist instead). *)
 
     val basic_auth :
       realm:string -> check:(user:string -> password:string -> bool S.io) -> t
     (** Requires valid HTTP Basic credentials; responds [401 Unauthorized]
-        with [WWW-Authenticate: Basic realm="..."] otherwise. *)
+        with [WWW-Authenticate: Basic realm="..."] otherwise. Compare
+        passwords in [check] with {!Navette_kit.Auth.constant_time_equal}.
+        Raises [Invalid_argument] if [realm] is not a valid header value. *)
 
     val bearer_auth : ?realm:string -> check:(string -> bool S.io) -> t
     (** Requires a valid Bearer token; responds [401 Unauthorized] with
-        [WWW-Authenticate: Bearer ...] otherwise. *)
+        [WWW-Authenticate: Bearer ...] otherwise. Compare tokens in [check]
+        with {!Navette_kit.Auth.constant_time_equal}. Raises
+        [Invalid_argument] if [realm] is not a valid header value. *)
 
     val recover : (S.request -> exn -> S.response S.io) -> t
     (** Catches exceptions raised by the inner handler and converts them
-        into a response. *)
+        into a response. Fatal runtime exceptions ([Out_of_memory],
+        [Stack_overflow]) and driver cancellation exceptions are re-raised. *)
 
     val max_body_size : int -> t
     (** Rejects requests whose [Content-Length] exceeds the limit with
-        [413 Payload Too Large]. Raises [Invalid_argument] if negative. *)
+        [413 Payload Too Large], and installs a byte limit on the request
+        body via {!S.Body.set_limit} so chunked and HTTP/2 bodies without
+        [Content-Length] also fail with [`Too_large] once exceeded. Raises
+        [Invalid_argument] if negative. *)
 
     val logger : (S.request -> S.response -> float -> unit) -> t
-    (** Calls [f req resp elapsed_seconds] after the inner handler returns. *)
+    (** Calls [f req resp elapsed_seconds] after the inner handler returns.
+        Place outside {!recover} to also log error responses produced from
+        exceptions. *)
 
     val conditional : t
     (** Evaluates [If-None-Match] (against response [ETag], using RFC 9110
-        weak comparison) and [If-Modified-Since] (against [Last-Modified]) on
-        [GET]/[HEAD] [200] responses, returning [304 Not Modified] when
-        unchanged. *)
+        weak comparison and supporting [*], multiple headers, and commas
+        inside quoted ETags) and [If-Modified-Since] (against
+        [Last-Modified]) on [GET]/[HEAD] [200] responses, returning
+        [304 Not Modified] when unchanged while omitting representation
+        payload headers. When combining with {!compress}, place [conditional]
+        outside {!compress} if ETags are weakened by compression, or inside
+        {!compress} to skip compressing 304 responses. *)
   end
 
   type route
@@ -190,11 +219,15 @@ module Make (S : Httpd.Server.S) : sig
       Pattern segments are separated by ['/']:
       - literal segment: ["users"] matches ["users"]
       - parameter segment: [":id"] matches any single non-empty segment and
-        percent-decodes it
+        percent-decodes it (rejecting invalid [%] escapes and NUL bytes)
       - wildcard segment (must be last): ["*path"] matches the rest of the
-        path (zero or more segments joined by ['/'])
+        path (zero or more percent-decoded segments joined by ['/'],
+        rejecting invalid [%] escapes and NUL bytes)
 
-      Raises [Invalid_argument] if a [*wildcard] segment is not last. *)
+      Routes are matched in registration order. Decoded parameters may still
+      contain ['/'] (from [%2F]); handlers that map parameters to filesystem
+      paths must validate them. Raises [Invalid_argument] if a [*wildcard]
+      segment is not last. *)
 
   val get : string -> route_handler -> route
   val head : string -> route_handler -> route

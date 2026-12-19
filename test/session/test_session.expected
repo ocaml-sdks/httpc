@@ -29,3 +29,12 @@ post-503 (not retried): 503 no-retry-post
 long-ra (skipped): 429 too-long (dt=0.0s)
 == retry on unsent error
 recover: 200 recovered attempts=3 dt=1.5s
+== session edge cases
+sleep infinity rejected: true
+max=0 returns 302: 302 go
+huge Retry-After (no timeout): 429 slow dt=0.0s
+form ct overrides default: 200 application/x-www-form-urlencoded|3
+prepare PROPFIND CL: 0
+invalid_request not retried: err=true dt=0.0s
+timeout=0 immediate: err=true hits_delta=0
+timeout=nan rejected: true

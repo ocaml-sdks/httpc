@@ -39,6 +39,8 @@ let check input =
   (match Url.resolve ~base input with
   | None -> ()
   | Some u -> (
+      if not (Url.is_target u) then
+        abort "Url.resolve produced control/space chars in %S" u;
       match Url.parse u with
       | Ok _ -> ()
       | Error m -> abort "Url.resolve produced invalid URL %S: %s" u m));
@@ -54,6 +56,8 @@ let check input =
       ignore (Media_type.charset mt : string option);
       ignore (Media_type.is_json mt : bool);
       let s = Media_type.to_string mt in
+      if not (Headers.is_value s) then
+        abort "Media_type.to_string produced invalid header value: %S" s;
       match Media_type.parse s with
       | Some mt2 when mt2 = mt -> ()
       | _ -> abort "Media_type roundtrip failed: %S -> %S" input s));
@@ -64,9 +68,19 @@ let check input =
   | Some ts -> (
       if not (Float.is_finite ts) then abort "Date.parse non-finite: %f" ts;
       let fmt = Date.to_string ts in
+      if not (Headers.is_value fmt) then
+        abort "Date.to_string invalid header value: %S" fmt;
       match Date.parse fmt with
       | Some ts2 when ts2 = ts -> ()
       | _ -> abort "Date roundtrip failed: %S -> %.0f -> %S" input ts fmt));
+  (if String.length input >= 8 then
+     let bits = String.get_int64_le input 0 in
+     let f = Int64.float_of_bits bits in
+     try
+       let s = Date.to_string f in
+       if not (Headers.is_value s) then
+         abort "Date.to_string arbitrary float invalid: %S" s
+     with Invalid_argument _ -> ());
   (match retry_after ~now:1700000000. input with
   | None -> ()
   | Some d ->
@@ -76,24 +90,86 @@ let check input =
   (* 6. Link *)
   let links = Link.parse input in
   ignore (Link.find ~rel:"next" links : string option);
-  ignore (Link.to_string links : string);
+  let link_s = Link.to_string links in
+  if not (Headers.is_value link_s) then
+    abort "Link.to_string produced invalid header value: %S" link_s;
 
   (* 7. Auth *)
   ignore (Auth.parse_basic input : (string * string) option);
   ignore (Auth.parse_bearer input : string option);
+  (try
+     let bh = Auth.bearer input in
+     if not (Headers.is_value bh) then
+       abort "Auth.bearer produced invalid header value: %S" bh
+   with Invalid_argument _ -> ());
   let chs = Auth.challenges input in
-  List.iter (fun c -> ignore (Auth.challenge_to_string c : string)) chs;
-  (if not (String.contains input ':') then
-     let hdr = Auth.basic ~user:input ~password:"pw" in
-     match Auth.parse_basic hdr with
-     | Some (u, "pw") when u = input -> ()
-     | _ -> abort "Auth.basic roundtrip failed for %S" input);
+  List.iter
+    (fun c ->
+      let cs = Auth.challenge_to_string c in
+      if not (Headers.is_value cs) then
+        abort "Auth.challenge_to_string produced invalid header value: %S" cs)
+    chs;
+  if not (String.contains input ':') then (
+    let hdr = Auth.basic ~user:input ~password:"pw" in
+    if not (Headers.is_value hdr) then
+      abort "Auth.basic produced invalid header value: %S" hdr;
+    match Auth.parse_basic hdr with
+    | Some (u, "pw") when u = input -> ()
+    | _ -> abort "Auth.basic roundtrip failed for %S" input);
 
   (* 8. Content_disposition *)
   ignore (Content_disposition.filename input : string option);
+  let att = Content_disposition.attachment ~filename:input () in
+  if not (Headers.is_value att) then
+    abort "Content_disposition.attachment invalid header value: %S" att;
+  let inl = Content_disposition.inline ~filename:input () in
+  if not (Headers.is_value inl) then
+    abort "Content_disposition.inline invalid header value: %S" inl;
 
   (* 9. Multipart *)
-  ignore (Multipart.boundary_of_content_type input : string option);
+  (match Multipart.boundary_of_content_type input with
+  | None -> ()
+  | Some b ->
+      let ct, body =
+        try
+          Multipart.encode ~boundary:b
+            [
+              {
+                Multipart.name = "f";
+                filename = Some "x";
+                content_type = None;
+                data = "ok";
+              };
+            ]
+        with Invalid_argument _ -> ("", "")
+      in
+      if ct <> "" then (
+        if not (Headers.is_value ct) then
+          abort "Multipart.encode invalid CT: %S" ct;
+        if Multipart.boundary_of_content_type ct <> Some b then
+          abort "Multipart boundary_of_content_type roundtrip failed: %S -> %S"
+            b ct;
+        match Multipart.parse ~boundary:b body with
+        | Ok [ { name = "f"; data = "ok"; _ } ] -> ()
+        | _ -> abort "Multipart encode/parse roundtrip failed for boundary %S" b));
+  (try
+     let ct, body =
+       Multipart.encode ~boundary:"BOUND"
+         [
+           {
+             Multipart.name = input;
+             filename = Some input;
+             content_type = None;
+             data = input;
+           };
+         ]
+     in
+     if not (Headers.is_value ct) then
+       abort "Multipart.encode invalid CT: %S" ct;
+     match Multipart.parse ~boundary:"BOUND" body with
+     | Ok [ p ] when p.data = input -> ()
+     | _ -> abort "Multipart data roundtrip failed for input %S" input
+   with Invalid_argument _ -> ());
   ignore
     (Multipart.parse ~boundary:"BOUND" input
       : (Multipart.part list, string) result);
@@ -101,20 +177,50 @@ let check input =
   (* 10. Cookie & Jar *)
   ignore (Cookie.parse ~now:1700000000. ~url:base input : Cookie.t option);
   ignore (Cookie.parse_header input : (string * string) list);
+  (try
+     let sc = Cookie.set_cookie ~path:"/" "k" input in
+     if not (Headers.is_value sc) then
+       abort "Cookie.set_cookie invalid header value: %S" sc
+   with Invalid_argument _ -> ());
   let jar = Cookie.Jar.create () in
   Cookie.Jar.store jar ~now:1700000000. ~url:base [ ("Set-Cookie", input) ];
-  ignore
-    (Cookie.Jar.header jar ~now:1700000000. ~url:"https://example.test/a/b"
-      : string option);
-  (* Secure cookie must never be sent over http:// *)
+  (match
+     Cookie.Jar.header jar ~now:1700000000. ~url:"https://example.test/a/b"
+   with
+  | None -> ()
+  | Some h ->
+      if not (Headers.is_value h) then
+        abort "Cookie.Jar.header produced invalid header value: %S" h);
+  let jar_psl =
+    Cookie.Jar.create ~public_suffix:(fun d -> d = "co.uk" || d = "com") ()
+  in
+  Cookie.Jar.store jar_psl ~now:1700000000. ~url:base [ ("Set-Cookie", input) ];
+  (match
+     Cookie.Jar.header jar_psl ~now:1700000000.
+       ~url:"https://sub.example.test/a"
+   with
+  | None -> ()
+  | Some h ->
+      if not (Headers.is_value h) then
+        abort "Cookie.Jar (psl) header invalid: %S" h);
+  (* Secure cookie must never be sent over http:// or overwritten from http:// *)
   let jar_sec = Cookie.Jar.create () in
   Cookie.Jar.store jar_sec ~now:1700000000. ~url:base
     [ ("Set-Cookie", "sec=1; Path=/; Secure") ];
+  Cookie.Jar.store jar_sec ~now:1700000000. ~url:"http://example.test/"
+    [ ("Set-Cookie", "sec=evil; Path=/") ];
   (match
      Cookie.Jar.header jar_sec ~now:1700000000. ~url:"http://example.test/"
    with
   | Some _ -> abort "Secure cookie leaked over http://"
   | None -> ());
+  (match
+     Cookie.Jar.header jar_sec ~now:1700000000. ~url:"https://example.test/"
+   with
+  | Some "sec=1" -> ()
+  | other ->
+      abort "Secure cookie overwritten by http://: %s"
+        (Option.value other ~default:"None"));
 
   (* 11. Redirect safety invariants *)
   let req : string Redirect.request =

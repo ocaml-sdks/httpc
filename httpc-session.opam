@@ -14,7 +14,13 @@ depends: [
   "httpc" {= version}
   "navette-kit" {= version}
   "httpd" {with-test & = version}
+  "navette-wire" {with-test & = version}
   "digestif" {with-test}
+  "ipaddr" {with-test}
+  "tls" {with-test}
+  "x509" {with-test}
+  "ptime" {with-test}
+  "mirage-crypto-rng" {with-test & >= "1.2.0"}
   "odoc" {with-doc}
 ]
 build: [

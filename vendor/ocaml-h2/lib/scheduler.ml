@@ -135,7 +135,7 @@ module Make (Streamd : StreamDescriptor) = struct
         type t = stream
 
         let compare (Stream { t = t1; _ }) (Stream { t = t2; _ }) =
-          compare t1 t2
+          Int.compare t1 t2
       end)
 
   include PriorityTreeNode
@@ -419,8 +419,7 @@ module Make (Streamd : StreamDescriptor) = struct
   let try_consume_send_window (Connection root) (Stream stream) len =
     let len32 = Int32.of_int len in
     if
-      Int32.compare root.flow len32 >= 0
-      && Int32.compare stream.flow len32 >= 0
+      Int32.compare root.flow len32 >= 0 && Int32.compare stream.flow len32 >= 0
     then (
       root.flow <- Int32.sub root.flow len32;
       stream.flow <- Int32.sub stream.flow len32;
@@ -430,7 +429,7 @@ module Make (Streamd : StreamDescriptor) = struct
   let allowed_to_receive (Connection root) (Stream stream) size =
     size <= root.inflow && size <= stream.inflow
 
-  let write (Connection root as t) stream_node =
+  let write (Connection root as t) ~max_bytes stream_node =
     let (Stream ({ descriptor; _ } as stream)) = stream_node in
     (* From RFC7540§6.9.1:
      *   Two flow-control windows are applicable: the stream flow-control
@@ -446,11 +445,11 @@ module Make (Streamd : StreamDescriptor) = struct
            set) waiting to be sent. *)
         0l
     in
-    let written =
-      Streamd.flush_write_body
-        ~max_bytes:(Int32.to_int allowed_bytes)
-        descriptor
+    let max_bytes =
+      let allowed = Int32.to_int allowed_bytes in
+      if allowed > max_bytes then max_bytes else allowed
     in
+    let written = Streamd.flush_write_body ~max_bytes descriptor in
     let written32 = Int32.of_int written in
     (* From RFC7540§6.9.1:
      *   After sending a flow-controlled frame, the sender reduces the space
@@ -516,14 +515,17 @@ module Make (Streamd : StreamDescriptor) = struct
         | None -> ()
         | Some (Stream stream as node) ->
           let written =
-            if Streamd.has_output stream.descriptor then write t node else 0
+            if Streamd.has_output stream.descriptor
+            then write t ~max_bytes:budget node
+            else 0
           in
           stream.queued <- false;
           if Streamd.has_output stream.descriptor
           then activate node
           else if not (Streamd.requires_output stream.descriptor)
           then implicitly_close_idle_stream stream.descriptor max_seen_ids;
-          loop (n - 1) (budget - written)
+          let cost = if written > 0 then written + 9 else 0 in
+          loop (n - 1) (budget - cost)
     in
     loop (Queue.length root.ready) budget
 
@@ -558,8 +560,8 @@ module Make (Streamd : StreamDescriptor) = struct
    * streams go out in one write operation. *)
   let write_budget = 0x10000
 
-  let flush t max_seen_ids =
-    let budget = ref write_budget in
+  let flush ?(budget = write_budget) t max_seen_ids =
+    let budget = ref budget in
     let rec schedule : type a. a node -> int * bool = function
       | Connection _ as p_node ->
         (* The root can never send data. *)
@@ -572,8 +574,8 @@ module Make (Streamd : StreamDescriptor) = struct
              * a flow-controlled stream would be considered inactive (because it
              * can't make progress at the moment) and removed from the priority
              * tree altogether. *)
-            let written = write t p_node in
-            budget := !budget - written;
+            let written = write t ~max_bytes:(max 1 !budget) p_node in
+            if written > 0 then budget := !budget - written - 9;
             written)
           else 0
         in
@@ -638,7 +640,7 @@ module Make (Streamd : StreamDescriptor) = struct
 
     if prioritized t
     then ignore (schedule t)
-    else flush_ready t max_seen_ids ~budget:write_budget;
+    else flush_ready t max_seen_ids ~budget:!budget;
     tick_closed_streams t
 
   (* XXX(anmonteiro): Consider using `optint` for this?

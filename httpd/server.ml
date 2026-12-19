@@ -312,22 +312,52 @@ module Make (R : RUNNER) = struct
                 Bigstringaf.substring buf ~off ~len))
            s)
 
+    let grow_bytes dst pos needed =
+      let cap = Bytes.length dst in
+      let want = pos + needed in
+      if want <= cap then dst
+      else
+        let rec next_cap c =
+          if c >= want then c
+          else if c >= Sys.max_string_length / 2 then want
+          else next_cap (c * 2)
+        in
+        let dst' = Bytes.create (next_cap (max 1024 cap)) in
+        Bytes.blit dst 0 dst' 0 pos;
+        dst'
+
     let to_string ?max b =
       match max with
       | Some m when m < 0 -> return (Error `Too_large)
       | _ ->
-          let buf = Buffer.create 1024 in
+          let dst =
+            ref
+              (Bytes.create
+                 (match max with Some m -> min m 1024 | None -> 1024))
+          in
+          let pos = ref 0 in
           let rec loop () =
             let* s = next_slice b in
             match s with
             | Error e -> return (Error e)
-            | Ok None -> return (Ok (Buffer.contents buf))
+            | Ok None ->
+                let n = !pos in
+                let d = !dst in
+                return
+                  (Ok
+                     (if n = 0 then ""
+                      else if n = Bytes.length d then Bytes.unsafe_to_string d
+                      else Bytes.sub_string d 0 n))
             | Ok (Some { buf = bs; off; len }) -> (
                 match max with
-                | Some m when len > m - Buffer.length buf ->
-                    return (Error `Too_large)
+                | Some m when len > m - !pos -> return (Error `Too_large)
                 | _ ->
-                    Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
+                    if len > 0 then (
+                      let d = grow_bytes !dst !pos len in
+                      dst := d;
+                      Bigstringaf.blit_to_bytes bs ~src_off:off d ~dst_off:!pos
+                        ~len;
+                      pos := !pos + len);
                     loop ())
           in
           loop ()
@@ -621,6 +651,30 @@ module Make (R : RUNNER) = struct
         send_with_trailers r ~status ~headers
           (if suppress then "" else s)
           resp.trailers
+    | String s
+      when (not suppress)
+           && Connection.request_protocol r = `Http1
+           && String.length s > 0x3c00 ->
+        (* Stream large HTTP/1.1 string responses in 16 KiB slices so httpun's
+           Faraday writer reuses its 16 KiB buffer instead of allocating a
+           single Bigstring for the full body. *)
+        Connection.respond r ~status ~headers;
+        let total = String.length s in
+        let rec loop off =
+          if off >= total || Connection.ended r <> None then (
+            if Connection.ended r = None then Connection.close_body r;
+            return ())
+          else
+            let len = min 0x4000 (total - off) in
+            Connection.write_substring r s ~off ~len;
+            let* () =
+              R.wait (fun k ->
+                  Connection.flush r k;
+                  ignore)
+            in
+            loop (off + len)
+        in
+        loop 0
     | String s ->
         return
           (Connection.respond_string r ~status ~headers

@@ -1,6 +1,7 @@
 type flow = {
   read : Bigstringaf.t -> off:int -> len:int -> int Lwt.t;
   write : string -> unit Lwt.t;
+  write_bigstring : Bigstringaf.t -> off:int -> len:int -> unit Lwt.t;
   shutdown : unit -> unit;
 }
 
@@ -40,9 +41,17 @@ let plain fd =
           if n = 0 then Lwt.fail (Failure "the connection closed")
           else write s (off + n))
   in
+  let rec write_bigstring b off len =
+    if len <= 0 then Lwt.return ()
+    else
+      Lwt.bind (Lwt_bytes.write fd b off len) (fun n ->
+          if n = 0 then Lwt.fail (Failure "the connection closed")
+          else write_bigstring b (off + n) (len - n))
+  in
   {
     read = (fun buf ~off ~len -> Lwt_bytes.read fd buf off len);
     write = (fun s -> write s 0);
+    write_bigstring = (fun b ~off ~len -> write_bigstring b off len);
     shutdown =
       (fun () ->
         try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
@@ -87,7 +96,22 @@ module Make_runner (T : TLS) = struct
       Lwt.on_success p f;
       fun () -> Lwt.cancel p
 
-  type socket = { fd : Lwt_unix.file_descr; flow : flow; mutable closed : bool }
+  type socket = {
+    fd : Lwt_unix.file_descr;
+    flow : flow;
+    mutable wbuf : Bigstringaf.t option;
+    mutable closed : bool;
+  }
+
+  let write_buf_size = 65536
+
+  let get_wbuf s =
+    match s.wbuf with
+    | Some b -> b
+    | None ->
+        let b = Bigstringaf.create write_buf_size in
+        s.wbuf <- Some b;
+        b
 
   (* Requests are written whole: Nagle's algorithm would only hold back the
      next one, or an HTTP/2 frame, until the server acknowledges the
@@ -170,7 +194,7 @@ module Make_runner (T : TLS) = struct
         stopped := true;
         Lwt.cancel p);
     Lwt.map
-      (fun fd -> { fd; flow = plain fd; closed = false })
+      (fun fd -> { fd; flow = plain fd; wbuf = None; closed = false })
       (Lwt.catch
          (fun () -> p)
          (function
@@ -237,34 +261,42 @@ module Make_runner (T : TLS) = struct
         | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
 
   let write_iovecs s iovecs =
-    let strings =
-      match iovecs with
-      | [] -> []
-      | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
-          [ Bigstringaf.substring buffer ~off ~len ]
-      | _ ->
-          let total =
-            List.fold_left
-              (fun n { Navette_wire.Httpun.IOVec.len; _ } -> n + len)
-              0 iovecs
-          in
-          if total <= 65536 then (
-            let dst = Bytes.create total in
-            let pos = ref 0 in
-            List.iter
-              (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
-                Bigstringaf.blit_to_bytes buffer ~src_off:off dst ~dst_off:!pos
-                  ~len;
-                pos := !pos + len)
-              iovecs;
-            [ Bytes.unsafe_to_string dst ])
-          else
-            List.map
-              (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
-                Bigstringaf.substring buffer ~off ~len)
-              iovecs
-    in
-    write s strings
+    Lwt.catch
+      (fun () ->
+        match iovecs with
+        | [] -> Lwt.return ()
+        | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
+            if len = 0 then Lwt.return ()
+            else s.flow.write_bigstring buffer ~off ~len
+        | _ ->
+            let total =
+              List.fold_left
+                (fun n { Navette_wire.Httpun.IOVec.len; _ } -> n + len)
+                0 iovecs
+            in
+            if total = 0 then Lwt.return ()
+            else if total <= write_buf_size then (
+              let wbuf = get_wbuf s in
+              let pos = ref 0 in
+              List.iter
+                (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+                  if len > 0 then (
+                    Bigstringaf.blit buffer ~src_off:off wbuf ~dst_off:!pos ~len;
+                    pos := !pos + len))
+                iovecs;
+              s.flow.write_bigstring wbuf ~off:0 ~len:!pos)
+            else
+              let rec go = function
+                | [] -> Lwt.return ()
+                | { Navette_wire.Httpun.IOVec.buffer; off; len } :: rest ->
+                    if len = 0 then go rest
+                    else
+                      Lwt.bind (s.flow.write_bigstring buffer ~off ~len)
+                        (fun () -> go rest)
+              in
+              go iovecs)
+      (function
+        | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
 
   let write_last = write
 

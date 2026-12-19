@@ -253,7 +253,7 @@ let is_going_away t =
    HTTP/1.1, there is one at most, with id 0. *)
 let in_order t =
   Hashtbl.fold (fun _ r acc -> r :: acc) t.active []
-  |> List.sort (fun a b -> compare a.id b.id)
+  |> List.sort (fun a b -> Int.compare a.id b.id)
 
 let is_active r =
   match Hashtbl.find_opt r.conn.active r.id with
@@ -1894,7 +1894,8 @@ let read_body_slice r ~on_chunk ~on_eof =
           on_eof ())
       in
       match reader with
-      | R1 reader -> H.Body.Reader.schedule_read reader ~on_eof ~on_read
+      | R1 reader ->
+          H.Body.Reader.schedule_read_in_place reader ~on_eof ~on_read
       | R2 reader ->
           H2.Body.Reader.schedule_read_in_place reader ~on_eof ~on_read;
           wake_writer r.conn
@@ -1915,6 +1916,110 @@ let read_body_slice r ~on_chunk ~on_eof =
                 let k = p.reader_waiting in
                 p.reader_waiting <- None;
                 wake k)))
+
+let expected_length r = r.expected
+
+let read_body_into r ~on_chunk ~on_eof =
+  unpin r;
+  match r.reader with
+  | None -> invalid_arg "Httpc.Connection.read_body_into: no response yet"
+  | Some _ when r.ended -> on_eof ()
+  | Some reader ->
+      let done_ = ref false in
+      let in_schedule = ref false in
+      let reschedule = ref false in
+      let reset_if_uploading () =
+        if not r.body_closed then (
+          r.body_closed <- true;
+          match (r.writer, r.conn.proto) with
+          | W2 w, P2 h ->
+              after_codec r.conn (fun () ->
+                  H2.Client_connection.cancel_request h.h2 w;
+                  wake_writer r.conn)
+          | _ -> ())
+      in
+      let finish_eof () =
+        if not !done_ then (
+          done_ := true;
+          r.pending_eof <- None;
+          on_eof ())
+      in
+      r.pending_eof <- Some finish_eof;
+      let handle_eof () =
+        if not !done_ then (
+          (match (r.expected, reader) with
+          | _ when r.cut ->
+              reset_if_uploading ();
+              request_error r (cut_short r)
+          | _, R2 _ when not r.server_ended ->
+              reset_if_uploading ();
+              request_error r
+                (match r.conn.failure with
+                | Some m -> `Failed m
+                | None ->
+                    `Malformed_response
+                      "the stream ended before the end of the response")
+          | Some n, _ when r.received < n ->
+              reset_if_uploading ();
+              request_error r
+                (`Malformed_response
+                   (Printf.sprintf
+                      "the body ended before its length (%Ld of %Ld bytes)"
+                      r.received n))
+          | _, R1 body -> (
+              let trailers = H.Headers.to_list (H.Body.Reader.trailers body) in
+              match bad_trailers trailers with
+              | None ->
+                  r.trailers <- trailers;
+                  finish r
+              | Some m -> fail_malformed r.conn m)
+          | _ -> finish r);
+          finish_eof ())
+      in
+      let rec arm () =
+        if (not !done_) && not r.ended then (
+          in_schedule := true;
+          reschedule := false;
+          schedule_once ();
+          in_schedule := false;
+          if !reschedule && (not !done_) && not r.ended then arm ())
+      and on_read buf ~off ~len =
+        if not !done_ then (
+          r.received <- Int64.add r.received (Int64.of_int len);
+          if on_chunk buf ~off ~len then (
+            if (not !done_) && not r.ended then
+              if !in_schedule then reschedule := true else arm ())
+          else (
+            done_ := true;
+            r.pending_eof <- None))
+      and schedule_once () =
+        match reader with
+        | R1 reader ->
+            H.Body.Reader.schedule_read_in_place reader ~on_eof:handle_eof
+              ~on_read
+        | R2 reader ->
+            H2.Body.Reader.schedule_read_in_place reader ~on_eof:handle_eof
+              ~on_read;
+            wake_writer r.conn
+        | R_pass -> (
+            match r.conn.pass with
+            | None -> handle_eof ()
+            | Some p ->
+                if p.held <> "" then (
+                  let s = p.held in
+                  p.held <- "";
+                  on_read
+                    (Bigstringaf.of_string s ~off:0 ~len:(String.length s))
+                    ~off:0 ~len:(String.length s))
+                else if p.input_ended || p.closed then handle_eof ()
+                else (
+                  p.on_read <- Some (on_read, handle_eof);
+                  pump r.conn;
+                  let k = p.reader_waiting in
+                  p.reader_waiting <- None;
+                  wake k))
+      in
+      arm ()
 
 let read_body r ~on_chunk ~on_eof =
   read_body_slice r

@@ -47,6 +47,8 @@
 type flow = {
   read : Bigstringaf.t -> off:int -> len:int -> int Lwt.t;  (** 0 at the end. *)
   write : string -> unit Lwt.t;  (** All of it. *)
+  write_bigstring : Bigstringaf.t -> off:int -> len:int -> unit Lwt.t;
+      (** All of it. *)
   shutdown : unit -> unit;  (** Starts closing, such as TLS's close_notify. *)
 }
 (** A secured connection, as an external TLS layer gives it. *)

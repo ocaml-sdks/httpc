@@ -33,6 +33,7 @@ module Reader = struct
   type t =
     { faraday : Faraday.t
     ; mutable read_scheduled : bool
+    ; mutable in_place : bool
     ; mutable on_eof : unit -> unit
     ; mutable eof_has_been_called : bool
     ; mutable on_read : Bigstringaf.t -> off:int -> len:int -> unit
@@ -46,6 +47,7 @@ module Reader = struct
   let create buffer ~when_ready_to_read =
     { faraday = Faraday.of_bigstring buffer
     ; read_scheduled = false
+    ; in_place = false
     ; eof_has_been_called = false
     ; on_eof = default_on_eof
     ; on_read = default_on_read
@@ -63,6 +65,7 @@ module Reader = struct
   let create_empty () =
     { faraday = empty_faraday
     ; read_scheduled = false
+    ; in_place = false
     ; eof_has_been_called = false
     ; on_eof = default_on_eof
     ; on_read = default_on_read
@@ -80,6 +83,7 @@ module Reader = struct
     if t.faraday == empty_faraday
     then (
       t.read_scheduled <- false;
+      t.in_place <- false;
       t.on_eof <- default_on_eof;
       t.on_read <- default_on_read;
       if not t.eof_has_been_called
@@ -91,6 +95,7 @@ module Reader = struct
       | `Yield -> ()
       | `Close ->
         t.read_scheduled <- false;
+        t.in_place <- false;
         t.on_eof <- default_on_eof;
         t.on_read <- default_on_read;
         if not t.eof_has_been_called
@@ -101,6 +106,7 @@ module Reader = struct
       | `Writev [] -> assert false
       | `Writev (iovec :: _) ->
         t.read_scheduled <- false;
+        t.in_place <- false;
         t.on_eof <- default_on_eof;
         t.on_read <- default_on_read;
         let { IOVec.buffer; off; len } = iovec in
@@ -111,16 +117,39 @@ module Reader = struct
   and execute_read t =
     if t.read_scheduled then do_execute_read t t.on_eof t.on_read
 
-  let schedule_read t ~on_eof ~on_read =
+  let schedule_read_with ~in_place t ~on_eof ~on_read =
     if t.read_scheduled
     then failwith "Body.schedule_read: reader already scheduled";
     if not (is_closed t)
     then (
       t.read_scheduled <- true;
+      t.in_place <- in_place;
       t.on_eof <- on_eof;
       t.on_read <- on_read);
     do_execute_read t on_eof on_read;
     ready_to_read t
+
+  let schedule_read t ~on_eof ~on_read =
+    schedule_read_with ~in_place:false t ~on_eof ~on_read
+
+  let schedule_read_in_place t ~on_eof ~on_read =
+    schedule_read_with ~in_place:true t ~on_eof ~on_read
+
+  let write_from_input t bs ~off ~len =
+    if (not (is_closed t)) && len > 0
+    then
+      if
+        t.read_scheduled
+        && t.in_place
+        && not (Faraday.has_pending_output t.faraday)
+      then (
+        let on_read = t.on_read in
+        t.read_scheduled <- false;
+        t.in_place <- false;
+        t.on_eof <- default_on_eof;
+        t.on_read <- default_on_read;
+        on_read bs ~off ~len)
+      else Faraday.schedule_bigstring t.faraday (Bigstringaf.copy bs ~off ~len)
 
   let close t =
     if t.faraday != empty_faraday && not (Faraday.is_closed t.faraday)

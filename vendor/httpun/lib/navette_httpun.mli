@@ -62,6 +62,15 @@ module Body : sig
         The application is responsible for scheduling subsequent reads, either
         within the [on_read] callback or by some other mechanism. *)
 
+    val schedule_read_in_place :
+       t
+      -> on_eof:(unit -> unit)
+      -> on_read:(Bigstringaf.t -> off:int -> len:int -> unit)
+      -> unit
+    (** Like {!schedule_read}, except that the bigstring passed to [on_read] may
+        alias the connection's input buffer and is only valid until [on_read]
+        returns. *)
+
     val close : t -> unit
     (** [close t] closes [t], indicating that any subsequent input received
         should be discarded. *)

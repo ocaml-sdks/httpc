@@ -203,7 +203,6 @@ let ssl_flow s ssl =
     else
       Lwt.catch
         (fun () ->
-          drain_errors ();
           Lwt.bind (Lwt_ssl.write s b off len) (fun n ->
               if n = 0 then Lwt.fail (Failure "the connection closed")
               else write b (off + n) (len - n)))
@@ -215,11 +214,25 @@ let ssl_flow s ssl =
           | _ -> ());
           Lwt.fail exn)
   in
+  let rec write_bigstring b off len =
+    if len = 0 then Lwt.return ()
+    else
+      Lwt.catch
+        (fun () ->
+          Lwt.bind (Lwt_ssl.write_bytes s b off len) (fun n ->
+              if n = 0 then Lwt.fail (Failure "the connection closed")
+              else write_bigstring b (off + n) (len - n)))
+        (fun exn ->
+          (match exn with
+          | Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) ->
+              fatal := true;
+              drain_errors ()
+          | _ -> ());
+          Lwt.fail exn)
+  in
   let read buf ~off ~len =
     Lwt.catch
-      (fun () ->
-        drain_errors ();
-        Lwt_ssl.read_bytes s buf off len)
+      (fun () -> Lwt_ssl.read_bytes s buf off len)
       (function
         | Ssl.Read_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn ->
             fatal := true;
@@ -231,6 +244,7 @@ let ssl_flow s ssl =
     Httpd_lwt.read;
     write =
       (fun str -> write (Bytes.unsafe_of_string str) 0 (String.length str));
+    write_bigstring = (fun b ~off ~len -> write_bigstring b off len);
     shutdown =
       (fun () ->
         if not !fatal then

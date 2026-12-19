@@ -391,6 +391,10 @@ module Reader = struct
   type 'error parse_state =
     | Done
     | Fail of 'error
+    | Fixed_body of
+        { body : Body.Reader.t
+        ; mutable remaining : int64
+        }
     | Partial of
         (Bigstringaf.t
          -> off:int
@@ -648,11 +652,7 @@ module Reader = struct
                   | `Fixed 0L ->
                     handler req (Body.Reader.create_empty ());
                     body_off - off
-                  | `Fixed n
-                    when n > 0L
-                         && Int64.compare n (Int64.of_int (limit - body_off))
-                            <= 0 ->
-                    let n = Int64.to_int n in
+                  | `Fixed n when n > 0L ->
                     let request_body =
                       Body.Reader.create
                         Bigstringaf.empty
@@ -660,14 +660,28 @@ module Reader = struct
                           (Optional_thunk.some (fun () -> wakeup (Lazy.force t)))
                     in
                     handler req request_body;
-                    let faraday = Body.Reader.unsafe_faraday request_body in
-                    if not (Faraday.is_closed faraday)
-                    then
-                      Faraday.schedule_bigstring
-                        faraday
-                        (Bigstringaf.copy bs ~off:body_off ~len:n);
-                    Body.Reader.close request_body;
-                    body_off + n - off
+                    let reader = Lazy.force t in
+                    if reader.closed
+                    then body_off - off
+                    else
+                      let avail = limit - body_off in
+                      let take =
+                        Int64.to_int (Int64.min n (Int64.of_int avail))
+                      in
+                      if take > 0
+                      then
+                        Body.Reader.write_from_input
+                          request_body
+                          bs
+                          ~off:body_off
+                          ~len:take;
+                      let rem = Int64.sub n (Int64.of_int take) in
+                      if rem = 0L
+                      then Body.Reader.close request_body
+                      else
+                        reader.parse_state <-
+                          Fixed_body { body = request_body; remaining = rem };
+                      body_off + take - off
                   | `Fixed _ | `Chunked | `Error _ -> -1)))
     and t =
       lazy
@@ -794,11 +808,7 @@ module Reader = struct
                   | `Fixed 0L ->
                     respd.response_handler resp (Body.Reader.create_empty ());
                     body_off - off
-                  | `Fixed n
-                    when n > 0L
-                         && Int64.compare n (Int64.of_int (limit - body_off))
-                            <= 0 ->
-                    let n = Int64.to_int n in
+                  | `Fixed n when n > 0L ->
                     let response_body =
                       Body.Reader.create
                         Bigstringaf.empty
@@ -806,14 +816,28 @@ module Reader = struct
                           (Optional_thunk.some (fun () -> wakeup (Lazy.force t)))
                     in
                     respd.response_handler resp response_body;
-                    let faraday = Body.Reader.unsafe_faraday response_body in
-                    if not (Faraday.is_closed faraday)
-                    then
-                      Faraday.schedule_bigstring
-                        faraday
-                        (Bigstringaf.copy bs ~off:body_off ~len:n);
-                    Body.Reader.close response_body;
-                    body_off + n - off
+                    let reader = Lazy.force t in
+                    if reader.closed
+                    then body_off - off
+                    else
+                      let avail = limit - body_off in
+                      let take =
+                        Int64.to_int (Int64.min n (Int64.of_int avail))
+                      in
+                      if take > 0
+                      then
+                        Body.Reader.write_from_input
+                          response_body
+                          bs
+                          ~off:body_off
+                          ~len:take;
+                      let rem = Int64.sub n (Int64.of_int take) in
+                      if rem = 0L
+                      then Body.Reader.close response_body
+                      else
+                        reader.parse_state <-
+                          Fixed_body { body = response_body; remaining = rem };
+                      body_off + take - off
                   | `Fixed _ | `Chunked | `Close_delimited | `Error _ -> -1)))
     in
     let rec t =
@@ -857,10 +881,28 @@ module Reader = struct
       | Done ->
         let n = t.fast_start bs ~off ~len in
         if n >= 0
-        then n
+        then (
+          (match t.parse_state, more with
+          | Fixed_body { remaining; _ }, AU.Complete when remaining > 0L ->
+            t.parse_state <- Fail (`Parse ([], "expected more from fixed body"))
+          | _ -> ());
+          n)
         else (
           start t (AU.parse t.parser);
           _read_with_more t bs ~off ~len more)
+      | Fixed_body st ->
+        let take = Int64.to_int (Int64.min st.remaining (Int64.of_int len)) in
+        if take > 0 then Body.Reader.write_from_input st.body bs ~off ~len:take;
+        let rem = Int64.sub st.remaining (Int64.of_int take) in
+        st.remaining <- rem;
+        if rem = 0L
+        then (
+          Body.Reader.close st.body;
+          t.parse_state <- Done)
+        else if more = AU.Complete
+        then
+          t.parse_state <- Fail (`Parse ([], "expected more from fixed body"));
+        take
       | Partial continue -> transition t (continue bs more ~off ~len)
     in
     (* Special case where the parser just started and was fed a zero-length *
@@ -888,5 +930,5 @@ module Reader = struct
     | Fail failure -> `Error failure
     | _ when t.closed -> `Close
     | Done -> `Start
-    | Partial _ -> `Read
+    | Fixed_body _ | Partial _ -> `Read
 end

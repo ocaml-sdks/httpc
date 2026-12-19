@@ -1864,22 +1864,136 @@ module Make (R : RUNNER) = struct
             Ok (Some (Bigstringaf.substring buf ~off ~len))
         | (Ok None | Error _) as r -> r)
 
+    let grow_bytes dst pos needed =
+      let cap = Bytes.length dst in
+      let want = pos + needed in
+      if want <= cap then dst
+      else
+        let rec next_cap c =
+          if c >= want then c
+          else if c >= Sys.max_string_length / 2 then want
+          else next_cap (c * 2)
+        in
+        let dst' = Bytes.create (next_cap (max 1024 cap)) in
+        Bytes.blit dst 0 dst' 0 pos;
+        dst'
+
+    let bytes_result dst pos =
+      if pos = 0 then ""
+      else if pos = Bytes.length dst then Bytes.unsafe_to_string dst
+      else Bytes.sub_string dst 0 pos
+
     let to_string ?(max = max_int) b =
       if max < 0 then fail b (`Too_large max)
       else
-        let buf = Buffer.create 1024 in
-        let rec go () =
-          let* chunk = next_slice b in
-          match chunk with
-          | Ok (Some { len; _ }) when len > max - Buffer.length buf ->
-              fail b (`Too_large max)
-          | Ok (Some { buf = s; off; len }) ->
-              Buffer.add_string buf (Bigstringaf.substring s ~off ~len);
-              go ()
-          | Ok None -> return (Ok (Buffer.contents buf))
-          | Error e -> return (Error e)
-        in
-        go ()
+        match (b.gunzip, b.error) with
+        | _, Some e -> return (Error e)
+        | None, None when b.ended -> return (Ok "")
+        | None, None ->
+            let initial_cap =
+              match Connection.expected_length b.r with
+              | Some 0L -> 0
+              | Some n
+                when n > 0L && n <= Int64.of_int (min max (16 * 1024 * 1024)) ->
+                  Int64.to_int n
+              | _ -> min max 1024
+            in
+            let dst =
+              ref
+                (if initial_cap = 0 then Bytes.empty
+                 else Bytes.create initial_cap)
+            in
+            let pos = ref 0 in
+            R.wait (fun k ->
+                let settled = ref false and cancel_timer = ref ignore in
+                let last_progress = ref (R.now ()) in
+                let settle v =
+                  if not !settled then (
+                    settled := true;
+                    !cancel_timer ();
+                    k v)
+                in
+                Connection.read_body_into b.r
+                  ~on_chunk:(fun s ~off ~len ->
+                    if !settled then false
+                    else if len > max - !pos then (
+                      settled := true;
+                      !cancel_timer ();
+                      let e =
+                        {
+                          sent = true;
+                          reused = b.reused;
+                          reason = `Too_large max;
+                        }
+                      in
+                      abort b;
+                      b.error <- Some e;
+                      k (Error e);
+                      false)
+                    else (
+                      if len > 0 then (
+                        last_progress := R.now ();
+                        let d = grow_bytes !dst !pos len in
+                        dst := d;
+                        Bigstringaf.blit_to_bytes s ~src_off:off d ~dst_off:!pos
+                          ~len;
+                        pos := !pos + len);
+                      true))
+                  ~on_eof:(fun () ->
+                    match b.error with
+                    | Some e -> settle (Error e)
+                    | None ->
+                        b.ended <- true;
+                        b.complete <- true;
+                        settle (Ok (bytes_result !dst !pos)));
+                let rec arm_timer d =
+                  if (not !settled) && Float.is_finite d then
+                    cancel_timer :=
+                      b.timer d (fun () ->
+                          if not !settled then
+                            let remaining =
+                              b.read_timeout -. (R.now () -. !last_progress)
+                            in
+                            if remaining > 1e-6 then arm_timer remaining
+                            else (
+                              settled := true;
+                              let e =
+                                {
+                                  sent = true;
+                                  reused = b.reused;
+                                  reason = `Timeout;
+                                }
+                              in
+                              abort b;
+                              b.error <- Some e;
+                              b.stalled ();
+                              k (Error e)))
+                in
+                arm_timer b.read_timeout;
+                fun () ->
+                  settled := true;
+                  !cancel_timer ();
+                  abort b)
+        | Some _, None ->
+            let dst = ref (Bytes.create (min max 1024)) in
+            let pos = ref 0 in
+            let rec go () =
+              let* chunk = next_slice b in
+              match chunk with
+              | Ok (Some { len; _ }) when len > max - !pos ->
+                  fail b (`Too_large max)
+              | Ok (Some { buf = s; off; len }) ->
+                  if len > 0 then (
+                    let d = grow_bytes !dst !pos len in
+                    dst := d;
+                    Bigstringaf.blit_to_bytes s ~src_off:off d ~dst_off:!pos
+                      ~len;
+                    pos := !pos + len);
+                  go ()
+              | Ok None -> return (Ok (bytes_result !dst !pos))
+              | Error e -> return (Error e)
+            in
+            go ()
 
     let trailers b =
       if b.complete && b.error = None then Connection.trailers b.r else []

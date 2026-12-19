@@ -294,6 +294,18 @@ val read_body_slice :
     bigstring from [off], which stay valid until the next call on this
     request. *)
 
+val read_body_into :
+  request ->
+  on_chunk:(Bigstringaf.t -> off:int -> len:int -> bool) ->
+  on_eof:(unit -> unit) ->
+  unit
+(** Reads chunks in place synchronously until [on_chunk] returns [false] or
+    the body ends ([on_eof]). Each slice is valid only until [on_chunk]
+    returns. *)
+
+val expected_length : request -> int64 option
+(** The response's [Content-Length], if declared. *)
+
 val trailers : request -> (string * string) list
 (** The trailers of the response, once they have come: at the latest when
     its body's [on_eof] is called without [on_error]. [[]] before, or when

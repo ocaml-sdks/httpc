@@ -176,6 +176,8 @@ let host ~h2 ~pong ~pieces ~all =
 
 let count_sub s sub = List.length (split s sub) - 1
 
+exception Stop_iter
+
 let check input =
   if input <> "" then begin
     let flags = Char.code input.[0] in
@@ -210,29 +212,101 @@ let check input =
     in
     let scheme = if h2 then "https" else "http" in
     let post i = posts && i mod 2 = 1 in
+    let do_upgrade i = (not h2) && (not posts) && short && i = n in
+    let check_headers_list hs =
+      List.iter
+        (fun h ->
+          if not (well_formed h) then
+            failure "a header delivered: %S: %S" (fst h) (snd h))
+        hs
+    in
+    let read_body i (resp : Client.response) =
+      match i mod 3 with
+      | 0 ->
+          let* b = Client.Body.to_string resp.body in
+          (match b with
+          | Ok b -> say "%d: %d, %S" i resp.status b
+          | Error e ->
+              say "%d: %d, body: %s" i resp.status (C.error_to_string e));
+          Vrun.return ()
+      | 1 ->
+          let buf = Buffer.create 32 in
+          let* () =
+            Vrun.catch
+              (fun () ->
+                let* r =
+                  Client.Body.iter_slices resp.body
+                    (fun { buf = b; off; len } ->
+                      Buffer.add_string buf (Bigstringaf.substring b ~off ~len);
+                      if cancel_first && i = 2 && Buffer.length buf > 0 then
+                        raise Stop_iter)
+                in
+                (match r with
+                | Ok () ->
+                    say "%d: %d, iter %S" i resp.status (Buffer.contents buf)
+                | Error e ->
+                    say "%d: %d, iter: %s" i resp.status (C.error_to_string e));
+                Vrun.return ())
+              (function
+                | Stop_iter ->
+                    say "%d: %d, iter stopped" i resp.status;
+                    Vrun.return ()
+                | e -> Vrun.fail e)
+          in
+          Vrun.return ()
+      | _ ->
+          let* b = Client.Body.to_string ~max:16 resp.body in
+          (match b with
+          | Ok b -> say "%d: %d, max %S" i resp.status b
+          | Error e -> say "%d: %d, max: %s" i resp.status (C.error_to_string e));
+          Vrun.return ()
+    in
     let one i =
-      let meth, body =
-        if post i then (`POST, Client.String "abc") else (`GET, Client.Empty)
+      let meth, headers, body =
+        if post i then
+          let hs =
+            if (not h2) && short && i = 1 then [ ("expect", "100-continue") ]
+            else []
+          in
+          (`POST, hs, Client.String "abc")
+        else (`GET, [], Client.Empty)
       in
       let url = Printf.sprintf "%s://example.test/r%d" scheme i in
       let p =
-        let* r = Client.send client { meth; url; headers = []; body } in
-        match r with
-        | Error e ->
-            say "%d: %s" i (C.error_to_string e);
-            Vrun.return ()
-        | Ok resp ->
-            List.iter
-              (fun h ->
-                if not (well_formed h) then
-                  failure "a header delivered: %S: %S" (fst h) (snd h))
-              resp.headers;
-            let* b = Client.Body.to_string resp.body in
-            (match b with
-            | Ok b -> say "%d: %d, %S" i resp.status b
-            | Error e ->
-                say "%d: %d, body: %s" i resp.status (C.error_to_string e));
-            Vrun.return ()
+        if do_upgrade i then (
+          let* r =
+            Client.upgrade client ~protocol:"websocket"
+              { meth = `GET; url; headers = []; body = Client.Empty }
+          in
+          match r with
+          | Error e ->
+              say "%d: upgrade %s" i (C.error_to_string e);
+              Vrun.return ()
+          | Ok (`Response resp) ->
+              check_headers_list resp.headers;
+              read_body i resp
+          | Ok (`Upgraded u) ->
+              say "%d: upgraded" i;
+              check_headers_list (Client.Upgraded.headers u);
+              Vrun.catch
+                (fun () ->
+                  let* _ = Client.Upgraded.write u "ping" in
+                  let* _ = Client.Upgraded.read u in
+                  let* _ = Client.Upgraded.read_slice u in
+                  Client.Upgraded.close u;
+                  Vrun.return ())
+                (fun e ->
+                  Client.Upgraded.close u;
+                  Vrun.fail e))
+        else
+          let* r = Client.send client { meth; url; headers; body } in
+          match r with
+          | Error e ->
+              say "%d: %s" i (C.error_to_string e);
+              Vrun.return ()
+          | Ok resp ->
+              check_headers_list resp.headers;
+              read_body i resp
       in
       (* The caller's deadline: a body may last until the connection
          closes, which these servers may never do. *)

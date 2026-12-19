@@ -549,7 +549,9 @@ let op_malformed c ~stream ~arg =
     | 0 -> frame ~typ:0 ~flags:0 ~stream:0 "x"
     | 1 -> frame ~typ:1 ~flags:4 ~stream:2 (encode c [ (":status", "200") ])
     | 2 -> frame ~typ:0 ~flags:0 ~stream (String.make 16385 'x')
-    | 3 -> frame ~typ:8 ~flags:0 ~stream:0 (u32 0x7FFFFFFF)
+    | 3 ->
+        c.conn_updates <- c.conn_updates + 0x7FFFFFFF;
+        frame ~typ:8 ~flags:0 ~stream:0 (u32 0x7FFFFFFF)
     | 4 -> frame ~typ:4 ~flags:0 ~stream:0 "\000\003\000\000\000"
     | 5 -> frame ~typ:6 ~flags:0 ~stream:0 "1234567"
     | 6 -> Server.rst_stream ~stream:(c.last_id + 100) ~code:8
@@ -571,11 +573,13 @@ type kind =
   | Get
   | Head
   | Delete
-  | Post_string
+  | Post_string of int
   | Post_stream of int
   | Put_stream
 
-type mode = Send | Read_all | Read_one | Read_none
+type mode = Send | Read_all | Read_one | Read_none | Iter_all | Iter_raise
+
+exception Stop_iter
 
 type req = {
   i : int;
@@ -704,14 +708,44 @@ let rec read_rest r body =
   let* () = read_next r body in
   if r.body_done then Vrun.return () else read_rest r body
 
-let read_string r body =
-  let* c = Client.Body.to_string body in
+let read_string ?max r body =
+  let* c = Client.Body.to_string ?max body in
   (match c with
   | Ok s ->
       Buffer.add_string r.got s;
       check_prefix r;
       on_end r body
   | Error e -> body_error r e);
+  Vrun.return ()
+
+let read_iter r body =
+  let* c =
+    Client.Body.iter_slices body (fun { buf; off; len } ->
+        Buffer.add_string r.got (Bigstringaf.substring buf ~off ~len);
+        check_prefix r)
+  in
+  (match c with Ok () -> on_end r body | Error e -> body_error r e);
+  Vrun.return ()
+
+let read_iter_raise r body =
+  let* () =
+    Vrun.catch
+      (fun () ->
+        let* c =
+          Client.Body.iter_slices body (fun { buf; off; len } ->
+              Buffer.add_string r.got (Bigstringaf.substring buf ~off ~len);
+              check_prefix r;
+              if len > 0 then raise Stop_iter)
+        in
+        (match c with Ok () -> on_end r body | Error e -> body_error r e);
+        Vrun.return ())
+      (function
+        | Stop_iter ->
+            r.body_done <- true;
+            say "r%d: iter raised" r.i;
+            Vrun.return ()
+        | e -> Vrun.fail e)
+  in
   Vrun.return ()
 
 let give r chunk =
@@ -735,7 +769,7 @@ let start client ~https r =
     | Get -> (`GET, Client.Empty)
     | Head -> (`HEAD, Client.Empty)
     | Delete -> (`DELETE, Client.Empty)
-    | Post_string -> (`POST, Client.String (String.init 3 (upload_byte r.i)))
+    | Post_string n -> (`POST, Client.String (String.init n (upload_byte r.i)))
     | Post_stream n ->
         (`POST, Client.Stream { length = Some (Int64.of_int n); next = next r })
     | Put_stream -> (`PUT, Client.Stream { length = None; next = next r })
@@ -764,13 +798,15 @@ let start client ~https r =
               r.body_done <- true;
               on_error r e;
               Vrun.return ())
-      | Read_all | Read_one | Read_none -> (
+      | Read_all | Read_one | Read_none | Iter_all | Iter_raise -> (
           let* res =
             Client.with_response client request (fun resp ->
                 on_response r resp;
                 match r.mode with
                 | Read_all -> read_rest r resp.body
                 | Read_one -> read_next r resp.body
+                | Iter_all -> read_iter r resp.body
+                | Iter_raise -> read_iter_raise r resp.body
                 | _ -> Vrun.return ())
           in
           r.body_done <- true;
@@ -780,12 +816,16 @@ let start client ~https r =
               on_error r e;
               Vrun.return ()))
 
-let read_op r ~all =
+let read_op ?(iter = false) ?max r ~all =
   match r.body with
   | Some body when (not r.body_done) && not r.reading ->
       r.reading <- true;
       fiber r (fun () ->
-          let* () = if all then read_string r body else read_next r body in
+          let* () =
+            if iter then read_iter r body
+            else if all then read_string ?max r body
+            else read_next r body
+          in
           r.reading <- false;
           Vrun.return ())
   | _ -> ()
@@ -924,16 +964,26 @@ let check input =
               | 0 -> Get
               | 1 -> Head
               | 2 -> Delete
-              | 3 -> Post_string
+              | 3 ->
+                  let len =
+                    match target land 3 with
+                    | 0 -> 0
+                    | 1 -> 3
+                    | 2 -> 128
+                    | _ -> 20_000
+                  in
+                  Post_string len
               | 4 -> Post_stream (target land 63)
               | _ -> Put_stream
             in
             let mode =
-              match arg / 6 mod 4 with
+              match arg / 6 mod 6 with
               | 0 -> Send
               | 1 -> Read_all
               | 2 -> Read_one
-              | _ -> Read_none
+              | 3 -> Read_none
+              | 4 -> Iter_all
+              | _ -> Iter_raise
             in
             let r =
               {
@@ -959,7 +1009,9 @@ let check input =
           Option.iter (fun r -> read_op r ~all:false) r;
           Vrun.return ()
       | 17 ->
-          Option.iter (fun r -> read_op r ~all:true) r;
+          let iter = arg land 1 <> 0 in
+          let max = if arg land 2 <> 0 then Some (arg lsr 2) else None in
+          Option.iter (fun r -> read_op ~iter ?max r ~all:true) r;
           Vrun.return ()
       | 18 ->
           Option.iter
@@ -1047,7 +1099,7 @@ let check input =
             if n > 1 then failure "r%d, an upload, went on %d streams" r.i n
         | _ -> ());
         match r.kind with
-        | Post_string | Post_stream _ ->
+        | Post_string _ | Post_stream _ ->
             let k = List.length (List.filter (fun s -> not s.refused) seen) in
             if k > 1 then failure "r%d, a POST, was processed %d times" r.i k
         | _ -> ())

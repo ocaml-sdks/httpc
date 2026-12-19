@@ -95,7 +95,10 @@ let client_data_bytes wire =
   in
   go 24 0L
 
-let trace ~initial_window ~interleave_writes pieces =
+let large_body = String.make 90_000 'x'
+
+let trace ~initial_window ~interleave_writes ~in_place ?(max_write = max_int)
+    ?(large = false) pieces =
   let log = Buffer.create 256 in
   let add fmt = Printf.bprintf log (fmt ^^ "\n") in
   let written = Buffer.create 256 in
@@ -110,6 +113,10 @@ let trace ~initial_window ~interleave_writes pieces =
     let body = start_response Headers.empty in
     Body.Writer.close body
   in
+  let schedule =
+    if in_place then Body.Reader.schedule_read_in_place
+    else Body.Reader.schedule_read
+  in
   let req_n = ref 0 in
   let request_handler reqd =
     incr req_n;
@@ -122,19 +129,25 @@ let trace ~initial_window ~interleave_writes pieces =
       (String.concat "|"
          (List.map (fun (n, v) -> n ^ ":" ^ v) (Headers.to_list req.headers)));
     let body = Reqd.request_body reqd in
-    (* Exercise both early-response-without-reading (to stress stream-close
-       connection-window refunds) and reading the request body to EOF. *)
+    (* Exercise early-response-without-reading, large >80 KiB responses (to
+       stress [Serialize.Writer]'s reusable [data_buf] and [Scheduler.write]
+       budget cap), and reading the request body to EOF. *)
     if String.starts_with ~prefix:"/early" req.target then
-      Reqd.respond_with_string reqd (Response.create `OK) "ok"
+      Reqd.respond_with_string reqd (Response.create `OK)
+        (if large then large_body else "ok")
     else if String.starts_with ~prefix:"/empty" req.target then
       Reqd.respond_with_string reqd (Response.create `OK) ""
+    else if String.starts_with ~prefix:"/large" req.target then
+      Reqd.respond_with_string reqd (Response.create `OK) large_body
     else
       let buf = Buffer.create 64 in
       let rec go () =
-        Body.Reader.schedule_read body
+        schedule body
           ~on_eof:(fun () ->
             add "body %d %S" id (Buffer.contents buf);
-            try Reqd.respond_with_string reqd (Response.create `OK) "ok"
+            try
+              Reqd.respond_with_string reqd (Response.create `OK)
+                (if large then large_body else "ok")
             with Failure _ -> ())
           ~on_read:(fun bs ~off ~len ->
             Buffer.add_string buf (Bigstringaf.substring bs ~off ~len);
@@ -151,14 +164,24 @@ let trace ~initial_window ~interleave_writes pieces =
     }
   in
   let t = Server_connection.create ~config ~error_handler request_handler in
+  let take_iovecs iovecs limit =
+    let rec go rem = function
+      | [] -> ()
+      | _ when rem <= 0 -> ()
+      | { IOVec.buffer; off; len } :: rest ->
+          let n = min rem len in
+          Buffer.add_string written (Bigstringaf.substring buffer ~off ~len:n);
+          go (rem - n) rest
+    in
+    go limit iovecs
+  in
   let drain_one_write () =
     match Server_connection.next_write_operation t with
     | `Write iovecs ->
-        List.iter
-          (fun { IOVec.buffer; off; len } ->
-            Buffer.add_string written (Bigstringaf.substring buffer ~off ~len))
-          iovecs;
-        Server_connection.report_write_result t (`Ok (IOVec.lengthv iovecs));
+        let avail = IOVec.lengthv iovecs in
+        let step = min max_write avail in
+        take_iovecs iovecs step;
+        Server_connection.report_write_result t (`Ok step);
         true
     | `Yield | `Close _ -> false
   in
@@ -222,23 +245,50 @@ let check input =
     let pieces_bytes = List.init n (fun i -> String.make 1 wire.[i]) in
     (* 1. Interleaved read+write runs: stress early responses, stream resets,
        and connection-window refunds across chunking boundaries. *)
-    let _, w1 = trace ~initial_window ~interleave_writes:true [ wire ] in
-    check_window w1;
-    let _, w2 = trace ~initial_window ~interleave_writes:true pieces_two in
-    check_window w2;
-    let _, w3 = trace ~initial_window ~interleave_writes:true pieces_bytes in
-    check_window w3;
-    (* 2. Deterministic reader chunking-invariance check without writer-flush
-       interleaving races. *)
-    let whole, _ = trace ~initial_window ~interleave_writes:false [ wire ] in
-    if Sys.getenv_opt "SHOW" <> None then prerr_string whole;
-    let two, _ = trace ~initial_window ~interleave_writes:false pieces_two in
-    let bytes, _ =
-      trace ~initial_window ~interleave_writes:false pieces_bytes
+    let _, w1 =
+      trace ~initial_window ~interleave_writes:true ~in_place:false [ wire ]
     in
-    if whole <> two || whole <> bytes then (
+    check_window w1;
+    let _, w2 =
+      trace ~initial_window ~interleave_writes:true ~in_place:true pieces_two
+    in
+    check_window w2;
+    let _, w3 =
+      trace ~initial_window ~interleave_writes:true ~in_place:false pieces_bytes
+    in
+    check_window w3;
+    (* 2. Partial-write + large-response pass: stress [Serialize.Writer]'s
+       80 KiB reusable [data_buf], [Faraday.flush_with_reason], and
+       [Scheduler.write] budget cap while client frames arrive interleaved. *)
+    let _, w4 =
+      trace ~initial_window ~interleave_writes:true ~in_place:true
+        ~max_write:1024 ~large:true pieces_two
+    in
+    check_window w4;
+    (* 3. Deterministic reader chunking-invariance & [schedule_read_in_place]
+       equivalence check without writer-flush interleaving races. *)
+    let whole, _ =
+      trace ~initial_window ~interleave_writes:false ~in_place:false [ wire ]
+    in
+    if Sys.getenv_opt "SHOW" <> None then prerr_string whole;
+    let two, _ =
+      trace ~initial_window ~interleave_writes:false ~in_place:false pieces_two
+    in
+    let bytes, _ =
+      trace ~initial_window ~interleave_writes:false ~in_place:false
+        pieces_bytes
+    in
+    let whole_ip, _ =
+      trace ~initial_window ~interleave_writes:false ~in_place:true [ wire ]
+    in
+    let two_ip, _ =
+      trace ~initial_window ~interleave_writes:false ~in_place:true pieces_two
+    in
+    if whole <> two || whole <> bytes || whole <> whole_ip || whole <> two_ip
+    then (
       prerr_string
-        ("whole:\n" ^ whole ^ "two pieces:\n" ^ two ^ "bytes:\n" ^ bytes);
+        ("whole:\n" ^ whole ^ "two pieces:\n" ^ two ^ "bytes:\n" ^ bytes
+       ^ "whole_ip:\n" ^ whole_ip ^ "two_ip:\n" ^ two_ip);
       abort ()))
 
 let () =

@@ -46,8 +46,8 @@
  (libraries httpc httpc_test_support navette-wire bigstringaf))
 
 (executables
- (names fuzz_client fuzz_streams)
- (modules fuzz_client fuzz_streams)
+ (names fuzz_client fuzz_streams fuzz_happy_eyeballs)
+ (modules fuzz_client fuzz_streams fuzz_happy_eyeballs)
  (flags
   (:standard -open Navette_wire))
  (libraries
@@ -58,11 +58,12 @@
   navette-wire
   bigstringaf
   faraday
-  angstrom))
+  angstrom
+  ipaddr))
 
-(executable
- (name fuzz_httpd)
- (modules fuzz_httpd)
+(executables
+ (names fuzz_httpd fuzz_httpd_streams)
+ (modules fuzz_httpd fuzz_httpd_streams)
  (flags
   (:standard -open Navette_wire))
  (libraries
@@ -87,11 +88,18 @@
 ; whose random bytes are the same on every run (tls_fixed.ml), and the
 ; program that writes their seeds into corpus/ (see README.md here).
 
+(library
+ (name fuzz_tls_fixed)
+ (wrapped false)
+ (modules tls_fixed)
+ (libraries tls x509 mirage-crypto-rng mirage-crypto-ec ptime domain-name))
+
 (executables
  (names fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
- (modules tls_fixed fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
+ (modules fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
  (libraries
   unix
+  fuzz_tls_fixed
   tls
   x509
   mirage-crypto-rng
@@ -100,6 +108,11 @@
   domain-name
   ipaddr
   fmt))
+
+(executable
+ (name fuzz_tls_server)
+ (modules fuzz_tls_server)
+ (libraries unix httpd fuzz_tls_fixed tls x509 mirage-crypto-rng ptime fmt))
 
 (rule
  (alias runtest)
@@ -117,6 +130,7 @@
    (run %{exe:fuzz_url.exe} corpus/url)
    (run %{exe:fuzz_client.exe} corpus/client)
    (run %{exe:fuzz_streams.exe} corpus/streams)
+   (run %{exe:fuzz_happy_eyeballs.exe} corpus/happy_eyeballs)
    (run %{exe:fuzz_gunzip.exe} corpus/gunzip)
    (run %{exe:fuzz_proxy.exe} corpus/proxy)
    (run %{exe:fuzz_x509.exe} corpus/x509)
@@ -127,6 +141,11 @@
  (alias runtest)
  (package httpd)
  (deps
-  (source_tree corpus/httpd))
+  (source_tree corpus/httpd)
+  (source_tree corpus/httpd_streams)
+  (source_tree corpus/tls_server))
  (action
-  (run %{exe:fuzz_httpd.exe} corpus/httpd)))
+  (progn
+   (run %{exe:fuzz_httpd.exe} corpus/httpd)
+   (run %{exe:fuzz_httpd_streams.exe} corpus/httpd_streams)
+   (run %{exe:fuzz_tls_server.exe} corpus/tls_server))))

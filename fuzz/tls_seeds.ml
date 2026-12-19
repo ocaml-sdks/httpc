@@ -498,6 +498,174 @@ let x509_seeds dir =
     (X509.Public_key.encode_der (X509.Private_key.public p256));
   write dir "private-key" (X509.Private_key.encode_der p256)
 
+(* Seeds for fuzz_tls_server: client flights recorded against
+   Tls_fixed.server_config (with Tls_fixed.reset_server_rng ()), so that
+   every seed replays cleanly in fuzz_tls_server and reaches established
+   TLS 1.2 / 1.3 / client-cert / PSK-resumption states. *)
+let server_seeds dir =
+  let _, _, _, (cli_cert, cli_key) = Lazy.force Tls_fixed.server_materials in
+  let client_g =
+    Mirage_crypto_rng.create ~seed:"httpc fuzz tls server clients"
+      (module Mirage_crypto_rng.Fortuna)
+  in
+  let as_cli f =
+    Mirage_crypto_rng.set_default_generator client_g;
+    f ()
+  in
+  let mem_cache () =
+    let tbl = Hashtbl.create 4 in
+    {
+      Tls.Config.lookup = (fun id -> Hashtbl.find_opt tbl id);
+      ticket_granted =
+        (fun psk epoch -> Hashtbl.replace tbl psk.identifier (psk, epoch));
+      lifetime = 300l;
+      timestamp = (fun () -> Tls_fixed.now);
+    }
+  in
+  let auth =
+    X509.Authenticator.chain_of_trust ~time:Tls_fixed.time [ Tls_fixed.ca ]
+  in
+  let mk_client ?version ?groups ?(alpn = [ "h2"; "http/1.1" ]) ?certificates
+      ?cached_ticket ?(ticket_cache = Tls_fixed.ticket_cache) () =
+    Result.get_ok
+      (Tls.Config.client ?version ?groups ~authenticator:auth
+         ~peer_name:Tls_fixed.host ~ticket_cache ?cached_ticket
+         ~alpn_protocols:alpn ?certificates ())
+  in
+  let record_one ~server_g ~server_cfg ~client_cfg ?(key_update = false) () =
+    let as_srv f =
+      Mirage_crypto_rng.set_default_generator server_g;
+      f ()
+    in
+    let client, hello = as_cli (fun () -> Tls.Engine.client client_cfg) in
+    let server = as_srv (fun () -> Tls.Engine.server server_cfg) in
+    let flights = ref [ hello ] in
+    let add_flight s = if s <> "" then flights := s :: !flights in
+    let rec loop client server to_server =
+      if to_server = "" then Some (client, server)
+      else
+        match as_srv (fun () -> Tls.Engine.handle_tls server to_server) with
+        | Error _ -> None
+        | Ok (server, _, `Response r, _) -> (
+            let r = Option.value r ~default:"" in
+            if r = "" then Some (client, server)
+            else
+              match as_cli (fun () -> Tls.Engine.handle_tls client r) with
+              | Error (_, `Response r') ->
+                  add_flight r';
+                  None
+              | Ok (client, _, `Response r', _) ->
+                  let r' = Option.value r' ~default:"" in
+                  add_flight r';
+                  loop client server r')
+    in
+    (match loop client server hello with
+    | Some (client, server) when not (Tls.Engine.handshake_in_progress client)
+      ->
+        let client =
+          if key_update then
+            match as_cli (fun () -> Tls.Engine.key_update client) with
+            | Ok (client, out) ->
+                add_flight out;
+                client
+            | Error _ -> client
+          else client
+        in
+        let client =
+          match
+            as_cli (fun () ->
+                Tls.Engine.send_application_data client
+                  [ "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n" ])
+          with
+          | Some (client, out) ->
+              add_flight out;
+              client
+          | None -> client
+        in
+        let _, out = as_cli (fun () -> Tls.Engine.send_close_notify client) in
+        add_flight out;
+        ignore server
+    | _ -> ());
+    String.concat "" (List.rev !flights)
+  in
+  let record_single mode client_cfg ?(key_update = false) () =
+    Tls_fixed.reset_server_rng ();
+    let server_g = Mirage_crypto_rng.default_generator () in
+    let server_cfg =
+      Tls_fixed.server_config ~ticket_cache:(mem_cache ()) mode
+    in
+    record_one ~server_g ~server_cfg ~client_cfg ~key_update ()
+  in
+  let cases =
+    [
+      ("tls12-ed25519", 0, record_single 0 (mk_client ~version:tls12 ()) ());
+      ("tls12-rsa", 1, record_single 1 (mk_client ~version:tls12 ()) ());
+      ("tls13-ed25519", 0, record_single 0 (mk_client ~version:tls13 ()) ());
+      ("tls13-rsa", 1, record_single 1 (mk_client ~version:tls13 ()) ());
+      ( "tls13-key-update",
+        0,
+        record_single 0 (mk_client ~version:tls13 ()) ~key_update:true () );
+      ( "tls13-hrr-p384",
+        0,
+        record_single 0 (mk_client ~version:tls13 ~groups:[ `P384 ] ()) () );
+      ( "tls12-alpn-http1",
+        0,
+        record_single 0 (mk_client ~version:tls12 ~alpn:[ "http/1.1" ] ()) () );
+      ( "tls12-client-cert",
+        2,
+        record_single 2
+          (mk_client ~version:tls12
+             ~certificates:(`Single ([ cli_cert ], cli_key))
+             ())
+          () );
+      ( "tls13-client-cert",
+        2,
+        record_single 2
+          (mk_client ~version:tls13
+             ~certificates:(`Single ([ cli_cert ], cli_key))
+             ())
+          () );
+      ( "tls13-no-client-cert",
+        2,
+        record_single 2 (mk_client ~version:tls13 ()) () );
+      ( "tls13-resume",
+        3,
+        let srv_cache = mem_cache () in
+        let cli_ticket = ref None in
+        let cli_cache =
+          {
+            Tls.Config.lookup = (fun _ -> !cli_ticket);
+            ticket_granted = (fun psk epoch -> cli_ticket := Some (psk, epoch));
+            lifetime = 300l;
+            timestamp = (fun () -> Tls_fixed.now);
+          }
+        in
+        Tls_fixed.reset_server_rng ();
+        let server_g = Mirage_crypto_rng.default_generator () in
+        let server_cfg = Tls_fixed.server_config ~ticket_cache:srv_cache 3 in
+        let client_cfg1 = mk_client ~version:tls13 ~ticket_cache:cli_cache () in
+        let f1 = record_one ~server_g ~server_cfg ~client_cfg:client_cfg1 () in
+        let cached_ticket =
+          match !cli_ticket with
+          | Some t -> t
+          | None -> failwith "tls13-resume: server did not grant a ticket"
+        in
+        let client_cfg2 =
+          mk_client ~version:tls13 ~ticket_cache:cli_cache ~cached_ticket ()
+        in
+        let f2 = record_one ~server_g ~server_cfg ~client_cfg:client_cfg2 () in
+        f1 ^ "\xfe\xfd" ^ f2 );
+    ]
+  in
+  List.iteri
+    (fun i (name, mode, data) ->
+      let cut = Char.chr (i * 41 mod 256)
+      and size = Char.chr (1 + (i * 17 mod 64)) in
+      write dir name
+        (String.make 1 (Char.chr mode)
+        ^ String.make 1 cut ^ String.make 1 size ^ data))
+    cases
+
 let () =
   let root = Sys.argv.(1) in
   let dir name =
@@ -515,4 +683,5 @@ let () =
       write client name
         (String.make 1 cut ^ String.make 1 size ^ String.concat "" flights))
     conversations;
-  reader_seeds (dir "tls_reader")
+  reader_seeds (dir "tls_reader");
+  server_seeds (dir "tls_server")

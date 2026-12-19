@@ -1,0 +1,6 @@
+@HTTP/1.1 101 Switching Protocols
+Connection: Upgrade
+Upgrade: websocket
+Sec-WebSocket-Accept: abc
+
+hello worldü

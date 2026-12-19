@@ -8,12 +8,13 @@ let abort () =
   Unix.kill (Unix.getpid ()) Sys.sigabrt;
   exit 3
 
-(* httpun's server, given raw client bytes: no exception, and the same
-   trace whether the bytes come at once, in two pieces cut where the
-   input's first byte says, or one at a time. *)
+(* httpun's server, given raw client bytes: no exception, the same trace
+   whether the bytes come at once, in two pieces cut where the input's first
+   byte says, or one at a time, and the same trace with [schedule_read] as
+   with [schedule_read_in_place] (exercising the [Fixed_body] fast path). *)
 open Httpun
 
-let trace pieces =
+let trace ~in_place pieces =
   let log = Buffer.create 256 in
   let add fmt = Printf.bprintf log (fmt ^^ "\n") in
   let error_handler ?request:_ err start_response =
@@ -27,6 +28,10 @@ let trace pieces =
     add "error %s" label;
     let body = start_response (Headers.of_list [ ("content-length", "0") ]) in
     Body.Writer.close body
+  in
+  let schedule =
+    if in_place then Body.Reader.schedule_read_in_place
+    else Body.Reader.schedule_read
   in
   let req_n = ref 0 in
   let request_handler reqd =
@@ -48,7 +53,7 @@ let trace pieces =
         "ok"
     else
       let rec go () =
-        Body.Reader.schedule_read body
+        schedule body
           ~on_eof:(fun () ->
             let trailers = Headers.to_list (Body.Reader.trailers body) in
             add "body %d %S trailers %d" id (Buffer.contents buf)
@@ -119,13 +124,23 @@ let check input =
     let wire = String.sub input 1 (String.length input - 1) in
     let n = String.length wire in
     let k = Char.code input.[0] * n / 256 in
-    let whole = trace [ wire ] in
+    let two_pieces = [ String.sub wire 0 k; String.sub wire k (n - k) ] in
+    let byte_pieces = List.init n (fun i -> String.make 1 wire.[i]) in
+    let whole = trace ~in_place:false [ wire ] in
     if Sys.getenv_opt "SHOW" <> None then prerr_string whole;
-    let two = trace [ String.sub wire 0 k; String.sub wire k (n - k) ] in
-    let bytes = trace (List.init n (fun i -> String.make 1 wire.[i])) in
-    if whole <> two || whole <> bytes then (
+    let two = trace ~in_place:false two_pieces in
+    let bytes = trace ~in_place:false byte_pieces in
+    let whole_ip = trace ~in_place:true [ wire ] in
+    let two_ip = trace ~in_place:true two_pieces in
+    let bytes_ip = trace ~in_place:true byte_pieces in
+    if
+      whole <> two || whole <> bytes || whole <> whole_ip || whole <> two_ip
+      || whole <> bytes_ip
+    then (
       prerr_string
-        ("whole:\n" ^ whole ^ "two pieces:\n" ^ two ^ "bytes:\n" ^ bytes);
+        ("whole:\n" ^ whole ^ "two pieces:\n" ^ two ^ "bytes:\n" ^ bytes
+       ^ "whole_ip:\n" ^ whole_ip ^ "two_ip:\n" ^ two_ip ^ "bytes_ip:\n"
+       ^ bytes_ip);
       abort ()))
 
 let () =

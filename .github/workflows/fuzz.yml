@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [h1, h2, h1_server, h2_server, hpack, h2_tap, url, client, streams, httpd, gunzip, proxy, x509, tls_client, tls_reader]
+        target: [h1, h2, h1_server, h2_server, hpack, h2_tap, url, client, streams, happy_eyeballs, httpd, httpd_streams, gunzip, proxy, x509, tls_client, tls_server, tls_reader]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

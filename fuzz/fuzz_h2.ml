@@ -42,7 +42,7 @@ let check_headers what hs =
         abort ()))
     (Headers.to_list hs)
 
-let trace pieces =
+let trace ~in_place ?(post_body = None) ?(max_write = max_int) pieces =
   let log = Buffer.create 256 in
   let add fmt = Printf.bprintf log (fmt ^^ "\n") in
   let error what = function
@@ -54,14 +54,17 @@ let trace pieces =
   in
   let t = Client_connection.create ~error_handler:(error "connection") () in
   let body_bytes = Buffer.create 64 in
-  let req = Request.create ~scheme:"https" `GET "/" in
+  let schedule =
+    if in_place then Body.Reader.schedule_read_in_place
+    else Body.Reader.schedule_read
+  in
   let response_handler (r : Response.t) body =
     check_headers "response" r.headers;
     add "response %d %s" (Status.to_code r.status)
       (String.concat "|"
          (List.map (fun (n, v) -> n ^ ":" ^ v) (Headers.to_list r.headers)));
     let rec go () =
-      Body.Reader.schedule_read body
+      schedule body
         ~on_eof:(fun () ->
           if Sys.getenv_opt "STACK" <> None then
             Printexc.print_raw_backtrace stderr (Printexc.get_callstack 30);
@@ -76,18 +79,31 @@ let trace pieces =
     check_headers "trailers" hs;
     add "trailers %d" (List.length (Headers.to_list hs))
   in
-  let w =
-    Client_connection.request t req ~flush_headers_immediately:true
-      ~trailers_handler ~error_handler:(error "stream") ~response_handler
-  in
-  Body.Writer.close w;
+  (match post_body with
+  | None ->
+      let req = Request.create ~scheme:"https" `GET "/" in
+      let w =
+        Client_connection.request t req ~flush_headers_immediately:true
+          ~trailers_handler ~error_handler:(error "stream") ~response_handler
+      in
+      Body.Writer.close w
+  | Some payload ->
+      let req = Request.create ~scheme:"https" `POST "/" in
+      let w =
+        Client_connection.request_with_string t req payload
+          ~flush_headers_immediately:true ~trailers_handler
+          ~error_handler:(error "stream") ~response_handler
+      in
+      Body.Writer.close w);
   let pending = ref "" and pieces = ref pieces and eof = ref false in
   let rec loop n =
     if n < 100_000 then (
       let wrote =
         match Client_connection.next_write_operation t with
         | `Write iovecs ->
-            Client_connection.report_write_result t (`Ok (IOVec.lengthv iovecs));
+            let avail = IOVec.lengthv iovecs in
+            let step = min max_write avail in
+            Client_connection.report_write_result t (`Ok step);
             true
         | `Yield | `Close _ -> false
       in
@@ -130,19 +146,44 @@ let trace pieces =
   loop 0;
   Buffer.contents log
 
+let payload_20k = String.make 20_000 'a'
+
 let check input =
   if String.length input > 0 then (
     let wire = settings ^ String.sub input 1 (String.length input - 1) in
     let n = String.length wire in
-    let k = Char.code input.[0] * n / 256 in
-    let whole = trace [ wire ] in
+    let b0 = Char.code input.[0] in
+    let k = b0 * n / 256 in
+    let two_pieces = [ String.sub wire 0 k; String.sub wire k (n - k) ] in
+    let byte_pieces = List.init n (fun i -> String.make 1 wire.[i]) in
+    let whole = trace ~in_place:false [ wire ] in
     if Sys.getenv_opt "SHOW" <> None then prerr_string whole;
-    let two = trace [ String.sub wire 0 k; String.sub wire k (n - k) ] in
-    let bytes = trace (List.init n (fun i -> String.make 1 wire.[i])) in
-    if whole <> two || whole <> bytes then (
+    let two = trace ~in_place:false two_pieces in
+    let bytes = trace ~in_place:false byte_pieces in
+    let whole_ip = trace ~in_place:true [ wire ] in
+    let two_ip = trace ~in_place:true two_pieces in
+    let bytes_ip = trace ~in_place:true byte_pieces in
+    if
+      whole <> two || whole <> bytes || whole <> whole_ip || whole <> two_ip
+      || whole <> bytes_ip
+    then (
       prerr_string
-        ("whole:\n" ^ whole ^ "two pieces:\n" ^ two ^ "bytes:\n" ^ bytes);
-      abort ()))
+        ("whole:\n" ^ whole ^ "two pieces:\n" ^ two ^ "bytes:\n" ^ bytes
+       ^ "whole_ip:\n" ^ whole_ip ^ "two_ip:\n" ^ two_ip ^ "bytes_ip:\n"
+       ^ bytes_ip);
+      abort ());
+    (* Exercise [request_with_string] (including >16 KiB multi-frame DATA
+       splitting and [Serialize.Writer]'s reusable data buffer under partial
+       writes interleaved with server frames). *)
+    let payload =
+      match b0 land 3 with
+      | 0 -> ""
+      | 1 -> "hello"
+      | 2 -> String.make 16_384 'b'
+      | _ -> payload_20k
+    in
+    ignore
+      (trace ~in_place:true ~post_body:(Some payload) ~max_write:512 two_pieces))
 
 (* Without arguments, as AFL runs it: the input on stdin. With
    arguments, files or directories of files, each checked in turn, which

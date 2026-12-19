@@ -3,19 +3,29 @@
 Harnesses for the codecs under httpc, for its gzip decoder and its proxy
 code, for ocaml-tls and x509, and for the client as a whole:
 
-- `fuzz_h1`: httpun's client reads the server's bytes for a GET.
+- `fuzz_h1`: httpun's client reads the server's bytes for a GET and for
+  `Client_connection.request_with_string`, checking chunking invariance
+  and exact equivalence between `Body.Reader.schedule_read` and
+  `schedule_read_in_place` (covering the `Fixed_body` fast path).
 - `fuzz_h2`: h2's client reads the server's bytes, after its SETTINGS
-  frame, for a GET.
+  frame, for a GET (checking `schedule_read` vs `schedule_read_in_place`
+  and chunking invariance) and for `Client_connection.request_with_string`
+  (up to 20 KiB under partial write feedback).
 - `fuzz_h1_server`: httpun's server reads raw client bytes (whole, in two
-  pieces, and one byte at a time), checking identical traces and no
-  exceptions.
+  pieces, and one byte at a time), checking identical traces across
+  chunkings and between `schedule_read` and `schedule_read_in_place`, with
+  no exceptions.
 - `fuzz_h2_server`: h2's server reads raw client bytes after the HTTP/2
   preface and initial SETTINGS frame (whole, in two pieces, and one byte at
-  a time), exercising both early responses and body reads, checking valid
-  request headers, identical traces, and that connection-level
-  `WINDOW_UPDATE`s never exceed `DATA` received.
-- `fuzz_hpack`: HPACK decodes header blocks, and what it decodes encodes
-  and decodes back to the same headers.
+  a time), exercising early responses, large (>80 KiB) responses under
+  partial write feedback, `schedule_read` vs `schedule_read_in_place`, and
+  body reads, checking valid request headers, identical traces, and that
+  connection-level `WINDOW_UPDATE`s never exceed `DATA` received.
+- `fuzz_hpack`: HPACK decodes header blocks with both Angstrom
+  `decode_headers` and direct `decode_headers_bigstring` (checking exact
+  equivalence across blocks and dynamic table state), and re-encodes
+  decoded headers both at fixed capacity and across dynamic table capacity
+  updates.
 - `fuzz_h2_tap`: `Navette_wire.H2_tap` fed frames (whole via `feed` and
   `feed_bigstring`, in two pieces, and one byte at a time), with varying
   `preface` and `max_block`, checking exact event-list equivalence.
@@ -27,19 +37,38 @@ code, for ocaml-tls and x509, and for the client as a whole:
   (HTTP/1.1, HTTP/2 prior knowledge, protocol restrictions, split input,
   and mid-run `close`), checking no exceptions, protocol enforcement, clean
   termination, and zero leaked connections.
+- `fuzz_httpd_streams`: stateful multi-stream, multi-connection fuzzer for
+  `Httpd.Server` over `Vrun` (server counterpart to `fuzz_streams`),
+  scripting up to 3 connections over HTTP/2 or HTTP/1.1 (`serve` and
+  `serve_tls`), covering `Expect: 100-continue` and `417`, `101 Switching
+  Protocols` upgrades with post-101 bytes, large (>15 KiB) `String`
+  responses, streaming responses with trailers, `Body.next`/`next_slice`/
+  `abort`, concurrent streams, resets, flow-control windows, control-frame
+  bursts, backpressure, timeouts, and `drain`/`close`. Checks valid H2
+  framing/HPACK/flow control, exact `/echo`/`/large`/`HEAD` and upgraded
+  echo bytes, clean termination, and zero leaked connections or timers.
 - `fuzz_client`: the whole client, over the tests' virtual runner
-  (`test/vrun.ml`), with up to four requests, at once or in turn, GETs
-  and POSTs, over HTTP/1.1 or HTTP/2, against servers that answer each
-  request with the bytes the input gives. The comment at the top of
-  `fuzz_client.ml` says how the input reads.
+  (`test/vrun.ml`), with up to four requests, at once or in turn, GETs,
+  POSTs (including `Expect: 100-continue`), and HTTP/1.1 `Client.upgrade`,
+  reading bodies via `to_string`, `to_string ~max`, and `iter_slices`
+  (including callback exceptions), over HTTP/1.1 or HTTP/2, against servers
+  that answer each request with the bytes the input gives. The comment at
+  the top of `fuzz_client.ml` says how the input reads.
 - `fuzz_streams`: the client with many HTTP/2 streams at once, over TLS
   or in clear, against a server that the input scripts frame by frame. The
-  input mixes the client's steps (up to eight requests, with bodies sent in
-  chunks, read in steps, aborted or cancelled) with the server's (headers,
-  data, trailers, resets, GOAWAY, SETTINGS, window updates, PINGs, frames
-  that break the rules, closing the connection), and with the time that
-  passes. The comment at the top of `fuzz_streams.ml` says how the input
-  reads.
+  input mixes the client's steps (up to eight requests, including large
+  20 KiB `POST` strings, streaming uploads, `next`, `to_string ?max`, and
+  `iter_slices` with and without callback exceptions, aborted or cancelled)
+  with the server's (headers, data, trailers, resets, GOAWAY, SETTINGS,
+  window updates, PINGs, frames that break the rules, closing the
+  connection), and with the time that passes. The comment at the top of
+  `fuzz_streams.ml` says how the input reads.
+- `fuzz_happy_eyeballs`: `Httpc.Happy_eyeballs` (`is_local`,
+  `is_local_name`, `interleave`, and `Make(Vrun).connect`/`connect_host`),
+  scripting dual-stack DNS delays/failures, connection attempt outcomes
+  (including un-cancellable late-connecting sockets), `local_only` SSRF
+  filtering, and mid-flight cancellation; checks zero leaked/double-closed
+  sockets, zero leaked timers, and exact reachability/filtering invariants.
 - `fuzz_gunzip`: httpc's gzip decoder (`lib/gunzip.ml`), and with it
   zlib's deflate decoder, through camlzip. AFL sees the branches of the
   OCaml code only, not those of zlib, which is not instrumented. The
@@ -81,6 +110,11 @@ code, for ocaml-tls and x509, and for the client as a whole:
   TLS 1.3, all that follows ServerHello is encrypted, and a mutation
   there fails the record's authentication: past ServerHello, the harness
   gets no further than its seeds.
+- `fuzz_tls_server`: ocaml-tls's server (`Tls.Engine.server`) together with
+  `Httpd.Server.ticket_cache`, across Ed25519/RSA/P256 certificates, ALPN,
+  client certificate authentication, and two-connection TLS 1.3 PSK session
+  resumption, checking session invariants and chunking invariance (at once,
+  in two, and in pieces). Seeds are generated by `tls_seeds.exe`.
 - `fuzz_tls_reader`: ocaml-tls's parsers (`Tls.Reader`), given records,
   one handshake message, or the payload of a message, as the input's
   first byte chooses. It reaches the messages of TLS 1.3 that

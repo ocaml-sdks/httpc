@@ -250,6 +250,7 @@ module type S = sig
     type slice = { buf : Bigstringaf.t; off : int; len : int }
 
     val next_slice : t -> (slice option, error) result io
+    val iter_slices : t -> (slice -> unit) -> (unit, error) result io
     val abort : t -> unit
     val to_string : ?max:int -> t -> (string, error) result io
     val trailers : t -> (string * string) list
@@ -381,6 +382,7 @@ module Make (R : RUNNER) = struct
     mutable connect_timer : unit -> unit; (* cancels the connect timeout *)
     mutable stop_connect : unit -> unit; (* stops R.connect in progress *)
     mutable failure_counted : bool;
+    mutable yield_on_handover : bool;
     mutable close_soon : unit -> unit;
         (* closes the socket in a second, once: a write may wait for a peer
            that reads nothing *)
@@ -552,6 +554,25 @@ module Make (R : RUNNER) = struct
     arm t q;
     List.iter (fun d -> d.on_expiry ()) due
 
+  let connections t =
+    Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
+
+  let cancel_idle_deadlines t =
+    let empty =
+      Hashtbl.fold
+        (fun k q acc ->
+          drop_cancelled q;
+          if Queue.is_empty q.queue then (k, q) :: acc else acc)
+        t.deadlines []
+    in
+    List.iter
+      (fun (k, q) ->
+        q.armed <- false;
+        q.cancel_timer ();
+        q.cancel_timer <- ignore;
+        Hashtbl.remove t.deadlines k)
+      empty
+
   (* As [R.timer t.scope]. Durations of all sorts, which a caller may give,
      would make as many queues: past a few, they get a timer each. *)
   let deadline t duration on_expiry =
@@ -588,21 +609,25 @@ module Make (R : RUNNER) = struct
               drop_cancelled q;
               let n = Queue.length q.queue in
               if n = 0 then (
-                q.armed <- false;
-                q.cancel_timer ();
-                q.cancel_timer <- ignore;
-                match Hashtbl.find_opt t.deadlines q.duration with
-                | Some q' when q' == q -> Hashtbl.remove t.deadlines q.duration
-                | _ -> ())
+                if
+                  (* Keep the timer armed while the client still has open
+                   connections so back-to-back serial requests reuse the same
+                   timer without spawning and cancelling one per request. *)
+                  t.closing || connections t = 0
+                then (
+                  q.armed <- false;
+                  q.cancel_timer ();
+                  q.cancel_timer <- ignore;
+                  match Hashtbl.find_opt t.deadlines q.duration with
+                  | Some q' when q' == q ->
+                      Hashtbl.remove t.deadlines q.duration
+                  | _ -> ()))
               else if q.cancelled > 64 && 2 * q.cancelled > n then (
                 let live = Queue.create () in
                 Queue.iter (fun d -> if d.live then Queue.push d live) q.queue;
                 Queue.clear q.queue;
                 Queue.transfer live q.queue;
                 q.cancelled <- 0))
-
-  let connections t =
-    Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
 
   let opened t = t.stats.opened
   let stats t = t.stats
@@ -867,7 +892,8 @@ module Make (R : RUNNER) = struct
       cancel_idle_timer conn;
       h.conns <- List.filter (fun c -> c != conn) h.conns;
       dispatch t h;
-      prune_hosts t)
+      prune_hosts t;
+      if connections t = 0 then cancel_idle_deadlines t)
 
   (* A connection that failed before it was ready fails the first request
      waiting, or all of them when it was the host's only connection and
@@ -1202,6 +1228,7 @@ module Make (R : RUNNER) = struct
         connect_timer = ignore;
         stop_connect = ignore;
         failure_counted = false;
+        yield_on_handover = false;
         close_soon = ignore;
         close_soon_timer = ignore;
       }
@@ -1545,6 +1572,7 @@ module Make (R : RUNNER) = struct
         maybe_close_socket conn;
         return ()
     | `Yield ->
+        conn.yield_on_handover <- false;
         let* () =
           R.wait (fun k ->
               Connection.on_readable conn.c k;
@@ -1553,6 +1581,7 @@ module Make (R : RUNNER) = struct
         read_loop conn
     | `Read (buf, off, len) ->
         let socket = Option.get conn.socket in
+        let was_pinned = Connection.has_pinned conn.c in
         let* n =
           R.catch
             (fun () -> R.read socket buf ~off ~len)
@@ -1564,9 +1593,11 @@ module Make (R : RUNNER) = struct
               | e -> Connection.read_failed conn.c (Printexc.to_string e));
               return (-1))
         in
+        if was_pinned && Connection.has_pinned conn.c then
+          conn.yield_on_handover <- true;
         if n > 0 then conn.last_heard <- R.now ();
         if n >= 0 then Connection.read_done conn.c n;
-        if Connection.handed_over conn.c then
+        if Connection.handed_over conn.c && conn.yield_on_handover then
           let* () = R.yield () in
           read_loop conn
         else read_loop conn
@@ -1699,7 +1730,8 @@ module Make (R : RUNNER) = struct
             if unused conn && (conn.ready_once || not waiting) then
               shutdown conn)
           h.conns)
-      t.hosts
+      t.hosts;
+    cancel_idle_deadlines t
 
   (* Requests *)
 
@@ -1855,6 +1887,90 @@ module Make (R : RUNNER) = struct
                   Gunzip.finish g;
                   next_slice b
               | Error e -> return (Error e)))
+
+    let iter_slices b f =
+      match (b.gunzip, b.error) with
+      | _, Some e -> return (Error e)
+      | None, None when b.ended -> return (Ok ())
+      | None, None -> (
+          let* res =
+            R.wait (fun k ->
+                let settled = ref false and cancel_timer = ref ignore in
+                let last_progress = ref (R.now ()) in
+                let settle v =
+                  if not !settled then (
+                    settled := true;
+                    !cancel_timer ();
+                    k v)
+                in
+                Connection.read_body_into b.r
+                  ~on_chunk:(fun s ~off ~len ->
+                    if !settled then false
+                    else if len = 0 then true
+                    else (
+                      last_progress := R.now ();
+                      match f { buf = s; off; len } with
+                      | () -> true
+                      | exception exn ->
+                          settled := true;
+                          !cancel_timer ();
+                          abort b;
+                          k (`Exn exn);
+                          false))
+                  ~on_eof:(fun () ->
+                    match b.error with
+                    | Some e -> settle (`Error e)
+                    | None ->
+                        b.ended <- true;
+                        b.complete <- true;
+                        settle `Ok);
+                let rec arm_timer d =
+                  if (not !settled) && Float.is_finite d then
+                    cancel_timer :=
+                      b.timer d (fun () ->
+                          if not !settled then
+                            let remaining =
+                              b.read_timeout -. (R.now () -. !last_progress)
+                            in
+                            if remaining > 1e-6 then arm_timer remaining
+                            else (
+                              settled := true;
+                              let e =
+                                {
+                                  sent = true;
+                                  reused = b.reused;
+                                  reason = `Timeout;
+                                }
+                              in
+                              abort b;
+                              b.error <- Some e;
+                              b.stalled ();
+                              k (`Error e)))
+                in
+                arm_timer b.read_timeout;
+                fun () ->
+                  settled := true;
+                  !cancel_timer ();
+                  abort b)
+          in
+          match res with
+          | `Ok -> return (Ok ())
+          | `Error e -> return (Error e)
+          | `Exn exn -> R.fail exn)
+      | Some _, None ->
+          let rec go () =
+            let* chunk = next_slice b in
+            match chunk with
+            | Ok (Some slice) -> (
+                match f slice with
+                | () -> go ()
+                | exception exn ->
+                    abort b;
+                    R.fail exn)
+            | Ok None -> return (Ok ())
+            | Error e -> return (Error e)
+          in
+          go ()
 
     let next b =
       let* chunk = next_slice b in

@@ -82,6 +82,10 @@ val handed_over : t -> bool
     that it asks for the next chunk before that comes, and gets it in
     place too. *)
 
+val has_pinned : t -> bool
+(** Whether any caller still holds an unconsumed in-place slice of the
+    connection's input buffer. *)
+
 val read_failed : t -> string -> unit
 (** The socket failed while reading. *)
 

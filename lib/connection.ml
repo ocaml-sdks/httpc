@@ -1022,6 +1022,8 @@ let handed_over t =
   t.handed <- false;
   handed
 
+let has_pinned t = t.pins > 0 || t.prev_plain <> None
+
 let close_tls t =
   match t.tls with
   | Established st | Handshaking st ->

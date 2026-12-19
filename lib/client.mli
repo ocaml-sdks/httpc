@@ -606,9 +606,17 @@ module type S = sig
 
     val next_slice : t -> (slice option, error) result io
     (** As {!next}, without copying the piece. The slice stays valid until
-        the next call on this body ({!next}, {!next_slice}, {!abort} or
-        {!to_string}). A decompressed body gives slices of at most
+        the next call on this body ({!next}, {!next_slice}, {!iter_slices},
+        {!abort} or {!to_string}). A decompressed body gives slices of at most
         16 KiB. *)
+
+    val iter_slices : t -> (slice -> unit) -> (unit, error) result io
+    (** Reads the rest of the body to its end, calling [f] synchronously with
+        each slice in place. Each slice is valid only until [f] returns. Over
+        HTTP/2 and fixed-length HTTP/1.1, multiple frames arriving in the same
+        socket read are delivered directly without intermediate copies or task
+        switches. If [f] raises, the body is aborted and the exception
+        propagates. *)
 
     val abort : t -> unit
     (** Stops the body at once. Over HTTP/1.1, that closes the connection.

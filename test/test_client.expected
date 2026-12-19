@@ -443,3 +443,10 @@ connections opened: 1, open: 0, requests: 1
 == HTTP/2: immediate GOAWAY on fresh connection fails without looping
 error: cannot connect: the server sent GOAWAY before the connection could carry a request (the request was not sent) (sent=false reused=false conns=1)
 connections opened: 1, open: 0, connect failures: 1, goaways: 1
+== Body.iter_slices over HTTP/1.1 and callback exception
+h1 iter_slices: match=true len=50000
+h1 iter_slices raised: Failure("stop")
+connections opened: 1, open: 0, requests: 2, reused: 1
+== Body.iter_slices over HTTP/2
+h2 iter_slices: match=true len=50000
+connections opened: 1, open: 1, requests: 1

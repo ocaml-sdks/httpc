@@ -139,6 +139,8 @@ let print_bw_stats ~label ~wall ~cpu_s ~alloc ~bytes =
     "  %-22s %9.0f MiB/s  (%d MiB in %.2fs)  cpu=%.2fs  alloc=%.2f B/B\n%!"
     label mib_s (bytes / 1048576) wall cpu_s b_per_b
 
+let use_iter = ref false
+
 let run_eio ~duration mode =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env and clock = Eio.Stdenv.clock env in
@@ -207,13 +209,22 @@ let run_eio ~duration mode =
     | Error e -> failwith (C.error_to_string e)
     | Ok resp ->
         if resp.status <> 200 then failwith (string_of_int resp.status);
-        let rec drain n =
-          match Httpc_eio_ssl.Body.next_slice resp.body with
-          | Ok (Some { len; _ }) -> drain (n + len)
-          | Ok None -> n
+        if !use_iter then
+          let n = ref 0 in
+          match
+            Httpc_eio_ssl.Body.iter_slices resp.body (fun { len; _ } ->
+                n := !n + len)
+          with
+          | Ok () -> !n
           | Error e -> failwith (C.error_to_string e)
-        in
-        drain 0
+        else
+          let rec drain n =
+            match Httpc_eio_ssl.Body.next_slice resp.body with
+            | Ok (Some { len; _ }) -> drain (n + len)
+            | Ok None -> n
+            | Error e -> failwith (C.error_to_string e)
+          in
+          drain 0
   in
   (* Warmup *)
   for _ = 1 to 10 do
@@ -628,6 +639,10 @@ let () =
       ( "--memprof",
         Arg.Set use_memprof,
         "Sample and print top allocation sites with Gc.Memprof" );
+      ( "--iter",
+        Arg.Set use_iter,
+        "Read response bodies with Body.iter_slices instead of Body.next_slice"
+      );
     ]
   in
   Arg.parse specs

@@ -2222,3 +2222,73 @@ let () =
           print "error: %s (sent=%b reused=%b conns=%d)" (C.error_to_string e)
             e.sent e.reused !conns);
       Vrun.return ())
+
+let () =
+  let big = String.init 50_000 (fun i -> Char.chr (97 + (i mod 26))) in
+  test "Body.iter_slices over HTTP/1.1 and callback exception" (fun client ->
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () -> Server.create (fun reqd -> respond reqd `OK big)));
+      let* r = get client "http://example.test/iter" in
+      let* () =
+        match r with
+        | Error e ->
+            print "error: %s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp -> (
+            let buf = Buffer.create 50_000 in
+            let* res =
+              Client.Body.iter_slices resp.body (fun { buf = b; off; len } ->
+                  Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+            in
+            match res with
+            | Ok () ->
+                print "h1 iter_slices: match=%b len=%d"
+                  (Buffer.contents buf = big)
+                  (Buffer.length buf);
+                Vrun.return ()
+            | Error e ->
+                print "h1 iter_slices error: %s" (C.error_to_string e);
+                Vrun.return ())
+      in
+      let* r2 = get client "http://example.test/iter-exn" in
+      match r2 with
+      | Error e ->
+          print "error2: %s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          Vrun.catch
+            (fun () ->
+              let* _ =
+                Client.Body.iter_slices resp.body (fun _ -> failwith "stop")
+              in
+              print "unexpected ok";
+              Vrun.return ())
+            (fun e ->
+              print "h1 iter_slices raised: %s" (Printexc.to_string e);
+              Vrun.return ()));
+  test "Body.iter_slices over HTTP/2"
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    (fun client ->
+      serve2 (fun _ _ reqd -> respond2 reqd `OK big);
+      let* r = get client "http://example.test/iter-h2" in
+      match r with
+      | Error e ->
+          print "error: %s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp -> (
+          let buf = Buffer.create 50_000 in
+          let* res =
+            Client.Body.iter_slices resp.body (fun { buf = b; off; len } ->
+                Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+          in
+          match res with
+          | Ok () ->
+              print "h2 iter_slices: match=%b len=%d"
+                (Buffer.contents buf = big)
+                (Buffer.length buf);
+              Vrun.return ()
+          | Error e ->
+              print "h2 iter_slices error: %s" (C.error_to_string e);
+              Vrun.return ()))

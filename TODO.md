@@ -89,12 +89,7 @@ is not worth it.
   Go's server (`bench/run_h2.sh`, 1 MiB downloads), user instructions go
   from 27% fewer (100 at once, in clear, Eio) to 8% more (one at a time,
   OpenSSL, Eio), and major collections nearly vanish but with ocaml-tls.
-  To do: propose the branch upstream, then pin its release. Where the
-  runner's read waits anyway (Eio over io_uring, in clear), the yield is
-  not needed and costs 1,000 to 2,000 instructions a chunk; a connection
-  could yield only once it has seen a read come before its caller took
-  the last chunk. Each read that waits also starts a
-  `read_timeout` timer, a fiber with Eio, which a deadline checked by one
-  timer per connection would avoid. A caller that holds a chunk while more
-  comes makes the connection read into a new buffer: a second buffer,
-  reused, would save that allocation.
+  To do: propose the branch upstream, then pin its release. (Adaptive
+  yielding on handover, lazy deadline timer reuse across requests, reusable
+  spare buffers for pinned swaps, and synchronous zero-copy `Body.to_string`
+  / `Body.iter_slices` are now implemented.)

@@ -551,4 +551,66 @@ let () =
     | Ok (Some n) -> not (Headers.mem n.headers "host")
     | _ -> false);
   print "retry nan=%.1f"
-    (Retry.backoff ~jitter:Fun.id ~base:Float.nan ~cap:10. 0)
+    (Retry.backoff ~jitter:Fun.id ~base:Float.nan ~cap:10. 0);
+
+  print "== Cookie.Jar caps, creation order, and 32-bit-safe values";
+  let ord_jar = Cookie.Jar.create () in
+  Cookie.Jar.store ord_jar ~now:1000. ~url:"https://ord.test/"
+    [ ("Set-Cookie", "first=1; Path=/"); ("Set-Cookie", "second=2; Path=/") ];
+  (* Updating [first] must preserve its original creation order before [second]. *)
+  Cookie.Jar.store ord_jar ~now:1005. ~url:"https://ord.test/"
+    [ ("Set-Cookie", "first=updated; Path=/") ];
+  print "jar order preserved: %s"
+    (Option.value
+       (Cookie.Jar.header ord_jar ~now:1006. ~url:"https://ord.test/")
+       ~default:"-");
+  (* 4096-byte cookie limit *)
+  let big_val = String.make 4096 'a' in
+  Cookie.Jar.store ord_jar ~now:1006. ~url:"https://ord.test/"
+    [ ("Set-Cookie", "k=" ^ big_val ^ "; Path=/") ];
+  print "jar oversize rejected: %b"
+    (Cookie.Jar.header ord_jar ~now:1007. ~url:"https://ord.test/"
+    = Some "first=updated; second=2");
+  (* 50 cookies per domain cap: storing 65 leaves the newest 50 *)
+  let cap_jar = Cookie.Jar.create () in
+  let set_cookies =
+    List.init 65 (fun i ->
+        ("Set-Cookie", Printf.sprintf "c%02d=%d; Path=/" i i))
+  in
+  Cookie.Jar.store cap_jar ~now:1000. ~url:"https://cap.test/" set_cookies;
+  let cap_pairs =
+    match Cookie.Jar.header cap_jar ~now:1001. ~url:"https://cap.test/" with
+    | Some h -> Cookie.parse_header h
+    | None -> []
+  in
+  print "jar per-domain cap: count=%d first=%s last=%s" (List.length cap_pairs)
+    (fst (List.hd cap_pairs))
+    (fst (List.hd (List.rev cap_pairs)));
+  (* 3000 total cookies cap across 70 domains x 50 cookies = 3500 *)
+  let total_jar = Cookie.Jar.create () in
+  for d = 0 to 69 do
+    let url = Printf.sprintf "https://d%02d.cap.test/" d in
+    let hdrs =
+      List.init 50 (fun i ->
+          ("Set-Cookie", Printf.sprintf "k%02d=%d; Path=/" i i))
+    in
+    Cookie.Jar.store total_jar ~now:1000. ~url hdrs
+  done;
+  let total_kept = ref 0 in
+  for d = 0 to 69 do
+    let url = Printf.sprintf "https://d%02d.cap.test/" d in
+    match Cookie.Jar.header total_jar ~now:1001. ~url with
+    | Some h -> total_kept := !total_kept + List.length (Cookie.parse_header h)
+    | None -> ()
+  done;
+  print "jar total cap: kept=%d oldest_evicted=%b newest_kept=%b" !total_kept
+    (Cookie.Jar.header total_jar ~now:1001. ~url:"https://d00.cap.test/" = None)
+    (Cookie.Jar.header total_jar ~now:1001. ~url:"https://d69.cap.test/" <> None);
+  (* 32-bit int safety (JSOO / Wasm): Max-Age and Retry-After > 2^31 - 1 *)
+  let ck_100y =
+    Cookie.parse ~now:1000. ~url:"https://a.test/"
+      "long=1; Max-Age=3153600000; Path=/"
+  in
+  print "32bit-safe max_age=%.0f retry_after=%.0f"
+    (Option.value (Option.bind ck_100y Cookie.expires) ~default:(-1.))
+    (Option.value (retry_after ~now:0. "3153600000") ~default:(-1.))

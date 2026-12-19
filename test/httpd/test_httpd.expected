@@ -440,3 +440,25 @@ h2 already-encoded: 200 ce=br vary="-" etag=- len=576 matches=true
 h2 content-range: 206 ce=- vary="-" etag=- len=576 matches=true
 h2 no-transform: 200 ce=- vary="-" etag=- len=576 matches=true
 client connections: 1, server connections: 1
+== Body.set_limit (HTTP/1.1)
+  h1 exact10: 200 ok:10
+  h1 over11: 413 too_large sticky=true
+  h1 chunks15>12: 413 too_large
+  h1 chunks12=12: 200 ok:12
+  h1 zero-empty: 200 ok:0
+  h1 zero-1byte: 413 too_large
+  h1 tighten-6>5: 413 too_large
+  h1 after-read: 200 first=6 second_too_large=true
+  h1 neg: 200 neg_rejected=true
+client connections: 1, server connections: 1
+== Body.set_limit (HTTP/2)
+  h2 exact10: 200 ok:10
+  h2 over11: 413 too_large sticky=true
+  h2 chunks15>12: 413 too_large
+  h2 chunks12=12: 200 ok:12
+  h2 zero-empty: 200 ok:0
+  h2 zero-1byte: 413 too_large
+  h2 tighten-6>5: 413 too_large
+  h2 after-read: 200 first=6 second_too_large=true
+  h2 neg: 200 neg_rejected=true
+client connections: 1, server connections: 1

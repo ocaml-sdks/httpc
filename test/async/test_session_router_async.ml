@@ -6,9 +6,11 @@ module C = Httpc.Client
 module Deferred = Async_kernel.Deferred
 module Socket = Async_unix.Unix.Socket
 module Suite = Session_router_suite.Make (Httpc_async) (Httpd_async)
+module Session = Httpc_session.Make (Httpc_async)
 
 let ( let* ) d f = Deferred.bind d ~f
 let return = Deferred.return
+let print fmt = Printf.printf (fmt ^^ "\n%!")
 
 let server_tls alpn =
   Result.get_ok
@@ -48,15 +50,34 @@ let main () =
         Httpc_async.close client;
         return ())
   in
-  with_server
-    ~tls:(server_tls [ "h2"; "http/1.1" ])
-    (fun ~port ->
-      let client = Httpc_async.create ~tls:(C.Ocaml_tls authenticator) () in
-      let* () =
-        Suite.run ~label:"async https h2"
-          ~base_url:(Printf.sprintf "https://127.0.0.1:%d" port)
-          client
+  let* () =
+    with_server
+      ~tls:(server_tls [ "h2"; "http/1.1" ])
+      (fun ~port ->
+        let client = Httpc_async.create ~tls:(C.Ocaml_tls authenticator) () in
+        let* () =
+          Suite.run ~label:"async https h2"
+            ~base_url:(Printf.sprintf "https://127.0.0.1:%d" port)
+            client
+        in
+        Httpc_async.close client;
+        return ())
+  in
+  (* Verify Retry-After exceeding timeout returns 503 immediately on Async *)
+  with_server (fun ~port ->
+      let client = Httpc_async.create () in
+      let sess =
+        Session.create
+          ~base_url:(Printf.sprintf "http://127.0.0.1:%d" port)
+          ~retries:2 ~retry_cap:15. client
       in
+      let t0 = Unix.gettimeofday () in
+      let* r = Session.get_string sess ~timeout:1. "/slow-retry" in
+      let dt = Unix.gettimeofday () -. t0 in
+      (match r with
+      | Ok (st, b) ->
+          print "async slow-retry budget: %d %s fast=%b" st b (dt < 2.0)
+      | Error e -> print "async slow-retry err: %s" (Session.error_to_string e));
       Httpc_async.close client;
       return ())
 

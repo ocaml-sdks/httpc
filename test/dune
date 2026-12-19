@@ -218,6 +218,7 @@
 
 (executable
  (name test_kit)
+ (modes exe byte)
  (modules test_kit)
  (libraries navette-kit))
 

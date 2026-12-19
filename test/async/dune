@@ -29,7 +29,8 @@
   ptime.clock.os
   async_kernel
   async_unix
-  core))
+  core
+  unix))
 
 (rule
  (alias runtest)
@@ -55,7 +56,8 @@
   ptime.clock.os
   async_kernel
   async_unix
-  core))
+  core
+  unix))
 
 (rule
  (alias runtest)
@@ -84,7 +86,8 @@
   ptime.clock.os
   async_kernel
   async_unix
-  core))
+  core
+  unix))
 
 (rule
  (alias runtest)

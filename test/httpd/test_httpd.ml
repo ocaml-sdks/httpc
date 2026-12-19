@@ -3068,4 +3068,131 @@ let () =
   test "response compression (HTTP/1.1)" ~protocols:[ `Http1 ] comp_handler
     (fun client _ -> check_comp client "h1");
   test "response compression (HTTP/2)" ~protocols:[ `Http2_cleartext ]
-    comp_handler (fun client _ -> check_comp client "h2")
+    comp_handler (fun client _ -> check_comp client "h2");
+
+  (* 26. Body.set_limit edge cases over HTTP/1.1 and HTTP/2 *)
+  let limit_handler (req : S.request) =
+    match req.target with
+    | "/lim10" -> (
+        S.Body.set_limit req.body 10;
+        let* r = S.Body.to_string req.body in
+        match r with
+        | Ok s ->
+            return
+              (S.response 200
+                 (String (Printf.sprintf "ok:%d" (String.length s))))
+        | Error `Too_large ->
+            let* again = S.Body.next req.body in
+            let sticky = again = Error `Too_large in
+            return
+              (S.response 413
+                 (String (Printf.sprintf "too_large sticky=%b" sticky)))
+        | Error (`Ended _) -> return (S.response 400 (String "ended")))
+    | "/lim12-chunks" -> (
+        S.Body.set_limit req.body 12;
+        let* r = S.Body.to_string req.body in
+        match r with
+        | Ok s ->
+            return
+              (S.response 200
+                 (String (Printf.sprintf "ok:%d" (String.length s))))
+        | Error `Too_large -> return (S.response 413 (String "too_large"))
+        | Error (`Ended _) -> return (S.response 400 (String "ended")))
+    | "/lim0" -> (
+        S.Body.set_limit req.body 0;
+        let* r = S.Body.to_string req.body in
+        match r with
+        | Ok s ->
+            return
+              (S.response 200
+                 (String (Printf.sprintf "ok:%d" (String.length s))))
+        | Error `Too_large -> return (S.response 413 (String "too_large"))
+        | Error (`Ended _) -> return (S.response 400 (String "ended")))
+    | "/tighten" -> (
+        S.Body.set_limit req.body 5;
+        S.Body.set_limit req.body 100;
+        let* r = S.Body.to_string req.body in
+        match r with
+        | Ok s ->
+            return
+              (S.response 200
+                 (String (Printf.sprintf "ok:%d" (String.length s))))
+        | Error `Too_large -> return (S.response 413 (String "too_large"))
+        | Error (`Ended _) -> return (S.response 400 (String "ended")))
+    | "/after-read" -> (
+        let* first = S.Body.next req.body in
+        match first with
+        | Ok (Some s) ->
+            S.Body.set_limit req.body 4;
+            let* second = S.Body.next req.body in
+            return
+              (S.response 200
+                 (String
+                    (Printf.sprintf "first=%d second_too_large=%b"
+                       (String.length s)
+                       (second = Error `Too_large))))
+        | _ -> return (S.response 500 (String "unexpected")))
+    | "/neg" ->
+        let rejected =
+          try
+            S.Body.set_limit req.body (-1);
+            false
+          with Invalid_argument _ -> true
+        in
+        return
+          (S.response 200 (String (Printf.sprintf "neg_rejected=%b" rejected)))
+    | _ -> return (S.response 404 (String "not found"))
+  in
+  let check_limits client tag =
+    let post label path body =
+      let* r =
+        Client.with_response client
+          { meth = `POST; url = "http://srv.test" ^ path; headers = []; body }
+          (fun resp ->
+            let* b = Client.Body.to_string resp.body in
+            return (resp.status, Result.value b ~default:"ERR"))
+      in
+      match r with
+      | Ok (st, b) ->
+          print "  %s %s: %d %s" tag label st b;
+          return ()
+      | Error e ->
+          print "  %s %s: ERR %s" tag label (C.error_to_string e);
+          return ()
+    in
+    let stream_chunks chunks =
+      let rem = ref chunks in
+      Client.Stream
+        {
+          length = None;
+          next =
+            (fun () ->
+              match !rem with
+              | [] -> return None
+              | x :: xs ->
+                  rem := xs;
+                  return (Some x));
+        }
+    in
+    let* () = post "exact10" "/lim10" (Client.String "0123456789") in
+    let* () = post "over11" "/lim10" (Client.String "0123456789x") in
+    let* () =
+      post "chunks15>12" "/lim12-chunks"
+        (stream_chunks [ "aaaaa"; "bbbbb"; "ccccc" ])
+    in
+    let* () =
+      post "chunks12=12" "/lim12-chunks"
+        (stream_chunks [ "aaaa"; "bbbb"; "cccc" ])
+    in
+    let* () = post "zero-empty" "/lim0" Client.Empty in
+    let* () = post "zero-1byte" "/lim0" (Client.String "a") in
+    let* () = post "tighten-6>5" "/tighten" (Client.String "123456") in
+    let* () =
+      post "after-read" "/after-read" (stream_chunks [ "123456"; "789" ])
+    in
+    post "neg" "/neg" Client.Empty
+  in
+  test "Body.set_limit (HTTP/1.1)" ~protocols:[ `Http1 ] limit_handler
+    (fun client _ -> check_limits client "h1");
+  test "Body.set_limit (HTTP/2)" ~protocols:[ `Http2_cleartext ] limit_handler
+    (fun client _ -> check_limits client "h2")

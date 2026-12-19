@@ -43,6 +43,14 @@ jobs:
           opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./httpc-session.opam ./httpd-router.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
           opam exec -- dune build @install
           opam exec -- dune runtest
+      # Verify navette-kit works under 32-bit int / js_of_ocaml.
+      - if: matrix.ocaml != '4.14'
+        run: |
+          opam install js_of_ocaml-compiler
+          opam exec -- dune build test/test_kit.bc
+          opam exec -- js_of_ocaml _build/default/test/test_kit.bc -o "$RUNNER_TEMP/test_kit.js"
+          node "$RUNNER_TEMP/test_kit.js" > "$RUNNER_TEMP/test_kit.js.out"
+          diff -u test/test_kit.expected "$RUNNER_TEMP/test_kit.js.out"
       # Formatting and generated .opam files.
       - if: matrix.ocaml != '4.14'
         run: |

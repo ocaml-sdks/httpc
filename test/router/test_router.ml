@@ -133,6 +133,30 @@ let () =
         ];
       App.get "/comma-etag" (fun _ ->
           return (App.Resp.text "v" |> App.Resp.with_etag "\"v1,2\""));
+      App.scope
+        ~middlewares:
+          [
+            (fun h req ->
+              let* (resp : S.response) = h req in
+              return (App.Resp.add_header "x-trace" "outer" resp));
+          ]
+        "/v1"
+        [
+          App.scope
+            ~middlewares:
+              [
+                (fun h req ->
+                  let* (resp : S.response) = h req in
+                  return (App.Resp.add_header "x-trace" "inner" resp));
+              ]
+            "/sub"
+            [
+              App.get "/ord" (fun _ ->
+                  return
+                    (App.Resp.text "nested"
+                    |> App.Resp.add_header "x-trace" "handler"));
+            ];
+        ];
       App.post "/stream-check" (fun ctx ->
           let* r = App.Req.body_string ~max:1024 ctx in
           match r with
@@ -483,6 +507,34 @@ let () =
       print "wildcard bad_pct=%d nul=%d"
         (Result.value r_bad_pct ~default:0)
         (Result.value r_nul_pct ~default:0);
+      (* Nested scope middleware order: handler -> inner -> outer *)
+      let* r_nest =
+        Session.request sess `GET "/v1/sub/ord" (fun resp ->
+            return (resp.status, Headers.get_all resp.headers "x-trace"))
+      in
+      (match r_nest with
+      | Ok (st, trace) ->
+          print "nested scope order: %d trace=%s" st (String.concat ">" trace)
+      | Error e -> print "nested scope err: %s" (Session.error_to_string e));
+      (* Multiple If-None-Match headers over HTTP/2 *)
+      let h2_client = make_client ~protocols:[ `Http2_cleartext ] () in
+      let h2_sess =
+        Session.create ~base_url:"http://app.example.test" ~now:Vrun.now
+          h2_client
+      in
+      let* r_h2_inm =
+        Session.request h2_sess
+          ~headers:
+            [ ("If-None-Match", "\"miss\""); ("If-None-Match", "\"u1\"") ]
+          `GET "/users/1"
+          (fun resp ->
+            let* b = Client.Body.to_string resp.body in
+            return (resp.status, Result.value b ~default:"ERR"))
+      in
+      (match r_h2_inm with
+      | Ok (st, b) -> print "h2 multi-inm: %d body=%S" st b
+      | Error e -> print "h2 multi-inm err: %s" (Session.error_to_string e));
+      Client.close h2_client;
       Client.close client;
       return ());
   Vrun.settle ()

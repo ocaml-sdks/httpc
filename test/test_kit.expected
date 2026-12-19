@@ -175,3 +175,9 @@ cookie rfc6265 exp=0 huge_neg_exp=true
 jar ip_sub=true unrelated=true sec_kept=sec=1
 redirect empty_loc=true other_post_302=GET auth_host_strip=true
 retry nan=0.0
+== Cookie.Jar caps, creation order, and 32-bit-safe values
+jar order preserved: first=updated; second=2
+jar oversize rejected: true
+jar per-domain cap: count=50 first=c15 last=c64
+jar total cap: kept=3000 oldest_evicted=true newest_kept=true
+32bit-safe max_age=3153601000 retry_after=3153600000

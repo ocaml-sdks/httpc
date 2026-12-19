@@ -34,3 +34,5 @@ scoped auth OPTIONS=401 POST=401
 304 keeps set-cookie=true link=true
 chunked max-body: 413 stream too large
 wildcard bad_pct=404 nul=404
+nested scope order: 200 trace=handler>inner>outer
+h2 multi-inm: 304 body=""

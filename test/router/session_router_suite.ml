@@ -14,10 +14,16 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
   let print fmt = Printf.printf (fmt ^^ "\n%!")
   let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
-  let make_handler () =
+  let make_handler ?(on_slow_retry = ignore) () =
     let flaky_hits = ref 0 in
     let routes =
       [
+        App.get "/slow-retry" (fun _ ->
+            on_slow_retry ();
+            s_ret
+              (App.Resp.text ~status:503
+                 ~headers:[ ("retry-after", "10") ]
+                 "slow-retry"));
         App.get "/hello/:name" (fun ctx ->
             let name = Option.value (App.Req.param ctx "name") ~default:"-" in
             let p = proto_str (App.Req.raw ctx).protocol in

@@ -69,6 +69,7 @@
   httpd
   httpc-session
   httpd-router
+  navette-kit
   navette-eio.httpc
   navette-eio.httpd
   httpc_test_support
@@ -77,7 +78,8 @@
   x509
   ptime.clock.os
   eio
-  eio_main))
+  eio_main
+  unix))
 
 (rule
  (alias runtest)

@@ -16,3 +16,7 @@ secret: get=401 opt=401 ok=200:classified
 multipart: 200 k=v
 stream-limit: 413 stream too large
 cors: ok=204:https://ok.test denied=403
+== lwt mid-retry cancel
+mid-retry: cancelled=true fast=true
+== lwt recover re-raises cancel
+recover cancel: cancelled=true on_exn_called=false

@@ -21,8 +21,8 @@ client connections: 1, server connections: 1
 == a megabyte back, as it comes, over HTTP/2
 200, the same body: true
 client connections: 1, server connections: 1
-== a stream with trailers, over HTTP/1.1, which drops them
-200 piece 1;piece 2;piece 3;
+== a stream with trailers, over HTTP/1.1
+200 piece 1;piece 2;piece 3; trailers: grpc-status=0
 client connections: 1, server connections: 1
 == a stream with trailers, over HTTP/2
 200 piece 1;piece 2;piece 3; trailers: grpc-status=0
@@ -392,4 +392,51 @@ max=0 len=0: 200 ok:
 max=0 len=1: 413 too_large
 max=5 len=5: 200 ok:12345
 max=4 len=5: 413 too_large
+client connections: 1, server connections: 1
+== HTTP/1.1 response trailers (String, Empty, sized Stream, HEAD)
+string: 200 hello trailers: grpc-status=0, x-tag=/string
+empty: 200  trailers: grpc-status=0, x-tag=/empty
+sized: 200 abcd trailers: grpc-status=0, x-tag=/sized-stream
+head: 200 
+trailers_called=3
+client connections: 1, server connections: 1
+== HTTP/1.0 response trailers are dropped
+h10 called=false has_chunked=false ends_plain10=true
+== S.compress option validation
+level=0: rejected
+level=10: rejected
+min_size=-1: rejected
+== response compression (HTTP/1.1)
+h1 gzip-decompressed: 200 ce=- vary="Origin, Accept-Encoding" etag=W/"abc" len=576 matches=true
+h1 gzip-raw: 200 ce=gzip vary="Origin, Accept-Encoding" etag=W/"abc" compressed=true
+h1 deflate-pref: 200 ce=deflate vary="Origin, Accept-Encoding" etag=W/"abc" compressed=true
+h1 gzip-zero-star: 200 ce=deflate vary="Origin, Accept-Encoding" etag=W/"abc" compressed=true
+h1 star-picks-gzip: 200 ce=gzip vary="Origin, Accept-Encoding" etag=W/"abc" compressed=true
+h1 no-ae: 200 ce=- vary="Origin, Accept-Encoding" etag="abc" len=576 matches=true
+h1 identity-only: 200 ce=- vary="Origin, Accept-Encoding" etag="abc" len=576 matches=true
+h1 vary-star: 200 ce=gzip vary="*" etag=- compressed=true
+h1 stream-gzip: 200 ce=- vary="Accept-Encoding" etag=- len=800 matches=true
+h1 small: 200 ce=- vary="-" etag=- len=5 matches=true
+h1 empty: 200 ce=- vary="-" etag=- len=0 matches=true
+h1 204: 204 ce=- vary="-" etag=- len=0 matches=true
+h1 already-encoded: 200 ce=br vary="-" etag=- len=576 matches=true
+h1 content-range: 206 ce=- vary="-" etag=- len=576 matches=true
+h1 no-transform: 200 ce=- vary="-" etag=- len=576 matches=true
+client connections: 1, server connections: 1
+== response compression (HTTP/2)
+h2 gzip-decompressed: 200 ce=- vary="Origin, Accept-Encoding" etag=W/"abc" len=576 matches=true
+h2 gzip-raw: 200 ce=gzip vary="Origin, Accept-Encoding" etag=W/"abc" compressed=true
+h2 deflate-pref: 200 ce=deflate vary="Origin, Accept-Encoding" etag=W/"abc" compressed=true
+h2 gzip-zero-star: 200 ce=deflate vary="Origin, Accept-Encoding" etag=W/"abc" compressed=true
+h2 star-picks-gzip: 200 ce=gzip vary="Origin, Accept-Encoding" etag=W/"abc" compressed=true
+h2 no-ae: 200 ce=- vary="Origin, Accept-Encoding" etag="abc" len=576 matches=true
+h2 identity-only: 200 ce=- vary="Origin, Accept-Encoding" etag="abc" len=576 matches=true
+h2 vary-star: 200 ce=gzip vary="*" etag=- compressed=true
+h2 stream-gzip: 200 ce=- vary="Accept-Encoding" etag=- len=800 matches=true
+h2 small: 200 ce=- vary="-" etag=- len=5 matches=true
+h2 empty: 200 ce=- vary="-" etag=- len=0 matches=true
+h2 204: 204 ce=- vary="-" etag=- len=0 matches=true
+h2 already-encoded: 200 ce=br vary="-" etag=- len=576 matches=true
+h2 content-range: 206 ce=- vary="-" etag=- len=576 matches=true
+h2 no-transform: 200 ce=- vary="-" etag=- len=576 matches=true
 client connections: 1, server connections: 1

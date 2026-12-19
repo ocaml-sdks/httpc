@@ -130,6 +130,10 @@ module Writer = struct
     schedule_fixed t iovecs;
     write_crlf t.encoder
 
+  let schedule_final_chunk t trailers =
+    write_chunk_length t.encoder 0;
+    write_headers t.encoder trailers
+
   let on_wakeup t k =
     if Faraday.is_closed t.encoder
     then failwith "on_wakeup on closed writer"

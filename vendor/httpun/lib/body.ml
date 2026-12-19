@@ -166,7 +166,10 @@ end
 module Writer = struct
   type encoding =
     | Identity
-    | Chunked of { mutable written_final_chunk : bool }
+    | Chunked of
+        { mutable written_final_chunk : bool
+        ; mutable trailers : Headers.t
+        }
 
   type t =
     { faraday : Faraday.t
@@ -179,7 +182,8 @@ module Writer = struct
     let encoding =
       match encoding with
       | `Fixed _ | `Close_delimited -> Identity
-      | `Chunked -> Chunked { written_final_chunk = false }
+      | `Chunked ->
+        Chunked { written_final_chunk = false; trailers = Headers.empty }
     in
     { faraday; encoding; writer; buffered_bytes = 0 }
 
@@ -205,6 +209,14 @@ module Writer = struct
   let schedule_bigstring t ?off ?len (b : Bigstringaf.t) =
     if not (Faraday.is_closed t.faraday)
     then Faraday.schedule_bigstring ?off ?len t.faraday b
+
+  let schedule_trailers t trailers =
+    if not (Faraday.is_closed t.faraday)
+    then
+      match t.encoding with
+      | Identity -> ()
+      | Chunked c when not c.written_final_chunk -> c.trailers <- trailers
+      | Chunked _ -> ()
 
   let ready_to_write t = Serialize.Writer.wakeup t.writer
 
@@ -242,7 +254,7 @@ module Writer = struct
     let additional_encoding_output =
       match t.encoding with
       | Identity -> false
-      | Chunked { written_final_chunk } ->
+      | Chunked { written_final_chunk; _ } ->
         Faraday.is_closed t.faraday && not written_final_chunk
     in
     faraday_has_output || additional_encoding_output
@@ -259,11 +271,11 @@ module Writer = struct
       | `Close ->
         (match t.encoding with
         | Identity -> ()
-        | Chunked ({ written_final_chunk } as chunked) ->
+        | Chunked ({ written_final_chunk; trailers } as chunked) ->
           if not written_final_chunk
           then (
             chunked.written_final_chunk <- true;
-            Serialize.Writer.schedule_chunk t.writer []))
+            Serialize.Writer.schedule_final_chunk t.writer trailers))
       | `Writev iovecs ->
         (match IOVec.shiftv iovecs t.buffered_bytes with
         | [] -> ()

@@ -114,6 +114,12 @@ module Body : sig
         modified until a subsequent call to {!flush} has successfully completed.
     *)
 
+    val schedule_trailers : t -> Headers.t -> unit
+    (** [schedule_trailers w headers] schedules [headers] to be written in the
+        trailer section after the terminating zero-length chunk when [w] is
+        closed (RFC9112§7.1.2). Must be called before {!close}. Has no effect on
+        non-chunked bodies. *)
+
     val flush : t -> ([ `Written | `Closed ] -> unit) -> unit
     (** [flush t f] makes all bytes in [t] available for writing to the awaiting
         output channel. Once those bytes have reached that output channel,

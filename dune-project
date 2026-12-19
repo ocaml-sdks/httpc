@@ -104,6 +104,8 @@
   (tls
    (>= 2.0))
   ptime
+  (camlzip
+   (>= 1.13))
   (httpc
    (and
     :with-test

@@ -1,7 +1,7 @@
 (library
  (name httpd)
  (public_name httpd)
- (private_modules connection)
+ (private_modules connection compress)
  (flags
   (:standard -open Navette_wire))
- (libraries navette-kit navette-wire tls ptime bigstringaf))
+ (libraries navette-kit navette-wire tls ptime bigstringaf zip))

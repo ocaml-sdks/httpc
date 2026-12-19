@@ -215,8 +215,8 @@ let () =
          200
          (Stream { length = None; next }))
   in
-  test "a stream with trailers, over HTTP/1.1, which drops them" streamed
-    (fun client _ -> fetch client (request "http://example.test/"));
+  test "a stream with trailers, over HTTP/1.1" streamed (fun client _ ->
+      fetch client (request "http://example.test/"));
   test "a stream with trailers, over HTTP/2" ~protocols:[ `Http2_cleartext ]
     streamed (fun client _ -> fetch client (request "http://example.test/"));
   let sized (_ : S.request) =
@@ -2839,4 +2839,233 @@ let () =
     max_handler (fun client _ -> run_max_checks client);
   test "S.Body.to_string ~max exact boundaries (HTTP/2)"
     ~protocols:[ `Http2_cleartext ] max_handler (fun client _ ->
-      run_max_checks client)
+      run_max_checks client);
+
+  (* HTTP/1.1 response trailers: String, Empty, sized Stream, HEAD, and HTTP/1.0 *)
+  let h1_trailer_called = ref 0 in
+  let h1_trailer_handler (r : S.request) =
+    let tr () =
+      incr h1_trailer_called;
+      return [ ("grpc-status", "0"); ("x-tag", r.target) ]
+    in
+    match r.target with
+    | "/string" -> return (S.response ~trailers:tr 200 (String "hello"))
+    | "/empty" -> return (S.response ~trailers:tr 200 Empty)
+    | "/sized-stream" ->
+        let chunks = ref [ "ab"; "cd" ] in
+        let next () =
+          match !chunks with
+          | [] -> return None
+          | x :: rest ->
+              chunks := rest;
+              return (Some x)
+        in
+        return (S.response ~trailers:tr 200 (Stream { length = Some 4L; next }))
+    | _ -> return (S.response 404 Empty)
+  in
+  test "HTTP/1.1 response trailers (String, Empty, sized Stream, HEAD)"
+    ~protocols:[ `Http1 ] h1_trailer_handler (fun client _ ->
+      h1_trailer_called := 0;
+      let* () =
+        fetch ~label:"string: " client (request "http://example.test/string")
+      in
+      let* () =
+        fetch ~label:"empty: " client (request "http://example.test/empty")
+      in
+      let* () =
+        fetch ~label:"sized: " client
+          (request "http://example.test/sized-stream")
+      in
+      let* () =
+        fetch ~label:"head: " client
+          (request ~meth:`HEAD "http://example.test/string")
+      in
+      print "trailers_called=%d" !h1_trailer_called;
+      return ());
+
+  print "== HTTP/1.0 response trailers are dropped";
+  Vrun.reset ();
+  let h10_called = ref false in
+  let server_h10 =
+    S.create () (fun _ ->
+        return
+          (S.response
+             ~trailers:(fun () ->
+               h10_called := true;
+               return [ ("x-tr", "no") ])
+             200 (String "plain10")))
+  in
+  let up10 : Vrun.pipe = { data = Buffer.create 64; eof = true; gone = false }
+  and down10 : Vrun.pipe =
+    { data = Buffer.create 64; eof = false; gone = false }
+  in
+  Buffer.add_string up10.data "GET / HTTP/1.0\r\n\r\n";
+  let sock10 : Vrun.socket =
+    { server = Server.raw ignore; closed = false; link = Some (up10, down10) }
+  in
+  Vrun.run (fun () -> S.serve server_h10 sock10);
+  Vrun.settle ();
+  let raw10 = Buffer.contents down10.data in
+  print "h10 called=%b has_chunked=%b ends_plain10=%b" !h10_called
+    (String.length raw10 >= 7
+    &&
+    let lc = String.lowercase_ascii raw10 in
+    let rec find i =
+      if i + 7 > String.length lc then false
+      else if String.sub lc i 7 = "chunked" then true
+      else find (i + 1)
+    in
+    find 0)
+    (String.length raw10 >= 7
+    && String.sub raw10 (String.length raw10 - 7) 7 = "plain10");
+
+  (* Response compression: S.compress / S.compress_response *)
+  print "== S.compress option validation";
+  (match
+     (S.compress ~level:0 (fun _ -> return (S.response 200 Empty)) : S.handler)
+   with
+  | _ -> print "level=0: accepted"
+  | exception Invalid_argument _ -> print "level=0: rejected");
+  (match
+     (S.compress ~level:10 (fun _ -> return (S.response 200 Empty)) : S.handler)
+   with
+  | _ -> print "level=10: accepted"
+  | exception Invalid_argument _ -> print "level=10: rejected");
+  (match
+     (S.compress ~min_size:(-1) (fun _ -> return (S.response 200 Empty))
+       : S.handler)
+   with
+  | _ -> print "min_size=-1: accepted"
+  | exception Invalid_argument _ -> print "min_size=-1: rejected");
+
+  let big_text =
+    String.concat "" (List.init 64 (fun i -> Printf.sprintf "hello-%02d!" i))
+  in
+  let comp_handler =
+    S.compress (fun r ->
+        match r.target with
+        | "/str" ->
+            return
+              (S.response
+                 ~headers:[ ("etag", "\"abc\""); ("vary", "Origin") ]
+                 200 (String big_text))
+        | "/vary-star" ->
+            return (S.response ~headers:[ ("vary", "*") ] 200 (String big_text))
+        | "/stream" ->
+            let n = ref 0 in
+            let next () =
+              incr n;
+              if !n <= 4 then return (Some (String.make 200 'a'))
+              else return None
+            in
+            return (S.response 200 (Stream { length = None; next }))
+        | "/small" -> return (S.response 200 (String "short"))
+        | "/empty" -> return (S.response 200 Empty)
+        | "/204" -> return (S.response 204 Empty)
+        | "/already" ->
+            return
+              (S.response
+                 ~headers:[ ("content-encoding", "br") ]
+                 200 (String big_text))
+        | "/range" ->
+            return
+              (S.response
+                 ~headers:[ ("content-range", "bytes 0-9/100") ]
+                 206 (String big_text))
+        | "/notransform" ->
+            return
+              (S.response
+                 ~headers:[ ("cache-control", "public, no-transform") ]
+                 200 (String big_text))
+        | _ -> return (S.response 404 Empty))
+  in
+  let check_comp client proto_label =
+    let get_hdr hs k =
+      List.find_map
+        (fun (n, v) -> if String.lowercase_ascii n = k then Some v else None)
+        hs
+    in
+    let inspect label ?(decompress = false) ?(headers = []) path =
+      let* res =
+        Client.send client ~decompress
+          (request ~headers ("http://example.test" ^ path))
+      in
+      match res with
+      | Error e ->
+          print "%s %s: error %s" proto_label label (kind e);
+          return ()
+      | Ok resp -> (
+          let* body = Client.Body.to_string resp.body in
+          let ce =
+            Option.value (get_hdr resp.headers "content-encoding") ~default:"-"
+          in
+          let vary = Option.value (get_hdr resp.headers "vary") ~default:"-" in
+          let etag = Option.value (get_hdr resp.headers "etag") ~default:"-" in
+          match body with
+          | Ok s ->
+              if ce = "gzip" || ce = "deflate" then
+                print "%s %s: %d ce=%s vary=%S etag=%s compressed=%b"
+                  proto_label label resp.status ce vary etag
+                  (String.length s > 0
+                  && String.length s < String.length big_text)
+              else
+                print "%s %s: %d ce=%s vary=%S etag=%s len=%d matches=%b"
+                  proto_label label resp.status ce vary etag (String.length s)
+                  (s = big_text
+                  || s = String.make 800 'a'
+                  || s = "short" || s = "");
+              return ()
+          | Error e ->
+              print "%s %s: body error %s" proto_label label (kind e);
+              return ())
+    in
+    let* () = inspect "gzip-decompressed" ~decompress:true "/str" in
+    let* () =
+      inspect "gzip-raw" ~headers:[ ("Accept-Encoding", "gzip") ] "/str"
+    in
+    let* () =
+      inspect "deflate-pref"
+        ~headers:[ ("Accept-Encoding", "deflate;q=0.9, gzip;q=0.5") ]
+        "/str"
+    in
+    let* () =
+      inspect "gzip-zero-star"
+        ~headers:[ ("Accept-Encoding", "gzip;q=0, *") ]
+        "/str"
+    in
+    let* () =
+      inspect "star-picks-gzip" ~headers:[ ("Accept-Encoding", "*") ] "/str"
+    in
+    let* () = inspect "no-ae" "/str" in
+    let* () =
+      inspect "identity-only"
+        ~headers:[ ("Accept-Encoding", "identity") ]
+        "/str"
+    in
+    let* () =
+      inspect "vary-star" ~headers:[ ("Accept-Encoding", "gzip") ] "/vary-star"
+    in
+    let* () = inspect "stream-gzip" ~decompress:true "/stream" in
+    let* () =
+      inspect "small" ~headers:[ ("Accept-Encoding", "gzip") ] "/small"
+    in
+    let* () =
+      inspect "empty" ~headers:[ ("Accept-Encoding", "gzip") ] "/empty"
+    in
+    let* () = inspect "204" ~headers:[ ("Accept-Encoding", "gzip") ] "/204" in
+    let* () =
+      inspect "already-encoded"
+        ~headers:[ ("Accept-Encoding", "gzip") ]
+        "/already"
+    in
+    let* () =
+      inspect "content-range" ~headers:[ ("Accept-Encoding", "gzip") ] "/range"
+    in
+    inspect "no-transform"
+      ~headers:[ ("Accept-Encoding", "gzip") ]
+      "/notransform"
+  in
+  test "response compression (HTTP/1.1)" ~protocols:[ `Http1 ] comp_handler
+    (fun client _ -> check_comp client "h1");
+  test "response compression (HTTP/2)" ~protocols:[ `Http2_cleartext ]
+    comp_handler (fun client _ -> check_comp client "h2")

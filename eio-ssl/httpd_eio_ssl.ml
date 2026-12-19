@@ -106,6 +106,9 @@ let upgrade = S.upgrade
 
 type handler = S.handler
 
+let compress_response = S.compress_response
+let compress = S.compress
+
 type t = {
   server : S.t;
   sw : Eio.Switch.t;

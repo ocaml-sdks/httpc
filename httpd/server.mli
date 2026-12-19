@@ -64,9 +64,12 @@
     Protocols] and hands the raw connection ({!S.Upgraded.t}) to a callback
     for full-duplex reading and writing.
 
-    {1 Not yet}
+    {1 Trailers}
 
-    Over HTTP/1.1, response trailers are dropped. *)
+    Response trailers supplied via {!S.response} are sent as trailing [HEADERS]
+    over HTTP/2 and as a chunked trailer section over HTTP/1.1 (which switches
+    the response to [Transfer-Encoding: chunked]). Over HTTP/1.0, response
+    trailers are dropped. *)
 
 (** {1 Configuration} *)
 
@@ -242,9 +245,10 @@ module type S = sig
     body : body;
     trailers : unit -> (string * string) list io;
         (** Called once a body has been sent: headers sent after the body,
-            such as gRPC's [grpc-status]. Over HTTP/2 only (including for
-            [Empty] and [String] bodies when provided); not called over
-            HTTP/1.1. *)
+            such as gRPC's [grpc-status]. Sent as trailing [HEADERS] over
+            HTTP/2 and as a chunked trailer section over HTTP/1.1 (which
+            switches the response to [Transfer-Encoding: chunked]); not
+            called for [HEAD], bodiless statuses, or HTTP/1.0. *)
   }
 
   val response :
@@ -270,6 +274,28 @@ module type S = sig
       valid RFC 9110 protocol token ([name] or [name/version]). *)
 
   type handler = request -> response io
+
+  val compress_response :
+    ?level:int -> ?min_size:int -> request -> response -> response
+  (** [compress_response ?level ?min_size req resp] compresses [resp] with
+      [gzip] or [deflate] when [req]'s [Accept-Encoding] header accepts one
+      (preferring [gzip] on equal quality), updating [Content-Encoding],
+      merging [Vary: Accept-Encoding], and weakening any strong [ETag] to
+      [W/...].
+
+      Responses with [Empty] or [Upgrade] bodies, [1xx]/[204]/[304] statuses,
+      an existing [Content-Encoding] or [Content-Range] header,
+      [Cache-Control: no-transform], or bodies shorter than [min_size] bytes
+      (256 by default) are returned unchanged. Eligible responses whose
+      client did not accept [gzip] or [deflate] keep their body and receive
+      [Vary: Accept-Encoding]. [Stream] responses are compressed
+      incrementally without buffering the whole body. [level] defaults to 6
+      (must be in [1..9], and [min_size] must be non-negative, or
+      [Invalid_argument] is raised). *)
+
+  val compress : ?level:int -> ?min_size:int -> handler -> handler
+  (** [compress ?level ?min_size handler] wraps [handler] with
+      {!compress_response}. *)
 
   val connections : t -> int
   (** The connections being served. *)

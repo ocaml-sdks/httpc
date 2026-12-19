@@ -59,17 +59,12 @@ is not worth it.
 
 `httpd` serves HTTP/1.1 and HTTP/2 across Eio, Lwt, Async, and OpenSSL
 (`navette-eio-ssl`, `navette-lwt-ssl`), with `Expect: 100-continue`,
-HTTP/1.1 `101` protocol upgrades, default TLS 1.3 session resumption
+HTTP/1.1 `101` protocol upgrades, HTTP/1.1 and HTTP/2 response trailers,
+optional gzip/deflate response compression (`S.compress` /
+`S.compress_response`), default TLS 1.3 session resumption
 (`Httpd.Server.ticket_cache` for ocaml-tls; built-in for OpenSSL),
-HTTP/2 control/reset rate limiting, conformance tests, and AFL++ fuzzing.
-Remaining items:
-
-- **HTTP/1.1 response trailers**: currently dropped over HTTP/1.1 (sent over
-  HTTP/2); emit a chunked trailer section when a handler supplies trailers.
-- **Response compression**: optional gzip/deflate helper for handlers that
-  want automatic `Accept-Encoding` negotiation.
-- **External interop checks**: run `h2spec` / `curl` / `nghttp` against
-  `httpd` in addition to the built-in conformance suite.
+HTTP/2 control/reset rate limiting, conformance tests, external `curl` /
+`openssl` / `h2spec` interop checks (`checks/interop/`), and AFL++ fuzzing.
 
 ## Performance
 
@@ -82,17 +77,21 @@ Remaining items:
 - **Upstreaming vendored `httpun` and `ocaml-h2` patches.** The conformance
   and performance branches (`pr/*` on `ocaml-sdks/httpun` and
   `ocaml-sdks/ocaml-h2`, with drafts in `~/tmp/upstreaming/`) cover
-  `Body.Reader.schedule_read_in_place`, direct `Fixed_body` and split-frame
-  fast paths, `Client_connection.request_with_string`, the reusable 80 KiB
+  `Body.Reader.schedule_read_in_place`, `Body.Writer.schedule_trailers`,
+  direct `Fixed_body` and split-frame fast paths,
+  `Client_connection.request_with_string`, the reusable 80 KiB
   DATA staging buffer + per-stream flush budget cap, FIFO cleanup queue,
-  and `Int.compare` in the scheduler. To do: open the remaining upstream PRs
-  and drop the corresponding fork patches once released.
+  `Int.compare` in the scheduler, and padded HEADERS/EOF fixes. To do: open
+  the remaining upstream PRs and drop the corresponding fork patches once
+  released.
 - **Zero-copy streaming and timer reuse (done, benchmarked).** `httpc` and
   `httpd` now include direct-to-plain socket reads, reusable spare buffers
   for pinned swaps, adaptive handover yielding, lazy per-duration deadline
-  timer reuse, zero-copy Lwt/OpenSSL `write_bigstring`, and synchronous
-  zero-copy `Body.to_string` / `Body.iter_slices` (reaching ~3.1 GiB/s `h2c`
-  and ~1.15 GiB/s `h2/openssl` on 1 MiB loopback `bench_httpd` runs).
+  timer reuse, zero-copy Lwt/OpenSSL `write_bigstring`, zero-copy Async
+  `writev`, hoisted read/write loop handlers, and synchronous zero-copy
+  `Body.to_string` / `Body.iter_slices` (reaching ~3.55 GiB/s Async /
+  3.18 GiB/s Lwt / 2.74 GiB/s Eio `h2c` and ~1.27 GiB/s `h2/openssl` on
+  1 MiB loopback `bench_httpd` runs).
 - **OpenSSL serial `n=1` latency.** On single-stream 1 KiB round-trips,
   `eio-ssl` and `lwt_ssl` still spend extra overhead on optimistic
   `SSL_read` → `SSL_ERROR_WANT_READ` → retry exception loops; worth

@@ -1,0 +1,21 @@
+; External interop checks against httpd using curl, openssl, and (if
+; installed) h2spec:
+;   dune exec checks/interop/interop.exe
+
+(executable
+ (name interop)
+ (libraries
+  httpd
+  navette-kit
+  navette-eio.httpd
+  navette-eio-ssl.httpd
+  eio
+  eio_main
+  tls
+  x509
+  ptime
+  ptime.clock.os
+  ipaddr
+  mirage-crypto-rng.unix
+  threads
+  unix))

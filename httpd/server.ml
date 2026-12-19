@@ -221,6 +221,10 @@ module type S = sig
 
   type handler = request -> response io
 
+  val compress_response :
+    ?level:int -> ?min_size:int -> request -> response -> response
+
+  val compress : ?level:int -> ?min_size:int -> handler -> handler
   val connections : t -> int
   val drain : ?timeout:float -> t -> unit io
   val close : t -> unit
@@ -486,6 +490,106 @@ module Make (R : RUNNER) = struct
 
   type handler = request -> response io
 
+  let is_bodiless status = status / 100 = 1 || status = 204 || status = 304
+
+  let compress_response ?(level = 6) ?(min_size = 256) (req : request)
+      (resp : response) =
+    Compress.validate_options ~level ~min_size;
+    let eligible =
+      (not (is_bodiless resp.status))
+      && (not (Compress.has_header resp.headers "content-encoding"))
+      && (not (Compress.has_header resp.headers "content-range"))
+      && (not (Compress.has_no_transform resp.headers))
+      &&
+      match resp.body with
+      | Empty | Upgrade _ -> false
+      | String s -> String.length s >= min_size
+      | Stream { length = Some n; _ } -> n >= Int64.of_int min_size
+      | Stream { length = None; _ } -> true
+    in
+    if not eligible then resp
+    else
+      match Compress.negotiate req.headers with
+      | None ->
+          { resp with headers = Compress.add_vary_accept_encoding resp.headers }
+      | Some encoding -> (
+          let headers =
+            Compress.update_headers_compressed encoding resp.headers
+          in
+          match resp.body with
+          | Empty | Upgrade _ -> assert false
+          | String s ->
+              let body = String (Compress.compress_string ~level encoding s) in
+              { resp with headers; body }
+          | Stream { length; next } ->
+              let state = ref None in
+              let written = ref 0L in
+              let get_state () =
+                match !state with
+                | Some st -> st
+                | None ->
+                    let st = Compress.create_stream ~level encoding in
+                    state := Some st;
+                    st
+              in
+              let cleanup () =
+                match !state with
+                | Some st -> Compress.end_stream st
+                | None -> ()
+              in
+              let rec compressed_next () =
+                let st = get_state () in
+                if st.done_ then return None
+                else
+                  R.catch
+                    (fun () ->
+                      let* piece = next () in
+                      match piece with
+                      | None -> (
+                          match length with
+                          | Some n when !written < n ->
+                              cleanup ();
+                              failwith
+                                (Printf.sprintf
+                                   "Httpd.Server: response body shorter than \
+                                    its length (%Ld of %Ld bytes)"
+                                   !written n)
+                          | _ -> return (Compress.stream_finish st))
+                      | Some "" -> return (Some "")
+                      | Some s -> (
+                          match length with
+                          | Some n
+                            when Int64.of_int (String.length s)
+                                 > Int64.sub n !written ->
+                              cleanup ();
+                              failwith
+                                (Printf.sprintf
+                                   "Httpd.Server: response body longer than \
+                                    its length (%Ld bytes)"
+                                   n)
+                          | _ -> (
+                              written :=
+                                Int64.add !written
+                                  (Int64.of_int (String.length s));
+                              match Compress.stream_feed st s with
+                              | Some chunk -> return (Some chunk)
+                              | None -> compressed_next ())))
+                    (fun e ->
+                      cleanup ();
+                      R.fail e)
+              in
+              {
+                resp with
+                headers;
+                body = Stream { length = None; next = compressed_next };
+              })
+
+  let compress ?(level = 6) ?(min_size = 256) handler =
+    Compress.validate_options ~level ~min_size;
+    fun req ->
+      let* resp = handler req in
+      return (compress_response ~level ~min_size req resp)
+
   type conn_entry = {
     c : Connection.t;
     drain : unit -> unit;
@@ -590,11 +694,9 @@ module Make (R : RUNNER) = struct
             t.drain_waiters <-
               List.filter (fun k' -> k' != done_) t.drain_waiters)
 
-  let is_bodiless status = status / 100 = 1 || status = 204 || status = 304
-
   (* The response's headers, with the body's length, as the server
      computes it. *)
-  let head_of r (resp : response) =
+  let head_of r ~has_trailers (resp : response) =
     let headers =
       match resp.headers with
       | [] -> []
@@ -604,9 +706,18 @@ module Make (R : RUNNER) = struct
           else hs
     in
     let bodiless = is_bodiless resp.status in
+    let chunked () =
+      let te = ("transfer-encoding", "chunked") in
+      match headers with [] -> [ te ] | _ -> headers @ [ te ]
+    in
+    let h1_chunked_trailers =
+      has_trailers && Connection.request_protocol r = `Http1
+    in
     let length n =
-      let cl = ("content-length", Int64.to_string n) in
-      match headers with [] -> [ cl ] | _ -> headers @ [ cl ]
+      if h1_chunked_trailers then chunked ()
+      else
+        let cl = ("content-length", Int64.to_string n) in
+        match headers with [] -> [ cl ] | _ -> headers @ [ cl ]
     in
     match resp.body with
     | _ when bodiless -> headers
@@ -618,31 +729,51 @@ module Make (R : RUNNER) = struct
         length n
     | Stream { length = None; _ } -> (
         match Connection.request_protocol r with
-        | `Http1 -> (
-            let te = ("transfer-encoding", "chunked") in
-            match headers with [] -> [ te ] | _ -> headers @ [ te ])
+        | `Http1 -> chunked ()
         | `Http2 -> headers)
 
   let send_with_trailers r ~status ~headers body trailers_fn =
     Connection.respond r ~status ~headers;
-    if body <> "" then Connection.write r body;
+    let* () =
+      if body = "" then return ()
+      else if
+        Connection.request_protocol r = `Http1 && String.length body > 0x3c00
+      then
+        let total = String.length body in
+        let rec loop off =
+          if off >= total || Connection.ended r <> None then return ()
+          else
+            let len = min 0x10000 (total - off) in
+            Connection.write_substring r body ~off ~len;
+            let* () =
+              R.wait (fun k ->
+                  Connection.flush r k;
+                  ignore)
+            in
+            loop (off + len)
+        in
+        loop 0
+      else (
+        Connection.write r body;
+        return ())
+    in
     let* trailers =
-      if Connection.request_protocol r = `Http2 && Connection.ended r = None
-      then trailers_fn ()
+      if Connection.supports_trailers r && Connection.ended r = None then
+        trailers_fn ()
       else return []
     in
     Connection.close_body ~trailers r;
     return ()
 
   let send r ~head (resp : response) =
-    let headers = head_of r resp in
     let status = resp.status in
     let suppress = head || is_bodiless status in
     let has_trailers =
       (not suppress)
       && resp.trailers != no_trailers
-      && Connection.request_protocol r = `Http2
+      && Connection.supports_trailers r
     in
+    let headers = head_of r ~has_trailers resp in
     match resp.body with
     | Empty when has_trailers ->
         send_with_trailers r ~status ~headers "" resp.trailers
@@ -700,10 +831,8 @@ module Make (R : RUNNER) = struct
                          !written n)
                 | _ ->
                     let* trailers =
-                      if
-                        Connection.request_protocol r = `Http2
-                        && Connection.ended r = None
-                      then resp.trailers ()
+                      if has_trailers && Connection.ended r = None then
+                        resp.trailers ()
                       else return []
                     in
                     Connection.close_body ~trailers r;
@@ -790,7 +919,7 @@ module Make (R : RUNNER) = struct
                   try
                     if resp.status <> 101 then
                       invalid_arg "Httpd.Server: Upgrade requires status 101";
-                    let headers = head_of r resp in
+                    let headers = head_of r ~has_trailers:false resp in
                     Connection.upgrade r ~headers ~on_ready:(fun ok ->
                         match !waiter with
                         | Some k ->
@@ -850,13 +979,13 @@ module Make (R : RUNNER) = struct
                   | Empty | String _ ->
                       suppress
                       || resp.trailers == no_trailers
-                      || Connection.request_protocol r <> `Http2
+                      || not (Connection.supports_trailers r)
                   | Stream _ -> suppress
                   | Upgrade _ -> assert false
                 in
                 if sync_send then (
                   (try
-                     let headers = head_of r resp in
+                     let headers = head_of r ~has_trailers:false resp in
                      let body =
                        match resp.body with
                        | String s when not suppress -> s

@@ -418,6 +418,7 @@ let target r = r.target
 let headers r = r.headers
 let expect r = r.expect
 let request_protocol r = match r.q with Q1 _ -> `Http1 | Q2 _ -> `Http2
+let supports_trailers r = match r.q with Q2 _ -> true | Q1 _ -> not r.h1_0
 
 let https r =
   match r.conn.tls with
@@ -974,7 +975,10 @@ let flush r k =
 let close_body ?(trailers = []) r =
   validate_headers trailers;
   (match r.writer with
-  | W1 w -> H.Body.Writer.close w
+  | W1 w ->
+      if trailers <> [] then
+        H.Body.Writer.schedule_trailers w (H.Headers.of_list trailers);
+      H.Body.Writer.close w
   | W2 w ->
       (match r.q with
       | Q2 q when trailers <> [] -> (

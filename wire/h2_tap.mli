@@ -28,8 +28,8 @@ val feed : t -> string -> event list
     and [Header_block_too_large] are emitted as soon as the 9-byte frame
     header is read. *)
 
-val feed_bigstring : t -> Bigstringaf.t -> len:int -> event list
-(** The same, for the first [len] bytes of a bigstring. *)
+val feed_bigstring : ?off:int -> t -> Bigstringaf.t -> len:int -> event list
+(** The same, for [len] bytes of a bigstring starting at [off] (0 by default). *)
 
 val in_progress : t -> bool
 (** Whether a frame header, frame payload, or [HEADERS]/[CONTINUATION] block

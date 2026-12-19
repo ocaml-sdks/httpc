@@ -10,7 +10,16 @@ let is_token = Headers.is_name
 let is_field_value = Headers.is_value
 
 let is_digits s =
-  s <> "" && String.for_all (function '0' .. '9' -> true | _ -> false) s
+  let len = String.length s in
+  len > 0
+  &&
+  let rec go i =
+    if i = len then true
+    else
+      let c = String.unsafe_get s i in
+      c >= '0' && c <= '9' && go (i + 1)
+  in
+  go 0
 
 (* [n] is [lower], in any case. [lower] is in lower case. *)
 let equal_lower n lower =
@@ -18,7 +27,13 @@ let equal_lower n lower =
   len = String.length lower
   &&
   let rec from i =
-    i = len || (Char.lowercase_ascii n.[i] = lower.[i] && from (i + 1))
+    if i = len then true
+    else
+      let c = String.unsafe_get n i in
+      let c =
+        if c >= 'A' && c <= 'Z' then Char.unsafe_chr (Char.code c + 32) else c
+      in
+      c = String.unsafe_get lower i && from (i + 1)
   in
   from 0
 

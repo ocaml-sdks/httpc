@@ -404,6 +404,15 @@ module Client_connection : sig
     -> response_handler:response_handler
     -> Body.Writer.t
 
+  val request_with_string :
+     t
+    -> ?flush_headers_immediately:bool
+    -> Request.t
+    -> string
+    -> error_handler:error_handler
+    -> response_handler:response_handler
+    -> unit
+
   val next_read_operation : t -> [ `Read | `Yield | `Close ]
   (** [next_read_operation t] returns a value describing the next operation that
       the caller should conduct on behalf of the connection. *)

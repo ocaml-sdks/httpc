@@ -138,8 +138,7 @@ module Make (R : RUNNER) = struct
 
     type t = {
       r : Connection.request;
-      scope : R.scope;
-      read_timeout : float;
+      start_timer : (unit -> unit) -> unit -> unit;
       mutable eof : bool;
       mutable reading : bool;
       mutable stash : slice option;
@@ -192,10 +191,10 @@ module Make (R : RUNNER) = struct
                     in
                     b.final <- Some v;
                     give v));
-              if b.waiter <> None && Float.is_finite b.read_timeout then (
+              if b.waiter <> None then (
                 clear_timer ();
                 b.cancel_timer <-
-                  R.timer b.scope b.read_timeout (fun () ->
+                  b.start_timer (fun () ->
                       if !active then (
                         active := false;
                         b.cancel_timer <- ignore;
@@ -580,7 +579,7 @@ module Make (R : RUNNER) = struct
         in
         loop ()
 
-  let handle t r =
+  let handle t ~start_read_timer r =
     match Connection.expect r with
     | `Unsupported ->
         Connection.respond_string r ~status:417
@@ -591,8 +590,7 @@ module Make (R : RUNNER) = struct
         let body =
           {
             Body.r;
-            scope = t.scope;
-            read_timeout = t.config.read_timeout;
+            start_timer = start_read_timer;
             eof = false;
             reading = false;
             stash = None;
@@ -765,12 +763,16 @@ module Make (R : RUNNER) = struct
         in
         write_loop t c socket ~close ~arm_close_timer ~set_writing
           ~on_writer_idle ~start_write_timer ~stop_write_timer
-    | `Write strings ->
+    | (`Write _ | `Write_iovecs _) as op ->
         set_writing true;
-        let last =
-          Connection.is_closing c
-          && List.fold_left (fun n s -> n + String.length s) 0 strings <= 1024
+        let len =
+          match op with
+          | `Write strings ->
+              List.fold_left (fun n s -> n + String.length s) 0 strings
+          | `Write_iovecs iovecs ->
+              List.fold_left (fun n { Httpun.IOVec.len; _ } -> n + len) 0 iovecs
         in
+        let last = Connection.is_closing c && len <= 1024 in
         if last then arm_close_timer ();
         let timed_out = ref false in
         let armed_write =
@@ -787,8 +789,20 @@ module Make (R : RUNNER) = struct
               R.protect
                 (fun () ->
                   let* () =
-                    if last then R.write_last socket strings
-                    else R.write socket strings
+                    match op with
+                    | `Write strings ->
+                        if last then R.write_last socket strings
+                        else R.write socket strings
+                    | `Write_iovecs iovecs ->
+                        if last then
+                          let strings =
+                            List.map
+                              (fun { Httpun.IOVec.buffer; off; len } ->
+                                Bigstringaf.substring buffer ~off ~len)
+                              iovecs
+                          in
+                          R.write_last socket strings
+                        else R.write_iovecs socket iovecs
                   in
                   if not !timed_out then Connection.write_done c;
                   return ())
@@ -804,6 +818,12 @@ module Make (R : RUNNER) = struct
 
   type timer_mode = None_ | Initial | Partial_head | Idle
 
+  type read_deadline = {
+    at : float;
+    mutable live : bool;
+    mutable on_expiry : unit -> unit;
+  }
+
   let serve_connection ?external_tls t socket =
     if t.closed || t.draining || List.length t.conns >= t.config.max_connections
     then (
@@ -816,13 +836,16 @@ module Make (R : RUNNER) = struct
       let conn_draining = ref false in
       let closing = ref false in
       (* One lazy deadline timer per connection covers header_timeout,
-         idle_timeout, and write_timeout. Extending a deadline only updates a
-         float; a new R.timer is only armed when a deadline moves earlier than
-         [scheduled_at], avoiding per-request and per-write timer churn. *)
+         idle_timeout, write_timeout, and read_timeout. Extending a deadline
+         only updates a float or pushes onto a FIFO queue; a new R.timer is
+         only armed when a deadline moves earlier than [scheduled_at],
+         avoiding per-request, per-read, and per-write timer churn. *)
       let conn_mode = ref None_ in
       let conn_deadline = ref Float.infinity in
       let write_deadline = ref Float.infinity in
       let write_on_timeout = ref ignore in
+      let read_deadlines : read_deadline Queue.t = Queue.create () in
+      let read_cancelled = ref 0 in
       let scheduled_at = ref Float.infinity in
       let timer_cancel = ref ignore in
       let cancel_timer () =
@@ -832,10 +855,18 @@ module Make (R : RUNNER) = struct
         conn_deadline := Float.infinity;
         write_deadline := Float.infinity;
         write_on_timeout := ignore;
-        conn_mode := None_
+        conn_mode := None_;
+        Queue.iter
+          (fun d ->
+            d.live <- false;
+            d.on_expiry <- ignore)
+          read_deadlines;
+        Queue.clear read_deadlines;
+        read_cancelled := 0
       in
       let update_conn_timer_ref = ref (fun ~activity:_ () -> ()) in
       let maybe_finish_drain_ref = ref (fun () -> ()) in
+      let start_read_timer_ref = ref (fun _ -> ignore) in
       let c =
         Connection.create ?tls:t.tls ?external_tls ~protocols:t.config.protocols
           ~max_concurrent:t.config.max_concurrent_streams
@@ -846,7 +877,7 @@ module Make (R : RUNNER) = struct
             !update_conn_timer_ref ~activity:false ();
             R.spawn t.scope (fun () ->
                 R.protect
-                  (fun () -> handle t r)
+                  (fun () -> handle t ~start_read_timer:!start_read_timer_ref r)
                   ~finally:(fun () ->
                     in_flight := !in_flight - 1;
                     !update_conn_timer_ref ~activity:false ();
@@ -880,9 +911,27 @@ module Make (R : RUNNER) = struct
           entry.close_timer <-
             R.timer t.scope (Float.min 1. t.config.write_timeout) close)
       in
+      let rec drop_read_cancelled () =
+        match Queue.peek_opt read_deadlines with
+        | Some d when not d.live ->
+            ignore (Queue.pop read_deadlines : read_deadline);
+            decr read_cancelled;
+            drop_read_cancelled ()
+        | _ -> ()
+      in
+      let next_read_deadline () =
+        drop_read_cancelled ();
+        match Queue.peek_opt read_deadlines with
+        | Some d -> d.at
+        | None -> Float.infinity
+      in
       let rec ensure_timer () =
         if not !closing then
-          let next = Float.min !write_deadline !conn_deadline in
+          let next =
+            Float.min
+              (Float.min !write_deadline !conn_deadline)
+              (next_read_deadline ())
+          in
           if next < !scheduled_at then (
             !timer_cancel ();
             timer_cancel := ignore;
@@ -895,27 +944,63 @@ module Make (R : RUNNER) = struct
                     scheduled_at := Float.infinity;
                     on_timer ()))
       and on_timer () =
-        if not !closing then
+        if not !closing then (
           let now = R.now () in
-          if now >= !write_deadline then (
-            let f = !write_on_timeout in
-            write_deadline := Float.infinity;
-            write_on_timeout := ignore;
-            f ())
-          else if now >= !conn_deadline then (
-            let mode = !conn_mode in
-            conn_deadline := Float.infinity;
-            conn_mode := None_;
-            match mode with
-            | Initial | Partial_head ->
-                Connection.timeout c "header timeout";
-                arm_close_timer ()
-            | Idle ->
-                Connection.shutdown c;
-                arm_close_timer ()
-            | None_ -> ensure_timer ())
-          else ensure_timer ()
+          let rec due_reads acc =
+            drop_read_cancelled ();
+            match Queue.peek_opt read_deadlines with
+            | Some d when d.at <= now ->
+                ignore (Queue.pop read_deadlines : read_deadline);
+                d.live <- false;
+                let f = d.on_expiry in
+                d.on_expiry <- ignore;
+                due_reads (f :: acc)
+            | _ -> List.rev acc
+          in
+          let reads = due_reads [] in
+          List.iter (fun f -> f ()) reads;
+          if not !closing then
+            if now >= !write_deadline then (
+              let f = !write_on_timeout in
+              write_deadline := Float.infinity;
+              write_on_timeout := ignore;
+              f ())
+            else if now >= !conn_deadline then (
+              let mode = !conn_mode in
+              conn_deadline := Float.infinity;
+              conn_mode := None_;
+              match mode with
+              | Initial | Partial_head ->
+                  Connection.timeout c "header timeout";
+                  arm_close_timer ()
+              | Idle ->
+                  Connection.shutdown c;
+                  arm_close_timer ()
+              | None_ -> ensure_timer ())
+            else ensure_timer ())
       in
+      (start_read_timer_ref :=
+         if not (Float.is_finite t.config.read_timeout) then fun _ -> ignore
+         else fun on_expiry ->
+           let d =
+             { at = R.now () +. t.config.read_timeout; live = true; on_expiry }
+           in
+           Queue.push d read_deadlines;
+           ensure_timer ();
+           fun () ->
+             if d.live then (
+               d.live <- false;
+               d.on_expiry <- ignore;
+               incr read_cancelled;
+               let n = Queue.length read_deadlines in
+               if n > 32 && 2 * !read_cancelled > n then (
+                 let live = Queue.create () in
+                 Queue.iter
+                   (fun x -> if x.live then Queue.push x live)
+                   read_deadlines;
+                 Queue.clear read_deadlines;
+                 Queue.transfer live read_deadlines;
+                 read_cancelled := 0)));
       let start_write_timer on_timeout =
         write_on_timeout := on_timeout;
         write_deadline := R.now () +. t.config.write_timeout;

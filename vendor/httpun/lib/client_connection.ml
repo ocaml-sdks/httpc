@@ -64,7 +64,7 @@ let create ?(config = Config.default) () =
   let request_queue = Queue.create () in
   { config
   ; reader = Reader.response request_queue
-  ; writer = Writer.create ()
+  ; writer = Writer.create ~buffer_size:config.request_body_buffer_size ()
   ; request_queue
   }
 
@@ -106,6 +106,34 @@ let request
      wanna wake up the writer so that the function gets called. *)
   wakeup_writer t;
   request_body
+
+let request_with_string
+      t
+      ?(flush_headers_immediately = true)
+      request
+      body
+      ~error_handler
+      ~response_handler
+  =
+  (match Request.body_length request with
+  | `Fixed n when Int64.equal n (Int64.of_int (String.length body)) -> ()
+  | `Fixed _ | `Chunked | `Error `Bad_request ->
+    failwith "httpun.Client_connection.request_with_string: invalid body length");
+  let request_body = Body.Writer.create_empty ~writer:t.writer in
+  let respd =
+    Respd.create
+      ?body_string:(if body = "" then None else Some body)
+      ~error_handler
+      ~writer:t.writer
+      ~response_handler
+      request
+      request_body
+  in
+  let handle_now = Queue.is_empty t.request_queue in
+  Queue.push respd t.request_queue;
+  if handle_now then Respd.write_request respd;
+  if not flush_headers_immediately then Writer.yield t.writer;
+  wakeup_writer t
 
 let shutdown_reader t =
   if is_active t then Respd.close_response_body (current_respd_exn t);
@@ -186,7 +214,7 @@ let advance_request_queue t =
     match respd.state with
     | Uninitialized ->
       (* Only write request if it hasn't been written to the wire yet (e.g. via
-         * pipelining). *)
+       * pipelining). *)
       Respd.write_request respd;
       wakeup_writer t
     | _ -> ()

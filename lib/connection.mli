@@ -107,6 +107,15 @@ val next_write : t -> [ `Write of string list | `Yield | `Close ]
 (** [`Write strings]: write them all, in order, then call {!write_done}.
     [`Yield]: wait for {!on_writable}. [`Close]: the writing is over. *)
 
+val next_write_iovecs :
+  t ->
+  [ `Write of string list
+  | `Write_iovecs of Bigstringaf.t Httpun.IOVec.t list
+  | `Yield
+  | `Close ]
+(** As {!next_write}, returning bigstring slices directly when no in-process
+    TLS encryption is needed. *)
+
 val write_done : t -> unit
 (** The strings of the last [`Write] were written. *)
 
@@ -215,6 +224,7 @@ type response = { status : int; headers : (string * string) list }
 
 val request :
   ?upgrade:bool ->
+  ?body:string ->
   t ->
   meth:string ->
   target:string ->

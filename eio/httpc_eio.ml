@@ -317,6 +317,59 @@ module Make_runner (T : TLS) = struct
         | Eio.Cancel.Cancelled _ as e -> raise e
         | e -> failwith (message e))
 
+  let write_iovecs s iovecs =
+    match iovecs with
+    | [] -> ()
+    | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] -> (
+        try Eio.Flow.write s.flow [ Cstruct.of_bigarray buffer ~off ~len ] with
+        | Eio.Cancel.Cancelled _ as e -> raise e
+        | e -> failwith (message e))
+    | _ when s.flow == s.tcp -> (
+        try
+          Eio.Flow.write s.flow
+            (List.map
+               (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+                 Cstruct.of_bigarray buffer ~off ~len)
+               iovecs)
+        with
+        | Eio.Cancel.Cancelled _ as e -> raise e
+        | e -> failwith (message e))
+    | _ -> (
+        try
+          let wbuf = get_wbuf s in
+          let dst = wbuf.Cstruct.buffer in
+          let dst_base = wbuf.Cstruct.off in
+          let pos = ref 0 in
+          let flush_buf len =
+            if len > 0 then Eio.Flow.write s.flow [ Cstruct.sub wbuf 0 len ]
+          in
+          let write_one { Navette_wire.Httpun.IOVec.buffer; off; len } =
+            let soff = ref off in
+            let rem = ref len in
+            while !rem > 0 do
+              if !pos = 0 && !rem >= write_buf_size then (
+                Eio.Flow.write s.flow
+                  [ Cstruct.of_bigarray buffer ~off:!soff ~len:!rem ];
+                rem := 0)
+              else
+                let space = write_buf_size - !pos in
+                let take = min space !rem in
+                Bigstringaf.blit buffer ~src_off:!soff dst
+                  ~dst_off:(dst_base + !pos) ~len:take;
+                pos := !pos + take;
+                soff := !soff + take;
+                rem := !rem - take;
+                if !pos = write_buf_size then (
+                  flush_buf write_buf_size;
+                  pos := 0)
+            done
+          in
+          List.iter write_one iovecs;
+          flush_buf !pos
+        with
+        | Eio.Cancel.Cancelled _ as e -> raise e
+        | e -> failwith (message e))
+
   (* Not cancelled with the scope's switch, which would end the connection
      without TLS's close_notify, but given a second, in case the server no
      longer reads. *)

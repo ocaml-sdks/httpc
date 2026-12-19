@@ -1,7 +1,25 @@
 type t = (string * string) list
 
 (* [n] and [m] are the same name, in any case. *)
-let same n m = String.lowercase_ascii n = String.lowercase_ascii m
+let same n m =
+  let len = String.length n in
+  len = String.length m
+  &&
+  let rec go i =
+    if i = len then true
+    else
+      let a = String.unsafe_get n i and b = String.unsafe_get m i in
+      (a = b
+      ||
+      let a =
+        if a >= 'A' && a <= 'Z' then Char.unsafe_chr (Char.code a + 32) else a
+      and b =
+        if b >= 'A' && b <= 'Z' then Char.unsafe_chr (Char.code b + 32) else b
+      in
+      a = b)
+      && go (i + 1)
+  in
+  go 0
 
 let get h name =
   List.find_map (fun (n, v) -> if same n name then Some v else None) h
@@ -22,16 +40,36 @@ let set h name value =
   in
   go false h
 
-let is_tchar = function
-  | 'a' .. 'z'
-  | 'A' .. 'Z'
-  | '0' .. '9'
-  | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`'
-  | '|' | '~' ->
-      true
-  | _ -> false
+let tchar_table =
+  String.init 256 (fun code ->
+      match Char.chr code with
+      | 'a' .. 'z'
+      | 'A' .. 'Z'
+      | '0' .. '9'
+      | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_'
+      | '`' | '|' | '~' ->
+          '\001'
+      | _ -> '\000')
 
-let is_name s = s <> "" && String.for_all is_tchar s
+let is_name s =
+  let len = String.length s in
+  len > 0
+  &&
+  let rec go i =
+    if i = len then true
+    else
+      String.unsafe_get tchar_table (Char.code (String.unsafe_get s i))
+      <> '\000'
+      && go (i + 1)
+  in
+  go 0
 
 let is_value s =
-  String.for_all (fun c -> c = '\t' || (c >= ' ' && c <> '\127')) s
+  let len = String.length s in
+  let rec go i =
+    if i = len then true
+    else
+      let c = String.unsafe_get s i in
+      ((c >= ' ' && c <> '\127') || c = '\t') && go (i + 1)
+  in
+  go 0

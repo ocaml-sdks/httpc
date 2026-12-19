@@ -54,6 +54,10 @@ module type S = sig
 
   val write : socket -> string list -> unit io
 
+  val write_iovecs :
+    socket -> Bigstringaf.t Navette_httpun.IOVec.t list -> unit io
+  (** Writes bigstring slices directly without copying them to strings first. *)
+
   val write_last : socket -> string list -> unit io
   (** Writes the last bytes of a connection that is closing, a few dozen:
       TLS's closing message, after HTTP/2's GOAWAY frame, if any. A driver

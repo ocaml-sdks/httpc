@@ -34,8 +34,22 @@ type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
 (* Whether [s] contains [sub]. *)
 let contains s sub =
   let n = String.length s and m = String.length sub in
-  let rec at i = i + m <= n && (String.sub s i m = sub || at (i + 1)) in
-  at 0
+  if m = 0 then true
+  else if m > n then false
+  else
+    let first = String.unsafe_get sub 0 in
+    let limit = n - m in
+    let rec match_from i j =
+      j = m
+      || String.unsafe_get s (i + j) = String.unsafe_get sub j
+         && match_from i (j + 1)
+    in
+    let rec at i =
+      if i > limit then false
+      else if String.unsafe_get s i = first && match_from i 1 then true
+      else at (i + 1)
+    in
+    at 0
 
 type certificate = { chain : X509.Certificate.t list; key : X509.Private_key.t }
 
@@ -344,6 +358,7 @@ module Make (R : RUNNER) = struct
     mutable ready_once : bool;
     mutable reserved : int; (* given to requests not started on it yet *)
     mutable served : int;
+    mutable is_idle : bool;
     mutable idle_timer : (unit -> unit) option; (* cancels it *)
     mutable idle_ping : unit -> unit; (* cancels the next idle PING *)
     mutable busy_ping : (unit -> unit) option;
@@ -444,6 +459,7 @@ module Make (R : RUNNER) = struct
     proxy : https:bool -> host:string -> (Proxy.t option, string) result;
     scope : R.scope;
     hosts : (string, host) Hashtbl.t;
+    mutable last_host : host option;
     deadlines : (float, deadlines) Hashtbl.t; (* by duration *)
     mutable stats : stats;
     mutable closing : bool;
@@ -468,6 +484,7 @@ module Make (R : RUNNER) = struct
       proxy = Proxy.resolve config.proxy;
       scope;
       hosts = Hashtbl.create 8;
+      last_host = None;
       deadlines = Hashtbl.create 4;
       stats = no_stats;
       closing = false;
@@ -605,6 +622,7 @@ module Make (R : RUNNER) = struct
   let min_busy_ping = 10.
 
   let cancel_idle_timer conn =
+    conn.is_idle <- false;
     conn.idle_ping ();
     conn.idle_ping <- ignore;
     match conn.idle_timer with
@@ -690,7 +708,7 @@ module Make (R : RUNNER) = struct
   let max_hosts = 256
 
   let prune_hosts t =
-    if Hashtbl.length t.hosts > max_hosts then
+    if Hashtbl.length t.hosts > max_hosts then (
       let now = R.now () in
       let dead =
         Hashtbl.fold
@@ -702,7 +720,8 @@ module Make (R : RUNNER) = struct
             else acc)
           t.hosts []
       in
-      List.iter (Hashtbl.remove t.hosts) dead
+      List.iter (Hashtbl.remove t.hosts) dead;
+      if dead <> [] then t.last_host <- None)
 
   (* Connections open while waiters have none: over HTTP/1.1, one for each
      waiter; over HTTP/2, or before the protocol is known, one at a time,
@@ -798,7 +817,9 @@ module Make (R : RUNNER) = struct
             w.done_ <- true;
             conn.reserved <- conn.reserved + 1;
             conn.last_used <- R.now ();
-            cancel_idle_timer conn;
+            conn.is_idle <- false;
+            conn.idle_ping ();
+            conn.idle_ping <- ignore;
             let give = w.give in
             w.give <- ignore;
             give (Ok conn);
@@ -922,20 +943,25 @@ module Make (R : RUNNER) = struct
   and idle t h conn =
     cancel_busy_timer conn;
     if t.closing then shutdown conn
-    else if conn.idle_timer = None then (
+    else if not conn.is_idle then (
+      conn.is_idle <- true;
       conn.last_used <- R.now ();
       let http2 = Connection.protocol conn.c = Some `Http2 in
       let timeout =
         if http2 then t.config.http2_idle_timeout else conn.idle_timeout
       in
-      let cancel =
-        if Float.is_finite timeout then
-          R.timer t.scope timeout (fun () ->
-              conn.idle_timer <- None;
-              if unused conn then shutdown conn)
-        else ignore
-      in
-      conn.idle_timer <- Some cancel;
+      (if conn.idle_timer = None && Float.is_finite timeout then
+         let rec arm_idle d =
+           let cancel =
+             deadline t d (fun () ->
+                 conn.idle_timer <- None;
+                 if (not conn.gone) && (not conn.shut) && unused conn then
+                   let left = conn.last_used +. timeout -. R.now () in
+                   if left <= 0. then shutdown conn else arm_idle left)
+           in
+           conn.idle_timer <- Some cancel
+         in
+         arm_idle timeout);
       if http2 then idle_ping_later t h conn t.config.http2_idle_ping)
 
   (* An idle HTTP/2 connection is checked with a PING, after
@@ -948,7 +974,7 @@ module Make (R : RUNNER) = struct
       conn.idle_ping <-
         R.timer t.scope d (fun () ->
             conn.idle_ping <- ignore;
-            if conn.idle_timer <> None && unused conn then (
+            if conn.is_idle && unused conn then (
               if conn.suspect = None then (
                 check_alive t h conn;
                 if conn.suspect <> None then
@@ -1069,8 +1095,7 @@ module Make (R : RUNNER) = struct
                | None -> ());
              (* Freed a moment ago, as [idle] would record it: a waiting
                 request that may not be sent twice may take it. *)
-             if unused conn && conn.idle_timer = None then
-               conn.last_used <- R.now ();
+             if unused conn && not conn.is_idle then conn.last_used <- R.now ();
              (* Given to a request first: after [close], an idle connection
                 closes, and the request would open another, and so on. *)
              dispatch t h;
@@ -1163,6 +1188,7 @@ module Make (R : RUNNER) = struct
         ready_once = false;
         reserved = 0;
         served = 0;
+        is_idle = false;
         idle_timer = None;
         idle_ping = ignore;
         busy_ping = None;
@@ -1546,7 +1572,7 @@ module Make (R : RUNNER) = struct
         else read_loop conn
 
   and write_loop conn =
-    match Connection.next_write conn.c with
+    match Connection.next_write_iovecs conn.c with
     | `Close ->
         conn.writing <- false;
         maybe_close_socket conn;
@@ -1558,20 +1584,36 @@ module Make (R : RUNNER) = struct
               ignore)
         in
         write_loop conn
-    | `Write strings ->
+    | (`Write _ | `Write_iovecs _) as op ->
         let socket = Option.get conn.socket in
         (* What follows the shutdown of a connection is short, and the last
            of it. *)
-        let last =
-          conn.shut
-          && List.fold_left (fun n s -> n + String.length s) 0 strings <= 1024
+        let len =
+          match op with
+          | `Write strings ->
+              List.fold_left (fun n s -> n + String.length s) 0 strings
+          | `Write_iovecs iovecs ->
+              List.fold_left (fun n { Httpun.IOVec.len; _ } -> n + len) 0 iovecs
         in
+        let last = conn.shut && len <= 1024 in
         let* () =
           R.catch
             (fun () ->
               let* () =
-                if last then R.write_last socket strings
-                else R.write socket strings
+                match op with
+                | `Write strings ->
+                    if last then R.write_last socket strings
+                    else R.write socket strings
+                | `Write_iovecs iovecs ->
+                    if last then
+                      let strings =
+                        List.map
+                          (fun { Httpun.IOVec.buffer; off; len } ->
+                            Bigstringaf.substring buffer ~off ~len)
+                          iovecs
+                      in
+                      R.write_last socket strings
+                    else R.write_iovecs socket iovecs
               in
               Connection.write_done conn.c;
               return ())
@@ -1585,48 +1627,66 @@ module Make (R : RUNNER) = struct
   (* A host's connections, by the route too: a proxy's connections carry
      the http requests of every host, and a tunnel is to one host. *)
   let host ?(http1_only = false) t (u : Url.t) route =
-    let key =
-      match route with
-      | Direct ->
-          String.concat ""
-            [ string_of_bool u.https; "/"; u.host; "/"; string_of_int u.port ]
-      | Forward p -> "forward/" ^ p.key
-      | Tunnel p ->
-          Printf.sprintf "%b/%s/%d/tunnel/%s" u.https u.host u.port p.key
-      | Socks p ->
-          Printf.sprintf "%b/%s/%d/socks/%s" u.https u.host u.port p.key
-    in
-    let key = if http1_only then "http1/" ^ key else key in
-    match Hashtbl.find_opt t.hosts key with
-    | Some h -> h
-    | None ->
-        let name, port =
+    match t.last_host with
+    | Some h
+      when h.http1_only = http1_only
+           &&
+           match (route, h.route) with
+           | Direct, Direct ->
+               h.https = u.https && h.port = u.port
+               && String.equal h.name u.host
+           | Forward p, Forward q -> String.equal p.key q.key
+           | _ -> false ->
+        h
+    | _ ->
+        let key =
           match route with
-          | Forward p -> (p.host, p.port)
-          | Direct | Tunnel _ | Socks _ -> (u.host, u.port)
+          | Direct ->
+              String.concat ""
+                [
+                  string_of_bool u.https; "/"; u.host; "/"; string_of_int u.port;
+                ]
+          | Forward p -> "forward/" ^ p.key
+          | Tunnel p ->
+              Printf.sprintf "%b/%s/%d/tunnel/%s" u.https u.host u.port p.key
+          | Socks p ->
+              Printf.sprintf "%b/%s/%d/socks/%s" u.https u.host u.port p.key
         in
+        let key = if http1_only then "http1/" ^ key else key in
         let h =
-          {
-            https = u.https;
-            http1_only;
-            name;
-            port;
-            route;
-            conns = [];
-            waiters = Queue.create ();
-            down = None;
-            tickets = [];
-            protocol =
-              (if http1_only then `Http1
-               else if u.https then
-                 if not (allows t `Http2) then `Http1
-                 else if not (allows t `Http1) then `Http2
-                 else `Unknown
-               else if allows t `Http1 then `Http1
-               else `Http2);
-          }
+          match Hashtbl.find_opt t.hosts key with
+          | Some h -> h
+          | None ->
+              let name, port =
+                match route with
+                | Forward p -> (p.host, p.port)
+                | Direct | Tunnel _ | Socks _ -> (u.host, u.port)
+              in
+              let h =
+                {
+                  https = u.https;
+                  http1_only;
+                  name;
+                  port;
+                  route;
+                  conns = [];
+                  waiters = Queue.create ();
+                  down = None;
+                  tickets = [];
+                  protocol =
+                    (if http1_only then `Http1
+                     else if u.https then
+                       if not (allows t `Http2) then `Http1
+                       else if not (allows t `Http1) then `Http2
+                       else `Unknown
+                     else if allows t `Http1 then `Http1
+                     else `Http2);
+                }
+              in
+              Hashtbl.add t.hosts key h;
+              h
         in
-        Hashtbl.add t.hosts key h;
+        t.last_host <- Some h;
         h
 
   let close t =
@@ -1980,6 +2040,17 @@ module Make (R : RUNNER) = struct
       | Stream { length = Some n; _ } -> `Fixed n
       | Stream { length = None; _ } -> `Chunked
     in
+    let wait_continue =
+      (match req.body with Empty -> false | String _ | Stream _ -> true)
+      && expects_continue req.headers
+    in
+    let inline_body =
+      if wait_continue then None
+      else
+        match req.body with
+        | String s when String.length s <= body_piece -> Some s
+        | Empty | String _ | Stream _ -> None
+    in
     let body_ref = ref None in
     let settled = ref false in
     let* result =
@@ -1995,7 +2066,8 @@ module Make (R : RUNNER) = struct
           in
           let r =
             Connection.request conn.c ~upgrade:(upgrade <> None)
-              ~meth:(meth_to_string req.meth) ~target ~headers ~length
+              ?body:inline_body ~meth:(meth_to_string req.meth) ~target ~headers
+              ~length
               ~on_response:(fun (resp : Connection.response) ->
                 keep_alive t conn resp.headers;
                 settle (Ok resp))
@@ -2059,118 +2131,120 @@ module Make (R : RUNNER) = struct
                       check_alive t h conn))
           | _ -> ());
           let send_body () =
-            match req.body with
-            | Empty -> Connection.close_body r
-            | String s when String.length s <= body_piece ->
-                Connection.write r s;
-                Connection.close_body r
-            | String s ->
-                (* In pieces, each one progress once written. *)
-                let n = String.length s in
-                let stop_sending () =
-                  b.ended || Connection.body_closed r
-                  || (!settled && b.error <> None)
-                in
-                let rec pump off =
-                  if off >= n then (
-                    Connection.close_body r;
-                    return ())
-                  else if stop_sending () then return ()
-                  else
-                    let len = min body_piece (n - off) in
-                    Connection.write r (String.sub s off len);
-                    let* () =
-                      R.wait (fun k ->
-                          Connection.flush r k;
-                          ignore)
-                    in
-                    progress ();
-                    if stop_sending () then return () else pump (off + len)
-                in
-                R.spawn t.scope (fun () -> pump 0)
-            | Stream { next; length } ->
-                let written = ref 0L in
-                let body_error m =
-                  fail_with
-                    { sent = Connection.sent r; reused; reason = `Body m }
-                in
-                let stop_sending () =
-                  b.ended || Connection.body_closed r
-                  || (!settled && b.error <> None)
-                in
-                let rec pump () =
-                  if stop_sending () then return ()
-                  else
-                    let* chunk =
-                      R.catch
-                        (fun () ->
-                          let* c = next () in
-                          return (Ok c))
-                        (fun e -> return (Error e))
-                    in
+            if inline_body <> None then ()
+            else
+              match req.body with
+              | Empty -> Connection.close_body r
+              | String s when String.length s <= body_piece ->
+                  Connection.write r s;
+                  Connection.close_body r
+              | String s ->
+                  (* In pieces, each one progress once written. *)
+                  let n = String.length s in
+                  let stop_sending () =
+                    b.ended || Connection.body_closed r
+                    || (!settled && b.error <> None)
+                  in
+                  let rec pump off =
+                    if off >= n then (
+                      Connection.close_body r;
+                      return ())
+                    else if stop_sending () then return ()
+                    else
+                      let len = min body_piece (n - off) in
+                      Connection.write r (String.sub s off len);
+                      let* () =
+                        R.wait (fun k ->
+                            Connection.flush r k;
+                            ignore)
+                      in
+                      progress ();
+                      if stop_sending () then return () else pump (off + len)
+                  in
+                  R.spawn t.scope (fun () -> pump 0)
+              | Stream { next; length } ->
+                  let written = ref 0L in
+                  let body_error m =
+                    fail_with
+                      { sent = Connection.sent r; reused; reason = `Body m }
+                  in
+                  let stop_sending () =
+                    b.ended || Connection.body_closed r
+                    || (!settled && b.error <> None)
+                  in
+                  let rec pump () =
                     if stop_sending () then return ()
                     else
-                      match chunk with
-                      | Error e ->
-                          fail_with
-                            {
-                              sent = Connection.sent r;
-                              reused;
-                              reason =
-                                `Body
-                                  (match e with
-                                  | Failure m -> m
-                                  | e -> Printexc.to_string e);
-                            };
-                          return ()
-                      | Ok None -> (
-                          match length with
-                          | Some n when !written < n ->
-                              body_error
-                                (Printf.sprintf
-                                   "shorter than its length (%Ld of %Ld bytes)"
-                                   !written n);
-                              return ()
-                          | _ ->
-                              Connection.close_body r;
-                              return ())
-                      | Ok (Some "") ->
-                          (* Nothing to send; yield so a producer cannot starve
+                      let* chunk =
+                        R.catch
+                          (fun () ->
+                            let* c = next () in
+                            return (Ok c))
+                          (fun e -> return (Error e))
+                      in
+                      if stop_sending () then return ()
+                      else
+                        match chunk with
+                        | Error e ->
+                            fail_with
+                              {
+                                sent = Connection.sent r;
+                                reused;
+                                reason =
+                                  `Body
+                                    (match e with
+                                    | Failure m -> m
+                                    | e -> Printexc.to_string e);
+                              };
+                            return ()
+                        | Ok None -> (
+                            match length with
+                            | Some n when !written < n ->
+                                body_error
+                                  (Printf.sprintf
+                                     "shorter than its length (%Ld of %Ld \
+                                      bytes)"
+                                     !written n);
+                                return ()
+                            | _ ->
+                                Connection.close_body r;
+                                return ())
+                        | Ok (Some "") ->
+                            (* Nothing to send; yield so a producer cannot starve
                              other tasks. *)
-                          let* () = R.yield () in
-                          pump ()
-                      | Ok (Some s)
-                        when match length with
-                             | Some n ->
-                                 Int64.of_int (String.length s)
-                                 > Int64.sub n !written
-                             | None -> false ->
-                          body_error
-                            (Printf.sprintf "longer than its length (%Ld bytes)"
-                               (Option.get length));
-                          return ()
-                      | Ok (Some s) ->
-                          written :=
-                            Int64.add !written (Int64.of_int (String.length s));
-                          Connection.write r s;
-                          let* () =
-                            R.wait (fun k ->
-                                Connection.flush r k;
-                                ignore)
-                          in
-                          progress ();
-                          pump ()
-                in
-                R.spawn t.scope pump
+                            let* () = R.yield () in
+                            pump ()
+                        | Ok (Some s)
+                          when match length with
+                               | Some n ->
+                                   Int64.of_int (String.length s)
+                                   > Int64.sub n !written
+                               | None -> false ->
+                            body_error
+                              (Printf.sprintf
+                                 "longer than its length (%Ld bytes)"
+                                 (Option.get length));
+                            return ()
+                        | Ok (Some s) ->
+                            written :=
+                              Int64.add !written
+                                (Int64.of_int (String.length s));
+                            Connection.write r s;
+                            let* () =
+                              R.wait (fun k ->
+                                  Connection.flush r k;
+                                  ignore)
+                            in
+                            progress ();
+                            pump ()
+                  in
+                  R.spawn t.scope pump
           in
           (* [Expect: 100-continue]: over HTTP/1.1, the body waits for the
              server's 100, for a second at most, as curl does. When its
              response comes first, the body is not sent, and the
              connection closes after the response. *)
-          if
-            (match req.body with Empty -> false | String _ | Stream _ -> true)
-            && expects_continue req.headers
-          then (
+          if wait_continue then (
             let started = ref false and cancel_wait = ref ignore in
             let start v =
               if not !started then (

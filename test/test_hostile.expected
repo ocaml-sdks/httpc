@@ -152,7 +152,7 @@
   read 295708 bytes, at 2.3s
 == a header block larger than a frame (HTTP/2)
   error: FRAME_SIZE_ERROR (0x6)
-  read 16402 bytes, at 0s
+  read 32786 bytes, at 0s
 == a header of 4 KiB, then 16,000 references to it (HTTP/2)
   error: malformed response: headers larger than 256 KiB
   read 20045 bytes, at 0s
@@ -229,7 +229,7 @@
   read 182 bytes, at 0s
 == trailers larger than 256 KiB (HTTP/2)
   200, body: malformed response: headers larger than 256 KiB
-  read 278546 bytes, at 0s
+  read 294930 bytes, at 0s
 == trailers: a field of 4 KiB, then 16,000 references (HTTP/2)
   200, body: malformed response: trailers larger than 256 KiB
   200, body: malformed response: trailers larger than 256 KiB (on a reused connection)
@@ -247,7 +247,7 @@
   200, 2 bytes "ok", trailers Grpc-Status: "0"
   read 75 bytes, at 0s
 == a body without end, not read (HTTP/1.1)
-  200, the client took 16 KiB in 5 s
+  200, the client took 32 KiB in 5 s
   then: it flows
 == a body without end, not read (HTTP/2)
   200, the client took 8020 KiB in 5 s
@@ -288,7 +288,7 @@
 == POST: the frames sent (HTTP/2)
   200, 2 bytes "ok"
   read 57 bytes, at 0s
-  sent: HEADERS/4 DATA/0 DATA/1
+  sent: HEADERS/4 DATA/1
 == x-plain: the sizes of two HEADERS frames (HTTP/2)
   200, 2 bytes "ok"
   200, 2 bytes "ok"
@@ -320,7 +320,7 @@
   read 96 bytes, at 0s
   48, 38
 == PINGs, 4,000 at a time, and the acknowledgements never read (HTTP/2)
-  error: the server sent 10891 PING or SETTINGS frames without reading their acknowledgements
+  error: the server sent 11855 PING or SETTINGS frames without reading their acknowledgements
   read 204018 bytes, at 0.2s
 == 10,001 SETTINGS, and the acknowledgements never read (HTTP/2)
   error: the server sent 10001 PING or SETTINGS frames without reading their acknowledgements

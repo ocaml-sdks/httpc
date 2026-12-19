@@ -62,7 +62,12 @@ type codec = {
   read : Bigstringaf.t -> off:int -> len:int -> int;
   read_eof : Bigstringaf.t -> off:int -> len:int -> int;
   yield_reader : (unit -> unit) -> unit;
-  next_write_operation : unit -> [ `Write of string list | `Yield | `Close ];
+  next_write_operation :
+    unit ->
+    [ `Write of string list
+    | `Write_iovecs of Bigstringaf.t H.IOVec.t list
+    | `Yield
+    | `Close ];
   report_write_result : [ `Ok of int | `Closed ] -> unit;
   yield_writer : (unit -> unit) -> unit;
   codec_shutdown : unit -> unit;
@@ -165,9 +170,13 @@ and t = {
   mutable plain : Bigstringaf.t; (* decrypted bytes the codec has not taken *)
   mutable plain_off : int;
   mutable plain_len : int;
+  mutable direct_read : bool; (* next_read handed out [plain] directly *)
   mutable pins : int;
       (* chunks given that are slices of [plain], which must stay as they
          are: [plain] is then not compacted (see [read_body_slice]) *)
+  mutable prev_plain : (Bigstringaf.t * int) option;
+      (* previous [plain] buffer still pinned by callers, with its pin count *)
+  mutable spare : Bigstringaf.t option; (* reusable buffer for pinned swaps *)
   mutable handed : bool; (* see [handed_over] *)
   mutable writing : int option; (* the codec's bytes in the write in flight *)
   mutable taken : int; (* the codec's bytes taken for writing *)
@@ -458,12 +467,7 @@ let h1_codec h1 =
     next_write_operation =
       (fun () ->
         match H.Client_connection.next_write_operation h1 with
-        | `Write iovecs ->
-            `Write
-              (List.map
-                 (fun { H.IOVec.buffer; off; len } ->
-                   Bigstringaf.substring buffer ~off ~len)
-                 iovecs)
+        | `Write iovecs -> `Write_iovecs iovecs
         | `Yield -> `Yield
         | `Close _ -> `Close);
     report_write_result = H.Client_connection.report_write_result h1;
@@ -485,12 +489,7 @@ let h2_codec h2 =
     next_write_operation =
       (fun () ->
         match H2.Client_connection.next_write_operation h2 with
-        | `Write iovecs ->
-            `Write
-              (List.map
-                 (fun { H2.IOVec.buffer; off; len } ->
-                   Bigstringaf.substring buffer ~off ~len)
-                 iovecs)
+        | `Write iovecs -> `Write_iovecs iovecs
         | `Yield -> `Yield
         | `Close _ -> `Close);
     report_write_result = H2.Client_connection.report_write_result h2;
@@ -586,10 +585,13 @@ let create
       tls = tls_state;
       out;
       raw = Bigstringaf.create 0x4000;
-      plain = Bigstringaf.create 0x4000;
+      plain = Bigstringaf.create 0x10000;
       plain_off = 0;
       plain_len = 0;
+      direct_read = false;
       pins = 0;
+      prev_plain = None;
+      spare = None;
       handed = false;
       writing = None;
       taken = 0;
@@ -625,15 +627,22 @@ let create
 (* The bytes waiting move to the start of [plain], to make room for [room]
    bytes more after them. While a caller holds a slice of [plain], they go
    to a new buffer instead, and the old one is left to the caller. *)
-let default_buf_size = 0x4000
+let read_size = 0x8000
+let default_buf_size = 0x10000
+
+let take_spare t need =
+  match t.spare with
+  | Some b when Bigstringaf.length b >= need ->
+      t.spare <- None;
+      b
+  | _ -> Bigstringaf.create need
 
 let compact ?(room = 0) t =
   if t.pins > 0 then (
-    let fresh =
-      Bigstringaf.create (max default_buf_size (t.plain_len + room))
-    in
+    let fresh = take_spare t (max default_buf_size (t.plain_len + room)) in
     Bigstringaf.blit t.plain ~src_off:t.plain_off fresh ~dst_off:0
       ~len:t.plain_len;
+    t.prev_plain <- Some (t.plain, t.pins);
     t.plain <- fresh;
     t.plain_off <- 0;
     t.pins <- 0)
@@ -641,12 +650,26 @@ let compact ?(room = 0) t =
     t.plain_len = 0 && room <= default_buf_size
     && Bigstringaf.length t.plain > default_buf_size
   then (
-    t.plain <- Bigstringaf.create default_buf_size;
+    t.plain <- take_spare t default_buf_size;
     t.plain_off <- 0)
   else if t.plain_off > 0 then (
     Bigstringaf.blit t.plain ~src_off:t.plain_off t.plain ~dst_off:0
       ~len:t.plain_len;
     t.plain_off <- 0)
+
+let make_plain_room t n =
+  if t.pins = 0 && t.plain_len = 0 then t.plain_off <- 0;
+  if t.plain_off + t.plain_len + n > Bigstringaf.length t.plain then (
+    compact ~room:n t;
+    if t.plain_off + t.plain_len + n > Bigstringaf.length t.plain then (
+      let bigger =
+        Bigstringaf.create
+          (max (2 * Bigstringaf.length t.plain) (t.plain_len + n))
+      in
+      Bigstringaf.blit t.plain ~src_off:t.plain_off bigger ~dst_off:0
+        ~len:t.plain_len;
+      t.plain <- bigger;
+      t.plain_off <- 0))
 
 (* Plain bytes from the server: decrypted by ocaml-tls, or the first [n]
    bytes of the reading buffer, as the socket gave them (no TLS, or the
@@ -947,7 +970,29 @@ let feed t data =
         append_plain t data;
         pump t)
 
+let feed_plain t ~off ~len =
+  match t.proto with
+  | P2 h ->
+      if t.failure = None then
+        let events = H2_tap.feed_bigstring ~off h.tap t.plain ~len in
+        if List.mem H2_tap.Header_block_too_large events then
+          fail_malformed t
+            (Printf.sprintf "headers larger than %d KiB" (max_head / 1024))
+        else (
+          if
+            List.exists (function H2_tap.Goaway _ -> true | _ -> false) events
+          then h.goaway_received <- true;
+          scan t events;
+          pump t;
+          tap_events t h events)
+  | P1 _ -> (
+      match t.head with
+      | Some scanned -> if t.failure = None then head_bytes t scanned
+      | None -> pump t)
+  | Pending -> if t.failure = None then pump t
+
 let read_eof t =
+  t.direct_read <- false;
   if not t.eof then (
     t.eof <- true;
     (* A head cut short: httpun takes its bytes, then says so. It may take
@@ -985,6 +1030,15 @@ let close_tls t =
       t.tls <- Tls_closed
   | No_tls | Tls_closed -> ()
 
+let read_from_socket t =
+  if t.tls = No_tls && t.proxy_tls = None then (
+    make_plain_room t read_size;
+    t.direct_read <- true;
+    `Read (t.plain, t.plain_off + t.plain_len, read_size))
+  else (
+    t.direct_read <- false;
+    `Read (t.raw, 0, Bigstringaf.length t.raw))
+
 let rec next_read t =
   if t.reading_ended then `Close
   else if
@@ -1000,7 +1054,7 @@ let rec next_read t =
     `Close)
   else
     match t.codec with
-    | None -> `Read (t.raw, 0, Bigstringaf.length t.raw)
+    | None -> read_from_socket t
     | Some c -> (
         match c.next_read_operation () with
         | `Close ->
@@ -1011,9 +1065,8 @@ let rec next_read t =
             if t.plain_len > 0 then (
               let before = t.plain_len in
               pump t;
-              if t.plain_len < before then next_read t
-              else `Read (t.raw, 0, Bigstringaf.length t.raw))
-            else `Read (t.raw, 0, Bigstringaf.length t.raw))
+              if t.plain_len < before then next_read t else read_from_socket t)
+            else read_from_socket t)
 
 let on_readable t k =
   match t.codec with Some c -> c.yield_reader k | None -> k ()
@@ -1127,6 +1180,12 @@ let proxy_tls_failed t p msg =
 
 let read_done t n =
   if n <= 0 then read_eof t
+  else if t.direct_read then (
+    t.direct_read <- false;
+    t.heard <- true;
+    let at = t.plain_off + t.plain_len in
+    t.plain_len <- t.plain_len + n;
+    feed_plain t ~off:at ~len:n)
   else
     match t.proxy_tls with
     | None -> received t (Big (t.raw, n))
@@ -1176,6 +1235,11 @@ let wait_codec t c =
         t.codec_writer_waiting <- false;
         wake_writer t))
 
+let strings_of_iovecs iovecs =
+  List.map
+    (fun { H.IOVec.buffer; off; len } -> Bigstringaf.substring buffer ~off ~len)
+    iovecs
+
 let next_write_inner t =
   if not (Queue.is_empty t.out) then take_out t 0
   else
@@ -1191,6 +1255,26 @@ let next_write_inner t =
         if Queue.is_empty t.out then `Close else take_out t 0
     | (No_tls | Established _), Some c -> (
         match c.next_write_operation () with
+        | `Write_iovecs iovecs -> (
+            let n =
+              List.fold_left (fun acc { H.IOVec.len; _ } -> acc + len) 0 iovecs
+            in
+            match t.tls with
+            | Established st -> (
+                match
+                  Tls.Engine.send_application_data st (strings_of_iovecs iovecs)
+                with
+                | Some (st, record) ->
+                    t.tls <- Established st;
+                    Queue.push record t.out;
+                    take_out t n
+                | None ->
+                    fail t "TLS: cannot send";
+                    `Close)
+            | _ ->
+                t.writing <- Some n;
+                t.taken <- t.taken + n;
+                `Write_iovecs iovecs)
         | `Write data -> (
             let n = List.fold_left (fun n s -> n + String.length s) 0 data in
             match t.tls with
@@ -1216,7 +1300,7 @@ let next_write_inner t =
 (* Under the proxy's TLS: what the connection writes, encrypted, after the
    records waiting; and its close_notify once the connection's writing is
    over. *)
-let next_write t =
+let next_write_iovecs t =
   match t.proxy_tls with
   | None -> next_write_inner t
   | Some p when not (Queue.is_empty p.records) ->
@@ -1225,7 +1309,12 @@ let next_write t =
       `Write records
   | Some { state = None; _ } -> `Close
   | Some ({ state = Some st; _ } as p) -> (
-      match next_write_inner t with
+      let op =
+        match next_write_inner t with
+        | `Write_iovecs iovecs -> `Write (strings_of_iovecs iovecs)
+        | (`Write _ | `Yield | `Close) as w -> w
+      in
+      match op with
       | `Write strings when List.exists (fun s -> s <> "") strings -> (
           match Tls.Engine.send_application_data st strings with
           | Some (st, record) ->
@@ -1248,6 +1337,11 @@ let next_write t =
             let _, alert = Tls.Engine.send_close_notify st in
             p.state <- None;
             `Write [ alert ])
+
+let next_write t =
+  match next_write_iovecs t with
+  | `Write_iovecs iovecs -> `Write (strings_of_iovecs iovecs)
+  | (`Write _ | `Yield | `Close) as w -> w
 
 let write_done t =
   match t.writing with
@@ -1433,8 +1527,8 @@ let switch t r =
 
 let write_failure t = t.write_failure
 
-let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
-    ~on_error =
+let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
+    ~on_response ~on_error =
   if not (can_take t) then
     invalid_arg "Httpc.Connection.request: the connection cannot take it";
   if upgrade && protocol t <> Some `Http1 then
@@ -1479,7 +1573,7 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
   Hashtbl.replace t.active r.id r;
   (match t.proto with
   | Pending -> assert false
-  | P1 h1 ->
+  | P1 h1 -> (
       let headers =
         match length with
         | `Fixed n -> headers @ [ ("Content-Length", Int64.to_string n) ]
@@ -1536,10 +1630,17 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
               r.reader <- Some (R1 body);
               r.on_response { status = H.Status.to_code resp.status; headers }
       in
-      r.writer <-
-        W1
-          (H.Client_connection.request h1 req ~flush_headers_immediately:true
-             ~error_handler ~response_handler)
+      match body with
+      | Some s ->
+          H.Client_connection.request_with_string h1 req s
+            ~flush_headers_immediately:true ~error_handler ~response_handler;
+          r.body_closed <- true
+      | None ->
+          r.writer <-
+            W1
+              (H.Client_connection.request h1 req
+                 ~flush_headers_immediately:true ~error_handler
+                 ~response_handler))
   | P2 h ->
       let req =
         H2.Request.create
@@ -1618,17 +1719,21 @@ let request ?(upgrade = false) t ~meth ~target ~headers ~length ~on_response
           | None -> r.trailers <- trailers
           | Some m -> cancel_h2_error m
       in
-      (* A request without a body ends with its HEADERS frame, not with an
-         empty DATA frame, which some servers, such as lighttpd, take for a
-         body that a GET must not have. *)
-      let end_stream =
-        match length with
-        | `None | `Fixed 0L -> true
-        | `Fixed _ | `Chunked -> false
-      in
       let w =
-        H2.Client_connection.request h.h2 ~flush_headers_immediately:true
-          ~end_stream ~trailers_handler req ~error_handler ~response_handler
+        match body with
+        | Some s ->
+            r.body_closed <- true;
+            H2.Client_connection.request_with_string h.h2 req s
+              ~flush_headers_immediately:true ~trailers_handler ~error_handler
+              ~response_handler
+        | None ->
+            let end_stream =
+              match length with
+              | `None | `Fixed 0L -> true
+              | `Fixed _ | `Chunked -> false
+            in
+            H2.Client_connection.request h.h2 ~flush_headers_immediately:true
+              ~end_stream ~trailers_handler req ~error_handler ~response_handler
       in
       if not r.ended then r.writer <- W2 w);
   wake_writer t;
@@ -1704,9 +1809,18 @@ let close_body r =
    read ([pin]); one that comes before is h2's copy. *)
 let unpin r =
   match r.pin with
-  | Some b ->
+  | Some b -> (
       r.pin <- None;
       if b == r.conn.plain then r.conn.pins <- r.conn.pins - 1
+      else
+        match r.conn.prev_plain with
+        | Some (pb, n) when b == pb ->
+            if n <= 1 then (
+              r.conn.prev_plain <- None;
+              if Bigstringaf.length pb <= default_buf_size then
+                r.conn.spare <- Some pb)
+            else r.conn.prev_plain <- Some (pb, n - 1)
+        | _ -> ())
   | None -> ()
 
 let read_body_slice r ~on_chunk ~on_eof =

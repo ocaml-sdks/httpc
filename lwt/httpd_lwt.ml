@@ -108,6 +108,36 @@ module Runner = struct
       (function
         | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
 
+  let write_iovecs s iovecs =
+    let strings =
+      match iovecs with
+      | [] -> []
+      | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
+          [ Bigstringaf.substring buffer ~off ~len ]
+      | _ ->
+          let total =
+            List.fold_left
+              (fun n { Navette_wire.Httpun.IOVec.len; _ } -> n + len)
+              0 iovecs
+          in
+          if total <= 65536 then (
+            let dst = Bytes.create total in
+            let pos = ref 0 in
+            List.iter
+              (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+                Bigstringaf.blit_to_bytes buffer ~src_off:off dst ~dst_off:!pos
+                  ~len;
+                pos := !pos + len)
+              iovecs;
+            [ Bytes.unsafe_to_string dst ])
+          else
+            List.map
+              (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+                Bigstringaf.substring buffer ~off ~len)
+              iovecs
+    in
+    write s strings
+
   let write_last = write
 
   let close s =

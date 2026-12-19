@@ -18,7 +18,12 @@ type codec = {
   read : Bigstringaf.t -> off:int -> len:int -> int;
   read_eof : Bigstringaf.t -> off:int -> len:int -> int;
   yield_reader : (unit -> unit) -> unit;
-  next_write_operation : unit -> [ `Write of string list | `Yield | `Close ];
+  next_write_operation :
+    unit ->
+    [ `Write of string list
+    | `Write_iovecs of Bigstringaf.t H.IOVec.t list
+    | `Yield
+    | `Close ];
   report_write_result : [ `Ok of int | `Closed ] -> unit;
   yield_writer : (unit -> unit) -> unit;
   goaway : ?error:H2.Error_code.t -> ?reason:string -> unit -> unit;
@@ -1041,8 +1046,15 @@ let h1_codec t =
     H.Body.Writer.write_string w body;
     H.Body.Writer.close w
   in
+  let h1_config =
+    {
+      H.Config.default with
+      response_buffer_size = 0x4000;
+      response_body_buffer_size = 0x4000;
+    }
+  in
   let c =
-    H.Server_connection.create ~error_handler (fun q ->
+    H.Server_connection.create ~config:h1_config ~error_handler (fun q ->
         let r = request_of_h1 t q in
         t.active <- r :: t.active;
         after_codec t (fun () -> t.on_request r))
@@ -1055,11 +1067,7 @@ let h1_codec t =
     next_write_operation =
       (fun () ->
         match H.Server_connection.next_write_operation c with
-        | `Write iovecs ->
-            `Write
-              (strings_of_iovecs
-                 (fun { H.IOVec.buffer; off; len } -> (buffer, off, len))
-                 iovecs)
+        | `Write iovecs -> `Write_iovecs iovecs
         | `Yield -> `Yield
         | `Close _ -> `Close);
     report_write_result = H.Server_connection.report_write_result c;
@@ -1112,11 +1120,7 @@ let h2_codec t =
     next_write_operation =
       (fun () ->
         match H2.Server_connection.next_write_operation c with
-        | `Write iovecs ->
-            `Write
-              (strings_of_iovecs
-                 (fun { H2.IOVec.buffer; off; len } -> (buffer, off, len))
-                 iovecs)
+        | `Write iovecs -> `Write_iovecs iovecs
         | `Yield -> `Yield
         | `Close _ -> `Close);
     report_write_result = H2.Server_connection.report_write_result c;
@@ -1149,8 +1153,7 @@ let tap_bytes t ~off ~len =
   match t.tap with
   | None -> ()
   | Some tap when t.failure = None && len > 0 ->
-      let bs = if off = 0 then t.plain else Bigstringaf.sub t.plain ~off ~len in
-      let events = H2_tap.feed_bigstring tap bs ~len in
+      let events = H2_tap.feed_bigstring ~off tap t.plain ~len in
       handle_tap_events t events
   | Some _ -> ()
 
@@ -1493,6 +1496,30 @@ let rec next_write t =
     | Some c -> (
         let op, changed = in_codec_changed t c.next_write_operation in
         match op with
+        | `Write_iovecs iovecs -> (
+            let n =
+              List.fold_left (fun acc { H.IOVec.len; _ } -> acc + len) 0 iovecs
+            in
+            match t.tls with
+            | No_tls | External_tls ->
+                t.codec_bytes <- n;
+                t.writer_at_yield <- false;
+                `Write_iovecs iovecs
+            | Tls _ | Tls_closed ->
+                let strings =
+                  strings_of_iovecs
+                    (fun { H.IOVec.buffer; off; len } -> (buffer, off, len))
+                    iovecs
+                in
+                let out = encrypt t strings in
+                if n > 0 && out = [] then (
+                  fail t "TLS: cannot send";
+                  end_writing t;
+                  `Close)
+                else (
+                  t.codec_bytes <- n;
+                  t.writer_at_yield <- false;
+                  `Write out))
         | `Write strings ->
             let n = List.fold_left (fun n s -> n + String.length s) 0 strings in
             let out = encrypt t strings in

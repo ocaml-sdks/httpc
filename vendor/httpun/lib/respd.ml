@@ -17,6 +17,7 @@ end
 
 type t =
   { request : Request.t
+  ; body_string : string option
   ; request_body : Body.Writer.t
   ; response_handler : Response.t -> Body.Reader.t -> unit
   ; error_handler : error -> unit
@@ -26,7 +27,14 @@ type t =
   ; mutable persistent : bool
   }
 
-let create ~error_handler ~writer ~response_handler request request_body =
+let create
+      ?body_string
+      ~error_handler
+      ~writer
+      ~response_handler
+      request
+      request_body
+  =
   let handler t =
    fun response body ->
     let t = Lazy.force t in
@@ -46,6 +54,7 @@ let create ~error_handler ~writer ~response_handler request request_body =
   let rec t =
     lazy
       { request
+      ; body_string
       ; request_body
       ; response_handler = handler t
       ; error_handler
@@ -61,6 +70,9 @@ let request { request; _ } = request
 
 let write_request t =
   Writer.write_request t.writer t.request;
+  (match t.body_string with
+  | Some s when String.length s > 0 -> Writer.write_string t.writer s
+  | _ -> ());
   t.state <- Awaiting_response
 
 let report_error t error =

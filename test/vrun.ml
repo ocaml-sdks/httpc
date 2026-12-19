@@ -321,6 +321,13 @@ and write_server s strings =
     List.iter (Server.input s.server) strings;
     return ())
 
+let write_iovecs s iovecs =
+  write s
+    (List.map
+       (fun { Httpun.IOVec.buffer; off; len } ->
+         Bigstringaf.substring buffer ~off ~len)
+       iovecs)
+
 let write_last = write
 
 let rec close s =

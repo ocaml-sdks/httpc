@@ -103,9 +103,13 @@ WebSockets.
 HTTP/2, over TLS or in clear, written as httpc is: once, without I/O, in
 a functor over the driver's runner. A handler takes a request and
 returns its response; both bodies stream, and wait for their reader.
-Each runtime package above provides its driver (`Httpd_eio`, `Httpd_lwt`,
-`Httpd_async`, `Httpd_eio_ssl`, `Httpd_lwt_ssl`) with `create`, `serve`,
-and `listen` on a listening socket.
+It supports `Expect: 100-continue`, HTTP/1.1 `101` protocol upgrades,
+HTTP/1.1 and HTTP/2 trailers, optional gzip/deflate response compression
+(`compress`), default TLS 1.3 session resumption, HTTP/2 control/reset
+rate limiting, and graceful draining. Each runtime package above provides
+its driver (`Httpd_eio`, `Httpd_lwt`, `Httpd_async`, `Httpd_eio_ssl`,
+`Httpd_lwt_ssl`) with `create`, `serve`, and `listen` on a listening
+socket.
 
 ## Testing
 
@@ -117,11 +121,14 @@ The tests also replay the inputs found by fuzzing, under `fuzz/`, and a
 daily workflow keeps fuzzing. Servers that https must refuse, such as
 one with an expired certificate or an old TLS version, are tried with
 both TLS libraries. `checks/badssl`, run by hand, tries the servers of
-badssl.com.
+badssl.com, and `checks/interop` runs external `curl`, `openssl s_client`,
+and (when installed) `h2spec` interop checks against `httpd`.
 
-There are two benchmarks. `bench/run.sh` compares ocaml-tls with OpenSSL
-against lighttpd. `bench/run_h2.sh` compares HTTP/2 transfers with those
-of Go's net/http.
+Benchmarks live under `bench/`: `bench/bench_httpd.exe` measures
+throughput, latency, and allocation across Eio, Lwt, Async, ocaml-tls,
+and OpenSSL; `bench/run.sh` compares ocaml-tls with OpenSSL against
+lighttpd; and `bench/run_h2.sh` compares HTTP/2 transfers with Go's
+`net/http`.
 
 ## Building
 

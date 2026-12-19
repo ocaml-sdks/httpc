@@ -4,12 +4,11 @@
 
 The first version.
 
-- `navette-kit`, `Navette_kit`: what httpc shares with the server to
-  come, httpd. Methods (`Method`, whose type is httpc's `meth`), headers
-  as a list of pairs (`Headers`), and the parser of absolute http and
-  https URLs (`Url`), which keeps the target as written. It depends on
-  nothing but the standard library, and works with js_of_ocaml and
-  wasm_of_ocaml.
+- `navette-kit`, `Navette_kit`: what httpc and httpd share. Methods
+  (`Method`, whose type is httpc's `meth`), headers as a list of pairs
+  (`Headers`), and the parser of absolute http and https URLs (`Url`),
+  which keeps the target as written. It depends on nothing but the
+  standard library, and works with js_of_ocaml and wasm_of_ocaml.
 - `navette-wire`: httpc's copies of httpun and h2, from forks with fixes
   not released upstream, under other names, the signature of the
   drivers' runners (`Runner.S`), and a reader of the HTTP/2 frames that
@@ -18,9 +17,14 @@ The first version.
 - `httpd`, `Httpd.Server`: an HTTP server for HTTP/1.1 and HTTP/2, over
   TLS (ALPN) or in clear (HTTP/2 by prior knowledge), written without
   I/O in a functor over the runner. A handler returns a response for a
-  request; both bodies stream with back-pressure; trailers over HTTP/2; a
-  handler that fails gets a 500, a body that fails ends its response. No
-  driver yet.
+  request; both bodies stream with back-pressure; response and request
+  trailers over HTTP/1.1 (chunked) and HTTP/2; `Expect: 100-continue`
+  handling; HTTP/1.1 `101 Switching Protocols` upgrades (`upgrade`);
+  optional gzip/deflate response compression (`compress` /
+  `compress_response`, with `Accept-Encoding` negotiation, `Vary`, and
+  ETag weakening); default TLS 1.3 session resumption (`ticket_cache`);
+  HTTP/2 control/reset rate limiting; graceful `drain` and `close`; a
+  handler that fails gets a 500, and a body that fails ends its response.
 - `httpc`: the connections, the pool and the client, written once
   without I/O and run by the drivers below.
   - HTTP/1.1 over httpun and HTTP/2 over h2, as ALPN chooses, both
@@ -68,23 +72,21 @@ The first version.
     short delay apart, the first connection winning.
   - Connections handed over after `101 Switching Protocols`, for a
     WebSocket for instance (`upgrade`).
-- Each driver below has a `create` of its own, and the functions of
-  `Httpc.Client.S`, which every driver shares.
-- A package per concurrency library, which will hold httpd's driver too;
-  httpc's is its library `httpc`:
-- `navette-eio`, `navette-eio.httpc`, `Httpc_eio`: the driver for Eio,
-  with ocaml-tls.
-- `navette-lwt`, `navette-lwt.httpc`, `Httpc_lwt`: the driver for Lwt,
-  with ocaml-tls.
-- `navette-async`, `navette-async.httpc`, `Httpc_async`: the driver for
-  Async, with ocaml-tls.
-- `navette-lwt-ssl`, `navette-lwt-ssl.httpc`, `Httpc_lwt_ssl`:
-  `Httpc_lwt` with OpenSSL, through
-  ocaml-ssl and lwt_ssl. A context that the caller makes is used as it
-  is, but every connection checks that OpenSSL verified the server's
-  certificate and name; `configure` gives such a context httpc's
-  settings.
-- `navette-eio-ssl`, `navette-eio-ssl.httpc`, `Httpc_eio_ssl`:
-  `Httpc_eio` with OpenSSL, through
+- Each driver package below provides both client (`httpc`, implementing
+  `Httpc.Client.S`) and server (`httpd`, implementing `Httpd.Server.S`)
+  libraries for its concurrency runtime:
+- `navette-eio`: `navette-eio.httpc` (`Httpc_eio`) and `navette-eio.httpd`
+  (`Httpd_eio`), for Eio with ocaml-tls.
+- `navette-lwt`: `navette-lwt.httpc` (`Httpc_lwt`) and `navette-lwt.httpd`
+  (`Httpd_lwt`), for Lwt with ocaml-tls.
+- `navette-async`: `navette-async.httpc` (`Httpc_async`) and
+  `navette-async.httpd` (`Httpd_async`), for Async with ocaml-tls.
+- `navette-lwt-ssl`: `navette-lwt-ssl.httpc` (`Httpc_lwt_ssl`) and
+  `navette-lwt-ssl.httpd` (`Httpd_lwt_ssl`), for Lwt with OpenSSL through
+  ocaml-ssl and lwt_ssl. A client context that the caller makes is used as
+  it is, but every connection checks that OpenSSL verified the server's
+  certificate and name; `configure` gives such a context httpc's settings.
+- `navette-eio-ssl`: `navette-eio-ssl.httpc` (`Httpc_eio_ssl`) and
+  `navette-eio-ssl.httpd` (`Httpd_eio_ssl`), for Eio with OpenSSL through
   ocaml-ssl and eio-ssl. Not on opam until eio-ssl is released for
   Eio 1.4.

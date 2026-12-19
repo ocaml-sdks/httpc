@@ -2,7 +2,7 @@
 
 httpc uses its own copies of [httpun](https://github.com/anmonteiro/httpun)
 and [h2](https://github.com/anmonteiro/ocaml-h2), with the fixes and
-additions it needs, and httpd, the server to come, will use them too.
+additions it needs, and httpd uses them too.
 These are proposed upstream, but neither project has released them; until
 they do, the `navette-wire` package ships them.
 

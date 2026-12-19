@@ -440,3 +440,6 @@ connections opened: 1, open: 1, requests: 2, reused: 1
 == close during in-flight connect completes waiting request
 200 done (at 1s)
 connections opened: 1, open: 0, requests: 1
+== HTTP/2: immediate GOAWAY on fresh connection fails without looping
+error: cannot connect: the server sent GOAWAY before the connection could carry a request (the request was not sent) (sent=false reused=false conns=1)
+connections opened: 1, open: 0, connect failures: 1, goaways: 1

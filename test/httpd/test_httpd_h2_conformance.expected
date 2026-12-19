@@ -316,6 +316,13 @@
   CONFORMS
   handler: POST / (held)
   server: RST_STREAM(s=3 REFUSED_STREAM)
+== repeated MAX_CONCURRENT_STREAMS=1 rejections
+  RFC 9113 §5.1.2: repeated MAX_CONCURRENT_STREAMS rejections MUST keep rejecting excess streams
+  CONFORMS
+  handler: POST / (held)
+  server: RST_STREAM(s=3 REFUSED_STREAM)
+  server: RST_STREAM(s=5 REFUSED_STREAM)
+  server: RST_STREAM(s=7 REFUSED_STREAM)
 == early 204 on open POST resets stream
   RFC 9113 §8.1: empty early response (204) on open stream sends RST_STREAM(NO_ERROR)
   CONFORMS

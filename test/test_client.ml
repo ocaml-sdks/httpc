@@ -2198,3 +2198,27 @@ let () =
       Client.close client;
       let* () = p in
       tick ())
+
+let () =
+  test "HTTP/2: immediate GOAWAY on fresh connection fails without looping"
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    (fun client ->
+      let conns = ref 0 in
+      let settings = "\x00\x00\x00\x04\x00\x00\x00\x00\x00" in
+      let goaway = Server.goaway ~last:0 ~code:0 in
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               incr conns;
+               let s = Server.raw ignore in
+               Server.inject s settings;
+               Server.inject s goaway;
+               s));
+      let* r = get client "http://example.test/" in
+      (match r with
+      | Ok _ -> print "unexpected ok"
+      | Error e ->
+          print "error: %s (sent=%b reused=%b conns=%d)" (C.error_to_string e)
+            e.sent e.reused !conns);
+      Vrun.return ())

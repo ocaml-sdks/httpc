@@ -1048,8 +1048,14 @@ module Make (R : RUNNER) = struct
            then leave t h conn
            else if Connection.is_going_away c then (
              count t (fun s -> { s with goaways = s.goaways + 1 });
-             leave t h conn;
-             if unused conn then shutdown conn)
+             if (not conn.ready_once) && not conn.shut then (
+               connect_failed t h conn
+                 "the server sent GOAWAY before the connection could carry a \
+                  request";
+               shutdown conn)
+             else (
+               leave t h conn;
+               if unused conn then shutdown conn))
            else if conn.connected && Connection.is_ready c then (
              if not conn.ready_once then (
                conn.ready_once <- true;
@@ -2449,7 +2455,14 @@ module Make (R : RUNNER) = struct
                              connection that closed before anything was sent
                              fails immediately instead of looping. *)
                           changed t h conn;
-                          if not (Connection.is_closed conn.c) then
+                          let unusable =
+                            Connection.is_closed conn.c
+                            || Connection.failure conn.c <> None
+                            || Connection.write_failure conn.c <> None
+                            || Connection.is_going_away conn.c
+                            || conn.shut
+                          in
+                          if not unusable then
                             attempt ~check_down:false t ?timeout
                               ~response_timeout ~read_timeout ~gzip ~upgrade
                               ~queued_until ~idempotent ~unused_only req
@@ -2459,13 +2472,26 @@ module Make (R : RUNNER) = struct
                               ~queued_until ~idempotent ~unused_only:true req
                           else
                             let reason =
-                              match Connection.failure conn.c with
-                              | Some m -> `Failed m
-                              | None -> `Closed_before_response
+                              if Connection.handshake_refused conn.c then
+                                `Connect
+                                  (Option.value
+                                     (Connection.failure conn.c)
+                                     ~default:"TLS handshake failed")
+                              else
+                                match Connection.failure conn.c with
+                                | Some m -> `Failed m
+                                | None -> (
+                                    match Connection.write_failure conn.c with
+                                    | Some m -> `Failed m
+                                    | None -> `Closed_before_response)
                             in
                             return
-                              (Error { sent = false; reused = false; reason })))
-                )))
+                              (Error
+                                 {
+                                   sent = false;
+                                   reused = conn.served > 0;
+                                   reason;
+                                 }))))))
 
   let send t = send_ ~upgrade:None t
 

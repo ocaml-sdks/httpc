@@ -321,3 +321,20 @@ server upgraded read on drain timeout: the connection closed
 drain finished in 1.0s, conns=0
 client read after drain: eof
 client connections: 0, server connections: 0
+== upgrade: Connection: close, Upgrade (pipelined, follow-up, write fail)
+stale body read: eof
+upgraded read: "pipelined-msg"
+pipelined response: "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\necho:pipelined-msg"
+stale body read: eof
+upgraded read: "after-101"
+follow-up response: "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\necho:after-101"
+write-failed callback called: false, conns=0
+== Body.next_slice: cancelled read does not leak stale read_timeout
+200 one+two+<eof>
+client connections: 0, server connections: 0
+== HTTP/1.1: drain with buffered response on slow client does not hard-close
+body len: 200000
+client connections: 0, server connections: 0
+== HTTP/2: drain after rejected streams and late request trailers
+h2 drain after rejections: 0.1s, conns=0
+late trailers body=hello trailers=x-late=preserved

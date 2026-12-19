@@ -2140,4 +2140,328 @@ let () =
           return ()
       | _ ->
           print "unexpected";
-          return ())
+          return ());
+
+  print
+    "== upgrade: Connection: close, Upgrade (pipelined, follow-up, write fail)";
+  Vrun.reset ();
+  let cb_called = ref false in
+  let server =
+    S.create () (fun r ->
+        return
+          (S.upgrade ~protocol:"test" (fun u ->
+               cb_called := true;
+               let* stale = S.Body.next r.body in
+               print "stale body read: %s"
+                 (match stale with
+                 | Ok None -> "eof"
+                 | Ok (Some s) -> "data:" ^ s
+                 | Error e -> "err:" ^ Httpd.Server.error_to_string e);
+               let* msg = S.Upgraded.read u in
+               let s =
+                 match msg with
+                 | Ok (Some s) -> s
+                 | Ok None -> "<eof>"
+                 | Error e -> "<err:" ^ Httpd.Server.error_to_string e ^ ">"
+               in
+               print "upgraded read: %S" s;
+               let* _ = S.Upgraded.write u ("echo:" ^ s) in
+               return ())))
+  in
+  Vrun.run (fun () ->
+      (* A: Connection: close, Upgrade with pipelined bytes + EOF *)
+      let up_a : Vrun.pipe =
+        { data = Buffer.create 128; eof = true; gone = false }
+      and down_a : Vrun.pipe =
+        { data = Buffer.create 128; eof = false; gone = false }
+      in
+      Buffer.add_string up_a.data
+        "GET /ws HTTP/1.1\r\n\
+         Host: example.test\r\n\
+         Connection: close, Upgrade\r\n\
+         Upgrade: test\r\n\
+         \r\n\
+         pipelined-msg";
+      let sock_a : Vrun.socket =
+        {
+          server = Server.raw ignore;
+          closed = false;
+          link = Some (up_a, down_a);
+        }
+      in
+      let* () = S.serve server sock_a in
+      print "pipelined response: %S" (Buffer.contents down_a.data);
+      (* B: Connection: close, Upgrade with post-101 bytes sent later *)
+      let up_b : Vrun.pipe =
+        { data = Buffer.create 128; eof = false; gone = false }
+      and down_b : Vrun.pipe =
+        { data = Buffer.create 128; eof = false; gone = false }
+      in
+      Buffer.add_string up_b.data
+        "GET /ws HTTP/1.1\r\n\
+         Host: example.test\r\n\
+         Connection: close, Upgrade\r\n\
+         Upgrade: test\r\n\
+         \r\n";
+      let sock_b : Vrun.socket =
+        {
+          server = Server.raw ignore;
+          closed = false;
+          link = Some (up_b, down_b);
+        }
+      in
+      let p_b = S.serve server sock_b in
+      let* () = ticks 5 in
+      Buffer.add_string up_b.data "after-101";
+      up_b.eof <- true;
+      let* () = p_b in
+      print "follow-up response: %S" (Buffer.contents down_b.data);
+      (* C: Write failure while sending 101 must not invoke upgrade callback *)
+      cb_called := false;
+      let up_c : Vrun.pipe =
+        { data = Buffer.create 128; eof = false; gone = false }
+      and down_c : Vrun.pipe =
+        { data = Buffer.create 128; eof = false; gone = true }
+      in
+      Buffer.add_string up_c.data
+        "GET /ws HTTP/1.1\r\n\
+         Host: example.test\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: test\r\n\
+         \r\n";
+      let sock_c : Vrun.socket =
+        {
+          server = Server.raw ignore;
+          closed = false;
+          link = Some (up_c, down_c);
+        }
+      in
+      let* () = S.serve server sock_c in
+      print "write-failed callback called: %b, conns=%d" !cb_called
+        (S.connections server);
+      return ());
+
+  test "Body.next_slice: cancelled read does not leak stale read_timeout"
+    ~protocols:[ `Http1 ]
+    ~config:{ Httpd.Server.default_config with read_timeout = 1.0 }
+    (fun r ->
+      let p1 = S.Body.next_slice r.body in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 0.2 k;
+            ignore)
+      in
+      Vrun.cancel p1;
+      let show = function
+        | Ok (Some (s : S.Body.slice)) ->
+            Bigstringaf.substring s.buf ~off:s.off ~len:s.len
+        | Ok None -> "<eof>"
+        | Error e -> "<err:" ^ Httpd.Server.error_to_string e ^ ">"
+      in
+      let* s2 = S.Body.next_slice r.body in
+      let s2 = show s2 in
+      let* s3 = S.Body.next_slice r.body in
+      let s3 = show s3 in
+      let* s4 = S.Body.next_slice r.body in
+      let s4 = show s4 in
+      return (S.response 200 (String (s2 ^ "+" ^ s3 ^ "+" ^ s4))))
+    (fun client _ ->
+      let step = ref 0 in
+      let body =
+        Client.Stream
+          {
+            length = None;
+            next =
+              (fun () ->
+                incr step;
+                match !step with
+                | 1 ->
+                    let* () =
+                      Vrun.wait (fun k ->
+                          Vrun.after 0.6 k;
+                          ignore)
+                    in
+                    return (Some "one")
+                | 2 ->
+                    (* 0.8s after chunk 1 (< 1.0s read_timeout), but at t=1.4s
+                       which is after Read 2's 0.2+1.0=1.2s timer would fire
+                       if it were not cancelled when Read 2 completed. *)
+                    let* () =
+                      Vrun.wait (fun k ->
+                          Vrun.after 0.8 k;
+                          ignore)
+                    in
+                    return (Some "two")
+                | _ -> return None);
+          }
+      in
+      let* () =
+        fetch client (request ~meth:`POST ~body "http://example.test/cancel")
+      in
+      Client.close client;
+      return ());
+
+  test
+    "HTTP/1.1: drain with buffered response on slow client does not hard-close"
+    ~protocols:[ `Http1 ]
+    (fun _ -> return (S.response 200 (String (String.make 200_000 'x'))))
+    (fun client server ->
+      let* res = Client.send client (request "http://example.test/big") in
+      match res with
+      | Error e ->
+          print "unexpected error: %s" (kind e);
+          return ()
+      | Ok resp ->
+          let drain_p = S.drain ~timeout:5. server in
+          (* Wait longer than the 1.0s close timer before reading the body. *)
+          let* () =
+            Vrun.wait (fun k ->
+                Vrun.after 1.5 k;
+                ignore)
+          in
+          let* body = Client.Body.to_string resp.body in
+          print "body len: %s"
+            (match body with
+            | Ok s -> string_of_int (String.length s)
+            | Error e -> kind e);
+          let* () = drain_p in
+          Client.close client;
+          return ());
+
+  print "== HTTP/2: drain after rejected streams and late request trailers";
+  Vrun.reset ();
+  let h2_frame ~typ ~flags ~stream payload =
+    let len = String.length payload in
+    let b = Bytes.create (9 + len) in
+    Bytes.set b 0 (Char.chr ((len lsr 16) land 0xff));
+    Bytes.set b 1 (Char.chr ((len lsr 8) land 0xff));
+    Bytes.set b 2 (Char.chr (len land 0xff));
+    Bytes.set b 3 (Char.chr typ);
+    Bytes.set b 4 (Char.chr flags);
+    Bytes.set b 5 (Char.chr ((stream lsr 24) land 0x7f));
+    Bytes.set b 6 (Char.chr ((stream lsr 16) land 0xff));
+    Bytes.set b 7 (Char.chr ((stream lsr 8) land 0xff));
+    Bytes.set b 8 (Char.chr (stream land 0xff));
+    Bytes.blit_string payload 0 b 9 len;
+    Bytes.unsafe_to_string b
+  in
+  let hpack_lit fields =
+    String.concat ""
+      (List.map
+         (fun (k, v) ->
+           "\x00"
+           ^ String.make 1 (Char.chr (String.length k))
+           ^ k
+           ^ String.make 1 (Char.chr (String.length v))
+           ^ v)
+         fields)
+  in
+  let h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" in
+  let h2_settings = h2_frame ~typ:4 ~flags:0 ~stream:0 "" in
+  let release = ref ignore in
+  let trailers_done = ref None in
+  let server_h2 =
+    S.create
+      ~config:{ Httpd.Server.default_config with max_concurrent_streams = 1 } ()
+      (fun r ->
+        match r.target with
+        | "/hold" ->
+            let* () =
+              Vrun.wait (fun k ->
+                  release := k;
+                  ignore)
+            in
+            return (S.response 200 (String "held"))
+        | "/tr" ->
+            let p =
+              let* () = ticks 5 in
+              let* b = S.Body.to_string r.body in
+              let tr = S.Body.trailers r.body in
+              print "late trailers body=%s trailers=%s"
+                (match b with
+                | Ok s -> s
+                | Error e -> Httpd.Server.error_to_string e)
+                (String.concat "," (List.map (fun (k, v) -> k ^ "=" ^ v) tr));
+              return ()
+            in
+            trailers_done := Some p;
+            return (S.response 200 (String "fast"))
+        | _ -> return (S.response 200 (String "ok")))
+  in
+  Vrun.run (fun () ->
+      (* 1: MAX_CONCURRENT_STREAMS=1 rejections + graceful drain finishes promptly *)
+      let up1 : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      and down1 : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      in
+      let req_h path =
+        hpack_lit [ (":method", "GET"); (":scheme", "http"); (":path", path) ]
+      in
+      Buffer.add_string up1.data
+        (h2_preface ^ h2_settings
+        ^ h2_frame ~typ:1 ~flags:5 ~stream:1 (req_h "/hold")
+        ^ h2_frame ~typ:1 ~flags:5 ~stream:3 (req_h "/rej1")
+        ^ h2_frame ~typ:1 ~flags:5 ~stream:5 (req_h "/rej2")
+        ^ h2_frame ~typ:1 ~flags:5 ~stream:7 (req_h "/rej3"));
+      let sock1 : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up1, down1) }
+      in
+      let serve1 = S.serve server_h2 sock1 in
+      let* () = ticks 5 in
+      let t0 = Vrun.now () in
+      let drain_p = S.drain ~timeout:5. server_h2 in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 0.1 k;
+            ignore)
+      in
+      !release ();
+      let* () = drain_p in
+      let dt = Vrun.now () -. t0 in
+      up1.eof <- true;
+      let* () = serve1 in
+      print "h2 drain after rejections: %.1fs, conns=%d" dt
+        (S.connections server_h2);
+      (* 2: Request trailers arriving after server finished response *)
+      let server_tr =
+        S.create () (fun r ->
+            let p =
+              let* () = ticks 5 in
+              let* b = S.Body.to_string r.body in
+              let tr = S.Body.trailers r.body in
+              print "late trailers body=%s trailers=%s"
+                (match b with
+                | Ok s -> s
+                | Error e -> Httpd.Server.error_to_string e)
+                (String.concat "," (List.map (fun (k, v) -> k ^ "=" ^ v) tr));
+              return ()
+            in
+            trailers_done := Some p;
+            return (S.response 200 (String "fast")))
+      in
+      let up2 : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      and down2 : Vrun.pipe =
+        { data = Buffer.create 256; eof = false; gone = false }
+      in
+      let post_h =
+        hpack_lit [ (":method", "POST"); (":scheme", "http"); (":path", "/tr") ]
+      in
+      Buffer.add_string up2.data
+        (h2_preface ^ h2_settings
+        ^ h2_frame ~typ:1 ~flags:4 ~stream:1 post_h
+        ^ h2_frame ~typ:0 ~flags:0 ~stream:1 "hello"
+        ^ h2_frame ~typ:1 ~flags:5 ~stream:1
+            (hpack_lit [ ("x-late", "preserved") ]));
+      let sock2 : Vrun.socket =
+        { server = Server.raw ignore; closed = false; link = Some (up2, down2) }
+      in
+      let serve2 = S.serve server_tr sock2 in
+      (* Wait until server has finished writing 200 "fast" (stream Closed
+         Finished) and the deferred task has read the body and trailers. *)
+      let* () = ticks 10 in
+      let* () = match !trailers_done with Some p -> p | None -> return () in
+      up2.eof <- true;
+      let* () = serve2 in
+      return ())

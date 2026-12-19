@@ -80,6 +80,7 @@ type request = {
   headers : (string * string) list;
   expect : expect;
   h1_0 : bool;
+  has_body : bool;
   mutable reader : reader;
   mutable continued : bool;
   mutable no_drain : bool;
@@ -88,6 +89,7 @@ type request = {
   mutable pending_eof : (unit -> unit) option; (* of the read in progress *)
   mutable writer : writer;
   mutable responded : bool;
+  mutable upgrading : bool;
   mutable finished : bool; (* the response was sent in full *)
   mutable ended : string option; (* why the request ended early *)
   mutable flushes : (unit -> unit) list;
@@ -125,6 +127,7 @@ and t = {
   mutable after_codec : (unit -> unit) list;
   mutable reader_yielded : bool; (* the codec will call back to read *)
   mutable writer_yielded : bool; (* the codec will call back to write *)
+  mutable writer_at_yield : bool; (* [next_write] last returned [`Yield] *)
   mutable eof_shut : bool; (* shut down after the client's end *)
   mutable draining : bool; (* [drain] was called *)
   mutable shut : bool; (* [shutdown] was called *)
@@ -143,7 +146,15 @@ let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 let protocol t = t.protocol
 let failure t = t.failure
 let is_closed t = t.reading_ended && t.writing_ended
-let is_closing t = t.shut || t.failure <> None
+let is_closing t = t.shut || t.failure <> None || t.tls = Tls_closed
+let is_upgraded t = t.pass <> None
+let writer_idle t = t.writer_at_yield && t.tls_out = []
+
+let defer_h1_close t =
+  t.pass = None && t.protocol = Some `Http1
+  && List.exists
+       (fun r -> ((not r.responded) || r.upgrading) && r.ended = None)
+       t.active
 
 let wake_reader t =
   match t.read_waiter with
@@ -156,6 +167,7 @@ let cancel_readable t = t.read_waiter <- None
 let cancel_writable t = t.write_waiter <- None
 
 let wake_writer t =
+  t.writer_at_yield <- false;
   match t.write_waiter with
   | None -> ()
   | Some k ->
@@ -219,7 +231,8 @@ let maybe_expect_h1_head t =
    ended. A read in progress ends, as do the flushes; what is written next
    is dropped. *)
 let end_early r why =
-  if r.ended = None && not (r.finished && r.body_ended) then (
+  if r.ended = None && ((not (r.finished && r.body_ended)) || r.flushes <> [])
+  then (
     r.ended <- Some why;
     r.writer <- Dropped;
     forget r;
@@ -663,7 +676,9 @@ let respond_string r ~status ~headers body =
             H2.Body.Writer.close w
           else H2.Reqd.respond_with_string q resp body
         with Failure _ -> ()));
-    response_done ~drain:(not !closing_h1) r)
+    r.conn.writer_at_yield <- false;
+    response_done ~drain:(not !closing_h1) r;
+    wake_reader r.conn)
 
 let respond r ~status ~headers =
   validate_status status;
@@ -702,7 +717,9 @@ let respond r ~status ~headers =
             W2
               (H2.Reqd.respond_with_streaming q ~flush_headers_immediately:true
                  resp)
-          with Failure _ -> Dropped))
+          with Failure _ -> Dropped));
+  r.conn.writer_at_yield <- false;
+  wake_reader r.conn
 
 let upgrade r ~headers ~on_ready =
   validate_headers headers;
@@ -710,23 +727,24 @@ let upgrade r ~headers ~on_ready =
   | Q1 _ when not r.h1_0 -> ()
   | Q1 _ | Q2 _ ->
       invalid_arg "Httpd.Connection.upgrade: upgrade requires HTTP/1.1");
-  (match r.reader with
-  | R1 b when (not r.body_ended) && not (H.Body.Reader.is_closed b) ->
-      invalid_arg "Httpd.Connection.upgrade: request body not completely read"
-  | R1 _ | R2 _ | R_pass -> ());
+  if r.has_body && not r.body_ended then
+    invalid_arg "Httpd.Connection.upgrade: request body not completely read";
   check_respond r;
   let t = r.conn in
   if r.ended <> None || t.failure <> None || t.shut then (
     r.writer <- Dropped;
+    wake_reader t;
     on_ready false)
   else
     match r.q with
     | Q2 _ -> assert false
     | Q1 q -> (
         let fired = ref false in
+        r.upgrading <- true;
         let rec done_ ok =
           if not !fired then (
             fired := true;
+            r.upgrading <- false;
             r.flushes <- List.filter (fun k -> k != on_abort) r.flushes;
             on_ready ok)
         and on_abort () = done_ false in
@@ -751,7 +769,7 @@ let upgrade r ~headers ~on_ready =
                     on_read = None;
                     reader_waiting = None;
                     held;
-                    input_ended = t.eof;
+                    input_ended = t.eof || t.reading_ended;
                     queue = Queue.create ();
                     queued = 0;
                     done_ = 0;
@@ -778,13 +796,14 @@ let upgrade r ~headers ~on_ready =
           wake_writer t
         with Failure _ ->
           r.writer <- Dropped;
+          wake_reader t;
           done_ false)
 
 let close_upgraded r =
   match (r.writer, r.conn.pass) with
   | W_pass, Some p ->
       r.finished <- true;
-      forget r;
+      if r.flushes = [] then forget r;
       if not p.closed then (
         p.closed <- true;
         let rw = p.reader_waiting and ww = p.writer_waiting in
@@ -803,8 +822,12 @@ let close_upgraded r =
 
 let write r s =
   match r.writer with
-  | W1 w -> H.Body.Writer.write_string w s
-  | W2 w -> H2.Body.Writer.write_string w s
+  | W1 w ->
+      r.conn.writer_at_yield <- false;
+      H.Body.Writer.write_string w s
+  | W2 w ->
+      r.conn.writer_at_yield <- false;
+      H2.Body.Writer.write_string w s
   | W_pass -> (
       match r.conn.pass with
       | Some p when (not p.closed) && s <> "" ->
@@ -826,6 +849,8 @@ let flush r k =
     if not !fired then (
       fired := true;
       r.flushes <- List.filter (fun k' -> k' != once) r.flushes;
+      if r.finished && r.flushes = [] && (r.body_ended || r.pending_eof = None)
+      then forget r;
       k ())
   in
   match r.writer with
@@ -943,6 +968,7 @@ let request_of_h1 t q =
     expect = parse_expect headers;
     h1_0 =
       req.version.major < 1 || (req.version.major = 1 && req.version.minor < 1);
+    has_body = not (H.Body.Reader.is_closed b);
     reader = R1 b;
     continued = false;
     no_drain = false;
@@ -951,6 +977,7 @@ let request_of_h1 t q =
     pending_eof = None;
     writer = No_writer;
     responded = false;
+    upgrading = false;
     finished = false;
     ended = None;
     flushes = [];
@@ -977,6 +1004,7 @@ let request_of_h2 t q =
     headers;
     expect = parse_expect headers;
     h1_0 = false;
+    has_body = false;
     reader = R2 (H2.Reqd.request_body q);
     continued = false;
     no_drain = false;
@@ -985,6 +1013,7 @@ let request_of_h2 t q =
     pending_eof = None;
     writer = No_writer;
     responded = false;
+    upgrading = false;
     finished = false;
     ended = None;
     flushes = [];
@@ -1217,8 +1246,9 @@ let rec pump t =
         if t.plen > 0 then
           match in_codec t c.next_read_operation with
           | `Close ->
-              t.plen <- 0;
-              end_reading t
+              if not (defer_h1_close t) then (
+                t.plen <- 0;
+                end_reading t)
           | `Yield -> ()
           | `Read -> (
               match t.h1_head with
@@ -1279,7 +1309,11 @@ let take_input t =
     | Some c ->
         let defer_eof =
           t.pass = None && t.protocol = Some `Http1 && t.plen > 0
-          && in_codec t c.next_read_operation = `Yield
+          &&
+          match in_codec t c.next_read_operation with
+          | `Yield -> true
+          | `Close -> defer_h1_close t
+          | `Read -> false
         in
         if not defer_eof then (
           t.h1_head <- None;
@@ -1372,8 +1406,10 @@ let next_read t =
               `Close)
             else `Yield
         | `Close ->
-            end_reading t;
-            `Close)
+            if defer_h1_close t then `Yield
+            else (
+              end_reading t;
+              `Close))
     | _ ->
         end_reading t;
         `Close)
@@ -1393,8 +1429,10 @@ let next_read t =
     | Some c -> (
         match in_codec t c.next_read_operation with
         | `Close ->
-            end_reading t;
-            `Close
+            if defer_h1_close t then `Yield
+            else (
+              end_reading t;
+              `Close)
         | `Yield -> `Yield
         | `Read -> read_from_socket ())
 
@@ -1415,6 +1453,7 @@ let on_readable t k =
                 t.reader_yielded <- false;
                 if t.eof then take_input t else pump t;
                 wake_reader t)
+        | `Close when defer_h1_close t -> ()
         | `Read | `Close -> wake_reader t)
     | Some _ -> ()
 
@@ -1437,6 +1476,7 @@ let rec next_write t =
     let l = t.tls_out in
     t.tls_out <- [];
     t.codec_bytes <- 0;
+    t.writer_at_yield <- false;
     `Write l)
   else if t.tls = Tls_closed then (
     end_writing t;
@@ -1447,7 +1487,9 @@ let rec next_write t =
         if t.reading_ended then (
           end_writing t;
           `Close)
-        else `Yield
+        else (
+          t.writer_at_yield <- true;
+          `Yield)
     | Some c -> (
         let op, changed = in_codec_changed t c.next_write_operation in
         match op with
@@ -1460,6 +1502,7 @@ let rec next_write t =
               `Close)
             else (
               t.codec_bytes <- n;
+              t.writer_at_yield <- false;
               `Write out)
         | `Yield
           when changed || t.writing_ended || t.shut || t.tls = Tls_closed
@@ -1475,7 +1518,9 @@ let rec next_write t =
             t.eof_shut <- true;
             in_codec t c.shutdown;
             next_write t
-        | `Yield -> `Yield
+        | `Yield ->
+            t.writer_at_yield <- true;
+            `Yield
         | `Close -> (
             match t.tls with
             | Tls tls when not t.tls_close_sent ->
@@ -1483,6 +1528,7 @@ let rec next_write t =
                 t.tls <- Tls_closed;
                 t.tls_close_sent <- true;
                 t.codec_bytes <- 0;
+                t.writer_at_yield <- false;
                 `Write [ alert ]
             | Tls _ | No_tls | External_tls | Tls_closed ->
                 t.tls <-
@@ -1501,11 +1547,13 @@ let write_done t =
   | _ -> ()
 
 let write_failed t msg =
+  if t.failure = None && not (is_closed t) then t.failure <- Some msg;
+  end_requests t;
   (match t.codec with
   | Some c -> in_codec t (fun () -> c.report_write_result `Closed)
   | None -> ());
   t.codec_bytes <- 0;
-  fail t msg;
+  shutdown t;
   end_writing t
 
 let on_writable t k =
@@ -1586,6 +1634,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       after_codec = [];
       reader_yielded = false;
       writer_yielded = false;
+      writer_at_yield = true;
       eof_shut = false;
       draining = false;
       shut = false;

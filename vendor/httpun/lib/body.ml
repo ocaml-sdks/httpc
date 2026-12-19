@@ -70,33 +70,43 @@ module Reader = struct
     ; trailers = Headers.empty
     }
 
-  let is_closed t = Faraday.is_closed t.faraday
+  let is_closed t = t.faraday == empty_faraday || Faraday.is_closed t.faraday
   let unsafe_faraday t = t.faraday
   let trailers t = if t.eof_has_been_called then t.trailers else Headers.empty
   let set_trailers t trailers = t.trailers <- trailers
   let ready_to_read t = Optional_thunk.call_if_some t.when_ready_to_read
 
   let rec do_execute_read t on_eof on_read =
-    match Faraday.operation t.faraday with
-    | `Yield -> ()
-    | `Close ->
+    if t.faraday == empty_faraday
+    then (
       t.read_scheduled <- false;
       t.on_eof <- default_on_eof;
       t.on_read <- default_on_read;
       if not t.eof_has_been_called
       then (
         t.eof_has_been_called <- true;
-        on_eof ())
-    (* [Faraday.operation] never returns an empty list of iovecs *)
-    | `Writev [] -> assert false
-    | `Writev (iovec :: _) ->
-      t.read_scheduled <- false;
-      t.on_eof <- default_on_eof;
-      t.on_read <- default_on_read;
-      let { IOVec.buffer; off; len } = iovec in
-      Faraday.shift t.faraday len;
-      on_read buffer ~off ~len;
-      execute_read t
+        on_eof ()))
+    else
+      match Faraday.operation t.faraday with
+      | `Yield -> ()
+      | `Close ->
+        t.read_scheduled <- false;
+        t.on_eof <- default_on_eof;
+        t.on_read <- default_on_read;
+        if not t.eof_has_been_called
+        then (
+          t.eof_has_been_called <- true;
+          on_eof ())
+      (* [Faraday.operation] never returns an empty list of iovecs *)
+      | `Writev [] -> assert false
+      | `Writev (iovec :: _) ->
+        t.read_scheduled <- false;
+        t.on_eof <- default_on_eof;
+        t.on_read <- default_on_read;
+        let { IOVec.buffer; off; len } = iovec in
+        Faraday.shift t.faraday len;
+        on_read buffer ~off ~len;
+        execute_read t
 
   and execute_read t =
     if t.read_scheduled then do_execute_read t t.on_eof t.on_read
@@ -113,11 +123,14 @@ module Reader = struct
     ready_to_read t
 
   let close t =
-    if not (Faraday.is_closed t.faraday) then Faraday.close t.faraday;
+    if t.faraday != empty_faraday && not (Faraday.is_closed t.faraday)
+    then Faraday.close t.faraday;
     execute_read t;
     ready_to_read t
 
-  let has_pending_output t = Faraday.has_pending_output t.faraday
+  let has_pending_output t =
+    t.faraday != empty_faraday && Faraday.has_pending_output t.faraday
+
   let is_read_scheduled t = t.read_scheduled
 end
 

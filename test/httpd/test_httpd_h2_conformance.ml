@@ -736,6 +736,17 @@ let cases =
       "exceeding MAX_CONCURRENT_STREAMS=1"
       (headers_frame ~end_stream:false ~stream:1 (hpack_block (std_post ()))
       ^ headers_frame ~end_stream:false ~stream:3 (hpack_block (std_post ())));
+    case
+      ~config:{ Httpd.Server.default_config with max_concurrent_streams = 1 }
+      ~handler:Hold ~follow_up_stream:None
+      ~rule:
+        "RFC 9113 §5.1.2: repeated MAX_CONCURRENT_STREAMS rejections MUST keep \
+         rejecting excess streams"
+      "repeated MAX_CONCURRENT_STREAMS=1 rejections"
+      (headers_frame ~end_stream:false ~stream:1 (hpack_block (std_post ()))
+      ^ headers_frame ~end_stream:false ~stream:3 (hpack_block (std_post ()))
+      ^ headers_frame ~end_stream:false ~stream:5 (hpack_block (std_post ()))
+      ^ headers_frame ~end_stream:false ~stream:7 (hpack_block (std_post ())));
     (* --- Response semantics (RFC 9110 & RFC 9113 §8.1) --- *)
     case ~handler:No_read_204 ~follow_up_stream:(Some 3)
       ~rule:

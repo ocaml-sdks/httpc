@@ -145,6 +145,7 @@ module Make (R : RUNNER) = struct
       mutable stash : slice option;
       mutable final : (slice option, error) result option;
       mutable waiter : ((slice option, error) result -> unit) option;
+      mutable cancel_timer : unit -> unit;
     }
 
     let abort b = Connection.abort b.r
@@ -160,11 +161,14 @@ module Make (R : RUNNER) = struct
           if b.waiter <> None then
             invalid_arg "Httpd.Server.Body.next_slice: already reading";
           R.wait (fun k ->
-              let cancel_timer = ref ignore in
+              let active = ref true in
+              let clear_timer () =
+                b.cancel_timer ();
+                b.cancel_timer <- ignore
+              in
               b.waiter <- Some k;
               let give v =
-                !cancel_timer ();
-                cancel_timer := ignore;
+                clear_timer ();
                 match b.waiter with
                 | Some k ->
                     b.waiter <- None;
@@ -188,15 +192,18 @@ module Make (R : RUNNER) = struct
                     in
                     b.final <- Some v;
                     give v));
-              if b.waiter <> None && Float.is_finite b.read_timeout then
-                cancel_timer :=
+              if b.waiter <> None && Float.is_finite b.read_timeout then (
+                clear_timer ();
+                b.cancel_timer <-
                   R.timer b.scope b.read_timeout (fun () ->
-                      cancel_timer := ignore;
-                      if b.waiter <> None then
-                        Connection.abort ~reason:"read timeout" b.r);
+                      if !active then (
+                        active := false;
+                        b.cancel_timer <- ignore;
+                        if b.waiter <> None then
+                          Connection.abort ~reason:"read timeout" b.r)));
               fun () ->
-                !cancel_timer ();
-                cancel_timer := ignore;
+                active := false;
+                clear_timer ();
                 b.waiter <- None)
 
     let next b =
@@ -591,6 +598,7 @@ module Make (R : RUNNER) = struct
             stash = None;
             final = None;
             waiter = None;
+            cancel_timer = ignore;
           }
         in
         let meth = Navette_kit.Method.of_string (Connection.meth r) in
@@ -658,7 +666,11 @@ module Make (R : RUNNER) = struct
                             fun () -> waiter := None)
                   in
                   if not ok then return ()
-                  else
+                  else (
+                    (* Freeze the HTTP request body so accidental reads of
+                       [request.body] inside [f] cannot interfere with [u]. *)
+                    body.eof <- true;
+                    body.final <- Some (Ok None);
                     let u =
                       {
                         Upgraded.r;
@@ -677,7 +689,7 @@ module Make (R : RUNNER) = struct
                           ~finally:(fun () -> Upgraded.close u))
                       (fun e ->
                         (try t.on_error e with _ -> ());
-                        return ())
+                        return ()))
             | Empty | String _ | Stream _ ->
                 let head = meth = `HEAD in
                 let suppress = head || is_bodiless resp.status in
@@ -738,21 +750,21 @@ module Make (R : RUNNER) = struct
         read_loop c socket ~on_activity
 
   let rec write_loop t c socket ~close ~arm_close_timer ~set_writing
-      ~start_write_timer ~stop_write_timer =
+      ~on_writer_idle ~start_write_timer ~stop_write_timer =
     match Connection.next_write c with
     | `Close ->
         set_writing false;
         close ();
         return ()
     | `Yield ->
-        set_writing false;
+        on_writer_idle ();
         let* () =
           R.wait (fun k ->
               Connection.on_writable c k;
               fun () -> Connection.cancel_writable c)
         in
         write_loop t c socket ~close ~arm_close_timer ~set_writing
-          ~start_write_timer ~stop_write_timer
+          ~on_writer_idle ~start_write_timer ~stop_write_timer
     | `Write strings ->
         set_writing true;
         let last =
@@ -788,7 +800,7 @@ module Make (R : RUNNER) = struct
               return ())
         in
         write_loop t c socket ~close ~arm_close_timer ~set_writing
-          ~start_write_timer ~stop_write_timer
+          ~on_writer_idle ~start_write_timer ~stop_write_timer
 
   type timer_mode = None_ | Initial | Partial_head | Idle
 
@@ -916,6 +928,8 @@ module Make (R : RUNNER) = struct
       let maybe_finish_drain () =
         if
           !conn_draining && (not !closing) && !in_flight = 0 && (not !writing)
+          && Connection.writer_idle c
+          && (not (Connection.is_upgraded c))
           && Connection.protocol c <> Some `Http2
         then (
           Connection.shutdown c;
@@ -958,8 +972,11 @@ module Make (R : RUNNER) = struct
       let set_writing w =
         if !writing <> w then (
           writing := w;
-          update_conn_timer ~activity:false ();
-          if not w then maybe_finish_drain ())
+          update_conn_timer ~activity:false ())
+      in
+      let on_writer_idle () =
+        set_writing false;
+        maybe_finish_drain ()
       in
       t.conns <- entry :: t.conns;
       update_conn_timer ~activity:false ();
@@ -970,7 +987,7 @@ module Make (R : RUNNER) = struct
               R.protect
                 (fun () ->
                   write_loop t c socket ~close ~arm_close_timer ~set_writing
-                    ~start_write_timer ~stop_write_timer)
+                    ~on_writer_idle ~start_write_timer ~stop_write_timer)
                 ~finally:(fun () ->
                   writer_ended := true;
                   Option.iter (fun k -> k ()) !writer_done))

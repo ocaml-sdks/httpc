@@ -875,6 +875,8 @@ module Reader = struct
     | _ -> consumed
 
   let read_with_more t bs ~off ~len more =
+    if off < 0 || len < 0 || len > Bigstringaf.length bs - off
+    then invalid_arg "httpun.Parse.Reader.read_with_more: invalid bounds";
     let consumed = _read_with_more t bs ~off ~len more in
     (match more with Complete -> t.closed <- true | Incomplete -> ());
     consumed

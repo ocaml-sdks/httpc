@@ -7,6 +7,7 @@ let ( >>= ) d f = Deferred.bind d ~f
 type flow = {
   read : Bigstringaf.t -> off:int -> len:int -> int Deferred.t;
   write : string -> unit Deferred.t;
+  write_bigstring : Bigstringaf.t -> off:int -> len:int -> unit Deferred.t;
   shutdown : unit -> unit;
 }
 
@@ -215,6 +216,79 @@ let rec plain_write fd s off =
         | `Bad_fd -> failwith "write: bad file descriptor")
     | `Error e -> failwith (message e)
 
+let rec plain_write_bigstring fd buf off len =
+  if len <= 0 then Deferred.return ()
+  else
+    match
+      Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+          Bigstring_unix.write_assume_fd_is_nonblocking ufd ~pos:off ~len buf)
+    with
+    | `Ok n ->
+        if n = 0 then failwith "the connection closed"
+        else if n >= len then Deferred.return ()
+        else plain_write_bigstring fd buf (off + n) (len - n)
+    | `Already_closed -> failwith "the connection closed"
+    | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
+        Fd.ready_to fd `Write >>= function
+        | `Ready -> plain_write_bigstring fd buf off len
+        | `Closed -> failwith "the connection closed"
+        | `Bad_fd -> failwith "write: bad file descriptor")
+    | `Error e -> failwith (message e)
+
+let max_iovecs = max 1 (min 64 (Lazy.force Core_unix.IOVec.max_iovecs))
+
+let rec drop_iovecs n = function
+  | [] -> []
+  | ({ Navette_wire.Httpun.IOVec.buffer; off; len } as v) :: rest ->
+      if n <= 0 then v :: rest
+      else if n >= len then drop_iovecs (n - len) rest
+      else
+        { Navette_wire.Httpun.IOVec.buffer; off = off + n; len = len - n }
+        :: rest
+
+let rec plain_write_iovecs fd iovecs =
+  let rec collect acc count total = function
+    | [] -> (List.rev acc, count, total, [])
+    | { Navette_wire.Httpun.IOVec.len = 0; _ } :: rest ->
+        collect acc count total rest
+    | ({ Navette_wire.Httpun.IOVec.len; _ } as v) :: rest as all ->
+        if count >= max_iovecs then (List.rev acc, count, total, all)
+        else collect (v :: acc) (count + 1) (total + len) rest
+  in
+  match collect [] 0 0 iovecs with
+  | [], _, _, _ -> Deferred.return ()
+  | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ], _, _, [] ->
+      plain_write_bigstring fd buffer off len
+  | chunk, count, chunk_bytes, tail ->
+      let arr =
+        Array.of_list
+          (List.map
+             (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+               Core_unix.IOVec.of_bigstring ~pos:off ~len buffer)
+             chunk)
+      in
+      let rec writev_chunk () =
+        match
+          Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+              Bigstring_unix.writev_assume_fd_is_nonblocking ufd ~count arr)
+        with
+        | `Ok n ->
+            if n = 0 then failwith "the connection closed"
+            else if n >= chunk_bytes then
+              match tail with
+              | [] -> Deferred.return ()
+              | _ -> plain_write_iovecs fd tail
+            else plain_write_iovecs fd (drop_iovecs n iovecs)
+        | `Already_closed -> failwith "the connection closed"
+        | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
+            Fd.ready_to fd `Write >>= function
+            | `Ready -> writev_chunk ()
+            | `Closed -> failwith "the connection closed"
+            | `Bad_fd -> failwith "write: bad file descriptor")
+        | `Error e -> failwith (message e)
+      in
+      writev_chunk ()
+
 let shutdown_fd fd =
   ignore
     (Fd.with_file_descr fd (fun ufd ->
@@ -225,6 +299,7 @@ let plain fd =
   {
     read = plain_read fd;
     write = (fun s -> plain_write fd s 0);
+    write_bigstring = (fun b ~off ~len -> plain_write_bigstring fd b off len);
     shutdown = (fun () -> shutdown_fd fd);
   }
 
@@ -269,7 +344,23 @@ module Make_runner (T : TLS) = struct
       in
       fun () -> Async_kernel.Clock_ns.Event.abort_if_possible event ()
 
-  type socket = { fd : Fd.t; flow : flow; plain : bool; mutable closed : bool }
+  type socket = {
+    fd : Fd.t;
+    flow : flow;
+    plain : bool;
+    mutable wbuf : Bigstringaf.t option;
+    mutable closed : bool;
+  }
+
+  let write_buf_size = 65536
+
+  let get_wbuf s =
+    match s.wbuf with
+    | Some b -> b
+    | None ->
+        let b = Bigstringaf.create write_buf_size in
+        s.wbuf <- Some b;
+        b
 
   (* A non-blocking connect, which [stop] interrupts. Requests are written
      whole: Nagle's algorithm would only hold back the next one, or an
@@ -361,7 +452,9 @@ module Make_runner (T : TLS) = struct
         attempt := Some d;
         d)
     >>= function
-    | `Ok fd -> return { fd; flow = plain fd; plain = true; closed = false }
+    | `Ok fd ->
+        return
+          { fd; flow = plain fd; plain = true; wbuf = None; closed = false }
     | `Interrupted ->
         Option.iter (fun d -> Deferred.upon d close_fd) !attempt;
         failwith "the connection attempt was stopped"
@@ -416,42 +509,57 @@ module Make_runner (T : TLS) = struct
       | [] -> return ()
       | x :: rest -> s.flow.write x >>= fun () -> go rest
     in
-    let total = List.fold_left (fun n x -> n + String.length x) 0 strings in
     let write () =
-      if total <= 65536 then s.flow.write (String.concat "" strings)
-      else go strings
+      match strings with
+      | [] -> return ()
+      | [ x ] -> s.flow.write x
+      | _ ->
+          let total =
+            List.fold_left (fun n x -> n + String.length x) 0 strings
+          in
+          if total <= 65536 then s.flow.write (String.concat "" strings)
+          else go strings
     in
     if s.plain then write () else catch write (fun e -> failwith (message e))
 
   let write_iovecs s iovecs =
-    let strings =
-      match iovecs with
-      | [] -> []
-      | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
-          [ Bigstringaf.substring buffer ~off ~len ]
-      | _ ->
-          let total =
-            List.fold_left
-              (fun n { Navette_wire.Httpun.IOVec.len; _ } -> n + len)
-              0 iovecs
-          in
-          if total <= 65536 then (
-            let dst = Bytes.create total in
-            let pos = ref 0 in
-            List.iter
-              (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
-                Bigstringaf.blit_to_bytes buffer ~src_off:off dst ~dst_off:!pos
-                  ~len;
-                pos := !pos + len)
-              iovecs;
-            [ Bytes.unsafe_to_string dst ])
-          else
-            List.map
-              (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
-                Bigstringaf.substring buffer ~off ~len)
-              iovecs
-    in
-    write s strings
+    if s.plain then plain_write_iovecs s.fd iovecs
+    else
+      let write () =
+        match iovecs with
+        | [] -> return ()
+        | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
+            if len = 0 then return ()
+            else s.flow.write_bigstring buffer ~off ~len
+        | _ ->
+            let total =
+              List.fold_left
+                (fun n { Navette_wire.Httpun.IOVec.len; _ } -> n + len)
+                0 iovecs
+            in
+            if total = 0 then return ()
+            else if total <= write_buf_size then (
+              let wbuf = get_wbuf s in
+              let pos = ref 0 in
+              List.iter
+                (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+                  if len > 0 then (
+                    Bigstringaf.blit buffer ~src_off:off wbuf ~dst_off:!pos ~len;
+                    pos := !pos + len))
+                iovecs;
+              s.flow.write_bigstring wbuf ~off:0 ~len:!pos)
+            else
+              let rec go = function
+                | [] -> return ()
+                | { Navette_wire.Httpun.IOVec.buffer; off; len } :: rest ->
+                    if len = 0 then go rest
+                    else
+                      s.flow.write_bigstring buffer ~off ~len >>= fun () ->
+                      go rest
+              in
+              go iovecs
+      in
+      catch write (fun e -> failwith (message e))
 
   let write_last = write
 

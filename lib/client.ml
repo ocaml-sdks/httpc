@@ -1567,95 +1567,106 @@ module Make (R : RUNNER) = struct
     loop ()
 
   and read_loop conn =
-    match Connection.next_read conn.c with
-    | `Close ->
-        maybe_close_socket conn;
-        return ()
-    | `Yield ->
-        conn.yield_on_handover <- false;
-        let* () =
-          R.wait (fun k ->
-              Connection.on_readable conn.c k;
-              ignore)
-        in
-        read_loop conn
-    | `Read (buf, off, len) ->
-        let socket = Option.get conn.socket in
-        let was_pinned = Connection.has_pinned conn.c in
-        let* n =
-          R.catch
-            (fun () -> R.read socket buf ~off ~len)
-            (fun e ->
-              (match e with
-              | Handshake_refused m ->
-                  Connection.handshake_refused_by_runner conn.c m
-              | Failure m -> Connection.read_failed conn.c m
-              | e -> Connection.read_failed conn.c (Printexc.to_string e));
-              return (-1))
-        in
-        if was_pinned && Connection.has_pinned conn.c then
-          conn.yield_on_handover <- true;
-        if n > 0 then conn.last_heard <- R.now ();
-        if n >= 0 then Connection.read_done conn.c n;
-        let head_handed = Connection.response_head_handed conn.c in
-        let slice_handed = Connection.handed_over conn.c in
-        if head_handed || (slice_handed && conn.yield_on_handover) then
-          let* () = R.yield () in
-          read_loop conn
-        else read_loop conn
+    let in_read = ref false in
+    let rec loop () =
+      match Connection.next_read conn.c with
+      | `Close ->
+          maybe_close_socket conn;
+          return ()
+      | `Yield ->
+          conn.yield_on_handover <- false;
+          let* () =
+            R.wait (fun k ->
+                Connection.on_readable conn.c k;
+                ignore)
+          in
+          loop ()
+      | `Read (buf, off, len) ->
+          let socket = Option.get conn.socket in
+          let was_pinned = Connection.has_pinned conn.c in
+          in_read := true;
+          let* n = R.read socket buf ~off ~len in
+          in_read := false;
+          if was_pinned && Connection.has_pinned conn.c then
+            conn.yield_on_handover <- true;
+          if n > 0 then conn.last_heard <- R.now ();
+          Connection.read_done conn.c n;
+          let head_handed = Connection.response_head_handed conn.c in
+          let slice_handed = Connection.handed_over conn.c in
+          if head_handed || (slice_handed && conn.yield_on_handover) then
+            let* () = R.yield () in
+            loop ()
+          else loop ()
+    in
+    R.catch loop (fun e ->
+        if not !in_read then R.fail e
+        else (
+          (match e with
+          | Handshake_refused m ->
+              Connection.handshake_refused_by_runner conn.c m
+          | Failure m -> Connection.read_failed conn.c m
+          | e -> Connection.read_failed conn.c (Printexc.to_string e));
+          maybe_close_socket conn;
+          return ()))
 
   and write_loop conn =
-    match Connection.next_write_iovecs conn.c with
-    | `Close ->
-        conn.writing <- false;
-        maybe_close_socket conn;
-        return ()
-    | `Yield ->
-        let* () =
-          R.wait (fun k ->
-              Connection.on_writable conn.c k;
-              ignore)
-        in
-        write_loop conn
-    | (`Write _ | `Write_iovecs _) as op ->
-        let socket = Option.get conn.socket in
-        (* What follows the shutdown of a connection is short, and the last
-           of it. *)
-        let len =
-          match op with
-          | `Write strings ->
-              List.fold_left (fun n s -> n + String.length s) 0 strings
-          | `Write_iovecs iovecs ->
-              List.fold_left (fun n { Httpun.IOVec.len; _ } -> n + len) 0 iovecs
-        in
-        let last = conn.shut && len <= 1024 in
-        let* () =
-          R.catch
-            (fun () ->
-              let* () =
-                match op with
-                | `Write strings ->
-                    if last then R.write_last socket strings
-                    else R.write socket strings
-                | `Write_iovecs iovecs ->
-                    if last then
-                      let strings =
-                        List.map
-                          (fun { Httpun.IOVec.buffer; off; len } ->
-                            Bigstringaf.substring buffer ~off ~len)
-                          iovecs
-                      in
-                      R.write_last socket strings
-                    else R.write_iovecs socket iovecs
-              in
-              Connection.write_done conn.c;
-              return ())
-            (fun e ->
-              Connection.write_failed conn.c
-                (match e with Failure m -> m | e -> Printexc.to_string e);
-              return ())
-        in
-        write_loop conn
+    let in_write = ref false in
+    let rec loop () =
+      match Connection.next_write_iovecs conn.c with
+      | `Close ->
+          conn.writing <- false;
+          maybe_close_socket conn;
+          return ()
+      | `Yield ->
+          let* () =
+            R.wait (fun k ->
+                Connection.on_writable conn.c k;
+                ignore)
+          in
+          loop ()
+      | (`Write _ | `Write_iovecs _) as op ->
+          let socket = Option.get conn.socket in
+          (* What follows the shutdown of a connection is short, and the last
+             of it. *)
+          let len =
+            match op with
+            | `Write strings ->
+                List.fold_left (fun n s -> n + String.length s) 0 strings
+            | `Write_iovecs iovecs ->
+                List.fold_left
+                  (fun n { Httpun.IOVec.len; _ } -> n + len)
+                  0 iovecs
+          in
+          let last = conn.shut && len <= 1024 in
+          in_write := true;
+          let* () =
+            match op with
+            | `Write strings ->
+                if last then R.write_last socket strings
+                else R.write socket strings
+            | `Write_iovecs iovecs ->
+                if last then
+                  let strings =
+                    List.map
+                      (fun { Httpun.IOVec.buffer; off; len } ->
+                        Bigstringaf.substring buffer ~off ~len)
+                      iovecs
+                  in
+                  R.write_last socket strings
+                else R.write_iovecs socket iovecs
+          in
+          Connection.write_done conn.c;
+          in_write := false;
+          loop ()
+    in
+    R.catch loop (fun e ->
+        if not !in_write then R.fail e
+        else (
+          Connection.write_failed conn.c
+            (match e with Failure m -> m | e -> Printexc.to_string e);
+          conn.writing <- false;
+          maybe_close_socket conn;
+          return ()))
 
   (* A host's connections, by the route too: a proxy's connections carry
      the http requests of every host, and a tunnel is to one host. *)

@@ -877,98 +877,110 @@ module Make (R : RUNNER) = struct
                       Connection.abort r;
                       return ())))
 
-  let rec read_loop c socket ~on_activity =
-    match Connection.next_read c with
-    | `Close -> return ()
-    | `Yield ->
-        let* () =
-          R.wait (fun k ->
-              Connection.on_readable c k;
-              fun () -> Connection.cancel_readable c)
-        in
-        read_loop c socket ~on_activity
-    | `Read (buf, off, len) ->
-        let* n =
-          R.catch
-            (fun () -> R.read socket buf ~off ~len)
-            (fun e ->
-              Connection.read_failed c
-                (match e with Failure m -> m | e -> Printexc.to_string e);
-              return (-1))
-        in
-        if n >= 0 then (
+  let read_loop c socket ~on_activity =
+    let in_read = ref false in
+    let rec loop () =
+      match Connection.next_read c with
+      | `Close -> return ()
+      | `Yield ->
+          let* () =
+            R.wait (fun k ->
+                Connection.on_readable c k;
+                fun () -> Connection.cancel_readable c)
+          in
+          loop ()
+      | `Read (buf, off, len) ->
+          in_read := true;
+          let* n = R.read socket buf ~off ~len in
+          in_read := false;
           Connection.read_done c n;
-          on_activity (n > 0));
-        read_loop c socket ~on_activity
+          on_activity (n > 0);
+          loop ()
+    in
+    R.catch loop (fun e ->
+        if not !in_read then R.fail e
+        else (
+          Connection.read_failed c
+            (match e with Failure m -> m | e -> Printexc.to_string e);
+          ignore (Connection.next_read c);
+          return ()))
 
-  let rec write_loop t c socket ~close ~arm_close_timer ~set_writing
-      ~on_writer_idle ~start_write_timer ~stop_write_timer =
-    match Connection.next_write c with
-    | `Close ->
-        set_writing false;
-        close ();
-        return ()
-    | `Yield ->
-        on_writer_idle ();
-        let* () =
-          R.wait (fun k ->
-              Connection.on_writable c k;
-              fun () -> Connection.cancel_writable c)
-        in
-        write_loop t c socket ~close ~arm_close_timer ~set_writing
-          ~on_writer_idle ~start_write_timer ~stop_write_timer
-    | (`Write _ | `Write_iovecs _) as op ->
-        set_writing true;
-        let len =
-          match op with
-          | `Write strings ->
-              List.fold_left (fun n s -> n + String.length s) 0 strings
-          | `Write_iovecs iovecs ->
-              List.fold_left (fun n { Httpun.IOVec.len; _ } -> n + len) 0 iovecs
-        in
-        let last = Connection.is_closing c && len <= 1024 in
-        if last then arm_close_timer ();
-        let timed_out = ref false in
-        let armed_write =
-          (not last) && Float.is_finite t.config.write_timeout
-        in
-        if armed_write then
-          start_write_timer (fun () ->
-              timed_out := true;
-              Connection.write_failed c "write timeout";
-              close ());
-        let* () =
-          R.catch
-            (fun () ->
-              R.protect
-                (fun () ->
-                  let* () =
-                    match op with
-                    | `Write strings ->
-                        if last then R.write_last socket strings
-                        else R.write socket strings
-                    | `Write_iovecs iovecs ->
-                        if last then
-                          let strings =
-                            List.map
-                              (fun { Httpun.IOVec.buffer; off; len } ->
-                                Bigstringaf.substring buffer ~off ~len)
-                              iovecs
-                          in
-                          R.write_last socket strings
-                        else R.write_iovecs socket iovecs
+  let write_loop t c socket ~close ~arm_close_timer ~set_writing ~on_writer_idle
+      ~start_write_timer ~stop_write_timer =
+    let in_write = ref false in
+    let armed_write = ref false in
+    let timed_out = ref false in
+    let rec loop () =
+      match Connection.next_write c with
+      | `Close ->
+          set_writing false;
+          close ();
+          return ()
+      | `Yield ->
+          on_writer_idle ();
+          let* () =
+            R.wait (fun k ->
+                Connection.on_writable c k;
+                fun () -> Connection.cancel_writable c)
+          in
+          loop ()
+      | (`Write _ | `Write_iovecs _) as op ->
+          set_writing true;
+          let len =
+            match op with
+            | `Write strings ->
+                List.fold_left (fun n s -> n + String.length s) 0 strings
+            | `Write_iovecs iovecs ->
+                List.fold_left
+                  (fun n { Httpun.IOVec.len; _ } -> n + len)
+                  0 iovecs
+          in
+          let last = Connection.is_closing c && len <= 1024 in
+          if last then arm_close_timer ();
+          timed_out := false;
+          let armed = (not last) && Float.is_finite t.config.write_timeout in
+          armed_write := armed;
+          if armed then
+            start_write_timer (fun () ->
+                timed_out := true;
+                Connection.write_failed c "write timeout";
+                close ());
+          in_write := true;
+          let* () =
+            match op with
+            | `Write strings ->
+                if last then R.write_last socket strings
+                else R.write socket strings
+            | `Write_iovecs iovecs ->
+                if last then
+                  let strings =
+                    List.map
+                      (fun { Httpun.IOVec.buffer; off; len } ->
+                        Bigstringaf.substring buffer ~off ~len)
+                      iovecs
                   in
-                  if not !timed_out then Connection.write_done c;
-                  return ())
-                ~finally:(fun () -> if armed_write then stop_write_timer ()))
-            (fun e ->
-              if not !timed_out then
-                Connection.write_failed c
-                  (match e with Failure m -> m | e -> Printexc.to_string e);
-              return ())
-        in
-        write_loop t c socket ~close ~arm_close_timer ~set_writing
-          ~on_writer_idle ~start_write_timer ~stop_write_timer
+                  R.write_last socket strings
+                else R.write_iovecs socket iovecs
+          in
+          if armed then (
+            armed_write := false;
+            stop_write_timer ());
+          if not !timed_out then Connection.write_done c;
+          in_write := false;
+          loop ()
+    in
+    R.catch loop (fun e ->
+        if !armed_write then (
+          armed_write := false;
+          stop_write_timer ());
+        if not !in_write then R.fail e
+        else (
+          if not !timed_out then
+            Connection.write_failed c
+              (match e with Failure m -> m | e -> Printexc.to_string e);
+          set_writing false;
+          close ();
+          return ()))
 
   type timer_mode = None_ | Initial | Partial_head | Idle
 
@@ -1228,6 +1240,7 @@ module Make (R : RUNNER) = struct
                   write_loop t c socket ~close ~arm_close_timer ~set_writing
                     ~on_writer_idle ~start_write_timer ~stop_write_timer)
                 ~finally:(fun () ->
+                  stop_write_timer ();
                   writer_ended := true;
                   Option.iter (fun k -> k ()) !writer_done))
             (fun e ->

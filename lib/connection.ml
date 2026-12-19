@@ -712,6 +712,7 @@ let fail_malformed t m =
     (fun r -> if not (whole_h2 r) then request_error r (`Malformed_response m))
     (in_order t);
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+  end_reading t;
   wake_writer t;
   t.on_change ()
 
@@ -739,6 +740,7 @@ let codec_raised t e =
     (fun r -> if not (whole r) then request_error r (`Malformed_response m))
     (in_order t);
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
+  end_reading t;
   wake_writer t;
   t.on_change ()
 

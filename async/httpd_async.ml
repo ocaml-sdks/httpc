@@ -21,24 +21,31 @@ let protect f ~finally =
   finally ();
   match res with Ok v -> Deferred.return v | Error e -> raise e
 
-let rec plain_read fd buf ~off ~len =
-  match
-    Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
-        Bigstring_unix.read_assume_fd_is_nonblocking ufd ~pos:off ~len buf)
-  with
-  | `Already_closed -> Deferred.return 0
-  | `Error e -> failwith (message e)
-  | `Ok r -> (
-      let module R = Core_unix.Syscall_result.Int in
-      if R.is_ok r then Deferred.return (R.ok_exn r)
-      else
-        match R.error_exn r with
-        | EAGAIN | EWOULDBLOCK | EINTR -> (
-            Fd.ready_to fd `Read >>= function
-            | `Ready -> plain_read fd buf ~off ~len
-            | `Closed -> Deferred.return 0
-            | `Bad_fd -> failwith "read: bad file descriptor")
-        | e -> failwith ("read: " ^ Unix.error_message e))
+let rec plain_read fd ~is_closed buf ~off ~len =
+  if is_closed () then Deferred.return 0
+  else
+    match
+      Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+          Bigstring_unix.read_assume_fd_is_nonblocking ufd ~pos:off ~len buf)
+    with
+    | `Already_closed -> Deferred.return 0
+    | `Error e ->
+        if is_closed () then Deferred.return 0 else failwith (message e)
+    | `Ok r -> (
+        let module R = Core_unix.Syscall_result.Int in
+        if R.is_ok r then Deferred.return (R.ok_exn r)
+        else
+          match R.error_exn r with
+          | EAGAIN | EWOULDBLOCK | EINTR -> (
+              Fd.ready_to fd `Read >>= function
+              | `Ready -> plain_read fd ~is_closed buf ~off ~len
+              | `Closed -> Deferred.return 0
+              | `Bad_fd ->
+                  if is_closed () then Deferred.return 0
+                  else failwith "read: bad file descriptor")
+          | e ->
+              if is_closed () then Deferred.return 0
+              else failwith ("read: " ^ Unix.error_message e))
 
 let rec plain_write fd s off =
   if off >= String.length s then Deferred.return ()
@@ -57,6 +64,79 @@ let rec plain_write fd s off =
         | `Closed -> failwith "the connection closed"
         | `Bad_fd -> failwith "write: bad file descriptor")
     | `Error e -> failwith (message e)
+
+let rec plain_write_bigstring fd buf off len =
+  if len <= 0 then Deferred.return ()
+  else
+    match
+      Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+          Bigstring_unix.write_assume_fd_is_nonblocking ufd ~pos:off ~len buf)
+    with
+    | `Ok n ->
+        if n = 0 then failwith "the connection closed"
+        else if n >= len then Deferred.return ()
+        else plain_write_bigstring fd buf (off + n) (len - n)
+    | `Already_closed -> failwith "the connection closed"
+    | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
+        Fd.ready_to fd `Write >>= function
+        | `Ready -> plain_write_bigstring fd buf off len
+        | `Closed -> failwith "the connection closed"
+        | `Bad_fd -> failwith "write: bad file descriptor")
+    | `Error e -> failwith (message e)
+
+let max_iovecs = max 1 (min 64 (Lazy.force Core_unix.IOVec.max_iovecs))
+
+let rec drop_iovecs n = function
+  | [] -> []
+  | ({ Navette_wire.Httpun.IOVec.buffer; off; len } as v) :: rest ->
+      if n <= 0 then v :: rest
+      else if n >= len then drop_iovecs (n - len) rest
+      else
+        { Navette_wire.Httpun.IOVec.buffer; off = off + n; len = len - n }
+        :: rest
+
+let rec plain_write_iovecs fd iovecs =
+  let rec collect acc count total = function
+    | [] -> (List.rev acc, count, total, [])
+    | { Navette_wire.Httpun.IOVec.len = 0; _ } :: rest ->
+        collect acc count total rest
+    | ({ Navette_wire.Httpun.IOVec.len; _ } as v) :: rest as all ->
+        if count >= max_iovecs then (List.rev acc, count, total, all)
+        else collect (v :: acc) (count + 1) (total + len) rest
+  in
+  match collect [] 0 0 iovecs with
+  | [], _, _, _ -> Deferred.return ()
+  | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ], _, _, [] ->
+      plain_write_bigstring fd buffer off len
+  | chunk, count, chunk_bytes, tail ->
+      let arr =
+        Array.of_list
+          (List.map
+             (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+               Core_unix.IOVec.of_bigstring ~pos:off ~len buffer)
+             chunk)
+      in
+      let rec writev_chunk () =
+        match
+          Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+              Bigstring_unix.writev_assume_fd_is_nonblocking ufd ~count arr)
+        with
+        | `Ok n ->
+            if n = 0 then failwith "the connection closed"
+            else if n >= chunk_bytes then
+              match tail with
+              | [] -> Deferred.return ()
+              | _ -> plain_write_iovecs fd tail
+            else plain_write_iovecs fd (drop_iovecs n iovecs)
+        | `Already_closed -> failwith "the connection closed"
+        | `Error (Unix.Unix_error ((EAGAIN | EWOULDBLOCK | EINTR), _, _)) -> (
+            Fd.ready_to fd `Write >>= function
+            | `Ready -> writev_chunk ()
+            | `Closed -> failwith "the connection closed"
+            | `Bad_fd -> failwith "write: bad file descriptor")
+        | `Error e -> failwith (message e)
+      in
+      writev_chunk ()
 
 let shutdown_fd fd =
   ignore
@@ -113,10 +193,7 @@ module Runner = struct
 
   let read s buf ~off ~len =
     if s.closed then return 0
-    else
-      catch
-        (fun () -> plain_read s.fd buf ~off ~len)
-        (fun e -> if s.closed then return 0 else raise e)
+    else plain_read s.fd ~is_closed:(fun () -> s.closed) buf ~off ~len
 
   let write s strings =
     let rec go = function
@@ -131,36 +208,7 @@ module Runner = struct
         if total <= 65536 then plain_write s.fd (String.concat "" strings) 0
         else go strings
 
-  let write_iovecs s iovecs =
-    let strings =
-      match iovecs with
-      | [] -> []
-      | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
-          [ Bigstringaf.substring buffer ~off ~len ]
-      | _ ->
-          let total =
-            List.fold_left
-              (fun n { Navette_wire.Httpun.IOVec.len; _ } -> n + len)
-              0 iovecs
-          in
-          if total <= 65536 then (
-            let dst = Bytes.create total in
-            let pos = ref 0 in
-            List.iter
-              (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
-                Bigstringaf.blit_to_bytes buffer ~src_off:off dst ~dst_off:!pos
-                  ~len;
-                pos := !pos + len)
-              iovecs;
-            [ Bytes.unsafe_to_string dst ])
-          else
-            List.map
-              (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
-                Bigstringaf.substring buffer ~off ~len)
-              iovecs
-    in
-    write s strings
-
+  let write_iovecs s iovecs = plain_write_iovecs s.fd iovecs
   let write_last = write
 
   let close s =

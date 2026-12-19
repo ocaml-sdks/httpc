@@ -229,7 +229,7 @@
   read 182 bytes, at 0s
 == trailers larger than 256 KiB (HTTP/2)
   200, body: malformed response: headers larger than 256 KiB
-  read 294930 bytes, at 0s
+  read 262162 bytes, at 0s
 == trailers: a field of 4 KiB, then 16,000 references (HTTP/2)
   200, body: malformed response: trailers larger than 256 KiB
   200, body: malformed response: trailers larger than 256 KiB (on a reused connection)

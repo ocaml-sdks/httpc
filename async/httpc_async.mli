@@ -48,6 +48,9 @@ type flow = {
   read : Bigstringaf.t -> off:int -> len:int -> int Async_kernel.Deferred.t;
       (** 0 at the end. *)
   write : string -> unit Async_kernel.Deferred.t;  (** All of it. *)
+  write_bigstring :
+    Bigstringaf.t -> off:int -> len:int -> unit Async_kernel.Deferred.t;
+      (** All of [len] bytes from [off]. *)
   shutdown : unit -> unit;  (** Starts closing, such as TLS's close_notify. *)
 }
 (** A secured connection, as a TLS of the runner's own gives it. *)

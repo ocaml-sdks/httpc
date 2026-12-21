@@ -1,7 +1,10 @@
 # The design of httpc
 
 httpc is an HTTP client for OCaml, with HTTP/1.1 and HTTP/2, a pool of
-connections, and drivers for Eio, Lwt and Async. Its first users are the
+connections, and drivers for Eio, Lwt and Async. Its repository also
+holds httpd, a server built the same way, a vocabulary of HTTP that
+both use, and a session over httpc for programs that call an API by
+hand. Its first users are the
 runners of [openapi-gen](https://github.com/ocaml-sdks/openapi-gen),
 which send the requests of the ocaml-sdks SDKs. Today they send them
 through libcurl, or through cohttp, which opens a connection for each
@@ -43,7 +46,8 @@ rest.
 
 What stays in the runners: redirects, retries, rate limits and pacing.
 httpc follows no redirect, so it never sends a request's credentials to
-another host on its own.
+another host on its own. The rules that decide what a redirect may keep
+are in the vocabulary, below, which the runners and the session share.
 
 Two other users need more, which httpc also gives:
 
@@ -56,17 +60,100 @@ Two other users need more, which httpc also gives:
 
 ### The vocabulary
 
-`navette-kit` holds what a client and a server both need and mean the
-same way: methods, headers as a list of pairs with the checks of their
-names and values, and the parser of absolute http and https URLs. It
-depends on nothing but the standard library, so that it works with
-js_of_ocaml and wasm_of_ocaml too. httpc uses it, and so will httpd, the
-server to come, from the same repository. httpc's own names stay:
-`Client.meth` is the same type as `Navette_kit.Method.t`.
+httpc is a transport. It sends the URL, the method and the headers that
+it is given, as they are, and gives back the status, the headers and a
+stream of the body. That is what a signed request needs, such as AWS's
+SigV4, and what openapi-gen's runners need, since they compute every
+header and every query parameter of a request from an operation of the
+spec. A program that calls an API by hand needs more: a query built
+from parameters, a header looked up in any case, a form or JSON body,
+redirects followed without leaking credentials, retries, cookies.
 
-Nothing in it parses a value to print it back: headers stay in their
-order and case, and a URL's target stays as written, since a change of
-a byte breaks a signature made over the request.
+That code comes in two layers above httpc, so that a runner can use
+what it wants of it without giving up control of its requests:
+
+1. `navette-kit`, a vocabulary of HTTP: functions over plain strings and
+   lists that build, parse and decide, with no I/O. httpc and httpd use
+   it too.
+2. `httpc-session`, a session over httpc's client: a base URL, default
+   headers, credentials, a cookie jar, a redirect policy and retries. It
+   is opinionated, and built from the vocabulary (see
+   [The session](#the-session)).
+
+The runners are to use the first and never the second. Their own
+policies are richer than a session's: pacing, deadlines, a log line for
+each redirect and retry, GitHub's rate-limit rules, a cache. But the
+rules that decide what is safe, such as which headers a redirect drops,
+are then written once, for both. The vocabulary can serve all of the
+runners' backends, curl, cohttp and fetch in a browser as well as httpc,
+because it does no I/O and knows nothing of httpc: it depends on the
+standard library alone, builds with OCaml 4.14, and CI runs its tests
+under js_of_ocaml too, where an `int` has 32 bits.
+
+Three rules give the caller precise control:
+
+- **Plain types.** Headers are `(string * string) list`, and URLs are
+  strings. There is no abstract map of headers, and no URL type that is
+  parsed and printed again: that round trip is what made the `uri`
+  package rewrite `a|b` into `a%7Cb`, which breaks a signature.
+- **Nothing normalized behind the caller's back.** A function changes
+  what it is asked to change and nothing else. `Headers.set` replaces
+  the headers of one name and leaves the others in their order and case;
+  `Query.append` adds parameters after a URL's query without decoding or
+  re-encoding what is there.
+- **Explicit encodings.** Percent-encoding takes the set of characters
+  that stay as they are (`Pct`): RFC 3986's unreserved characters, those
+  of a path segment, of a query value, of a form. The caller chooses
+  one, as OpenAPI's styles require.
+
+The modules fall in four groups:
+
+- **Requests:** `Method`; `Headers`, looked up in any case; `Url`,
+  httpc's own parser, so that what a program reads of a URL agrees with
+  what httpc sends, with `origin`, `same_origin` and `resolve` for a
+  `Location`, and nothing that prints a URL back from its parts; `Pct`
+  and `Query`.
+- **Headers that programs read**, each parser fuzzed: `Media_type`,
+  `Date` (the three forms of RFC 9110 in, IMF-fixdate out), `Link`
+  (RFC 8288, for pagination), `Auth` (Basic, Bearer, and the challenges
+  of `WWW-Authenticate`), `Content_disposition` (with RFC 8187's
+  `filename*`). `Sse` reads and writes server-sent events.
+- **Bodies:** `Form` and `Multipart`. A multipart boundary is the
+  caller's, so that the library needs no random numbers; the session
+  draws one.
+- **Decisions:** `Redirect`, `Retry` and `Cookie`.
+
+`Redirect.next` takes a policy, the request and the response's status
+and headers, and gives the next request, if any. A request is a record
+generic in its body, so that the runners' and the session's both fit.
+The default policy follows five redirects and refuses one from https to
+http. Across origins, it drops the headers whose name holds one of the
+words of `Redirect.default_credentials`: `authorization`, `cookie`,
+`key`, `token`, `secret`, `password` and `session`, the words of httpc's
+`sensitive_headers`, so that one list says what a credential is. A 303,
+and a 301 or 302 after a POST, become a GET without a body and without
+the headers that describe it.
+
+`Retry` computes when, not whether: whether a method may be sent twice,
+what `Retry-After` and `retry-after-ms` ask for, and a backoff with
+jitter. What decides a retry stays with the caller, since the runners'
+rules know GitHub's rate limits and GraphQL's error codes, which a
+general library should not.
+
+`Cookie` is RFC 6265, in memory. Without a list of public suffixes, a
+server could set a cookie for a whole suffix such as `co.uk`, so a jar
+made without `public_suffix` keeps every cookie host-only: it goes back
+only to the host that set it. That is safe, and enough for APIs, which
+rarely use cookies; a program that needs domain cookies gives the
+function, from a package of the list. A plain http response cannot set
+or replace a `Secure` cookie, and the jar bounds its size. It can be
+shared by threads and domains: its state is an `Atomic`.
+
+Nothing in the vocabulary parses a value to print it back: headers stay
+in their order and case, and a URL's target stays as written, since a
+change of a byte breaks a signature made over the request. httpc's own
+names stay too: `Client.meth` is the same type as
+`Navette_kit.Method.t`.
 
 ### Connections, without I/O
 
@@ -108,7 +195,7 @@ httpun and h2 come from forks,
 are on their way upstream. httpc uses copies of them, under other names,
 so that a program can use httpc together with the released httpun and h2
 (`vendor/README.md`). The copies are a package of their own,
-`navette-wire`, which httpd, the server to come, will use too.
+`navette-wire`, which httpd uses too.
 
 ### The pool and the client, over a runner
 
@@ -721,8 +808,8 @@ OpenSSL against ocaml-tls.
 
 There is a package per concurrency library, `navette-eio`,
 `navette-lwt` and `navette-async`, whose library `httpc` gives a runner:
-sockets, timers, DNS. httpd, the server to come, will have its library
-in the same packages, and share the sockets and TLS with httpc.
+sockets, timers, DNS. Their library `httpd` gives the server's driver,
+which shares the sockets and TLS with httpc.
 `navette-eio-ssl` and `navette-lwt-ssl` add OpenSSL, through eio-ssl and
 lwt_ssl. `Httpc_eio` makes its runner with a functor over a TLS, which
 `Httpc_eio_ssl` applies to eio-ssl, and `Httpc_lwt` the same, for
@@ -788,7 +875,7 @@ allows it. `Cleartext_anywhere` gives libcurl's behaviour, and
 
 ### The server
 
-httpd is built as httpc is. `Httpd.Connection`, private for now, is a
+httpd is built as httpc is. `Httpd.Connection`, private, is a
 connection without I/O, with the same two loops as httpc's: TLS from
 `Tls.Engine`, then httpun's or h2's server connection. Over TLS, ALPN
 chooses the protocol; in clear, the first bytes do: HTTP/2's preface
@@ -806,6 +893,14 @@ socket buffers, or by HTTP/2's window, 1 MiB for each stream by
 default: the tests measure both, through pipes in memory with buffers
 of 64 KiB.
 
+Each runtime's package holds the server's driver next to the client's:
+`navette-eio.httpd` (`Httpd_eio`), `navette-lwt.httpd` and
+`navette-async.httpd`, and OpenSSL in the `-ssl` packages. A driver
+listens, accepts, and gives each socket to the server. `drain` stops
+accepting and lets the requests in progress end: over HTTP/2, a GOAWAY
+refuses new streams; over HTTP/1.1, the responses not started yet say
+`Connection: close`. `close` ends everything at once.
+
 A client may leave in the middle of a request, and neither codec tells
 the handler in every case. h2 closes a stream that the client resets
 without ending a read of its body in progress, so the server reads
@@ -816,6 +911,111 @@ input cuts short, so the server ends it once the input has ended. And
 once the client has ended its side and has every response, the server
 closes the connection, which httpun would otherwise keep open, waiting
 for the rest of a body that nobody reads.
+
+A server faces clients that it does not trust, so each phase has a
+limit (`config`): the TLS handshake and a request's head, the wait for
+the next request, each read of a request's body, each write. The server
+takes at most `max_connections` connections at once. Over HTTP/2, token
+buckets bound the resets and the control frames that a connection may
+send, as in the "rapid reset" and flood attacks; a client that goes over
+gets a GOAWAY with ENHANCE_YOUR_CALM, and is disconnected.
+
+The rest follows the client's side: `Expect: 100-continue` answered once
+the handler reads the body, trailers both ways, a connection handed over
+after `101 Switching Protocols` (`upgrade`), on which `navette-ws`
+builds WebSockets for both sides, and responses compressed on request
+(`compress`), with gzip, deflate, or an encoder of another package, such
+as `navette-zstd`'s. `httpd-router` is the server's counterpart of the
+session: routes with parameters, middleware, and helpers for requests
+and responses, over any driver.
+
+### The session
+
+`httpc-session` is a functor over the client of any driver:
+
+```ocaml
+module Session = Httpc_session.Make (Httpc_eio)
+```
+
+A program writes that line once. The drivers do not depend on the
+session, and stay small. Its choices:
+
+- **Scoped.** `request` takes the function that reads the response, as
+  `with_response` does, so that every body is released: those of the
+  redirects, which the session drops, and the last, whatever happens.
+  `send` returns the response instead, as httpc's `send` does.
+- **A status is not an error.** A 404 is a response; `get_string` gives
+  the status with the body.
+- **Relative URLs** join `base_url`, with `Url.resolve`, and `query`
+  goes after the URL's own with `Query.append`.
+- **Redirects** follow `Redirect.next`, and the session also drops the
+  headers of its own credentials across origins. A body that is a
+  stream cannot be sent again, so a redirect that would need it fails.
+- **Retries** cover only what is safe without knowing the API: a request
+  that was not sent, or that an HTTP/2 server refused, whatever its
+  method, and a 429 or 503 for an idempotent one, after the wait that
+  `Retry-After` asks for, or a backoff, as long as the wait fits the
+  request's deadline. A stream is never sent twice.
+- **Cookies**, with a jar: stored from each response, redirects
+  included, and sent with each request.
+- **Bodies**: a string with its content type, a form, JSON encoded by
+  the caller, a multipart body, or a stream.
+
+### Signed requests
+
+httpc and its layers support signers, and provide none. A signer, such
+as AWS's SigV4, belongs with the SDK that needs it, the Smithy runtime
+for AWS for instance. What it is owed is a request that goes on the wire
+as it was signed, and a place to sign.
+
+SigV4 is the case to design for. It signs a canonical form of the
+request: the method, the path, the query, some headers and the hash of
+the body. The server rebuilds that form from the bytes it receives. Any
+byte that changes between the signer and the wire, a path normalized, a
+query re-encoded, a header trimmed, or added and signed, breaks the
+signature. So the signer runs last, on the request exactly as it will
+be sent, and nothing after it touches what it signed.
+
+httpc sends a request as it is given, and lists the few headers that it
+adds or replaces (the section "What is sent" of `Client`'s
+documentation); the tests check the bytes on the wire, over HTTP/1.1
+and HTTP/2. A path keeps its `./`,
+`//` and `%2F`, which an S3 key may hold. (curl, by contrast, squashes
+`/./` and `/../` unless `CURLOPT_PATH_AS_IS` is set, which the runners'
+curl backend must then do.) The vocabulary gives a signer the same
+reading of a URL as httpc's, since `Url` is httpc's parser, and
+`Pct.unreserved`, which is SigV4's `UriEncode`, with `Query.decode` to
+put a query in its canonical form. Nothing in it knows a signature
+algorithm, and it stays free of crypto.
+
+A signature holds the time and the host, and expires. Signing is
+therefore a step of each attempt, not of the request: after a redirect,
+for the new host; on each retry, with the current time; when
+credentials are refreshed, which needs I/O. So the session takes
+`prepare : request -> request C.io`, applied last before each attempt,
+after the redirect and retry decisions, on the request in its final
+form. By then the base URL is joined, the query appended, the default
+headers, credentials and cookies merged, and the body encoded, with its
+`Content-Type`. The session also sets `Host` and, when it is known,
+`Content-Length`, to the values httpc would send, so that the signer
+sees every header that goes out but `Accept-Encoding`. A stream reaches
+the hook as a stream, which a signer may wrap, as AWS's `aws-chunked`
+framing does.
+
+An SDK with a loop of its own, openapi-gen's runner or a Smithy runtime,
+signs the same way in its loop, without the session.
+
+The tests have a SigV4 signer of their own, never installed, with
+SHA-256 and HMAC from digestif, which ocaml-tls already depends on. It
+is checked first against the worked example of AWS's documentation, its
+canonical request, string to sign and signature, so that it is not code
+that only agrees with itself. AWS's full suite of test cases would make
+it a better reference. Then requests go
+through the session and httpc to a verifier in an httpd handler, which
+rebuilds the canonical request from the bytes it received, over both
+protocols: paths with `./`, `%2F` and `//`, queries out of order,
+duplicate headers, explicit ports, a redirect to another host and a
+retry, each signed again, and a stream framed as `aws-chunked`.
 
 ### openapi-gen's backends
 
@@ -833,6 +1033,16 @@ released. Async's backend is not written yet.
 httpc becomes the runners' default only once it has earned it: h2spec,
 an HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the
 SDKs' checks next to libcurl.
+
+The runners are also to move their redirect rules, their reading of
+`Retry-After` and HTTP dates, and their parsing of `Link` for
+pagination onto `navette-kit`, re-exported where their interfaces name
+them, with their tests as the proof that nothing changed. They would
+keep building each request themselves, header by header, and their
+httpc backends would keep calling httpc directly, never the session.
+One behaviour would change: the runners follow a redirect from https
+to http today, without the credentials, and `Redirect.default` refuses
+it.
 
 ## Prior art
 

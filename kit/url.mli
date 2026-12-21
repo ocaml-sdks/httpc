@@ -54,3 +54,17 @@ val resolve : base:string -> string -> string option
     absolute http or https [base] URL, following RFC 3986 §5.2. Returns
     [None] if [base] is invalid or the resolved URL is not a valid http or
     https URL. Preserves percent-encoding without re-encoding. *)
+
+val secret_params : string list
+(** Query parameters that commonly carry credentials: [key], [api_key],
+    [apikey], [access_token], [token], [upload_id], [signature], [sig],
+    AWS's and Google's signed-URL parameters ([x-amz-signature],
+    [x-amz-credential], [x-amz-security-token], [x-goog-signature],
+    [x-goog-credential]), [client_secret] and [password]. *)
+
+val redact : ?params:string list -> string -> string
+(** [redact url] is [url] for a log: the userinfo of its authority
+    ([user:password\@]) replaced by [REDACTED], and so are the values of the
+    query parameters named in [params] (by default {!secret_params}),
+    compared in any case after percent-decoding. It works on the text, so
+    that a URL that does not parse is redacted too. *)

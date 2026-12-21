@@ -810,3 +810,85 @@ let () =
   print "jitter within bounds: %b, not from a fixed seed: %b"
     (List.for_all (fun x -> x >= 0. && x <= 1.) l)
     (List.length (List.sort_uniq compare l) = 5)
+
+let () =
+  let print fmt = Printf.printf (fmt ^^ "\n%!") in
+  let now = 1_700_000_000. in
+  let show (t : Rate_limit.t) =
+    let f = function Some x -> Printf.sprintf "%g" x | None -> "-" in
+    Printf.sprintf "remaining=%s reset=%s" (f t.remaining)
+      (match t.reset with
+      | Some r -> Printf.sprintf "now+%g" (r -. now)
+      | None -> "-")
+  in
+  print "== Rate_limit";
+  List.iter
+    (fun (what, headers) ->
+      let t = Rate_limit.of_headers ~now headers in
+      print "%s: %s exhausted=%b" what (show t) (Rate_limit.exhausted t))
+    [
+      ( "github",
+        [ ("X-RateLimit-Remaining", "0"); ("X-RateLimit-Reset", "1700000060") ]
+      );
+      ("draft", [ ("RateLimit-Remaining", "12"); ("RateLimit-Reset", "30") ]);
+      ( "field, two policies",
+        [ ("RateLimit", "\"day\";r=900;t=3600, \"minute\";r=0;t=20") ] );
+      ("field, quoted ; and ,", [ ("RateLimit", "\"a;b,c\";r=5;t=1") ]);
+      ("not decimal", [ ("X-RateLimit-Remaining", "0x10") ]);
+      ("none", [ ("Content-Type", "text/plain") ]);
+    ];
+  print "reported: %s"
+    (String.concat ", "
+       (List.map fst
+          (Rate_limit.reported
+             [
+               ("X-RateLimit-Limit", "1");
+               ("anthropic-ratelimit-tokens-remaining", "2");
+               ("Retry-After", "3");
+               ("x-github-request-id", "4");
+               ("CF-Ray", "5");
+               ("Content-Type", "6");
+             ])));
+  print "== Conditional";
+  let stored =
+    [
+      ("ETag", "\"v1\"");
+      ("Last-Modified", "Tue, 15 Nov 1994 08:12:31 GMT");
+      ("Content-Length", "5");
+      ("X-Old", "o");
+    ]
+  in
+  print "validators: %s"
+    (String.concat "; "
+       (List.map (fun (k, v) -> k ^ ": " ^ v) (Conditional.validators stored)));
+  print "validators, date only: %s"
+    (String.concat "; "
+       (List.map
+          (fun (k, v) -> k ^ ": " ^ v)
+          (Conditional.validators [ List.nth stored 1 ])));
+  print "refresh: %s"
+    (String.concat "; "
+       (List.map
+          (fun (k, v) -> k ^ ": " ^ v)
+          (Conditional.refresh ~stored
+             [ ("etag", "\"v1\""); ("Content-Length", "0"); ("X-New", "n") ])));
+  print "revalidates: %b %b"
+    (Conditional.revalidates [ ("If-None-Match", "\"x\"") ])
+    (Conditional.revalidates [ ("Accept", "*/*") ]);
+  print "storable: %b, no-store %b, 404 %b, no validator %b"
+    (Conditional.storable ~status:200 stored)
+    (Conditional.storable ~status:200
+       (("Cache-Control", "max-age=60, No-Store") :: stored))
+    (Conditional.storable ~status:404 stored)
+    (Conditional.storable ~status:200 [ ("X-Old", "o") ]);
+  print "== Url.redact";
+  List.iter
+    (fun u -> print "%s -> %s" u (Url.redact u))
+    [
+      "https://u:p@h.test/a?key=s1&x=1&API%5FKEY=s2&Token=s3#f";
+      "https://h.test/a?x=1";
+      "https://u@h.test";
+      "not a url?password=p";
+    ];
+  print "custom params: %s"
+    (Url.redact ~params:[ "x" ] "https://h.test/a?x=1&key=k")

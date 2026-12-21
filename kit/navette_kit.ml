@@ -1,7 +1,8 @@
 (** HTTP's vocabulary, shared by httpc, httpd, sessions, routers and SDK
     runners: methods, headers, URLs, percent-encoding, query strings, media
     types, HTTP dates, [Link], authentication, [Content-Disposition], forms,
-    multipart bodies, cookies, redirects and retry timing.
+    multipart bodies, cookies, redirects, retry timing, rate limits and
+    conditional requests.
 
     Depends on nothing but the standard library, builds on OCaml 4.14+, and
     works with [js_of_ocaml] and [wasm_of_ocaml].
@@ -24,6 +25,8 @@ module Multipart = Multipart
 module Cookie = Cookie
 module Redirect = Redirect
 module Retry = Retry
+module Rate_limit = Rate_limit
+module Conditional = Conditional
 module Sse = Sse
 
 let retry_after = Date.retry_after

@@ -272,3 +272,68 @@ let resolve ~base ref_str =
           let q = match query with Some q -> "?" ^ q | None -> "" in
           let resolved = scheme_str ^ "://" ^ b.authority ^ path ^ q ^ frag in
           match parse resolved with Ok _ -> Some resolved | Error _ -> None)
+
+let secret_params =
+  [
+    "key";
+    "api_key";
+    "apikey";
+    "access_token";
+    "token";
+    "upload_id";
+    "signature";
+    "sig";
+    "x-amz-signature";
+    "x-amz-credential";
+    "x-amz-security-token";
+    "x-goog-signature";
+    "x-goog-credential";
+    "client_secret";
+    "password";
+  ]
+
+(* The userinfo of the authority, between "://" and the last '@' before the
+   path, the query or the fragment. *)
+let redact_userinfo url =
+  match String.index_opt url ':' with
+  | Some i when i + 2 < String.length url && String.sub url i 3 = "://" -> (
+      let start = i + 3 and n = String.length url in
+      let rec stop k =
+        if k >= n || url.[k] = '/' || url.[k] = '?' || url.[k] = '#' then k
+        else stop (k + 1)
+      in
+      match String.rindex_from_opt url (stop start - 1) '@' with
+      | Some a when a >= start ->
+          String.sub url 0 start ^ "REDACTED" ^ String.sub url a (n - a)
+      | _ -> url)
+  | _ -> url
+
+let redact ?(params = secret_params) url =
+  let url = redact_userinfo url in
+  (* The fragment, which is not part of the last parameter's value. *)
+  let url, fragment =
+    match String.index_opt url '#' with
+    | Some h -> (String.sub url 0 h, String.sub url h (String.length url - h))
+    | None -> (url, "")
+  in
+  match String.index_opt url '?' with
+  | None -> url ^ fragment
+  | Some _ when params = [] -> url ^ fragment
+  | Some q ->
+      let params = List.map String.lowercase_ascii params in
+      let query = String.sub url (q + 1) (String.length url - q - 1) in
+      let decode s =
+        Option.value (Pct.decode ~plus_as_space:true s) ~default:s
+      in
+      let param p =
+        match String.index_opt p '=' with
+        | Some e
+          when List.mem
+                 (String.lowercase_ascii (decode (String.sub p 0 e)))
+                 params ->
+            String.sub p 0 e ^ "=REDACTED"
+        | _ -> p
+      in
+      String.sub url 0 (q + 1)
+      ^ String.concat "&" (List.map param (String.split_on_char '&' query))
+      ^ fragment

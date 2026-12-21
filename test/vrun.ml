@@ -62,6 +62,9 @@ let catch f h =
   | exception e -> handle e);
   q
 
+(* [catch] lets nothing through: a task is never cancelled from outside. *)
+let catch_all = catch
+
 let protect f ~finally =
   let once = ref false in
   let run_finally () =
@@ -311,7 +314,24 @@ and read_server s buf ~off ~len =
 (* With [stall_writes], a server that reads nothing: writes wait until
    the client closes the socket, and then fail. *)
 let stall_writes = ref false
-let stalled : (socket * ((unit, exn) result -> unit)) list ref = ref []
+
+(* The writes that wait, the last first, with their bytes. *)
+let stalled : (socket * string list * ((unit, exn) result -> unit)) list ref =
+  ref []
+
+(* The faults of one socket's writes, whichever its server: they wait, as
+   with [stall_writes], or fail, as when the peer has reset the
+   connection. Its reads go on. *)
+type fault = Stall | Fail
+
+let faults : (socket * fault) list ref = ref []
+
+let fault s =
+  match List.assq_opt s !faults with
+  | Some f -> Some f
+  | None -> if !stall_writes then Some Stall else None
+
+let write_error = Failure "write: broken pipe"
 
 (* Writes to a pipe wait while it holds [pipe_capacity] bytes. *)
 let write_pipe s (outbox : pipe) strings =
@@ -345,13 +365,40 @@ let rec write s strings =
 
 and write_server s strings =
   if s.closed then fail (Failure "write on a closed socket")
-  else if !stall_writes then (
-    let p = { st = Pending []; cancel = ignore } in
-    stalled := (s, resolve p) :: !stalled;
-    p)
-  else (
-    List.iter (Server.input s.server) strings;
-    return ())
+  else
+    match fault s with
+    | Some Fail -> fail write_error
+    | Some Stall ->
+        let p = { st = Pending []; cancel = ignore } in
+        stalled := (s, strings, resolve p) :: !stalled;
+        p
+    | None ->
+        List.iter (Server.input s.server) strings;
+        return ()
+
+(* Takes the writes of [s] that wait out of [stalled], the first first. *)
+let take_stalled s =
+  let mine, others = List.partition (fun (s', _, _) -> s' == s) !stalled in
+  stalled := others;
+  List.rev mine
+
+(* The writes of [s] wait from now on. *)
+let stall s = faults := (s, Stall) :: List.remove_assq s !faults
+
+(* The writes of [s] go again, those that waited first. *)
+let resume s =
+  faults := List.remove_assq s !faults;
+  if not s.closed then
+    List.iter
+      (fun (_, strings, k) ->
+        List.iter (Server.input s.server) strings;
+        k (Ok ()))
+      (take_stalled s)
+
+(* The writes of [s] fail from now on, those that wait too. *)
+let break s =
+  faults := (s, Fail) :: List.remove_assq s !faults;
+  List.iter (fun (_, _, k) -> k (Error write_error)) (take_stalled s)
 
 let write_iovecs s iovecs =
   write s
@@ -361,6 +408,13 @@ let write_iovecs s iovecs =
        iovecs)
 
 let write_last = write
+
+(* Over a pipe, the reader sees the end; a server without I/O ignores it. *)
+let shutdown_write s =
+  (match s.link with
+  | Some (_, outbox) when not s.closed -> outbox.eof <- true
+  | _ -> ());
+  return ()
 
 let rec close s =
   match s.link with
@@ -376,11 +430,9 @@ and close_server s =
   if not s.closed then (
     s.closed <- true;
     Server.input_eof s.server;
-    let mine, others = List.partition (fun (s', _) -> s' == s) !stalled in
-    stalled := others;
     List.iter
-      (fun (_, k) -> k (Error (Failure "write on a closed socket")))
-      mine)
+      (fun (_, _, k) -> k (Error (Failure "write on a closed socket")))
+      (take_stalled s))
 
 let check_blocked () =
   let still = List.filter (fun (_, attempt) -> not (attempt ())) !blocked in
@@ -450,6 +502,7 @@ let reset () =
   blocked := [];
   stall_writes := false;
   stalled := [];
+  faults := [];
   connects := 0;
   connects_stopped := 0;
   sockets := [];

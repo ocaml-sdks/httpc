@@ -13,6 +13,15 @@ module type S = sig
   (** Runs [f ()], calling the handler on failure. Lets the runner's own
       cancellation through without calling the handler. *)
 
+  val catch_all : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
+  (** As {!val-catch}, for a caller's function run in a background task,
+      which nobody cancels: a cancellation that comes out of [f ()] is then
+      that of something the function waited for, and goes to the handler as
+      any failure does. It would end the program or the scope otherwise,
+      since a task given to {!val-spawn} must not fail. If the task itself
+      is cancelled, because its scope ends, the cancellation goes
+      through. *)
+
   val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
   (** Runs [f ()], and calls [finally ()] once whether [f ()] returns,
       fails, or is cancelled (or interrupted). *)
@@ -65,6 +74,13 @@ module type S = sig
       does, lets this write finish, within a short time, so that the peer
       sees the connection end properly. Other drivers write as
       {!val-write} does. *)
+
+  val shutdown_write : socket -> unit io
+  (** Ends the output, once what was written has gone, and leaves the input
+      open: the peer reads the end, and its last bytes can still be read,
+      so that closing the socket does not reset the connection before the
+      peer has read what was sent. With the driver's own TLS, sends its
+      closing message first. It does not fail. {!val-close} comes later. *)
 
   val close : socket -> unit
 end

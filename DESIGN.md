@@ -922,6 +922,14 @@ reqwest allow cleartext anywhere by default (reqwest has an
 allows it. `Cleartext_anywhere` gives libcurl's behaviour, and
 `No_cleartext` refuses every http URL.
 
+A TCP connection may end without TLS's closing message, and anyone on the
+path can end it so. A body with a length or chunks shows that it is cut, but
+one that lasts until the connection's end does not: that response fails.
+The other requests take it for the usual end, since many servers close idle
+connections so, and a request on one of them is still retried. ocaml-tls
+lets httpc see the two apart; eio-ssl gives the same end for both, so
+`Httpc_eio_ssl` asks OpenSSL again, and reports a cut (`Input_cut`).
+
 A server's `listen` ends when its socket is no longer a listening one
 (`EBADF`, `EINVAL`, `ENOTSOCK`). Any other error of `accept` may pass: no
 descriptor left (`EMFILE`), no memory, or a network error of the new
@@ -1000,6 +1008,10 @@ httpun reads one request at a time (`stop_between_requests`), so that the
 server sees each head before httpun does, even one that comes in the same
 bytes as the end of a body, and applies the limits on its size and its
 time. The bytes of the next request wait in the server's buffer.
+
+Over HTTP/2, a request whose `Host` is not its `:authority` gets a 400
+response: a proxy may have let it in by the one, and the handler would read
+the other.
 
 A socket closed with bytes not read, or before those on their way, resets
 the connection, and the client may lose the end of the response. So when

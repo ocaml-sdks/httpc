@@ -94,6 +94,12 @@ val response_head_handed : t -> bool
 val read_failed : t -> string -> unit
 (** The socket failed while reading. *)
 
+val read_cut : t -> unit
+(** Over TLS by the driver: the end of the input, without TLS's closing
+    message ({!Client.Input_cut}). As [read_done t 0], but a response whose
+    body lasts until the connection's end fails. With ocaml-tls, {!read_done}
+    sees it itself. *)
+
 val handshake_refused_by_runner : t -> string -> unit
 (** Over TLS by the driver: the socket failed while reading, because the
     server refused the TLS 1.3 handshake once the driver had seen it end

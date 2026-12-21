@@ -292,6 +292,16 @@ let close t =
   pull t;
   t.out_closed <- true
 
+(* The same, with TLS's closing message first. *)
+let close_tls t =
+  (match t.tls with
+  | Tls st ->
+      let _, alert = Tls.Engine.send_close_notify st in
+      Buffer.add_string t.out alert;
+      t.tls <- Tls_closed
+  | No_tls | Tls_closed -> ());
+  close t
+
 (* An HTTP/2 frame: its header, then its payload. *)
 let frame ~typ ~flags ~stream payload =
   let b = Bytes.create 9 in

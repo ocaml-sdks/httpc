@@ -921,6 +921,14 @@ exception Handshake_refused of string
     data. The request then fails with [`Connect], and [sent = false],
     since the server did not process it. *)
 
+exception Input_cut
+(** For a driver with its own TLS: a read fails with it at the end of the TCP
+    connection, when the server has not sent TLS's closing message
+    (close_notify). Anyone on the path can end the connection so. A response
+    whose body has neither a length nor chunks, and so lasts until the
+    connection's end, then fails, as it may be cut short. For the others, this
+    is the end of the input. *)
+
 (** What a driver gives the client: concurrency, a clock, sockets and,
     optionally, its own TLS. This signature may gain functions in any 0.x
     version. *)
@@ -929,7 +937,8 @@ module type RUNNER = sig
   (** Promises, tasks, timers and sockets, as httpd's drivers give them
       too. A socket from {!start_tls} fails a read with
       {!Httpc.Client.Handshake_refused} when the server refused a TLS 1.3
-      handshake that [start_tls] had seen end. *)
+      handshake that [start_tls] had seen end, and with
+      {!Httpc.Client.Input_cut} at an end without TLS's closing message. *)
 
   val with_timeout :
     scope -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io

@@ -347,6 +347,13 @@
   the proxy's TLS: ALPN http/1.1
   the proxy got the client's close_notify: true
   connections opened: 1
+== https:// proxy, http: a body until the end, closed properly, then cut
+  200 some
+  body: read: the connection closed without TLS's closing message, so the body may be cut short
+  the proxy's connection 1 got ""
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 2
 == https:// proxy, https: TLS inside TLS, HTTP/1.1, with credentials
   200 HTTP/1.1 /a, Authorization: Bearer origin
   200 HTTP/1.1 /b

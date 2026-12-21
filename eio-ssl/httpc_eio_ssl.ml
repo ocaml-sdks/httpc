@@ -95,8 +95,28 @@ let refusal ssl ~heard (e : Ssl.Error.t) =
              ~default:("alert " ^ string_of_int (e.reason_code - 1000))))
   else None
 
+(* At the end of the input, whether the server has sent close_notify: eio-ssl
+   gives the same end without it. OpenSSL then answers another read at once,
+   without the socket: with close_notify's end again, or with an error, as the
+   connection has failed. The error must not stay in OpenSSL's queue, which
+   all the connections share. *)
+let ended_properly ssl =
+  match
+    Ssl.read_into_bigarray ssl (Bigarray.Array1.create Char C_layout 1) 0 1
+  with
+  | _ -> false
+  | exception Ssl.Read_error Ssl.Error_zero_return -> true
+  | exception _ ->
+      let rec drain n =
+        let e = Ssl.Error.get_error () in
+        if n > 0 && (e.library_number <> 0 || e.reason_code <> 0) then
+          drain (n - 1)
+      in
+      drain 64;
+      false
+
 (* The secured flow, whose reads raise [Handshake_refused] for such an
-   alert. Once both sides have sent close_notify, eio-ssl reads the TCP
+   alert, and [Input_cut] at an end without close_notify. Once both sides have sent close_notify, eio-ssl reads the TCP
    socket itself, whose bytes are not TLS's: the end, once read, stays. *)
 module Checked = struct
   type t = {
@@ -116,7 +136,8 @@ module Checked = struct
         n
     | exception End_of_file ->
         t.ended <- true;
-        raise End_of_file
+        raise
+          (if ended_properly t.ssl then End_of_file else Httpc.Client.Input_cut)
     | exception (Eio_ssl.Exn.Ssl_exception e as exn) -> (
         match refusal t.ssl ~heard:t.heard e with
         | Some refused -> raise refused

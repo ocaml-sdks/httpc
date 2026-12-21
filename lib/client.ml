@@ -24,6 +24,7 @@ module type RUNNER = sig
 end
 
 exception Handshake_refused of string
+exception Input_cut
 
 module Url = Navette_kit.Url
 
@@ -1717,6 +1718,7 @@ module Make (R : RUNNER) = struct
           (match e with
           | Handshake_refused m ->
               Connection.handshake_refused_by_runner conn.c m
+          | Input_cut -> Connection.read_cut conn.c
           | Failure m -> Connection.read_failed conn.c m
           | e -> Connection.read_failed conn.c (Printexc.to_string e));
           maybe_close_socket conn;

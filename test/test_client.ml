@@ -909,6 +909,50 @@ let () =
       closing ();
       fetch client "https://example.test/")
 
+(* TLS's closing message tells the end of a body that lasts until the
+   connection's from a cut by someone on the path. *)
+let () =
+  let ends ~tls label close reply =
+    test label
+      ~tls:(if tls then C.Ocaml_tls authenticator else C.No_tls)
+      (fun client ->
+        (Vrun.hosts :=
+           fun _ ->
+             Vrun.Serve
+               (fun () ->
+                 let server = ref None in
+                 let s =
+                   Server.raw
+                     ?tls:(if tls then Some server_tls else None)
+                     (fun _ ->
+                       let s = Option.get !server in
+                       Server.send s reply;
+                       close s)
+                 in
+                 server := Some s;
+                 s));
+        fetch client
+          (if tls then "https://example.test/" else "http://example.test/"))
+  in
+  let until_close = "HTTP/1.1 200 OK\r\n\r\nsome" in
+  let length = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nsome" in
+  let chunks =
+    "HTTP/1.1 200 OK\r\n\
+     Transfer-Encoding: chunked\r\n\
+     \r\n\
+     4\r\n\
+     some\r\n\
+     0\r\n\
+     \r\n"
+  in
+  ends ~tls:true "a body until the end, closed properly" Server.close_tls
+    until_close;
+  ends ~tls:true "a body until the end, cut" Server.close until_close;
+  ends ~tls:false "a body until the end, in clear" Server.close until_close;
+  ends ~tls:true "a body with a length, then a cut" Server.close length;
+  ends ~tls:true "a chunked body, then a cut" Server.close chunks;
+  ends ~tls:true "a cut before the response" Server.close ""
+
 let () =
   test "bad URLs" (fun client ->
       let* () = fetch client "ftp://example.test/" in

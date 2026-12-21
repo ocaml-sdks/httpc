@@ -163,6 +163,39 @@ let test_shutdown_write context (env : Eio_unix.Stdenv.base) =
   print "it answered %S" (Bigstringaf.substring buf ~off:0 ~len:n);
   R.close s
 
+(* A body that lasts until the connection's end, which close_notify tells from
+   a cut by someone on the path; and one with a length, which needs none. The
+   last request shows that the cuts leave no error behind for the next
+   connections. *)
+let test_cut context (env : Eio_unix.Stdenv.base) =
+  Eio.Switch.run @@ fun sw ->
+  let port =
+    ssl_server (fun _ ssl ->
+        let buf = Bytes.create 4096 in
+        let n = Ssl.read ssl buf 0 4096 in
+        let path =
+          List.nth (String.split_on_char ' ' (Bytes.sub_string buf 0 n)) 1
+        in
+        ssl_write ssl
+          (if path = "/length" then
+             "HTTP/1.1 200 OK\r\n\
+              Content-Length: 4\r\n\
+              Connection: close\r\n\
+              \r\n\
+              some"
+           else "HTTP/1.1 200 OK\r\n\r\nsome");
+        if path = "/closed" then ignore (Ssl.close_notify ssl : bool))
+  in
+  let client =
+    Httpc_eio_ssl.create ~context ~sw ~net:env#net ~clock:env#clock ()
+  in
+  List.iter
+    (fun path ->
+      print "%s: %s" path
+        (fetch client (Printf.sprintf "https://127.0.0.1:%d%s" port path)))
+    [ "/closed"; "/cut"; "/length"; "/cut"; "/closed" ];
+  Httpc_eio_ssl.close client
+
 let () =
   let ca_file = Filename.temp_file "httpc" ".pem" in
   Out_channel.with_open_bin ca_file (fun oc ->
@@ -172,7 +205,9 @@ let () =
    print "== a connection closed during a read, its descriptor reused";
    on_backends (test_descriptor context);
    print "== the output ends, the input goes on";
-   on_backends (test_shutdown_write context));
+   on_backends (test_shutdown_write context);
+   print "== the connection's end, with and without close_notify";
+   on_backends (test_cut context));
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env and clock = Eio.Stdenv.clock env in
   Eio.Switch.run @@ fun sw ->

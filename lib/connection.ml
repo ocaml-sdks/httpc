@@ -103,6 +103,9 @@ type request = {
   mutable on_continue : ([ `Continue | `Final ] -> unit) option;
       (* the [on_eof] of a read in progress, called if the request fails *)
   meth : string;
+  mutable until_close : bool;
+      (* HTTP/1.1: the end of the connection is that of the response's body,
+         which has neither a length nor chunks *)
   mutable expected : int64 option;
       (* HTTP/2: the body's length, from Content-Length *)
   mutable received : int64; (* HTTP/2: the bytes of the body read *)
@@ -1046,6 +1049,29 @@ let read_eof t =
     end_reading t;
     wake_writer t)
 
+let read_failed t msg =
+  fail t ("read: " ^ msg);
+  read_eof t
+
+(* The socket's end, without TLS's closing message: it may come from anyone
+   on the path, and not from the server. Only a body that lasts until the
+   connection's end needs to tell the two apart: the others have an end of
+   their own, and many servers close idle connections so. *)
+let read_cut t =
+  if List.exists (fun r -> r.until_close && not r.ended) (in_order t) then
+    read_failed t
+      "the connection closed without TLS's closing message, so the body may be \
+       cut short"
+  else read_eof t
+
+(* Whether TLS, by ocaml-tls, still expects something from the server, or
+   from the proxy: its closing message, at least. *)
+let tls_open t =
+  (match t.tls with
+    | Established _ -> true
+    | No_tls | Handshaking _ | Tls_closed -> false)
+  || match t.proxy_tls with Some { state = Some _; _ } -> true | _ -> false
+
 let handed_over t =
   let handed = t.handed in
   t.handed <- false;
@@ -1215,7 +1241,7 @@ let proxy_tls_failed t p msg =
   wake_writer t
 
 let read_done t n =
-  if n <= 0 then read_eof t
+  if n <= 0 then if tls_open t then read_cut t else read_eof t
   else if t.direct_read then (
     t.direct_read <- false;
     t.heard <- true;
@@ -1243,10 +1269,6 @@ let read_done t n =
               resp;
             Option.iter (fun d -> received t (Str d)) data;
             if eof <> None then read_eof t)
-
-let read_failed t msg =
-  fail t ("read: " ^ msg);
-  read_eof t
 
 let handshake_refused_by_runner t msg =
   if (not t.heard) && t.failure = None then (
@@ -1598,6 +1620,7 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
       pending_eof = None;
       on_continue = None;
       meth;
+      until_close = false;
       expected = None;
       received = 0L;
       pin = None;
@@ -1665,6 +1688,13 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
           | None ->
               r.responded <- true;
               r.reader <- Some (R1 body);
+              r.until_close <-
+                (let request_method =
+                   match H.Method.of_string r.meth with
+                   | #H.Method.standard as m -> m
+                   | `Other _ -> `GET
+                 in
+                 H.Response.body_length ~request_method resp = `Close_delimited);
               (if not (H.Body.Reader.is_closed body) then
                  let small_fixed =
                    r.meth = "HEAD"

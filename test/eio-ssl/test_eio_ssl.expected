@@ -10,6 +10,19 @@ it answered "bye"
 eio_posix:
 the peer read "hello", close_notify, TCP's end: true
 it answered "bye"
+== the connection's end, with and without close_notify
+the default backend:
+/closed: 200 some
+/cut: body: read: the connection closed without TLS's closing message, so the body may be cut short
+/length: 200 some
+/cut: body: read: the connection closed without TLS's closing message, so the body may be cut short
+/closed: 200 some
+eio_posix:
+/closed: 200 some
+/cut: body: read: the connection closed without TLS's closing message, so the body may be cut short
+/length: 200 some
+/cut: body: read: the connection closed without TLS's closing message, so the body may be cut short
+/closed: 200 some
 == HTTP/1.1, one after the other
 200 HTTP/1.1, you asked for /a
 200 HTTP/1.1, you asked for /b

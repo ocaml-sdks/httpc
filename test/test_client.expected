@@ -154,6 +154,24 @@ connections opened: 1, open: 0, connect failures: 1
 == https with ocaml-tls, a server that closes during the handshake
 cannot connect: the server closed the connection before it could carry a request (the request was not sent)
 connections opened: 1, open: 0, connect failures: 1
+== a body until the end, closed properly
+200 some (at 0s)
+connections opened: 1, open: 0, requests: 1
+== a body until the end, cut
+body: read: the connection closed without TLS's closing message, so the body may be cut short
+connections opened: 1, open: 0, failures: 1, requests: 1
+== a body until the end, in clear
+200 some (at 0s)
+connections opened: 1, open: 0, requests: 1
+== a body with a length, then a cut
+200 some (at 0s)
+connections opened: 1, open: 0, requests: 1
+== a chunked body, then a cut
+200 some (at 0s)
+connections opened: 1, open: 0, requests: 1
+== a cut before the response
+the connection closed before the response
+connections opened: 1, open: 0, requests: 1
 == bad URLs
 not an http or https URL: ftp:// (the request was not sent)
 not an http or https URL (the request was not sent)

@@ -307,7 +307,9 @@ module Make_runner (T : TLS) = struct
       | exception End_of_file -> 0
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception _ when s.closed -> 0
-      | exception (Httpc.Client.Handshake_refused _ as e) -> raise e
+      | exception
+          ((Httpc.Client.Handshake_refused _ | Httpc.Client.Input_cut) as e) ->
+          raise e
       | exception e -> failwith (message e)
 
   let write_buf_size = 65536

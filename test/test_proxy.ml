@@ -1015,6 +1015,26 @@ let () =
         ~headers:[ ("Authorization", "Bearer origin") ])
 
 let () =
+  test "https:// proxy, http: a body until the end, closed properly, then cut"
+    ~proxy:https_proxy_url ~tls:ocaml_tls (fun client ->
+      let serve close =
+        proxy_host (fun _ _ ->
+            let rec server =
+              lazy
+                (Server.raw ~tls:(proxy_tls ()) (fun _ ->
+                     let s = Lazy.force server in
+                     Server.send s
+                       "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nsome";
+                     close s))
+            in
+            Lazy.force server)
+      in
+      serve Server.close_tls;
+      let* () = fetch client "http://example.test/" in
+      serve Server.close;
+      fetch client "http://example.test/")
+
+let () =
   test "https:// proxy, https: TLS inside TLS, HTTP/1.1, with credentials"
     ~proxy:https_proxy_url_with_password ~tls:ocaml_tls (fun client ->
       connect_proxy ~tls:(proxy_tls ())

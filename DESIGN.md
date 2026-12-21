@@ -295,6 +295,14 @@ whether the request left:
 - some was written: the connection closed, timed out, or broke the
   protocol.
 
+An error that says that the request was not sent is a promise: the server
+will not process it, even later. When a request ends, its bytes may still
+wait behind a write that the socket has not taken. Over HTTP/1.1, the
+request ends with its connection, which drops them, so it was not sent.
+Over HTTP/2, the connection goes on, and the request's `HEADERS` frame has
+to go, since HPACK's state counts it: the request was sent, though nothing
+of it had left when it ended, unless the connection fails with it.
+
 Two of those failures say little about the server, and the client sends
 the request again at once, a single time, before it reports anything: a
 refused stream, and a connection that had carried requests and closes

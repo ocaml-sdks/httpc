@@ -205,9 +205,12 @@ type request
 type error = {
   sent : bool;
       (** Whether a byte of the request was handed to the socket, the bytes
-          of a failed write included, and the server did not refuse it.
-          When it is [false], the server did not process the request. Over
-          HTTP/2, bytes of other streams count: [sent] may be [true] for a
+          of a failed write included, or may still be, and the server did
+          not refuse it. When it is [false], the server did not process the
+          request, and never will: the bytes that the connection still held
+          are dropped. Over HTTP/2, a request that ends while its connection
+          goes on is [sent], since its bytes may only wait for the socket;
+          and bytes of other streams count: [sent] may be [true] for a
           request whose bytes had not left. *)
   reason :
     [ `Closed_before_response
@@ -330,4 +333,4 @@ val abort : request -> unit
     [`Aborted] if the request has not ended. *)
 
 val sent : request -> bool
-(** Whether a byte of the request was written to the socket. *)
+(** What {!error}'s [sent] would be if the request ended now by {!abort}. *)

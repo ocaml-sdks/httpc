@@ -506,14 +506,16 @@ val default_config : config
 
     A request that fails gives an {!error}. Its [sent] field says whether
     the server may have processed the request. When it is [false], the
-    server did not process it, whatever its method. *)
+    server did not process it, and will not, whatever its method. *)
 
 type error = {
   sent : bool;
-      (** [true] when a byte of the request was written, and the server did
-          not refuse it: the server may have processed the request. [false]
-          means it did not. Over HTTP/2, [sent] can be [true] even when no
-          byte of the request left. *)
+      (** [true] when a byte of the request was written, or may still be, and
+          the server did not refuse it: the server may have processed the
+          request, or may do so later. [false] means that it did not, and
+          will not. Over HTTP/2, [sent] can be [true] even when no byte of
+          the request left: one that times out behind a write that waits is
+          still written once the write goes on. *)
   reused : bool;  (** Whether the connection had carried a request before. *)
   reason :
     [ `Url of string

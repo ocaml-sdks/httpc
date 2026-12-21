@@ -205,9 +205,9 @@ and t = {
   mutable on_change : unit -> unit;
   mutable shut : bool;
   mutable unsent_failed : bool;
-      (* A request on a failing/closing connection was reported [sent = false]
-         while its bytes may still sit in the codec's buffer: do not flush the
-         codec to the socket. *)
+      (* A request was reported [sent = false], on HTTP/1.1 or on a connection
+         that fails or closes, while its bytes may still sit in the codec's
+         buffer: do not flush the codec to the socket. *)
   mutable pass : pass option;
   mutable proxy_tls : proxy_tls option;
   mutable in_codec : bool; (* in the codec's [read] or [read_eof] *)
@@ -289,7 +289,26 @@ let on_writable t k = t.writer_waiter <- Some k
 
 (* Requests *)
 
-let sent r = (not r.refused) && r.conn.taken > r.start_taken
+(* No request started now has its bytes written: what the codec holds is
+   dropped ([unsent_failed]), or the socket takes nothing any more. *)
+let writes_no_more t =
+  t.unsent_failed || t.failure <> None || t.write_failure <> None || t.shut
+  || t.eof || t.reading_ended
+
+(* A request whose bytes were not handed to the socket is in the codec
+   still. Over HTTP/1.1, a request that fails takes its connection with it,
+   and [request_error] has those bytes dropped. Over HTTP/2, they stay in
+   h2, since HPACK's state counts the headers among them: they go out once
+   the socket takes them, the reset after them, and the server may process
+   the request, unless the connection is over too. *)
+let sent r =
+  (not r.refused)
+  && (r.conn.taken > r.start_taken
+     ||
+     match r.conn.proto with
+     | P2 _ -> not (writes_no_more r.conn)
+     | P1 _ | Pending -> false)
+
 let body_closed r = r.body_closed
 let trailers r = r.trailers
 
@@ -329,11 +348,12 @@ let request_error r reason =
     | `Refused | `Handshake_refused _ -> r.refused <- true
     | _ -> ());
     let was_sent = sent r in
-    if
-      (not was_sent)
-      && (r.conn.failure <> None || r.conn.shut || r.conn.eof
-        || r.conn.reading_ended)
-    then r.conn.unsent_failed <- true;
+    (* Said not sent, so its bytes must not go. A request refused by the
+       server over HTTP/2 leaves the others' bytes alone. *)
+    (if not was_sent then
+       match r.conn.proto with
+       | P2 _ when not (writes_no_more r.conn) -> ()
+       | P1 _ | P2 _ | Pending -> r.conn.unsent_failed <- true);
     r.ended <- true;
     remove r;
     call_flushes r;

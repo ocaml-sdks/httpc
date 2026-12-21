@@ -1039,15 +1039,19 @@ httpc becomes the runners' default only once it has earned it: h2spec,
 an HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the
 SDKs' checks next to libcurl.
 
-The runners are also to move their redirect rules, their reading of
-`Retry-After` and HTTP dates, and their parsing of `Link` for
-pagination onto `navette-kit`, re-exported where their interfaces name
-them, with their tests as the proof that nothing changed. They would
-keep building each request themselves, header by header, and their
-httpc backends would keep calling httpc directly, never the session.
-One behaviour would change: the runners follow a redirect from https
-to http today, without the credentials, and `Redirect.default` refuses
-it.
+The runners' redirect rules, their reading of `Retry-After` and HTTP
+dates, and their reading of `Link` for pagination are `navette-kit`'s,
+on openapi-gen's `httpc` branch, under the runners' own names. The
+runners still build each request themselves, header by header, and
+their httpc backends call httpc directly, never the session. Before
+the move, a test compared the runners' old functions with the kit's on
+some forty thousand inputs, and the runners' tests then showed what
+changed: the runners no longer follow a redirect from https to http,
+nor one to a `Location` that is empty or not a valid URL. Where the
+two disagreed otherwise, the kit was the stricter or the more correct,
+but for decimal seconds in `Retry-After`, which the kit now reads too,
+and a 301 or 302 after a POST, which the runners keep as it is, with
+`post_to_get = false`.
 
 ## Prior art
 

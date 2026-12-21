@@ -864,6 +864,27 @@ sockets are IPv4 only (`Socket.Type.tcp`), so the runner makes its own,
 over `Fd`, for both families; Async resolves names with `getaddrinfo` in
 a thread.
 
+A caller's function, such as a handler or a body's `next`, may fail with
+a cancellation that is not its task's: it waited for a promise, or a
+fiber, that something else cancelled. In a background task, which nobody
+cancels, that is a failure as any other, for `on_error` or the request's
+error, and the runner's `catch_all` gives it to its handler. Let through,
+it would end the program with Lwt, by `Lwt.async_exception_hook`, and the
+whole switch with Eio. Eio can tell the two apart (`Fiber.check` fails
+only if the fiber itself is cancelled), so there `catch` does the same.
+Lwt cannot, so `catch` lets `Lwt.Canceled` through, for the callers'
+promises, and `catch_all` nothing. With Async, both are the same: a wait
+that `with_interrupt` stops never ends, so no handler sees the
+interrupt.
+
+eio-ssl waits for the socket's descriptor, then has OpenSSL read or write
+it by its number. If the connection closed meanwhile, that number could
+be another file's, whose bytes OpenSSL would take. So `Httpc_eio` and
+`Httpd_eio` hold the descriptor (`Eio_unix.Fd.use`) during a TLS's reads,
+writes and handshake: closing shuts the socket down, which wakes them,
+and the descriptor closes after the last. `Lwt_unix` and Async's `Fd`
+wake what waits for a descriptor when it closes.
+
 The drivers resolve a host and connect to its addresses as RFC 8305 asks
 ("happy eyeballs"), with `Happy_eyeballs` in httpc, written once over
 the runner's primitives and tested on the virtual clock. The IPv6 and
@@ -900,6 +921,18 @@ reqwest allow cleartext anywhere by default (reqwest has an
 `https_only` option); Android and iOS refuse it unless the application
 allows it. `Cleartext_anywhere` gives libcurl's behaviour, and
 `No_cleartext` refuses every http URL.
+
+A server's `listen` ends when its socket is no longer a listening one
+(`EBADF`, `EINVAL`, `ENOTSOCK`). Any other error of `accept` may pass: no
+descriptor left (`EMFILE`), no memory, or a network error of the new
+connection, which Linux reports there. It goes to `on_error`, and the
+loop goes on 50 ms later, so that an error that stays does not keep the
+processor busy. A connection that its client gave up before `accept` is
+skipped at once, without a word.
+
+`shutdown_write` ends a socket's output and leaves its input open. With
+OpenSSL, it sends the whole of close_notify first, for a second at most
+if the peer reads nothing, and then TCP's end.
 
 ### The server
 

@@ -154,7 +154,8 @@ made without `public_suffix` keeps every cookie host-only: it goes back
 only to the host that set it. That is safe, and enough for APIs, which
 rarely use cookies; a program that needs domain cookies gives the
 function, from a package of the list. A plain http response cannot set
-or replace a `Secure` cookie, and the jar bounds its size. It can be
+or replace a `Secure` cookie, and the jar bounds its size, the paths
+of its cookies included. It can be
 shared by threads and domains: its state is an `Atomic`.
 
 Nothing in the vocabulary parses a value to print it back: headers stay
@@ -935,7 +936,15 @@ builds WebSockets for both sides, and responses compressed on request
 (`compress`), with gzip, deflate, or an encoder of another package, such
 as `navette-zstd`'s. `httpd-router` is the server's counterpart of the
 session: routes with parameters, middleware, and helpers for requests
-and responses, over any driver.
+and responses, over any driver. A path's literal segments are compared
+once decoded, so that `/%61dmin` does not get around the middleware of
+`/admin`, and a scope's middleware is applied once, when the routes are
+compiled, so that it can keep a state, such as a rate limiter's.
+
+`navette-ws` checks the `Origin` of a handshake: by default, a page may
+open a WebSocket only to its own host. A browser lets any page open one
+to any server, with the user's cookies, so a server that did not check
+would talk to any site as its user.
 
 ### The session
 
@@ -955,7 +964,10 @@ session, and stay small. Its choices:
 - **A status is not an error.** A 404 is a response; `get_string` gives
   the status with the body.
 - **Relative URLs** join `base_url`, with `Url.resolve`, and `query`
-  goes after the URL's own with `Query.append`.
+  goes after the URL's own with `Query.append`. An absolute URL goes as
+  it is, but without the session's credentials if it leads to another
+  origin than `base_url`: such a URL often comes from a response, a
+  `Link` to the next page for instance.
 - **Redirects** follow `Redirect.next`, and the session also drops the
   headers of its own credentials across origins. A body that is a
   stream cannot be sent again, so a redirect that would need it fails.

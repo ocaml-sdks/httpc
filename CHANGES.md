@@ -17,8 +17,8 @@ The first version.
   js_of_ocaml and wasm_of_ocaml.
 - `httpc-session`, `Httpc_session`: high-level client sessions over any
   `Httpc.Client.S` driver (`Make`), with base URLs, default headers,
-  credentials (Basic, Bearer, and custom auth headers stripped on cross-origin
-  redirects), cookie jar, derived sessions (`with_`), safe redirect following,
+  credentials (Basic, Bearer, and custom auth headers, for the origin of the
+  base URL only, and stripped on cross-origin redirects), cookie jar, derived sessions (`with_`), safe redirect following,
   idempotent retries with `Retry-After`/`retry-after-ms` and `max_elapsed`,
   `on_response`/`on_retry` hooks, non-scoped streaming `send`,
   JSON/form/multipart bodies, and a per-attempt `~prepare` signing hook
@@ -37,7 +37,8 @@ The first version.
 - `navette-ws`, `Navette_ws`: optional RFC 6455 WebSocket client and server
   (`Client.Make`, `Server.Make`) built on top of `httpc` and `httpd`'s
   HTTP/1.1 `Upgrade` handover across all drivers (Eio, Lwt, Async, OpenSSL):
-  opening handshake validation, subprotocol negotiation, incremental frame
+  opening handshake validation, the page's `Origin` checked (`origins`, its
+  own host by default), subprotocol negotiation, incremental frame
   parsing and serialization, client masking, fragmentation reassembly with
   message size caps, UTF-8 validation, automatic ping/pong, and graceful
   close handshakes.

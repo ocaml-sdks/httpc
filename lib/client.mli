@@ -279,8 +279,9 @@ type decoder = {
 type config = {
   max_connections : int;
       (** The most connections to one host, open or opening. A connection
-          that has left the pool, after a GOAWAY or past its lifetime, no
-          longer counts while its last requests finish. *)
+          that has left the pool, after a GOAWAY, past its lifetime or
+          because its writes fail, no longer counts while its last requests
+          finish. *)
   idle_timeout : float;
       (** Seconds an idle HTTP/1.1 connection stays open. Keep it below the
           idle timeouts of load balancers and servers: one that closes the

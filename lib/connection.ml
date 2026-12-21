@@ -248,6 +248,8 @@ let is_ready t =
   && (match t.tls with No_tls | Established _ -> true | _ -> false)
   && match t.proto with Pending -> false | P1 _ -> true | P2 h -> h.settings
 
+let takes_no_more t = t.shut || t.write_failure <> None
+
 let is_going_away t =
   match t.proto with
   | P2 h -> H2.Client_connection.is_going_away h.h2

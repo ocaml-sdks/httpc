@@ -150,6 +150,12 @@ val is_going_away : t -> bool
 (** HTTP/2: the connection takes no new request (the server sent GOAWAY),
     but those in progress go on. *)
 
+val takes_no_more : t -> bool
+(** The writing is over: the socket failed while writing, or the connection
+    was shut down, by {!shutdown}, or because the response of an HTTP/1.1
+    request ended before the request's body. The connection takes no new
+    request, but the reading may go on. *)
+
 val capacity : t -> int
 (** How many more requests {!val-request} may start now: over HTTP/1.1, 1 if
     {!is_ready} and no request is in progress; over HTTP/2, what the

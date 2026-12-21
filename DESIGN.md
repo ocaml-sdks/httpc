@@ -231,7 +231,11 @@ HTTP/2, they all go on that one connection.
 
 An HTTP/2 connection whose server sends `GOAWAY` leaves the pool: its
 requests in progress go on, it closes once they are done, and it no
-longer counts against the cap, so a new connection can open at once.
+longer counts against the cap, so a new connection can open at once. So
+does a connection whose writes fail, while its reads go on, since the
+server may have answered before it stopped reading; and one over HTTP/1.1
+whose response ended before its request's body, as the server would take
+the rest for another request.
 
 The pool reads from idle connections too, so it sees at once a
 connection that the server closes. Idle connections close after a

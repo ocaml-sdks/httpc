@@ -1213,6 +1213,13 @@ module Make (R : RUNNER) = struct
              else (
                leave t h conn;
                if unused conn then shutdown conn))
+           else if conn.ready_once && Connection.takes_no_more c then (
+             (* Its writing is over, but not its reading, which nothing else
+                may end: a server that answers before a request's body has
+                come may keep the connection open. It would keep its place
+                in the pool. *)
+             leave t h conn;
+             if unused conn then shutdown conn)
            else if conn.connected && Connection.is_ready c then (
              if not conn.ready_once then (
                conn.ready_once <- true;

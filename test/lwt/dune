@@ -48,6 +48,7 @@
   ptime.clock.os
   lwt
   lwt.unix
+  bigstringaf
   unix))
 
 (rule

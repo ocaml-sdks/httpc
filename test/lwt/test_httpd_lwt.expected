@@ -56,3 +56,13 @@ cert checks: 2
 == large (>128 KiB) echo via Body.next_slice (HTTP/1.1 and HTTP/2)
 h1: 200 len=150000 match=true
 h2c: 200 len=150000 match=true
+== memory after many connections
+nothing kept
+== accept fails for a time
+reported: true, without a busy loop: true
+200 accepted at last
+== the output ends, the input goes on
+the peer read "hello"
+it answered "bye"
+== a caller's function waits for a cancelled promise
+caught: true

@@ -2,6 +2,7 @@ type flow = {
   read : Bigstringaf.t -> off:int -> len:int -> int Lwt.t;
   write : string -> unit Lwt.t;
   write_bigstring : Bigstringaf.t -> off:int -> len:int -> unit Lwt.t;
+  finish : unit -> unit Lwt.t;
   shutdown : unit -> unit;
 }
 
@@ -32,6 +33,7 @@ let plain fd =
     read = (fun buf ~off ~len -> Lwt_bytes.read fd buf off len);
     write = (fun s -> write s 0);
     write_bigstring = (fun b ~off ~len -> write_bigstring b off len);
+    finish = Lwt.return;
     shutdown =
       (fun () ->
         try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
@@ -51,6 +53,11 @@ module Runner = struct
 
   let catch f h =
     Lwt.catch f (function Lwt.Canceled as e -> Lwt.fail e | e -> h e)
+
+  (* Nobody cancels a background task: a [Lwt.Canceled] there comes from a
+     promise that the caller's function waited for. It would go to
+     [Lwt.async_exception_hook], which ends the program. *)
+  let catch_all = Lwt.catch
 
   let protect f ~finally =
     Lwt.finalize f (fun () ->
@@ -83,6 +90,7 @@ module Runner = struct
     fd : Lwt_unix.file_descr;
     flow : flow;
     mutable wbuf : Bigstringaf.t option;
+    mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
   }
 
@@ -90,7 +98,7 @@ module Runner = struct
     (try Lwt_unix.setsockopt fd Unix.TCP_NODELAY true
      with Unix.Unix_error _ -> ());
     let flow = match flow with Some f -> f | None -> plain fd in
-    { fd; flow; wbuf = None; closed = false }
+    { fd; flow; wbuf = None; ended = false; closed = false }
 
   let write_buf_size = 65536
 
@@ -172,10 +180,25 @@ module Runner = struct
 
   let write_last = write
 
+  (* Ends the output: TLS's close_notify, within a second in case the
+     client no longer reads, then TCP's end. *)
+  let shutdown_write s =
+    if s.closed || s.ended then Lwt.return ()
+    else (
+      s.ended <- true;
+      Lwt.bind
+        (Lwt.catch
+           (fun () -> Lwt.pick [ s.flow.finish (); Lwt_unix.sleep 1. ])
+           (fun _ -> Lwt.return ()))
+        (fun () ->
+          (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_SEND
+           with Unix.Unix_error _ -> ());
+          Lwt.return ()))
+
   let close s =
     if not s.closed then (
       s.closed <- true;
-      (try s.flow.shutdown () with _ -> ());
+      (if not s.ended then try s.flow.shutdown () with _ -> ());
       (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_ALL
        with Unix.Unix_error _ -> ());
       close_fd s.fd)
@@ -317,35 +340,49 @@ let listen t sock =
         let rec loop () =
           if !stopped || t.closed || t.draining then Lwt.return ()
           else
-            Lwt.catch
-              (fun () ->
-                let p = Lwt_unix.accept ~cloexec:true sock in
-                (cancel_accept := fun () -> Lwt.cancel p);
-                Lwt.bind p (fun (fd, _) ->
-                    cancel_accept := ignore;
-                    if !stopped || t.closed || t.draining then (
-                      close_fd fd;
-                      Lwt.return ())
-                    else (
-                      Lwt.async (fun () -> serve t fd);
-                      loop ())))
-              (function
-                | Lwt.Canceled when !stopped -> Lwt.return ()
-                | Lwt.Canceled as e -> Lwt.fail e
-                | Unix.Unix_error
-                    ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
-                      _,
-                      _ ) ->
-                    loop ()
-                | Unix.Unix_error ((EMFILE | ENFILE), _, _) ->
-                    Lwt.bind (Lwt_unix.sleep 0.05) loop
-                | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
-                | Invalid_argument _ ->
-                    Lwt.return ()
-                | e ->
-                    (if not (!stopped || t.closed || t.draining) then
-                       try t.on_error e with _ -> ());
+            (* Only the wait for a connection is under [Lwt.catch]: the rest
+               of the loop, called from there, would keep its handler, and
+               memory, for each connection. *)
+            Lwt.bind (accept ()) (function
+              | `Accepted fd ->
+                  cancel_accept := ignore;
+                  if !stopped || t.closed || t.draining then (
+                    close_fd fd;
                     Lwt.return ())
+                  else (
+                    Lwt.async (fun () -> serve t fd);
+                    loop ())
+              | `Again -> loop ()
+              | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop
+              | `Stop -> Lwt.return ())
+        and accept () =
+          Lwt.catch
+            (fun () ->
+              let p = Lwt_unix.accept ~cloexec:true sock in
+              (cancel_accept := fun () -> Lwt.cancel p);
+              Lwt.map (fun (fd, _) -> `Accepted fd) p)
+            (function
+              | Lwt.Canceled when !stopped -> Lwt.return `Stop
+              | Lwt.Canceled as e -> Lwt.fail e
+              | Unix.Unix_error
+                  ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
+                    _,
+                    _ ) ->
+                  Lwt.return `Again
+              | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
+              | Invalid_argument _ ->
+                  (* The listening socket is no longer one. *)
+                  Lwt.return `Stop
+              | Unix.Unix_error _ as e ->
+                  (* The system's or the network's, not the socket's, so it
+                     may pass: no descriptor or memory left, or an error of
+                     the new connection, which accept gives on Linux. *)
+                  (try t.on_error e with _ -> ());
+                  Lwt.return `Later
+              | e ->
+                  (if not (!stopped || t.closed || t.draining) then
+                     try t.on_error e with _ -> ());
+                  Lwt.return `Stop)
         in
         loop ())
       (fun () ->

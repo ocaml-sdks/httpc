@@ -2,6 +2,7 @@ type flow = {
   read : Bigstringaf.t -> off:int -> len:int -> int Lwt.t;
   write : string -> unit Lwt.t;
   write_bigstring : Bigstringaf.t -> off:int -> len:int -> unit Lwt.t;
+  finish : unit -> unit Lwt.t;
   shutdown : unit -> unit;
 }
 
@@ -52,6 +53,7 @@ let plain fd =
     read = (fun buf ~off ~len -> Lwt_bytes.read fd buf off len);
     write = (fun s -> write s 0);
     write_bigstring = (fun b ~off ~len -> write_bigstring b off len);
+    finish = Lwt.return;
     shutdown =
       (fun () ->
         try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
@@ -67,6 +69,11 @@ module Make_runner (T : TLS) = struct
 
   let catch f h =
     Lwt.catch f (function Lwt.Canceled as e -> Lwt.fail e | e -> h e)
+
+  (* Nobody cancels a background task: a [Lwt.Canceled] there comes from a
+     promise that the caller's function waited for. It would go to
+     [Lwt.async_exception_hook], which ends the program. *)
+  let catch_all = Lwt.catch
 
   let protect f ~finally =
     Lwt.finalize f (fun () ->
@@ -113,6 +120,7 @@ module Make_runner (T : TLS) = struct
     fd : Lwt_unix.file_descr;
     flow : flow;
     mutable wbuf : Bigstringaf.t option;
+    mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
   }
 
@@ -207,7 +215,8 @@ module Make_runner (T : TLS) = struct
         stopped := true;
         Lwt.cancel p);
     Lwt.map
-      (fun fd -> { fd; flow = plain fd; wbuf = None; closed = false })
+      (fun fd ->
+        { fd; flow = plain fd; wbuf = None; ended = false; closed = false })
       (Lwt.catch
          (fun () -> p)
          (function
@@ -313,11 +322,26 @@ module Make_runner (T : TLS) = struct
 
   let write_last = write
 
+  (* Ends the output: TLS's close_notify, within a second in case the
+     server no longer reads, then TCP's end. *)
+  let shutdown_write s =
+    if s.closed || s.ended then Lwt.return ()
+    else (
+      s.ended <- true;
+      Lwt.bind
+        (Lwt.catch
+           (fun () -> Lwt.pick [ s.flow.finish (); Lwt_unix.sleep 1. ])
+           (fun _ -> Lwt.return ()))
+        (fun () ->
+          (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_SEND
+           with Unix.Unix_error _ -> ());
+          Lwt.return ()))
+
   (* TLS's close, then TCP's, which also wakes a read in progress. *)
   let close s =
     if not s.closed then (
       s.closed <- true;
-      (try s.flow.shutdown () with _ -> ());
+      (if not s.ended then try s.flow.shutdown () with _ -> ());
       (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_ALL
        with Unix.Unix_error _ -> ());
       close_fd s.fd)

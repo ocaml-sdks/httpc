@@ -49,6 +49,9 @@ type flow = {
   write : string -> unit Lwt.t;  (** All of it. *)
   write_bigstring : Bigstringaf.t -> off:int -> len:int -> unit Lwt.t;
       (** All of it. *)
+  finish : unit -> unit Lwt.t;
+      (** Ends the output, before the socket's own is shut down: sends all of
+          TLS's close_notify. *)
   shutdown : unit -> unit;  (** Starts closing, such as TLS's close_notify. *)
 }
 (** A secured connection, as an external TLS layer gives it. *)
@@ -88,7 +91,7 @@ val create :
       ocaml-tls's random number generator ({!seed_rng}).
     - [config] defaults to {!Httpd.Server.default_config}.
     - [on_error], if given, is called when [handler] or a response stream
-      raises.
+      raises, or when {!listen} fails to accept a connection.
 
     It also makes the program ignore [SIGPIPE] ({!ignore_sigpipe}). *)
 

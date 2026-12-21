@@ -570,6 +570,123 @@ let main () =
   Httpd_lwt.close server;
   Lwt.catch (fun () -> Lwt_unix.close sock) (fun _ -> Lwt.return ())
 
+(* A listening TCP socket, and its port. *)
+let tcp_socket () =
+  let s = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.bind s (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen s 16;
+  Unix.set_nonblock s;
+  match Unix.getsockname s with
+  | Unix.ADDR_INET (_, p) -> (s, p)
+  | _ -> assert false
+
+(* What the accept loop keeps of each connection, once it has closed. *)
+let test_memory () =
+  print "== memory after many connections";
+  let server =
+    Httpd_lwt.create (fun _ -> Lwt.return (Httpd_lwt.response 200 Empty))
+  in
+  let s, p = tcp_socket () in
+  let sock = Lwt_unix.of_unix_file_descr ~blocking:false s in
+  let listening = Httpd_lwt.listen server sock in
+  let rec connections n =
+    if n = 0 then Lwt.return ()
+    else
+      let c = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+      let* () =
+        Lwt_unix.connect c (Unix.ADDR_INET (Unix.inet_addr_loopback, p))
+      in
+      let* () = Lwt_unix.close c in
+      connections (n - 1)
+  in
+  let rec idle () =
+    let* () = Lwt_unix.sleep 0.01 in
+    if Httpd_lwt.connections server > 0 then idle () else Lwt.return ()
+  in
+  let live () =
+    let* () = idle () in
+    Gc.compact ();
+    Lwt.return ((Gc.stat ()).live_words * (Sys.word_size / 8))
+  in
+  let* () = connections 200 in
+  let* before = live () in
+  let* () = connections 1000 in
+  let* after = live () in
+  let each = (after - before) / 1000 in
+  if each < 60 then print "nothing kept" else print "%d bytes each" each;
+  Httpd_lwt.close server;
+  let* () = listening in
+  Lwt_unix.close sock
+
+(* A UDP socket, on which accept fails with EOPNOTSUPP; then a TCP one
+   takes its descriptor. *)
+let test_accept_errors () =
+  print "== accept fails for a time";
+  let errors = ref 0 in
+  let server =
+    Httpd_lwt.create
+      ~on_error:(fun _ -> incr errors)
+      (fun _ -> Lwt.return (Httpd_lwt.response 200 (String "accepted at last")))
+  in
+  let udp = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_DGRAM 0 in
+  let sock = Lwt_unix.of_unix_file_descr udp in
+  let listening = Httpd_lwt.listen server sock in
+  let* () = Lwt_unix.sleep 0.12 in
+  print "reported: %b, without a busy loop: %b" (!errors > 0) (!errors <= 10);
+  let s, p = tcp_socket () in
+  Unix.dup2 ~cloexec:true s udp;
+  Unix.close s;
+  let c = Httpc_lwt.create () in
+  let* () = fetch c (Printf.sprintf "http://127.0.0.1:%d/" p) in
+  Httpc_lwt.close c;
+  Httpd_lwt.close server;
+  let* () = listening in
+  Lwt_unix.close sock
+
+(* The output ends, and the input goes on; and a promise that something
+   else cancelled fails a background task as any error does. *)
+let test_runner () =
+  let module R = Httpd_lwt.Runner in
+  print "== the output ends, the input goes on";
+  let ours, theirs =
+    Lwt_unix.socketpair ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0
+  in
+  let s = R.of_fd ours in
+  let* () = R.write s [ "hello" ] in
+  let* () = R.shutdown_write s in
+  let peer = Lwt_io.of_fd ~mode:Lwt_io.input theirs in
+  let* read = Lwt_io.read peer in
+  print "the peer read %S" read;
+  let* _ = Lwt_unix.write_string theirs "bye" 0 3 in
+  let buf = Bigstringaf.create 100 in
+  let* n = R.read s buf ~off:0 ~len:100 in
+  print "it answered %S" (Bigstringaf.substring buf ~off:0 ~len:n);
+  let* () = R.shutdown_write s in
+  R.close s;
+  let* () = R.shutdown_write s in
+  let* () = Lwt_unix.close theirs in
+  print "== a caller's function waits for a cancelled promise";
+  let done_, finish = Lwt.wait () in
+  R.spawn () (fun () ->
+      R.catch_all
+        (fun () ->
+          let p, _ = Lwt.task () in
+          Lwt.async (fun () ->
+              let* () = Lwt.pause () in
+              Lwt.cancel p;
+              Lwt.return ());
+          p)
+        (fun e ->
+          Lwt.wakeup finish (e = Lwt.Canceled);
+          Lwt.return ()));
+  let* ok = done_ in
+  print "caught: %b" ok;
+  Lwt.return ()
+
 let () =
-  Lwt_main.run (main ());
+  Lwt_main.run
+    (let* () = main () in
+     let* () = test_memory () in
+     let* () = test_accept_errors () in
+     test_runner ());
   exit 0

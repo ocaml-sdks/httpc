@@ -71,6 +71,9 @@ type flow = {
   write : string -> unit Lwt.t;  (** All of it. *)
   write_bigstring : Bigstringaf.t -> off:int -> len:int -> unit Lwt.t;
       (** All of it. *)
+  finish : unit -> unit Lwt.t;
+      (** Ends the output, before the socket's own is shut down: sends all of
+          TLS's close_notify. *)
   shutdown : unit -> unit;  (** Starts closing, such as TLS's close_notify. *)
 }
 (** A secured connection, as a TLS of the runner's own gives it. *)

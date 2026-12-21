@@ -303,8 +303,8 @@ val read_body_slice :
   on_eof:(unit -> unit) ->
   unit
 (** As {!read_body}, without a copy: the chunk is [len] bytes of the
-    bigstring from [off], which stay valid until the next call on this
-    request. *)
+    bigstring from [off], which stay valid until the next read of this
+    request, {!release_slice} or {!abort}. *)
 
 val read_body_into :
   request ->
@@ -327,10 +327,16 @@ val trailers : request -> (string * string) list
     than a response's head may be, fail the request ([`Malformed_response]),
     and its body; over HTTP/1.1, the connection too. *)
 
-val abort : request -> unit
+val abort : ?keep_slice:bool -> request -> unit
 (** Ends the request at once. Over HTTP/1.1, that closes the connection;
     over HTTP/2, it resets the request's stream only. [on_error] gets
-    [`Aborted] if the request has not ended. *)
+    [`Aborted] if the request has not ended. The slice given last is no
+    longer valid, unless [keep_slice] (false by default), for an abort that
+    the slice's holder does not know of, such as a timer's: it then stays
+    valid until {!release_slice}. *)
+
+val release_slice : request -> unit
+(** The slice that {!read_body_slice} gave last is no longer used. *)
 
 val sent : request -> bool
 (** What {!error}'s [sent] would be if the request ended now by {!abort}. *)

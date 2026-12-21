@@ -1904,16 +1904,32 @@ module Make (R : RUNNER) = struct
       b.cancel_idle <- ignore;
       f2 ()
 
-    let abort b =
+    (* [keep_slice]: the caller did not ask for the end, and may hold the
+       slice given last, of the connection's buffer or of the decoder's. It
+       stays valid until the caller's next call on the body ([let_go]). *)
+    let stop ~keep_slice b =
       cancel_body_timers b;
       if not b.ended then (
         b.aborted <- true;
         b.ended <- true;
-        close_decoder b;
+        if not keep_slice then close_decoder b;
         (* Over HTTP/1.1, the connection closes with the request. *)
         if Connection.protocol b.conn.c <> Some `Http2 then b.conn.shut <- true;
-        Connection.abort b.r;
+        Connection.abort ~keep_slice b.r;
         maybe_close_socket b.conn)
+
+    (* The caller is done with the slice it held when the body ended. *)
+    let let_go b =
+      Connection.release_slice b.r;
+      if b.aborted || b.error <> None then close_decoder b
+
+    let abort b =
+      stop ~keep_slice:false b;
+      let_go b
+
+    let failed b e =
+      let_go b;
+      return (Error e)
 
     let is_aborted b = b.aborted
 
@@ -1921,7 +1937,7 @@ module Make (R : RUNNER) = struct
       if (not b.ended) && b.error = None then (
         let e = { sent = true; reused = b.reused; reason = `Timeout } in
         b.error <- Some e;
-        abort b;
+        stop ~keep_slice:true b;
         match b.on_body_timeout with
         | Some wake ->
             b.on_body_timeout <- None;
@@ -1965,7 +1981,7 @@ module Make (R : RUNNER) = struct
     (* The body's bytes as they came. *)
     let raw_slice b =
       match b.error with
-      | Some e -> return (Error e)
+      | Some e -> failed b e
       | None ->
           if b.ended then return (Ok None)
           else if deadline_remaining b <= 0. then (
@@ -2030,6 +2046,7 @@ module Make (R : RUNNER) = struct
        Nothing waits: only the callbacks run at once count. *)
     let release b =
       cancel_body_timers b;
+      let_go b;
       let rec drop left =
         if b.ended || b.error <> None then ()
         else
@@ -2057,7 +2074,7 @@ module Make (R : RUNNER) = struct
     let rec next_slice b =
       match (b.decoder, b.error) with
       | None, _ -> raw_slice b
-      | Some _, Some e -> return (Error e)
+      | Some _, Some e -> failed b e
       | Some d, None -> (
           match d.next () with
           | `Output (buf, off, len) ->
@@ -2083,7 +2100,7 @@ module Make (R : RUNNER) = struct
 
     let iter_slices b f =
       match (b.decoder, b.error) with
-      | _, Some e -> return (Error e)
+      | _, Some e -> failed b e
       | None, None when b.ended -> return (Ok ())
       | None, None when deadline_remaining b <= 0. -> fail b `Timeout
       | None, None -> (
@@ -2204,7 +2221,7 @@ module Make (R : RUNNER) = struct
       if max < 0 then fail b (`Too_large max)
       else
         match (b.decoder, b.error) with
-        | _, Some e -> return (Error e)
+        | _, Some e -> failed b e
         | None, None when b.ended -> return (Ok "")
         | None, None when deadline_remaining b <= 0. -> fail b `Timeout
         | None, None ->
@@ -2325,7 +2342,7 @@ module Make (R : RUNNER) = struct
         invalid_arg
           "Httpc.Client.Body.to_string_prefix: max must be non-negative";
       match b.error with
-      | Some e -> return (Error e)
+      | Some e -> failed b e
       | None when b.ended && b.decoder = None -> return (Ok ("", false))
       | None ->
           let dst =
@@ -2607,7 +2624,7 @@ module Make (R : RUNNER) = struct
                   Body.abort b)
                 else if b.error = None && not b.ended then (
                   b.error <- Some e;
-                  Body.abort b)
+                  Body.stop ~keep_slice:true b)
               in
               (* [response_timeout]: no progress for that long before the
              response's head, where progress is a piece of the body written

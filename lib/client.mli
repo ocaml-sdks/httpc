@@ -649,7 +649,7 @@ module type S = sig
     val next_slice : t -> (slice option, error) result io
     (** As {!val-next}, without copying the piece. The slice stays valid until
         the next call on this body ({!val-next}, {!next_slice}, {!iter_slices},
-        {!abort} or {!to_string}). A decompressed body gives slices of at most
+        {!abort} or {!to_string}), even if a timeout ends the body before. A decompressed body gives slices of at most
         16 KiB. *)
 
     val iter_slices : t -> (slice -> unit) -> (unit, error) result io

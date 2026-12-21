@@ -2076,10 +2076,12 @@ let read_body r ~on_chunk ~on_eof =
       on_chunk s)
     ~on_eof
 
+let release_slice = unpin
+
 (* Over HTTP/2, the stream is reset, and the connection goes on; over
    HTTP/1.1, the connection closes. *)
-let abort r =
-  unpin r;
+let abort ?(keep_slice = false) r =
+  if not keep_slice then unpin r;
   if not r.ended then
     match (r.writer, r.conn.proto) with
     | W2 w, P2 h ->

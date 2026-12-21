@@ -336,7 +336,7 @@ client connections: 0, server connections: 0
 body len: 200000
 client connections: 0, server connections: 0
 == HTTP/2: drain after rejected streams and late request trailers
-h2 drain after rejections: 0.1s, conns=0
+h2 drain after rejections: 1.1s, conns=0
 late trailers body=hello trailers=x-late=preserved
 == TLS 1.3 session resumption by default (HTTP/1.1)
 200 /1 over HTTP/1.1

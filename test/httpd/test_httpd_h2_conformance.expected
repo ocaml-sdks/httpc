@@ -286,7 +286,7 @@
 == WINDOW_UPDATE 0 on open stream
   RFC 9113 §6.9: WINDOW_UPDATE 0 on stream MUST be stream PROTOCOL_ERROR
   CONFORMS
-  handler: POST / ok(0:"")
+  handler: POST / err(the request's stream was reset after an error of the client's)
   handler: GET /next ok(0:"")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
   server: HEADERS(s=9 [content-length=8, :status=200])

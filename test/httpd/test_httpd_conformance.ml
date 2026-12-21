@@ -367,13 +367,8 @@ let cases =
     (* --- Message framing & smuggling (RFC 9112 §6.3, §7.1) --- *)
     case
       ~rule:
-        "RFC 9112 §6.3: Transfer-Encoding and Content-Length together MUST be \
-         rejected or TE wins and connection closes"
-      ~verdict:
-        (Choice
-           "httpun lets Transfer-Encoding override Content-Length and keeps or \
-            closes; RFC 9112 §6.3 recommends 400 and closing to prevent \
-            request smuggling")
+        "RFC 9112 §6.1: Transfer-Encoding and Content-Length together MUST be \
+         rejected, or TE wins and the connection closes after the response"
       "Transfer-Encoding and Content-Length together"
       "POST /smug HTTP/1.1\r\n\
        Host: example.test\r\n\

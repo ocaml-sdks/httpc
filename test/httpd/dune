@@ -3,8 +3,18 @@
 (copy_files# ../vrun.ml)
 
 (executables
- (names test_httpd test_httpd_conformance test_httpd_h2_conformance)
- (modules vrun test_httpd test_httpd_conformance test_httpd_h2_conformance)
+ (names
+  test_httpd
+  test_httpd_conformance
+  test_httpd_h2_conformance
+  test_httpd_limits)
+ (modules
+  vrun
+  frames
+  test_httpd
+  test_httpd_conformance
+  test_httpd_h2_conformance
+  test_httpd_limits)
  (flags
   (:standard -open Navette_wire))
  (libraries
@@ -19,6 +29,7 @@
   x509
   ptime
   ptime.clock.os
+  zip
   mirage-crypto-rng.unix))
 
 (rule
@@ -37,4 +48,8 @@
    (with-stdout-to
     test_httpd_h2_conformance.output
     (run %{exe:test_httpd_h2_conformance.exe}))
-   (diff test_httpd_h2_conformance.expected test_httpd_h2_conformance.output))))
+   (diff test_httpd_h2_conformance.expected test_httpd_h2_conformance.output)
+   (with-stdout-to
+    test_httpd_limits.output
+    (run %{exe:test_httpd_limits.exe}))
+   (diff test_httpd_limits.expected test_httpd_limits.output))))

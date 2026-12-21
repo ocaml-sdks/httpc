@@ -107,12 +107,10 @@
   handler: (not called)
   server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
 == Transfer-Encoding and Content-Length together
-  RFC 9112 §6.3: Transfer-Encoding and Content-Length together MUST be rejected or TE wins and connection closes
-  CHOICE: httpun lets Transfer-Encoding override Content-Length and keeps or closes; RFC 9112 §6.3 recommends 400 and closing to prevent request smuggling
+  RFC 9112 §6.1: Transfer-Encoding and Content-Length together MUST be rejected, or TE wins and the connection closes after the response
+  CONFORMS
   handler: POST /smug host=example.test ok(3:"abc")
-  handler: GET /next host=example.test ok(0:"")
-  server: HTTP/1.1 200 OK [cl=8] body="ok:/smug"
-  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+  server: HTTP/1.1 200 OK [cl=8, connection=close] body="ok:/smug"
 == conflicting Content-Length headers
   RFC 9112 §6.3: conflicting Content-Length headers MUST get 400 and close
   CONFORMS

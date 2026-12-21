@@ -1,0 +1,201 @@
+== a small header block that decodes to 48 MB
+SETTINGS_MAX_HEADER_LIST_SIZE = 256 KiB: true
+handler: 1 headers
+  HEADERS 1: other
+  DATA 1: 32 bytes
+  DATA 1: 0 bytes, the end
+  RST_STREAM 1: ENHANCE_YOUR_CALM
+  HEADERS 3: 200
+  DATA 3: 2 bytes, the end
+== requests reset at once, by a WINDOW_UPDATE of 0
+at most 100 handlers at once: true, 200 in all: true
+GOAWAY(ENHANCE_YOUR_CALM): true, connections: 0
+== requests reset at once, by a window that overflows
+at most 100 handlers at once: true, 200 in all: true
+GOAWAY(ENHANCE_YOUR_CALM): true, connections: 0
+== requests reset at once, by DATA after the end
+at most 100 handlers at once: true, 200 in all: true
+GOAWAY(ENHANCE_YOUR_CALM): true, connections: 0
+== requests reset at once, by RST_STREAM
+at most 100 handlers at once: true, 200 in all: true
+GOAWAY(ENHANCE_YOUR_CALM): true, connections: 0
+== handlers that outlive their streams
+peak: 5
+  HEADERS 41: 200
+  DATA 41: 2 bytes, the end
+  HEADERS 43: 200
+  DATA 43: 2 bytes, the end
+  HEADERS 45: 200
+  DATA 45: 2 bytes, the end
+  HEADERS 47: 200
+  DATA 47: 2 bytes, the end
+  HEADERS 49: 200
+  DATA 49: 2 bytes, the end
+== no window for the response, a string
+after 29 s:
+  HEADERS 1: 200
+  HEADERS 3: 200
+after 31 s:
+  DATA 1: 10 bytes
+  RST_STREAM 3: INTERNAL_ERROR
+after 60 s:
+  RST_STREAM 1: INTERNAL_ERROR
+connections: 1
+after 120 s: connections: 0
+== no window for the response, a stream
+after 29 s:
+  HEADERS 1: 200
+  HEADERS 3: 200
+after 31 s:
+  DATA 1: 10 bytes
+  RST_STREAM 3: INTERNAL_ERROR
+after 60 s:
+  RST_STREAM 1: INTERNAL_ERROR
+connections: 1
+after 120 s: connections: 0
+== a window that opens slowly
+  HEADERS 1: 200
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes
+  DATA 1: 100 bytes, the end
+== a body cut by a WINDOW_UPDATE of 0
+handler: the request's stream was reset after an error of the client's
+  RST_STREAM 1: PROTOCOL_ERROR
+== a body cut by a window that overflows
+handler: the request's stream was reset after an error of the client's
+  RST_STREAM 1: FLOW_CONTROL_ERROR
+== a body cut by HEADERS that depend on themselves
+handler: the request's stream was reset after an error of the client's
+  RST_STREAM 1: PROTOCOL_ERROR
+== a body cut by RST_STREAM(NO_ERROR)
+handler: the client reset the request's stream
+== a stream reset while the response waits for its window
+  HEADERS 1: 200
+  RST_STREAM 1: PROTOCOL_ERROR
+pieces: 1
+idle: connections: 0
+== GOAWAY(NO_ERROR) from the client with a request in progress
+handler: the whole body, "after it"
+  GOAWAY: NO_ERROR
+  HEADERS 1: 200
+  DATA 1: 2 bytes, the end
+connections: 0
+== HTTP/1.0, a stream without a length
+"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nhello"
+connections: 0
+== HTTP/1.0, a stream with a length
+"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"
+connections: 1
+== requests without end, and nothing read
+the server stopped reading: true
+every request has an answer: true
+== a response before the end of the request, a body past what is thrown away
+reset: false, "HTTP/1.1 413 Payload Too Large\r\ncontent-length: 9\r\nconnection: close\r\n\r\ntoo large", connections: 1
+the end of the output: true
+after the client's end, connections: 0
+== a response before the end of the request, Connection: close
+reset: false, "HTTP/1.1 413 Payload Too Large\r\ncontent-length: 9\r\n\r\ntoo large", connections: 1
+the end of the output: true
+after the client's end, connections: 0
+== a response before the end of the request, a bad request
+reset: false, "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n", connections: 1
+the end of the output: true
+after the client's end, connections: 0
+== a client that never ends, silent
+connections: 0 after 60 s
+== a client that never ends, a byte at a time
+connections: 0 after 60 s
+== a body that nobody reads, a byte at a time, 100000 bytes
+closed within 40 s: true
+== cookies in several fields
+handler: cookie: a=1; b=2; c=3
+handler: x-a: 1
+== a head a byte at a time, after a GET
+closed after 10 s
+== a head a byte at a time, after a body
+closed after 10 s
+== a head a byte at a time, after chunks
+closed after 10 s
+== a head too large after a body
+handler: /a
+connections: 0
+== a request after a body that nobody read
+handler: POST
+handler: GET
+"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+connections: 1
+== a body that came with one that nobody read
+handler: the whole body, "hello"
+"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+connections: 1
+== a body that came while another handler ran
+handler: the whole body, ""
+handler: the whole body, "hello"
+"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+connections: 1
+== the client's frames at the end of a graceful shutdown
+the end of the output: true, reset: false
+  GOAWAY: NO_ERROR
+  HEADERS 1: 200
+  DATA 1: 2 bytes, the end
+drained: false
+after the client's end: true
+== Transfer-Encoding and Content-Length
+handler: the whole body, "hello"
+"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+connections: 1
+== CONNECT, refused
+"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+connections: 0
+== CONNECT, refused with a stream
+"HTTP/1.1 405 Method Not Allowed\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n2\r\nno\r\n0\r\n\r\n"
+connections: 0
+== an empty line before a request
+"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+connections: 1
+== an empty line after a body
+handler: the whole body, "hi"
+handler: the whole body, ""
+"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
+connections: 1
+== two empty lines
+"HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+connections: 1
+== a handler cancelled
+on_error: Dune__exe__Vrun.Cancelled
+on_error: Dune__exe__Vrun.Cancelled
+"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\nHTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"
+connections: 1
+== a stream cancelled
+on_error: Dune__exe__Vrun.Cancelled
+"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+connections: 0
+== a stream cancelled, compressed
+on_error: Dune__exe__Vrun.Cancelled
+"HTTP/1.1 200 OK\r\nvary: Accept-Encoding\r\ncontent-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n"
+connections: 0
+== a stream that fails after its first piece, compressed
+on_error: Failure("midway")
+"HTTP/1.1 200 OK\r\nvary: Accept-Encoding\r\ncontent-encoding: deflate\r\ntransfer-encoding: chunked\r\n\r\nd\r\nx\156\202H\205\201\201\007\000\000\000\255\255\r\n"
+connections: 0
+== trailers cancelled
+on_error: Dune__exe__Vrun.Cancelled
+"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n"
+connections: 0
+== an upgrade cancelled
+on_error: Dune__exe__Vrun.Cancelled
+"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
+connections: 0
+== compression, 206
+changed: false
+== compression, an encoder for *
+Httpd.Server.compress: invalid encoder encoding "*"
+== compression, each piece of a stream can be read at once
+late: 0, the end: true

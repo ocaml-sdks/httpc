@@ -17,6 +17,7 @@ empty raw blocks: true, in pieces true
 frames of each kind, in pieces: true
 max cap enforced=true
 window_log_max cap enforced=true default_ok=true
+pieces flushed: true true true true true
 invalid args level=true wlog=true buf=true
 == e2e HTTP/1.1
 auto-zstd str: 200 ok=true

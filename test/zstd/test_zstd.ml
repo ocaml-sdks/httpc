@@ -186,6 +186,41 @@ let () =
     (Result.is_error (Navette_zstd.decompress_string ~window_log_max:10 wide))
     (Navette_zstd.decompress_string wide = Ok (String.make 65_536 'W'));
 
+  (* Each piece fed can be decompressed at once, a large one too, which takes
+     several outputs. *)
+  let enc = (Navette_zstd.encoder ()).create_stream () in
+  let dec = (Navette_zstd.decoder ()).create () in
+  let noise =
+    let st = Random.State.make [| 7 |] in
+    String.init 200_000 (fun _ -> Char.chr (Random.State.int st 256))
+  in
+  let sent_now piece =
+    match enc.feed piece with
+    | None -> piece = ""
+    | Some c ->
+        let got = Buffer.create 256 in
+        ignore (dec.next ());
+        dec.input
+          (Bigstringaf.of_string c ~off:0 ~len:(String.length c))
+          ~off:0 ~len:(String.length c);
+        let rec drain () =
+          match dec.next () with
+          | `Output (b, off, len) ->
+              Buffer.add_string got (Bigstringaf.substring b ~off ~len);
+              drain ()
+          | _ -> ()
+        in
+        drain ();
+        Buffer.contents got = piece
+  in
+  print "pieces flushed: %s"
+    (String.concat " "
+       (List.map
+          (fun p -> string_of_bool (sent_now p))
+          [ "data: one\n\n"; ""; "data: two\n\n"; noise; "x" ]));
+  enc.close ();
+  dec.close ();
+
   (* Invalid arguments *)
   let raises_invalid f =
     try

@@ -23,6 +23,9 @@ external cstream_compress :
   cstream -> string -> int -> int -> Bigstringaf.t -> (int * int, string) result
   = "navette_zstd_cstream_compress"
 
+external cstream_flush : cstream -> Bigstringaf.t -> (int * bool, string) result
+  = "navette_zstd_cstream_flush"
+
 external cstream_end : cstream -> Bigstringaf.t -> (int * bool, string) result
   = "navette_zstd_cstream_end"
 
@@ -289,6 +292,17 @@ let make_encoder_stream ~level () : Httpd.Server.encoder_stream =
       closed := true;
       cstream_close c)
   in
+  (* [step], a flush or the frame's end, until it has given everything. *)
+  let rec give_all step =
+    match step c out with
+    | Error m ->
+        close ();
+        failwith ("Navette_zstd: " ^ m)
+    | Ok (produced, done_) ->
+        if produced > 0 then
+          Buffer.add_string buf (Bigstringaf.substring out ~off:0 ~len:produced);
+        if not done_ then give_all step
+  in
   let feed s =
     if !closed then invalid_arg "Navette_zstd: encoder stream already closed";
     let len = String.length s in
@@ -307,7 +321,11 @@ let make_encoder_stream ~level () : Httpd.Server.encoder_stream =
               failwith "Navette_zstd: encoder made no progress")
             else loop (off + consumed)
     in
-    loop 0;
+    (* Flushed, so that the client can decompress all of [s] now: a stream may
+       stop there for long, as one of events does. *)
+    if len > 0 then (
+      loop 0;
+      give_all cstream_flush);
     if Buffer.length buf > 0 then (
       let chunk = Buffer.contents buf in
       Buffer.clear buf;
@@ -316,25 +334,14 @@ let make_encoder_stream ~level () : Httpd.Server.encoder_stream =
   in
   let finish () =
     if !closed then None
-    else
-      let rec loop () =
-        match cstream_end c out with
-        | Error m ->
-            close ();
-            failwith ("Navette_zstd: " ^ m)
-        | Ok (produced, done_) ->
-            if produced > 0 then
-              Buffer.add_string buf
-                (Bigstringaf.substring out ~off:0 ~len:produced);
-            if not done_ then loop ()
-      in
-      loop ();
+    else (
+      give_all cstream_end;
       close ();
       if Buffer.length buf > 0 then (
         let chunk = Buffer.contents buf in
         Buffer.clear buf;
         Some chunk)
-      else None
+      else None)
   in
   { Httpd.Server.feed; finish; close }
 

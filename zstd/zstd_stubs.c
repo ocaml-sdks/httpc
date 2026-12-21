@@ -256,6 +256,32 @@ CAMLprim value navette_zstd_cstream_compress(value v_c, value v_in,
 }
 
 /* (cstream, out_ba) -> (int * bool, string) result = Ok (produced, done) */
+CAMLprim value navette_zstd_cstream_flush(value v_c, value v_out) {
+  CAMLparam2(v_c, v_out);
+  CAMLlocal1(tup);
+
+  ZSTD_CStream *c = CStream_val(v_c);
+  if (c == NULL) {
+    caml_invalid_argument("Navette_zstd: encoder is closed");
+  }
+  intnat out_dim = Caml_ba_array_val(v_out)->dim[0];
+  ZSTD_outBuffer zout;
+  zout.dst = Caml_ba_data_val(v_out);
+  zout.size = (size_t)out_dim;
+  zout.pos = 0;
+
+  size_t ret = ZSTD_flushStream(c, &zout);
+  if (ZSTD_isError(ret)) {
+    CAMLreturn(alloc_error(ZSTD_getErrorName(ret)));
+  }
+
+  tup = caml_alloc_small(2, 0);
+  Field(tup, 0) = Val_long((intnat)zout.pos);
+  Field(tup, 1) = Val_bool(ret == 0);
+  CAMLreturn(alloc_ok(tup));
+}
+
+/* (cstream, out_ba) -> (int * bool, string) result = Ok (produced, done) */
 CAMLprim value navette_zstd_cstream_end(value v_c, value v_out) {
   CAMLparam2(v_c, v_out);
   CAMLlocal1(tup);

@@ -185,6 +185,43 @@ let negotiated_protocol protocols ssl =
   | _ when List.mem `Http1 protocols -> Some `Http1
   | _ -> None
 
+(* The secured flow. Once both sides have sent close_notify, eio-ssl reads
+   the TCP socket itself, whose bytes are not TLS's: the end, once read,
+   stays. *)
+module Secured = struct
+  type t = {
+    flow : Eio.Flow.two_way_ty Eio.Resource.t;
+    ssl : Ssl.socket;
+    mutable ended : bool;
+  }
+
+  let read_methods = []
+
+  let single_read t buf =
+    if t.ended then raise End_of_file;
+    try Eio.Flow.single_read t.flow buf
+    with End_of_file ->
+      t.ended <- true;
+      raise End_of_file
+
+  let single_write t bufs = Eio.Flow.single_write t.flow bufs
+  let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+
+  (* [`Send] sends close_notify whole, which a full socket holds back;
+     [`All], for closing, tries once. *)
+  let rec shutdown t cmd =
+    match Eio.Flow.shutdown t.flow cmd with
+    | () -> ()
+    | exception Ssl.Connection_error Ssl.Error_want_write when cmd = `Send ->
+        Eio_unix.await_writable (Ssl.file_descr_of_socket t.ssl);
+        shutdown t cmd
+end
+
+let secured =
+  let handler = Eio.Flow.Pi.two_way (module Secured) in
+  fun flow ssl : Eio.Flow.two_way_ty Eio.Resource.t ->
+    Eio.Resource.T ({ Secured.flow; ssl; ended = false }, handler)
+
 let shutdown_flow flow = try Eio.Flow.shutdown flow `All with _ -> ()
 
 let serve_openssl t ctx socket =
@@ -258,7 +295,7 @@ let serve_openssl t ctx socket =
           | Some protocol ->
               let sock =
                 Httpd_eio.Runner.of_flow ~clock:t.clock ~tcp
-                  (flow :> Eio.Flow.two_way_ty Eio.Resource.t)
+                  (secured (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl)
               in
               S.serve_tls t.server ~protocol sock))
 
@@ -317,11 +354,18 @@ let listen t listening_socket =
                 loop ()
             | exception
                 Eio.Io
-                  (Eio.Exn.X (Eio_unix.Unix_error ((EMFILE | ENFILE), _, _)), _)
-              ->
+                  ( Eio.Exn.X
+                      (Eio_unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)),
+                    _ ) ->
+                (* The listening socket is no longer one. *)
+                ()
+            | exception (Eio.Io _ as e) ->
+                (* The system's or the network's, not the socket's, so it may
+                   pass: no descriptor or memory left, or an error of the new
+                   connection, which accept gives on Linux. *)
+                (try t.on_error e with _ -> ());
                 Eio.Time.sleep t.clock 0.05;
                 loop ()
-            | exception Eio.Io _ -> ()
             | exception e -> (
                 if not (!stopped || t.closed || t.draining) then
                   try t.on_error e with _ -> ())

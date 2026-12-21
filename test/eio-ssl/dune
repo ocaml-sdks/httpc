@@ -17,6 +17,8 @@
   eio-ssl
   eio.unix
   ssl
+  bigstringaf
+  threads.posix
   unix
   str
   ptime.clock.os))
@@ -45,7 +47,13 @@
   x509
   ptime.clock.os
   eio
-  eio_main))
+  eio.unix
+  eio_main
+  eio-ssl
+  ssl
+  bigstringaf
+  cstruct
+  unix))
 
 (rule
  (alias runtest)

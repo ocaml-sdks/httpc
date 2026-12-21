@@ -320,4 +320,146 @@ let () =
         fetch_otls (Printf.sprintf "https://127.0.0.1:%d/close" port)
       done;
       print "cert checks: %d" !cert_checks;
-      Httpc_eio.close c)
+      Httpc_eio.close c);
+  let tcp_socket () =
+    let s = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.bind s (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    Unix.listen s 16;
+    Unix.set_nonblock s;
+    match Unix.getsockname s with
+    | Unix.ADDR_INET (_, p) -> (s, p)
+    | _ -> assert false
+  in
+  print "== accept fails for a time";
+  (* A UDP socket, on which accept fails with EOPNOTSUPP; then a TCP one
+     takes its descriptor. *)
+  ( Eio.Switch.run @@ fun sw ->
+    let errors = ref 0 in
+    let server =
+      Httpd_eio_ssl.create
+        ~on_error:(fun _ -> incr errors)
+        ~sw ~clock
+        (fun _ -> Httpd_eio_ssl.response 200 (String "accepted at last"))
+    in
+    let udp = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_DGRAM 0 in
+    let sock = Eio_unix.Net.import_socket_listening ~sw ~close_unix:true udp in
+    let listen_done, set_done = Eio.Promise.create () in
+    Eio.Fiber.fork ~sw (fun () ->
+        Httpd_eio_ssl.listen server sock;
+        Eio.Promise.resolve set_done ());
+    Eio.Time.sleep clock 0.12;
+    print "reported: %b, without a busy loop: %b" (!errors > 0) (!errors <= 10);
+    let s, p = tcp_socket () in
+    Unix.dup2 ~cloexec:true s udp;
+    Unix.close s;
+    let c = Httpc_eio.create ~sw ~net ~clock () in
+    (match
+       Httpc_eio.with_response c
+         {
+           meth = `GET;
+           url = Printf.sprintf "http://127.0.0.1:%d/" p;
+           headers = [];
+           body = Empty;
+         }
+         (fun resp -> Httpc_eio.Body.to_string resp.body)
+     with
+    | Ok (Ok b) -> print "%s" b
+    | Ok (Error e) | Error e -> print "err: %s" (C.error_to_string e));
+    Httpc_eio.close c;
+    Httpd_eio_ssl.close server;
+    Eio.Promise.await listen_done );
+  print "== the output ends, the input goes on";
+  (* The output ends with close_notify and TCP's end, also when the socket
+     is full at first. *)
+  Eio.Switch.run @@ fun sw ->
+  let module R = Httpd_eio.Runner in
+  let context =
+    Httpd_eio_ssl.context ~certificate:([ Certs.cert ], Certs.key) ()
+  in
+  (* The server's side, and a blocking client of OpenSSL's, for a thread. *)
+  let connection ?(max = Ssl.TLSv1_3) () =
+    let s, p = tcp_socket () in
+    let peer =
+      Eio.Fiber.fork_promise ~sw (fun () ->
+          Eio_unix.run_in_systhread (fun () ->
+              let ctx =
+                Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"])
+                  Ssl.Client_context
+              in
+              Ssl.set_max_protocol_version ctx max;
+              let fd =
+                Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0
+              in
+              Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, p));
+              let ssl = Ssl.embed_socket fd ctx in
+              Ssl.connect ssl;
+              (fd, ssl)))
+    in
+    let sock = Eio_unix.Net.import_socket_listening ~sw ~close_unix:true s in
+    let tcp, _ = Eio.Net.accept ~sw sock in
+    let c =
+      Eio_ssl.Context.create ~ctx:context
+        (tcp :> Eio_unix.Net.stream_socket_ty Eio.Net.stream_socket)
+    in
+    let flow = Eio_ssl.accept c in
+    let flow =
+      Httpd_eio_ssl.secured
+        (flow :> Eio.Flow.two_way_ty Eio.Resource.t)
+        (Eio_ssl.Context.ssl_socket c)
+    in
+    (tcp, R.of_flow ~clock ~tcp flow, Eio.Promise.await_exn peer)
+  in
+  let _, t, (fd, ssl) = connection () in
+  R.write t [ "hello" ];
+  R.shutdown_write t;
+  print "%s"
+    (Eio_unix.run_in_systhread (fun () ->
+         let buf = Bytes.create 100 in
+         let n = Ssl.read ssl buf 0 100 in
+         let how =
+           match Ssl.read ssl buf n (100 - n) with
+           | _ -> "more"
+           | exception Ssl.Read_error Ssl.Error_zero_return -> "close_notify"
+           | exception Ssl.Read_error _ -> "no close_notify"
+         in
+         let tcp_end = Unix.read fd (Bytes.create 1) 0 1 = 0 in
+         ignore (Ssl.write_substring ssl "bye" 0 3 : int);
+         Unix.close fd;
+         Printf.sprintf "the peer read %S, %s, TCP's end: %b"
+           (Bytes.sub_string buf 0 n) how tcp_end));
+  let buf = Bigstringaf.create 100 in
+  let n = R.read t buf ~off:0 ~len:100 in
+  print "it answered %S" (Bigstringaf.substring buf ~off:0 ~len:n);
+  R.close t;
+  (* TLS 1.2, where nothing follows the handshake, such as a ticket. *)
+  let tcp, t, (fd, _) = connection ~max:Ssl.TLSv1_2 () in
+  let filled =
+    Eio_unix.Fd.use_exn "fill" (Eio_unix.Net.fd tcp) (fun ufd ->
+        let junk = Bytes.make 65536 'x' in
+        let rec fill n =
+          match Unix.write ufd junk 0 65536 with
+          | k -> fill (n + k)
+          | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK), _, _) -> n
+        in
+        let filled = fill 0 in
+        Eio.Time.sleep clock 0.01;
+        fill filled)
+  in
+  let ending = Eio.Fiber.fork_promise ~sw (fun () -> R.shutdown_write t) in
+  Eio.Time.sleep clock 0.02;
+  print "the socket is full: it waits: %b"
+    (not (Eio.Promise.is_resolved ending));
+  (* TCP's bytes, without TLS. *)
+  let n =
+    Eio_unix.run_in_systhread (fun () ->
+        let buf = Bytes.create 65536 in
+        let rec count n =
+          match Unix.read fd buf 0 65536 with 0 -> n | k -> count (n + k)
+        in
+        let n = count 0 in
+        Unix.close fd;
+        n)
+  in
+  Eio.Promise.await_exn ending;
+  print "then the peer got close_notify: %b" (n > filled);
+  R.close t

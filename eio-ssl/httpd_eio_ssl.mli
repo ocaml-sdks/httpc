@@ -58,6 +58,18 @@ val context :
     [Ssl.set_password_callback] or requiring client certificates), make a
     context yourself, pass it to {!configure}, and hand it to {!create}. *)
 
+(**/**)
+
+(* For the tests: not for programs, and it may change in any version. *)
+
+val secured :
+  Eio.Flow.two_way_ty Eio.Resource.t ->
+  Ssl.socket ->
+  Eio.Flow.two_way_ty Eio.Resource.t
+(** The flow that the server uses, over eio-ssl's. *)
+
+(**/**)
+
 type t
 (** A server: a handler, its connections, and any active {!listen} loops.
     Not safe to use from several domains at once. *)
@@ -82,7 +94,8 @@ val create :
     - Neither serves cleartext HTTP.
     - [config] defaults to {!Httpd.Server.default_config}.
     - [on_error], if given, is called when [handler], a response stream, or
-      a connection fibre raises.
+      a connection fibre raises, or when {!listen} fails to accept a
+      connection.
 
     Raises [Invalid_argument] if both [context] and [tls] are given. *)
 

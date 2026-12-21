@@ -96,21 +96,27 @@ let refusal ssl ~heard (e : Ssl.Error.t) =
   else None
 
 (* The secured flow, whose reads raise [Handshake_refused] for such an
-   alert. *)
+   alert. Once both sides have sent close_notify, eio-ssl reads the TCP
+   socket itself, whose bytes are not TLS's: the end, once read, stays. *)
 module Checked = struct
   type t = {
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
     ssl : Ssl.socket;
     mutable heard : bool;
+    mutable ended : bool;
   }
 
   let read_methods = []
 
   let single_read t buf =
+    if t.ended then raise End_of_file;
     match Eio.Flow.single_read t.flow buf with
     | n ->
         if n > 0 then t.heard <- true;
         n
+    | exception End_of_file ->
+        t.ended <- true;
+        raise End_of_file
     | exception (Eio_ssl.Exn.Ssl_exception e as exn) -> (
         match refusal t.ssl ~heard:t.heard e with
         | Some refused -> raise refused
@@ -118,13 +124,21 @@ module Checked = struct
 
   let single_write t bufs = Eio.Flow.single_write t.flow bufs
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
-  let shutdown t cmd = Eio.Flow.shutdown t.flow cmd
+
+  (* [`Send] sends close_notify whole, which a full socket holds back;
+     [`All], for closing, tries once. *)
+  let rec shutdown t cmd =
+    match Eio.Flow.shutdown t.flow cmd with
+    | () -> ()
+    | exception Ssl.Connection_error Ssl.Error_want_write when cmd = `Send ->
+        Eio_unix.await_writable (Ssl.file_descr_of_socket t.ssl);
+        shutdown t cmd
 end
 
 let checked =
   let handler = Eio.Flow.Pi.two_way (module Checked) in
   fun flow ssl : Eio.Flow.two_way_ty Eio.Resource.t ->
-    Eio.Resource.T ({ Checked.flow; ssl; heard = false }, handler)
+    Eio.Resource.T ({ Checked.flow; ssl; heard = false; ended = false }, handler)
 
 module Openssl = struct
   type tag = [ `Generic | `Unix ]
@@ -150,6 +164,8 @@ module Openssl = struct
     | exception (Eio.Cancel.Cancelled _ as e) -> raise e
     | exception e -> failwith ("TLS: " ^ message e)
 end
+
+let openssl ctx = { Openssl.ctx = Lazy.from_val ctx }
 
 module Runner = Httpc_eio.Make_runner (Openssl)
 include Httpc.Client.Make (Runner)

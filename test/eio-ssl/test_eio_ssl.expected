@@ -1,3 +1,15 @@
+== a connection closed during a read, its descriptor reused
+the default backend:
+files read by the client: 0
+eio_posix:
+files read by the client: 0
+== the output ends, the input goes on
+the default backend:
+the peer read "hello", close_notify, TCP's end: true
+it answered "bye"
+eio_posix:
+the peer read "hello", close_notify, TCP's end: true
+it answered "bye"
 == HTTP/1.1, one after the other
 200 HTTP/1.1, you asked for /a
 200 HTTP/1.1, you asked for /b

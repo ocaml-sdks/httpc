@@ -26,11 +26,153 @@ let fetch ?timeout client url =
       | Ok body -> Printf.sprintf "%d %s" resp.status body
       | Error e -> "body: " ^ C.error_to_string e)
 
+(* A blocking server of OpenSSL's, in a thread: [f] gets each connection's
+   descriptor and TLS. *)
+let ssl_server f =
+  let ctx =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Server_context
+  in
+  Ssl.use_certificate_from_string ctx
+    (X509.Certificate.encode_pem Certs.cert)
+    (X509.Private_key.encode_pem Certs.key);
+  let sock = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen sock 16;
+  let rec accept () =
+    let fd, _ = Unix.accept ~cloexec:true sock in
+    Unix.setsockopt fd Unix.TCP_NODELAY true;
+    (try
+       let ssl = Ssl.embed_socket fd ctx in
+       Ssl.accept ssl;
+       f fd ssl
+     with Ssl.Accept_error _ | Ssl.Read_error _ | Ssl.Write_error _ -> ());
+    Unix.close fd;
+    accept ()
+  in
+  ignore (Thread.create accept () : Thread.t);
+  match Unix.getsockname sock with
+  | Unix.ADDR_INET (_, p) -> p
+  | _ -> assert false
+
+let ssl_write ssl s =
+  ignore (Ssl.write_substring ssl s 0 (String.length s) : int)
+
+(* What OpenSSL reads until the end, and how it ends. *)
+let ssl_read_all ssl =
+  let buf = Bytes.create 4096 and all = Buffer.create 100 in
+  let rec loop () =
+    match Ssl.read ssl buf 0 4096 with
+    | n ->
+        Buffer.add_subbytes all buf 0 n;
+        loop ()
+    | exception Ssl.Read_error Ssl.Error_zero_return ->
+        (Buffer.contents all, "close_notify")
+    | exception Ssl.Read_error _ -> (Buffer.contents all, "no close_notify")
+  in
+  loop ()
+
+let backend = Option.value ~default:"" (Sys.getenv_opt "EIO_BACKEND")
+
+(* On Eio's default backend, and on eio_posix. *)
+let on_backends f =
+  List.iter
+    (fun (name, b) ->
+      print "%s:" name;
+      Unix.putenv "EIO_BACKEND" b;
+      Eio_main.run f)
+    [ ("the default backend", backend); ("eio_posix", "posix") ];
+  Unix.putenv "EIO_BACKEND" backend
+
+(* A read of a body given up, which closes the connection, and files
+   opened at once: one takes the socket's descriptor, before the client's
+   reading task has run again. It must not read the file, whose offset
+   would then move. *)
+let test_descriptor context (env : Eio_unix.Stdenv.base) =
+  Eio.Switch.run @@ fun sw ->
+  let clock = env#clock in
+  let port =
+    ssl_server (fun _ ssl ->
+        ignore (Ssl.read ssl (Bytes.create 4096) 0 4096 : int);
+        ssl_write ssl "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc";
+        ignore (ssl_read_all ssl : string * string))
+  in
+  let client = Httpc_eio_ssl.create ~context ~sw ~net:env#net ~clock () in
+  let file = Sys.executable_name in
+  let moved = ref 0 in
+  for i = 0 to 23 do
+    ignore
+      (Httpc_eio_ssl.with_response client
+         {
+           meth = `GET;
+           url = Printf.sprintf "https://127.0.0.1:%d/" port;
+           headers = [];
+           body = Empty;
+         }
+         (fun resp ->
+           ignore (Httpc_eio_ssl.Body.next resp.body);
+           ignore
+             (Eio.Time.with_timeout clock 0.005 (fun () ->
+                  Ok (Httpc_eio_ssl.Body.next resp.body)))));
+    for _ = 1 to i mod 4 do
+      Eio.Fiber.yield ()
+    done;
+    let fds =
+      List.init 3 (fun _ ->
+          Unix.openfile file [ Unix.O_RDONLY; Unix.O_CLOEXEC ] 0)
+    in
+    Eio.Time.sleep clock 0.005;
+    List.iter
+      (fun fd ->
+        if Unix.lseek fd 0 Unix.SEEK_CUR <> 0 then incr moved;
+        Unix.close fd)
+      fds
+  done;
+  print "files read by the client: %d" !moved;
+  Httpc_eio_ssl.close client
+
+(* The output ends with close_notify and TCP's end, and the input goes
+   on. *)
+let test_shutdown_write context (env : Eio_unix.Stdenv.base) =
+  Eio.Switch.run @@ fun sw ->
+  let module R = Httpc_eio_ssl.Runner in
+  let seen = Atomic.make "" in
+  let port =
+    ssl_server (fun fd ssl ->
+        let read, how = ssl_read_all ssl in
+        let tcp_end = Unix.read fd (Bytes.create 1) 0 1 = 0 in
+        Atomic.set seen
+          (Printf.sprintf "the peer read %S, %s, TCP's end: %b" read how tcp_end);
+        ssl_write ssl "bye")
+  in
+  let scope =
+    {
+      R.sw;
+      net = (env#net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t);
+      clock = (env#clock :> float Eio.Time.clock_ty Eio.Resource.t);
+      tls = Httpc_eio_ssl.openssl context;
+    }
+  in
+  let host = "127.0.0.1" in
+  let s = R.connect scope ~host ~port ~local_only:true ~on_cancel:ignore in
+  let s, _ = R.start_tls scope s ~host ~port ~alpn:[] in
+  R.write s [ "hello" ];
+  R.shutdown_write s;
+  let buf = Bigstringaf.create 100 in
+  let n = R.read s buf ~off:0 ~len:100 in
+  print "%s" (Atomic.get seen);
+  print "it answered %S" (Bigstringaf.substring buf ~off:0 ~len:n);
+  R.close s
+
 let () =
   let ca_file = Filename.temp_file "httpc" ".pem" in
   Out_channel.with_open_bin ca_file (fun oc ->
       output_string oc (X509.Certificate.encode_pem Certs.ca));
   at_exit (fun () -> Sys.remove ca_file);
+  (let context = Httpc_eio_ssl.context ~ca_file () in
+   print "== a connection closed during a read, its descriptor reused";
+   on_backends (test_descriptor context);
+   print "== the output ends, the input goes on";
+   on_backends (test_shutdown_write context));
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env and clock = Eio.Stdenv.clock env in
   Eio.Switch.run @@ fun sw ->

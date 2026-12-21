@@ -133,11 +133,11 @@ itself. The default policy follows five redirects. Across origins, it drops the 
 words of `Redirect.default_credentials`: `authorization`, `cookie`,
 `key`, `token`, `secret`, `password` and `session`, the words of httpc's
 `sensitive_headers`, so that one list says what a credential is. A 303
-becomes a GET without a body and without the headers that describe it,
-and so does a 301 or 302 after a POST, as browsers do, unless the policy
-says `post_to_get = false`. The runners say so: GitHub's API asks that
-the request be sent again as it was, and for an API, a POST that became
-a GET may succeed without doing what was asked.
+becomes a GET without a body and without the headers that describe it.
+Any other redirect keeps the method and the body, a 301 or 302 after a
+POST too, which browsers and curl turn into a GET: GitHub's API asks
+that the request be sent again as it was, and for an API, a POST that
+became a GET may succeed without doing what was asked.
 
 `Retry` computes when, not whether: whether a method may be sent twice,
 what `Retry-After` and `retry-after-ms` ask for, and a backoff with
@@ -1050,8 +1050,8 @@ changed: the runners no longer follow a redirect from https to http,
 nor one to a `Location` that is empty or not a valid URL. Where the
 two disagreed otherwise, the kit was the stricter or the more correct,
 but for decimal seconds in `Retry-After`, which the kit now reads too,
-and a 301 or 302 after a POST, which the runners keep as it is, with
-`post_to_get = false`.
+and a 301 or 302 after a POST, which the runners kept as it was, and
+which the kit now keeps too.
 
 ## Prior art
 

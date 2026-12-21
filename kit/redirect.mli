@@ -13,12 +13,6 @@ type 'body request = {
 
 type policy = {
   max : int;  (** Maximum number of redirects to follow (default [5]). *)
-  post_to_get : bool;
-      (** Whether a [301] or [302] after a [POST] becomes a [GET] without the
-          body, as browsers do (default [true]). With [false], the method and
-          the body stay, as for a [307] or [308]: what GitHub's API asks, and
-          safer for an API, where a [POST] that became a [GET] may succeed
-          without doing what was asked. *)
   credentials : string list;
       (** Lowercase substrings of header names stripped when redirecting
           across origins. Defaults to {!default_credentials} (matching
@@ -30,7 +24,7 @@ val default_credentials : string list
     "session"]]. *)
 
 val default : policy
-(** [{ max = 5; post_to_get = true; credentials = default_credentials }]. *)
+(** [{ max = 5; credentials = default_credentials }]. *)
 
 val is_redirect : int -> bool
 (** [true] for [301], [302], [303], [307], and [308]. *)
@@ -51,12 +45,14 @@ val next :
       reads the [Location] itself.
     - Returns [Error (`Bad_location loc)] when [Location] cannot be resolved
       to a valid [http] or [https] URL.
-    - On [303] (but after a [GET] or [HEAD]), or on [301]/[302] after a
-      [POST] when [policy.post_to_get], switches method to [`GET], drops
-      [body] and body-describing headers ([Content-Length], [Content-Type],
-      [Content-Encoding], [Content-Language], [Content-Location],
-      [Content-Range], [Transfer-Encoding]).
-    - Otherwise, preserves method and body.
+    - On [303] (but after a [GET] or [HEAD]), switches method to [`GET],
+      drops [body] and body-describing headers ([Content-Length],
+      [Content-Type], [Content-Encoding], [Content-Language],
+      [Content-Location], [Content-Range], [Transfer-Encoding]).
+    - Otherwise, preserves method and body, after a [301] or [302] too.
+      Browsers turn a [POST] into a [GET] there, but for an API, a [POST]
+      that became a [GET] may succeed without doing what was asked, and
+      GitHub's API asks that the request be sent again as it was.
     - Across origins ({!Url.same_origin} is [false]), strips any header whose
       lowercase name contains one of [policy.credentials], and strips [Host].
     - Always strips [Host] when the target authority changes. *)

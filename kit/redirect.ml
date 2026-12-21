@@ -5,12 +5,12 @@ type 'body request = {
   body : 'body option;
 }
 
-type policy = { max : int; post_to_get : bool; credentials : string list }
+type policy = { max : int; credentials : string list }
 
 let default_credentials =
   [ "authorization"; "cookie"; "key"; "token"; "secret"; "password"; "session" ]
 
-let default = { max = 5; post_to_get = true; credentials = default_credentials }
+let default = { max = 5; credentials = default_credentials }
 let is_redirect = function 301 | 302 | 303 | 307 | 308 -> true | _ -> false
 
 let contains_sub ~sub s =
@@ -68,7 +68,6 @@ let next policy req ~status ~headers =
                   match (status, Method.to_string req.meth) with
                   | 303, ("GET" | "HEAD") -> false
                   | 303, _ -> true
-                  | (301 | 302), "POST" -> policy.post_to_get
                   | _ -> false
                 in
                 let meth = if drop_body then `GET else req.meth in

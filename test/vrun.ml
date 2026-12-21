@@ -326,6 +326,11 @@ type fault = Stall | Fail
 
 let faults : (socket * fault) list ref = ref []
 
+(* The sockets whose writes that wait have gone but for their last byte, as
+   when the peer's window closes in the middle of a write: the server may
+   answer what it has. *)
+let partial : socket list ref = ref []
+
 let fault s =
   match List.assq_opt s !faults with
   | Some f -> Some f
@@ -369,6 +374,14 @@ and write_server s strings =
     match fault s with
     | Some Fail -> fail write_error
     | Some Stall ->
+        let strings =
+          let s' = String.concat "" strings in
+          let n = String.length s' in
+          if n > 1 && List.memq s !partial then (
+            Server.input s.server (String.sub s' 0 (n - 1));
+            [ String.sub s' (n - 1) 1 ])
+          else strings
+        in
         let p = { st = Pending []; cancel = ignore } in
         stalled := (s, strings, resolve p) :: !stalled;
         p
@@ -382,8 +395,11 @@ let take_stalled s =
   stalled := others;
   List.rev mine
 
-(* The writes of [s] wait from now on. *)
-let stall s = faults := (s, Stall) :: List.remove_assq s !faults
+(* The writes of [s] wait from now on; with [all_but_a_byte], for their last
+   byte only. *)
+let stall ?(all_but_a_byte = false) s =
+  if all_but_a_byte && not (List.memq s !partial) then partial := s :: !partial;
+  faults := (s, Stall) :: List.remove_assq s !faults
 
 (* The writes of [s] go again, those that waited first. *)
 let resume s =
@@ -503,6 +519,7 @@ let reset () =
   stall_writes := false;
   stalled := [];
   faults := [];
+  partial := [];
   connects := 0;
   connects_stopped := 0;
   sockets := [];

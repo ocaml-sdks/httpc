@@ -323,7 +323,14 @@ hanging connects, with cancellations and timeouts on the client's side.
 For each of a thousand seeds, it checks that every request ends, gets
 its own response, is never said not sent when the server saw it, and is
 never processed twice if it is a POST; that the cap holds; and that once
-idle, the client has no connection or timer left.
+idle, the client has no connection or timer left. The sockets' writes also
+wait for a while, or fail while their reads go on: a request said not sent
+must not come out once they resume. Requests have streams for bodies, some
+of which fail, and which must not be pulled once nothing takes them.
+Responses are read by slices held for a while, which must not change,
+whatever timer ends the body meanwhile. A few requests switch protocols,
+and must get all that the server sent. Some of the seeds draw their events
+around one connection, for the faults that take several events in a row.
 
 **Freeing the connection.** A response's body holds its connection,
 or its HTTP/2 stream, until it has been read to its end or aborted.
@@ -406,15 +413,15 @@ trace.
 A timeout closes an HTTP/1.1 connection, but over HTTP/2 it resets only
 the request's stream: the connection carries other requests. If its
 server is gone, though, the connection would take every request until
-TCP gives up. So after a timeout, or a cancellation before the
-response (how openapi-gen's runners time requests out), the client sends
-a PING, before it frees the request's place, and gives the connection no request until the answer; requests
-wait for it as they wait for a connection that opens. A `GOAWAY` counts
-as an answer. Without one within `ping_timeout` (5 s), the connection
-fails with its requests, and the next requests go to a new one. A body
-whose read times out sends one too. A body given up sends none: that is
-routine, after a redirect for instance, and the next request's timeout
-catches a server that is gone.
+TCP gives up. So after a timeout, or a cancellation before the response
+(how openapi-gen's runners time requests out), the client sends a PING,
+before it frees the request's place, and gives the connection no request
+until the answer; requests wait for it as they wait for a connection
+that opens. A `GOAWAY` counts as an answer. Without one within
+`ping_timeout` (5 s), the connection fails with its requests, and the
+next requests go to a new one. A body whose read times out sends one
+too. A body given up sends none: that is routine, after a redirect for
+instance, and the next request's timeout catches a server that is gone.
 
 Long streams, such as gRPC's, may have no timeout at all. For them,
 `http2_busy_ping` sends PINGs while a connection has requests in

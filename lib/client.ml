@@ -2640,6 +2640,14 @@ module Make (R : RUNNER) = struct
                             };
                           check_alive t h conn))
               | _ -> ());
+              (* Nothing takes the rest of the body: the response has ended, the
+             server reads no more of the request, or the socket's writes
+             fail, while its reads go on for a response that may come. *)
+              let stop_sending () =
+                b.ended || Connection.body_closed r
+                || (!settled && b.error <> None)
+                || Connection.write_failure conn.c <> None
+              in
               let send_body () =
                 if inline_body <> None then ()
                 else
@@ -2651,10 +2659,6 @@ module Make (R : RUNNER) = struct
                   | String s ->
                       (* In pieces, each one progress once written. *)
                       let n = String.length s in
-                      let stop_sending () =
-                        b.ended || Connection.body_closed r
-                        || (!settled && b.error <> None)
-                      in
                       let rec pump off =
                         if off >= n then (
                           Connection.close_body r;
@@ -2668,8 +2672,10 @@ module Make (R : RUNNER) = struct
                                 Connection.flush r k;
                                 ignore)
                           in
-                          progress ();
-                          if stop_sending () then return () else pump (off + len)
+                          if stop_sending () then return ()
+                          else (
+                            progress ();
+                            pump (off + len))
                       in
                       R.spawn t.scope (fun () -> pump 0)
                   | Stream { next; length } ->
@@ -2678,15 +2684,14 @@ module Make (R : RUNNER) = struct
                         fail_with
                           { sent = Connection.sent r; reused; reason = `Body m }
                       in
-                      let stop_sending () =
-                        b.ended || Connection.body_closed r
-                        || (!settled && b.error <> None)
-                      in
                       let rec pump () =
                         if stop_sending () then return ()
                         else
                           let* chunk =
-                            R.catch
+                            (* The caller's function: a cancellation that
+                               comes out of it fails the body, not this
+                               task. *)
+                            R.catch_all
                               (fun () ->
                                 let* c = next () in
                                 return (Ok c))
@@ -2745,8 +2750,10 @@ module Make (R : RUNNER) = struct
                                       Connection.flush r k;
                                       ignore)
                                 in
-                                progress ();
-                                pump ()
+                                if stop_sending () then return ()
+                                else (
+                                  progress ();
+                                  pump ())
                       in
                       R.spawn t.scope pump
               in

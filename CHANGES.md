@@ -6,13 +6,17 @@ The first version.
 
 - `navette-kit`, `Navette_kit`: HTTP's vocabulary shared by httpc, httpd,
   sessions, routers and SDK runners. Methods (`Method`), headers
-  (`Headers`), URLs (`Url`, including `origin`, `same_origin`, `resolve`),
+  (`Headers`), URLs (`Url`, including `origin`, `same_origin`, `resolve`,
+  and `redact` for logs),
   percent-encoding (`Pct`), query strings (`Query`), media types
   (`Media_type`), HTTP dates and `Retry-After` (`Date`, `retry_after`),
   `Link` headers, Basic/Bearer authentication, challenges &
   `constant_time_equal` (`Auth`), `Content-Disposition`, `Form`, `Multipart`,
   RFC 6265 `Cookie` & `Jar`, `Redirect` policy, `Retry` backoff (including
-  `retry-after-ms`), and incremental Server-Sent Events (`Sse`). Depends
+  `retry-after-ms`), rate-limit headers (`Rate_limit`: GitHub's, and the
+  IETF drafts' including the structured `RateLimit` field), a client
+  cache's conditional requests (`Conditional`), and incremental
+  Server-Sent Events (`Sse`). Depends
   on nothing but the standard library, and works with OCaml 4.14+,
   js_of_ocaml and wasm_of_ocaml.
 - `httpc-session`, `Httpc_session`: high-level client sessions over any

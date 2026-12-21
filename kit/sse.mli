@@ -48,6 +48,11 @@ module Parser : sig
       [data:] lines were buffered (allowing callers to either accept or reject
       truncated streams) and [Ok None] otherwise. *)
 
+  val pending : t -> int
+  (** [pending p] is the bytes that [p] holds of the event in progress: its
+      data, and the line not yet ended. For a caller that bounds them
+      itself, with a [max_event_size] of [max_int]. *)
+
   val last_event_id : t -> string option
   (** The most recent valid [id:] value observed on the stream (for sending as
       [Last-Event-ID] on reconnect). *)

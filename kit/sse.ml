@@ -116,6 +116,7 @@ module Parser = struct
     }
 
   let last_event_id p = p.last_id
+  let pending p = Buffer.length p.line + Buffer.length p.data
 
   let parse_nonneg_int s =
     let len = String.length s in
@@ -207,6 +208,14 @@ module Parser = struct
       Buffer.add_char p.line c;
       Ok ())
 
+  let add_line_sub p s off n =
+    if Buffer.length p.line + Buffer.length p.data + n > p.max_event_size then (
+      p.failed <- true;
+      Error (`Too_large p.max_event_size))
+    else (
+      Buffer.add_substring p.line s off n;
+      Ok ())
+
   let flush_bom_prefix p =
     match p.bom_state with
     | 1 ->
@@ -262,9 +271,18 @@ module Parser = struct
                     events := ev :: !events;
                     go (i + 1))
             | _ -> (
-                match add_line_char p c with
+                (* The bytes up to the next end of line, in one piece. *)
+                let rec eol j =
+                  if j >= len then j
+                  else
+                    match String.unsafe_get chunk j with
+                    | '\r' | '\n' -> j
+                    | _ -> eol (j + 1)
+                in
+                let j = eol (i + 1) in
+                match add_line_sub p chunk i (j - i) with
                 | Error _ as e -> e
-                | Ok () -> go (i + 1))
+                | Ok () -> go j)
       in
       go 0
 

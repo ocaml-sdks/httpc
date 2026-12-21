@@ -202,7 +202,12 @@ let check input =
      if not (Headers.is_value ct) then
        abort "Multipart.encode invalid CT: %S" ct;
      match Multipart.parse ~boundary:"BOUND" body with
-     | Ok [ p ] when p.data = input -> ()
+     | Ok [ p ] when p.data = input ->
+         (* Browsers' escapes are exact when the name has no '%'. *)
+         if
+           (not (String.contains input '%'))
+           && (p.name <> input || p.filename <> Some input)
+         then abort "Multipart name roundtrip failed for input %S" input
      | _ -> abort "Multipart data roundtrip failed for input %S" input
    with Invalid_argument _ -> ());
   ignore

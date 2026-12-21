@@ -523,6 +523,40 @@ let () =
      match Multipart.parse ~boundary:"a/b" body with
      | Ok [ p ] -> p.filename = Some "f.txt" && p.data = "ok"
      | _ -> false);
+  (* Names and filenames as browsers write and read them. *)
+  let _, browser =
+    Multipart.encode ~boundary:"B"
+      [
+        {
+          name = "a\\b \"q\"";
+          filename = Some "C:\\dir\\f\r\n.txt";
+          content_type = None;
+          data = "d";
+        };
+      ]
+  in
+  print "mp as browsers write: %S" browser;
+  print "mp as browsers read: %s"
+    (match Multipart.parse ~boundary:"B" browser with
+    | Ok [ p ] ->
+        Printf.sprintf "name=%S filename=%S" p.name
+          (Option.value p.filename ~default:"-")
+    | _ -> "ERR");
+  print "mp filename* ignored, %%41 kept: %s"
+    (match
+       Multipart.parse ~boundary:"B"
+         "--B\r\n\
+          Content-Disposition: form-data; name=\"n%41\"; filename=\"a\\\"; \
+          filename*=UTF-8''other\r\n\
+          \r\n\
+          d\r\n\
+          --B--\r\n"
+     with
+    | Ok [ p ] ->
+        Printf.sprintf "name=%S filename=%S" p.name
+          (Option.value p.filename ~default:"-")
+    | Ok _ -> "parts?"
+    | Error m -> "ERR " ^ m);
   print "mp prefix+lwsp+valueless=%b"
     (let raw =
        "--abc \t\r\n\

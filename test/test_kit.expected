@@ -177,6 +177,9 @@ auth pad_bits=true bearer_sp=true ct_eq=true/false ch_nocomma=1
 cd iso8859-1=£ rates.pdf ascii_hi=true
 form leading-q=?a=1 query_of_target=?a=1
 mp collision=true slash_boundary=true
+mp as browsers write: "--B\r\nContent-Disposition: form-data; name=\"a\\b %22q%22\"; filename=\"C:\\dir\\f%0D%0A.txt\"\r\n\r\nd\r\n--B--\r\n"
+mp as browsers read: name="a\\b \"q\"" filename="C:\\dir\\f\r\n.txt"
+mp filename* ignored, %41 kept: name="n%41" filename="a\\"
 mp prefix+lwsp+valueless=true
 cookie rfc6265 exp=0 huge_neg_exp=true
 jar ip_sub=true unrelated=true sec_kept=sec=1

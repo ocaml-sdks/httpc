@@ -19,23 +19,48 @@ let valid_boundary b =
          | _ -> false)
        b
 
+(* Names and filenames, as browsers write them (HTML's
+   multipart/form-data encoding): '"', CR and LF percent-encoded, and every
+   other byte as it is, backslashes included. *)
 let escape_param s =
-  let hex = "0123456789ABCDEF" in
   let buf = Buffer.create (String.length s) in
   String.iter
     (function
       | '"' -> Buffer.add_string buf "%22"
-      | '\\' -> Buffer.add_string buf "%5C"
       | '\r' -> Buffer.add_string buf "%0D"
       | '\n' -> Buffer.add_string buf "%0A"
-      | c when c < ' ' || c = '\127' ->
-          let code = Char.code c in
-          Buffer.add_char buf '%';
-          Buffer.add_char buf hex.[(code lsr 4) land 0xf];
-          Buffer.add_char buf hex.[code land 0xf]
       | c -> Buffer.add_char buf c)
     s;
   Buffer.contents buf
+
+(* What fetch's multipart/form-data parser decodes of a name or a filename:
+   the three escapes above, and no others. *)
+let unescape_param s =
+  if not (String.contains s '%') then s
+  else
+    let len = String.length s in
+    let buf = Buffer.create len in
+    let rec go i =
+      if i >= len then Buffer.contents buf
+      else if s.[i] = '%' && i + 2 < len then (
+        match String.sub s (i + 1) 2 with
+        | "22" ->
+            Buffer.add_char buf '"';
+            go (i + 3)
+        | "0D" ->
+            Buffer.add_char buf '\r';
+            go (i + 3)
+        | "0A" ->
+            Buffer.add_char buf '\n';
+            go (i + 3)
+        | _ ->
+            Buffer.add_char buf '%';
+            go (i + 1))
+      else (
+        Buffer.add_char buf s.[i];
+        go (i + 1))
+    in
+    go 0
 
 (* Find needle in haystack starting at pos. *)
 let find_sub ~needle haystack pos =
@@ -124,13 +149,12 @@ let parse_disp_params v =
       match v.[i] with
       | ';' -> i
       | '"' ->
+          (* Browsers write no backslash escapes: a backslash is a
+             character. *)
           let rec in_q j =
             if j >= len then len
             else
-              match v.[j] with
-              | '\\' -> in_q (min len (j + 2))
-              | '"' -> skip_to_semi (j + 1)
-              | _ -> in_q (j + 1)
+              match v.[j] with '"' -> skip_to_semi (j + 1) | _ -> in_q (j + 1)
           in
           in_q (i + 1)
       | _ -> skip_to_semi (i + 1)
@@ -163,9 +187,6 @@ let parse_disp_params v =
               else
                 match v.[k_i] with
                 | '"' -> (Buffer.contents buf, k_i + 1)
-                | '\\' when k_i + 1 < len ->
-                    Buffer.add_char buf v.[k_i + 1];
-                    q (k_i + 2)
                 | c ->
                     Buffer.add_char buf c;
                     q (k_i + 1)
@@ -288,10 +309,12 @@ let parse ~boundary body =
                               | None ->
                                   Error "missing name in Content-Disposition"
                               | Some name ->
+                                  let name = unescape_param name in
+                                  (* RFC 7578 forbids filename*, and
+                                     browsers ignore it. *)
                                   let filename =
-                                    match Content_disposition.filename cd with
-                                    | Some _ as f -> f
-                                    | None -> List.assoc_opt "filename" params
+                                    Option.map unescape_param
+                                      (List.assoc_opt "filename" params)
                                   in
                                   let content_type =
                                     Headers.get hdrs "content-type"

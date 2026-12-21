@@ -905,6 +905,8 @@ let () =
           match r with
           | Ok (`Connected ws) ->
               let* res = Ws_client.receive ws in
+              let* again = Ws_client.receive ws in
+              if again <> res then print "  %s: another result later" label;
               print "  %s: err=%s sent_close=%s" label
                 (match res with
                 | Error (`Protocol_error _) -> "protocol_error"
@@ -949,3 +951,62 @@ let () =
   run_peer_violation "close_len_1"
     (Frame.encode ~mask:None { fin = true; opcode = Close; payload = "\x03" });
   print "done"
+
+let () =
+  print "== origins";
+  let check label origins headers =
+    let headers =
+      [
+        ("Host", "ws.test:8080");
+        ("Upgrade", "websocket");
+        ("Connection", "Upgrade");
+        ("Sec-WebSocket-Version", "13");
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+      ]
+      @ headers
+    in
+    let status = ref 0 in
+    Vrun.reset ();
+    let srv =
+      S.create () (fun req ->
+          let resp =
+            Ws_server.upgrade ?origins { req with headers } (fun _ -> return ())
+          in
+          status := resp.status;
+          return (S.response 200 Empty))
+    in
+    (Vrun.hosts :=
+       fun _ ->
+         Vrun.Pipe (fun sock -> Vrun.spawn () (fun () -> S.serve srv sock)));
+    Vrun.run (fun () ->
+        let client =
+          Client.create ~tls:C.No_tls
+            ~config:
+              {
+                C.default_config with
+                protocols = [ `Http1 ];
+                cleartext = C.Cleartext_anywhere;
+              }
+            ()
+        in
+        let* _ =
+          Client.with_response client
+            { meth = `GET; url = "http://ws.test/"; headers = []; body = Empty }
+            (fun _ -> return ())
+        in
+        Client.close client;
+        return ());
+    print "  %s: %d" label !status
+  in
+  let origin o = [ ("Origin", o) ] in
+  check "none" None [];
+  check "same host" None (origin "http://ws.test:8080");
+  check "same host, https" None (origin "https://WS.test:8080");
+  check "other port" None (origin "http://ws.test");
+  check "other site" None (origin "https://evil.test");
+  check "null" None (origin "null");
+  check "two" None (origin "http://ws.test:8080" @ origin "https://evil.test");
+  check "other site, any" (Some `Any) (origin "https://evil.test");
+  let listed = Some (`List [ "https://app.test" ]) in
+  check "listed" listed (origin "https://app.test");
+  check "not listed" listed (origin "http://ws.test:8080")

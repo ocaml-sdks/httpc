@@ -257,7 +257,8 @@ module Client : sig
         [Error `Closed] if the peer dropped the connection without a WebSocket
         Close frame. On a protocol error, invalid UTF-8, or oversized message,
         attempts to send a matching Close frame ([1002], [1007], or [1009]),
-        closes the connection, and returns the error.
+        closes the connection, and returns the error, then and at each later
+        call.
 
         Only one fiber may call {!receive} at a time; concurrent calls raise
         [Invalid_argument]. *)
@@ -319,6 +320,7 @@ module Server : sig
 
     val upgrade :
       ?headers:(string * string) list ->
+      ?origins:[ `Any | `Same_host | `List of string list ] ->
       ?select_protocol:(string list -> string option) ->
       ?max_message:int ->
       ?auto_pong:bool ->
@@ -332,7 +334,17 @@ module Server : sig
           the upgraded WebSocket connection (closing the underlying socket
           when [handler] returns or raises); or
         - an HTTP error response ([400], [405], or [426]) if [req] is not a
-          valid WebSocket upgrade request.
+          valid WebSocket upgrade request, or [403] if its [Origin] is not
+          allowed.
+
+        [origins] says which web pages may connect. Browsers let any site open
+        a WebSocket to any server, and send the user's cookies with it: a
+        server that trusts them must check the [Origin] header (RFC 6455
+        section 10.2). [`Same_host], the default, wants the host and port of
+        the request's [Host]; behind a proxy that changes [Host], or for
+        pages of other sites, give their origins, such as
+        [`List ["https://example.com"]]. [`Any] checks nothing. A request
+        without [Origin], which does not come from a browser, is accepted.
 
         If [select_protocol] is provided and the client offered subprotocols,
         it is called with the offered list in preference order; returning

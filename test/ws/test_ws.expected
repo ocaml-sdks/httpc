@@ -72,3 +72,14 @@ byte-by-byte coalesced: true
   bad_close_code_1005: err=protocol_error sent_close=1002
   close_len_1: err=protocol_error sent_close=1002
 done
+== origins
+  none: 101
+  same host: 101
+  same host, https: 101
+  other port: 403
+  other site: 403
+  null: 403
+  two: 403
+  other site, any: 101
+  listed: 101
+  not listed: 403

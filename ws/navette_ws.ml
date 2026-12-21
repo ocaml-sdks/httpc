@@ -85,6 +85,7 @@ module Conn (T : TRANSPORT) = struct
     mutable closing : bool;
     mutable closed : bool;
     mutable broken : bool;
+    mutable failure : protocol_error option; (* the peer broke the protocol *)
     mutable close_code : int option;
     mutable close_reason : string option;
   }
@@ -113,6 +114,7 @@ module Conn (T : TRANSPORT) = struct
       closing = false;
       closed = false;
       broken = false;
+      failure = None;
       close_code = None;
       close_reason = None;
     }
@@ -217,6 +219,7 @@ module Conn (T : TRANSPORT) = struct
     t.closing <- true;
     t.closed <- true;
     t.broken <- true;
+    t.failure <- Some err;
     t.frag <- None;
     if should_send then (
       let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
@@ -333,8 +336,11 @@ module Conn (T : TRANSPORT) = struct
   let receive t =
     if t.reading then invalid_arg "Navette_ws.receive: concurrent receive";
     if t.closed then
-      if t.broken && not t.closing then T.return (Error `Closed)
-      else T.return (Ok None)
+      match t.failure with
+      | Some err -> T.return (Error (err :> error))
+      | None ->
+          if t.broken && not t.closing then T.return (Error `Closed)
+          else T.return (Ok None)
     else (
       t.reading <- true;
       T.protect
@@ -596,14 +602,14 @@ module Server = struct
       Core.create ~mode:`Server ?protocol ?headers ?max_message ?auto_pong
         ?on_pong u
 
-    let upgrade ?(headers = []) ?select_protocol
+    let upgrade ?(headers = []) ?(origins = `Same_host) ?select_protocol
         ?(max_message = default_max_message) ?(auto_pong = true) ?on_pong
         (req : S.request) handler =
       if max_message < 0 then
         invalid_arg
           "Navette_ws.Server.upgrade: max_message must be non-negative";
       match
-        Hs.check_server_request ~protocol:req.protocol ~meth:req.meth
+        Hs.check_server_request ~origins ~protocol:req.protocol ~meth:req.meth
           ~headers:req.headers
       with
       | Hs.Reject { status; headers = err_headers; body } ->

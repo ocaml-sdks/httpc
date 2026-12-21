@@ -55,9 +55,8 @@ let trim_ows s =
 
 (* RFC 6455 section 4.1: Sec-WebSocket-Key is the base64 encoding of a
    randomly selected 16-byte value, so it is always 24 characters with two
-   trailing '=' and zero canonical pad bits in character 21 (the last 4 bits
-   of the 16th byte occupy the top 2 bits of the 22nd sextet; wait: 16 bytes
-   = 128 bits = 21*6 + 2 bits, so the low 4 bits of char 21 must be 0). *)
+   trailing '='. Its 128 bits fill 21 characters and the top 2 bits of
+   character 21 (from 0), whose low 4 bits must then be 0. *)
 let is_valid_key s =
   let s = trim_ows s in
   if String.length s <> 24 then false
@@ -128,11 +127,40 @@ let validate_client_protocols protocols =
       Hashtbl.add seen p ())
     protocols
 
+type origins = [ `Any | `Same_host | `List of string list ]
+
+(* Whether the page that opens the WebSocket may. A browser sends its origin,
+   and the user's cookies, whatever the page's site: without a check, any
+   site could talk to the server as its user. Other programs send no
+   [Origin], and hold no user's cookies. *)
+let origin_allowed ~(origins : origins) headers =
+  match
+    (origins, List.map trim_ows (Navette_kit.Headers.get_all headers "origin"))
+  with
+  | `Any, _ | _, [] -> true
+  | `List allowed, [ origin ] ->
+      List.mem
+        (String.lowercase_ascii origin)
+        (List.map String.lowercase_ascii allowed)
+  | `Same_host, [ origin ] -> (
+      match
+        (Navette_kit.Url.parse origin, Navette_kit.Headers.get headers "host")
+      with
+      | Ok o, Some host -> (
+          (* The origin's scheme, for the default port: behind a proxy that
+             ends TLS, the server does not know its own. *)
+          let scheme = if o.https then "https://" else "http://" in
+          match Navette_kit.Url.parse (scheme ^ trim_ows host) with
+          | Ok h -> o.host = h.host && o.port = h.port
+          | Error _ -> false)
+      | _ -> false)
+  | _ -> false
+
 type server_check =
   | Accept of { key : string; accept : string; protocols : string list }
   | Reject of { status : int; headers : (string * string) list; body : string }
 
-let check_server_request ~protocol ~meth ~headers =
+let check_server_request ~origins ~protocol ~meth ~headers =
   if protocol <> `Http1 then
     Reject
       {
@@ -169,6 +197,8 @@ let check_server_request ~protocol ~meth ~headers =
         headers = [ ("Upgrade", "websocket"); ("Connection", "Upgrade") ];
         body = "Upgrade Required";
       }
+  else if not (origin_allowed ~origins headers) then
+    Reject { status = 403; headers = []; body = "Origin not allowed" }
   else
     match Navette_kit.Headers.get_all headers "sec-websocket-version" with
     | [ v ] when trim_ows v = "13" -> (

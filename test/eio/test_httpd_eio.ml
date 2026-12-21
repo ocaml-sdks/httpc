@@ -402,6 +402,88 @@ let () =
     Httpc_eio.close c;
     Httpd_eio.close server;
     Eio.Promise.await listen_done );
+  let on_loopback ?on_error handler listening f =
+    Eio.Switch.run @@ fun sw ->
+    let server = Httpd_eio.create ?on_error ~sw ~clock handler in
+    let sock, port = listening ~sw in
+    let listen_done, set_done = Eio.Promise.create () in
+    Eio.Fiber.fork ~sw (fun () ->
+        Httpd_eio.listen server sock;
+        Eio.Promise.resolve set_done ());
+    let c = Httpc_eio.create ~sw ~net ~clock () in
+    f (fun p -> fetch c (Printf.sprintf "http://127.0.0.1:%d%s" (port ()) p));
+    Httpc_eio.close c;
+    Httpd_eio.close server;
+    Eio.Promise.await listen_done
+  in
+  let tcp_socket () =
+    let s = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.bind s (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+    Unix.listen s 16;
+    Unix.set_nonblock s;
+    match Unix.getsockname s with
+    | Unix.ADDR_INET (_, p) -> (s, p)
+    | _ -> assert false
+  in
+  let import ~sw s =
+    Eio_unix.Net.import_socket_listening ~sw ~close_unix:true s
+  in
+  print "== a handler waits for a fibre that was cancelled";
+  let failures = ref 0 in
+  on_loopback
+    ~on_error:(fun _ -> incr failures)
+    (fun req ->
+      if req.target = "/ok" then Httpd_eio.response 200 (String "ok")
+      else
+        let job = ref None in
+        (try
+           Eio.Switch.run (fun sw ->
+               job :=
+                 Some
+                   (Eio.Fiber.fork_promise ~sw (fun () ->
+                        Eio.Fiber.await_cancel ()));
+               Eio.Switch.fail sw Exit)
+         with Exit -> ());
+        Eio.Promise.await_exn (Option.get !job))
+    (fun ~sw ->
+      let s, p = tcp_socket () in
+      (import ~sw s, fun () -> p))
+    (fun get ->
+      get "/cancelled";
+      get "/ok");
+  print "errors: %d" !failures;
+  print "== accept fails for a time";
+  (* A UDP socket, on which accept fails with EOPNOTSUPP; then a TCP one
+     takes its descriptor. *)
+  let udp = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_DGRAM 0 in
+  let errors = ref 0 and port = ref 0 in
+  on_loopback
+    ~on_error:(fun _ -> incr errors)
+    (fun _ -> Httpd_eio.response 200 (String "accepted at last"))
+    (fun ~sw -> (import ~sw udp, fun () -> !port))
+    (fun get ->
+      Eio.Time.sleep clock 0.12;
+      print "reported: %b, without a busy loop: %b" (!errors > 0) (!errors <= 10);
+      let s, p = tcp_socket () in
+      port := p;
+      Unix.dup2 ~cloexec:true s udp;
+      Unix.close s;
+      get "/");
+  print "== the output ends, the input goes on";
+  ( Eio.Switch.run @@ fun sw ->
+    let module R = Httpd_eio.Runner in
+    let ours, theirs = Eio_unix.Net.socketpair_stream ~sw () in
+    let s = R.of_flow ~clock ours in
+    R.write s [ "hello" ];
+    R.shutdown_write s;
+    print "the peer read %S" (read_all_flow theirs);
+    Eio.Flow.copy_string "bye" theirs;
+    let buf = Bigstringaf.create 100 in
+    let n = R.read s buf ~off:0 ~len:100 in
+    print "it answered %S" (Bigstringaf.substring buf ~off:0 ~len:n);
+    R.shutdown_write s;
+    R.close s;
+    R.shutdown_write s );
   print "== large (>128 KiB) echo via Body.next_slice (HTTP/1.1 and HTTP/2)";
   let big = String.init 150_000 (fun i -> Char.chr (65 + (i mod 26))) in
   Eio.Switch.run @@ fun sw ->

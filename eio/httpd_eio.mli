@@ -86,7 +86,8 @@ val create :
       ocaml-tls's random number generator ({!seed_rng}).
     - [config] defaults to {!Httpd.Server.default_config}.
     - [on_error], if given, is called when [handler], a response stream, or
-      a connection fibre raises. *)
+      a connection fibre raises, or when {!listen} fails to accept a
+      connection. *)
 
 val serve : t -> _ Eio.Flow.two_way -> unit
 (** Serves a single connection on an already-accepted flow until it closes,

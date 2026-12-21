@@ -26,12 +26,19 @@ module Make_runner (T : TLS) = struct
   let bind x f = f x
   let fail = raise
 
-  let catch f h =
+  (* A [Cancelled] is the fibre's own cancellation, which goes on, only if
+     the fibre is cancelled. It may also come out of something that [f]
+     waited for, such as a promise that a cancelled fibre was to fulfil: a
+     failure as any other. *)
+  let catch_all f h =
     match f () with
     | v -> v
-    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+    | exception (Eio.Cancel.Cancelled _ as e) ->
+        Eio.Fiber.check ();
+        h e
     | exception e -> h e
 
+  let catch = catch_all
   let protect f ~finally = Fun.protect ~finally f
 
   let wait register =
@@ -110,6 +117,7 @@ module Make_runner (T : TLS) = struct
     in_last : int ref;
     last_done : Eio.Condition.t;
     mutable wbuf : Cstruct.t option;
+    mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
   }
 
@@ -254,6 +262,7 @@ module Make_runner (T : TLS) = struct
       in_last;
       last_done;
       wbuf = None;
+      ended = false;
       closed = false;
     }
 
@@ -269,10 +278,31 @@ module Make_runner (T : TLS) = struct
       (fun l a -> if List.mem a l then l else l @ [ a ])
       [] (v6 @ v4)
 
+  (* Runs [f], a TLS's use of the socket [tcp], and keeps the descriptor
+     open meanwhile, even if the socket is closed. Such a TLS as eio-ssl
+     waits for the descriptor, and then reads or writes it by its number,
+     which would be that of another file by then. The shutdown that comes
+     before the close wakes it. *)
+  let hold tcp f =
+    match Eio_unix.Resource.fd_opt tcp with
+    | None -> f ()
+    | Some fd ->
+        Eio_unix.Fd.use fd
+          (fun _ -> f ())
+          ~if_closed:(fun () -> failwith "the connection closed")
+
+  let with_flow s f =
+    if s.flow == s.tcp then f s.flow else hold s.tcp (fun () -> f s.flow)
+
+  let write_flow s bufs = with_flow s (fun flow -> Eio.Flow.write flow bufs)
+
   let read s buf ~off ~len =
     if s.closed then 0
     else
-      match Eio.Flow.single_read s.flow (Cstruct.of_bigarray buf ~off ~len) with
+      match
+        with_flow s (fun flow ->
+            Eio.Flow.single_read flow (Cstruct.of_bigarray buf ~off ~len))
+      with
       | n -> n
       | exception End_of_file -> 0
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
@@ -295,7 +325,7 @@ module Make_runner (T : TLS) = struct
      allocating a fresh Bigarray on every write. *)
   let write s strings =
     let flush_buf wbuf len =
-      if len > 0 then Eio.Flow.write s.flow [ Cstruct.sub wbuf 0 len ]
+      if len > 0 then write_flow s [ Cstruct.sub wbuf 0 len ]
     in
     match strings with
     | [] -> ()
@@ -327,12 +357,12 @@ module Make_runner (T : TLS) = struct
     match iovecs with
     | [] -> ()
     | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] -> (
-        try Eio.Flow.write s.flow [ Cstruct.of_bigarray buffer ~off ~len ] with
+        try write_flow s [ Cstruct.of_bigarray buffer ~off ~len ] with
         | Eio.Cancel.Cancelled _ as e -> raise e
         | e -> failwith (message e))
     | _ when s.flow == s.tcp -> (
         try
-          Eio.Flow.write s.flow
+          write_flow s
             (List.map
                (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
                  Cstruct.of_bigarray buffer ~off ~len)
@@ -347,15 +377,14 @@ module Make_runner (T : TLS) = struct
           let dst_base = wbuf.Cstruct.off in
           let pos = ref 0 in
           let flush_buf len =
-            if len > 0 then Eio.Flow.write s.flow [ Cstruct.sub wbuf 0 len ]
+            if len > 0 then write_flow s [ Cstruct.sub wbuf 0 len ]
           in
           let write_one { Navette_wire.Httpun.IOVec.buffer; off; len } =
             let soff = ref off in
             let rem = ref len in
             while !rem > 0 do
               if !pos = 0 && !rem >= write_buf_size then (
-                Eio.Flow.write s.flow
-                  [ Cstruct.of_bigarray buffer ~off:!soff ~len:!rem ];
+                write_flow s [ Cstruct.of_bigarray buffer ~off:!soff ~len:!rem ];
                 rem := 0)
               else
                 let space = write_buf_size - !pos in
@@ -393,8 +422,25 @@ module Make_runner (T : TLS) = struct
             | Ok () -> ()
             | Error `Timeout -> failwith "the server took nothing for a second"))
 
+  (* Ends the output: TLS's close_notify, within a second in case the
+     server no longer reads, then TCP's end. *)
+  let shutdown_write s =
+    if not (s.closed || s.ended) then (
+      s.ended <- true;
+      Eio.Cancel.protect (fun () ->
+          (if s.flow != s.tcp then
+             try
+               ignore
+                 (Eio.Time.with_timeout s.clock 1. (fun () ->
+                      with_flow s (fun flow -> Eio.Flow.shutdown flow `Send);
+                      Ok ())
+                   : (unit, [ `Timeout ]) result)
+             with _ -> ());
+          try Eio.Flow.shutdown s.tcp `Send with _ -> ()))
+
   (* TLS's close, then TCP's, which also wakes a read in progress. The
-     socket's switch may have ended already. *)
+     socket's switch may have ended already. The descriptor closes once the
+     reads and writes in progress are over ([hold]). *)
   let close s =
     if not s.closed then (
       s.closed <- true;
@@ -407,12 +453,15 @@ module Make_runner (T : TLS) = struct
               let shutdown flow =
                 try Eio.Flow.shutdown flow `All with _ -> ()
               in
-              shutdown s.flow;
-              if s.tcp != s.flow then shutdown s.tcp)))
+              (if s.tcp != s.flow && not s.ended then
+                 try with_flow s shutdown with _ -> ());
+              shutdown s.tcp)))
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls scope s ~host ~port ~alpn =
-    match T.connect scope.tls ~host ~port ~alpn s.stream with
+    match
+      hold s.tcp (fun () -> T.connect scope.tls ~host ~port ~alpn s.stream)
+    with
     | tls, chosen ->
         if s.closed then failwith "the connection closed"
         else ({ s with flow = tls; closed = false }, chosen)

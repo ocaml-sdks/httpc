@@ -5,12 +5,19 @@ module Runner = struct
   let bind x f = f x
   let fail = raise
 
-  let catch f h =
+  (* A [Cancelled] is the fibre's own cancellation, which goes on, only if
+     the fibre is cancelled. It may also come out of something that [f]
+     waited for, such as a promise that a cancelled fibre was to fulfil: a
+     failure as any other. *)
+  let catch_all f h =
     match f () with
     | v -> v
-    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+    | exception (Eio.Cancel.Cancelled _ as e) ->
+        Eio.Fiber.check ();
+        h e
     | exception e -> h e
 
+  let catch = catch_all
   let protect f ~finally = Fun.protect ~finally f
 
   let wait register =
@@ -67,6 +74,7 @@ module Runner = struct
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
     tcp : Eio.Flow.two_way_ty Eio.Resource.t;
     mutable wbuf : Cstruct.t option;
+    mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
   }
 
@@ -92,6 +100,7 @@ module Runner = struct
       flow;
       tcp;
       wbuf = None;
+      ended = false;
       closed = false;
     }
 
@@ -101,10 +110,31 @@ module Runner = struct
     | Eio.Io _ as e -> Fmt.str "%a" Eio.Exn.pp e
     | e -> Printexc.to_string e
 
+  (* Runs [f], a TLS's use of the socket [tcp], and keeps the descriptor
+     open meanwhile, even if the socket is closed. Such a TLS as eio-ssl
+     waits for the descriptor, and then reads or writes it by its number,
+     which would be that of another file by then. The shutdown that comes
+     before the close wakes it. *)
+  let hold tcp f =
+    match Eio_unix.Resource.fd_opt tcp with
+    | None -> f ()
+    | Some fd ->
+        Eio_unix.Fd.use fd
+          (fun _ -> f ())
+          ~if_closed:(fun () -> failwith "the connection closed")
+
+  let with_flow s f =
+    if s.flow == s.tcp then f s.flow else hold s.tcp (fun () -> f s.flow)
+
+  let write_flow s bufs = with_flow s (fun flow -> Eio.Flow.write flow bufs)
+
   let read s buf ~off ~len =
     if s.closed then 0
     else
-      match Eio.Flow.single_read s.flow (Cstruct.of_bigarray buf ~off ~len) with
+      match
+        with_flow s (fun flow ->
+            Eio.Flow.single_read flow (Cstruct.of_bigarray buf ~off ~len))
+      with
       | n -> n
       | exception End_of_file -> 0
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
@@ -123,7 +153,7 @@ module Runner = struct
 
   let write s strings =
     let flush_buf wbuf len =
-      if len > 0 then Eio.Flow.write s.flow [ Cstruct.sub wbuf 0 len ]
+      if len > 0 then write_flow s [ Cstruct.sub wbuf 0 len ]
     in
     match strings with
     | [] -> ()
@@ -155,12 +185,12 @@ module Runner = struct
     match iovecs with
     | [] -> ()
     | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] -> (
-        try Eio.Flow.write s.flow [ Cstruct.of_bigarray buffer ~off ~len ] with
+        try write_flow s [ Cstruct.of_bigarray buffer ~off ~len ] with
         | Eio.Cancel.Cancelled _ as e -> raise e
         | e -> failwith (message e))
     | _ when s.flow == s.tcp -> (
         try
-          Eio.Flow.write s.flow
+          write_flow s
             (List.map
                (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
                  Cstruct.of_bigarray buffer ~off ~len)
@@ -175,15 +205,14 @@ module Runner = struct
           let dst_base = wbuf.Cstruct.off in
           let pos = ref 0 in
           let flush_buf len =
-            if len > 0 then Eio.Flow.write s.flow [ Cstruct.sub wbuf 0 len ]
+            if len > 0 then write_flow s [ Cstruct.sub wbuf 0 len ]
           in
           let write_one { Navette_wire.Httpun.IOVec.buffer; off; len } =
             let soff = ref off in
             let rem = ref len in
             while !rem > 0 do
               if !pos = 0 && !rem >= write_buf_size then (
-                Eio.Flow.write s.flow
-                  [ Cstruct.of_bigarray buffer ~off:!soff ~len:!rem ];
+                write_flow s [ Cstruct.of_bigarray buffer ~off:!soff ~len:!rem ];
                 rem := 0)
               else
                 let space = write_buf_size - !pos in
@@ -212,14 +241,31 @@ module Runner = struct
         | Ok () -> ()
         | Error `Timeout -> failwith "the client took nothing for a second")
 
+  (* Ends the output: TLS's close_notify, within a second in case the
+     client no longer reads, then TCP's end. *)
+  let shutdown_write s =
+    if not (s.closed || s.ended) then (
+      s.ended <- true;
+      Eio.Cancel.protect (fun () ->
+          (if s.flow != s.tcp then
+             try
+               ignore
+                 (Eio.Time.with_timeout s.clock 1. (fun () ->
+                      with_flow s (fun flow -> Eio.Flow.shutdown flow `Send);
+                      Ok ())
+                   : (unit, [ `Timeout ]) result)
+             with _ -> ());
+          try Eio.Flow.shutdown s.tcp `Send with _ -> ()))
+
   let close s =
     if not s.closed then (
       s.closed <- true;
       s.wbuf <- None;
       Eio.Cancel.protect (fun () ->
           let shutdown flow = try Eio.Flow.shutdown flow `All with _ -> () in
-          shutdown s.flow;
-          if s.tcp != s.flow then shutdown s.tcp))
+          (if s.tcp != s.flow && not s.ended then
+             try with_flow s shutdown with _ -> ());
+          shutdown s.tcp))
 end
 
 module S = Httpd.Server.Make (Runner)
@@ -374,11 +420,18 @@ let listen t listening_socket =
                 loop ()
             | exception
                 Eio.Io
-                  (Eio.Exn.X (Eio_unix.Unix_error ((EMFILE | ENFILE), _, _)), _)
-              ->
+                  ( Eio.Exn.X
+                      (Eio_unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)),
+                    _ ) ->
+                (* The listening socket is no longer one. *)
+                ()
+            | exception (Eio.Io _ as e) ->
+                (* The system's or the network's, not the socket's, so it may
+                   pass: no descriptor or memory left, or an error of the new
+                   connection, which accept gives on Linux. *)
+                (try t.on_error e with _ -> ());
                 Eio.Time.sleep t.clock 0.05;
                 loop ()
-            | exception Eio.Io _ -> ()
             | exception e -> (
                 if not (!stopped || t.closed || t.draining) then
                   try t.on_error e with _ -> ())

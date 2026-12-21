@@ -2757,3 +2757,354 @@ let () =
       print "stats: opened=%d connect_failures=%d failures=%d retired=%d"
         st.opened st.connect_failures st.failures st.retired;
       Vrun.return ())
+
+(* The faults of the socket's writes. *)
+
+let the_socket () = List.hd !Vrun.sockets
+
+let wait_for d =
+  Vrun.wait (fun k ->
+      Vrun.after d k;
+      ignore)
+
+let post_ url body =
+  { Client.meth = `POST; url = "http://example.test" ^ url; headers = []; body }
+
+(* Sends [req], reads its body, prints what happened, and what the error
+   says of the request. *)
+let report ?timeout ?read_timeout label client req =
+  let* r = Client.send client ?timeout ?read_timeout req in
+  match r with
+  | Error e ->
+      print "%s at %gs: %s, sent: %b, may go again: %b" label (Vrun.now ())
+        (C.error_to_string e) e.sent (C.is_retryable_unsent e);
+      Vrun.return ()
+  | Ok resp ->
+      let* body = Client.Body.to_string resp.body in
+      print "%s at %gs: %d %s" label (Vrun.now ()) resp.status
+        (match body with Ok b -> b | Error e -> C.error_to_string e);
+      Vrun.return ()
+
+let h2_only = { C.default_config with protocols = [ `Http2_cleartext ] }
+
+(* An HTTP/2 server in clear that says which requests came whole. *)
+let serve_h2 ?max_concurrent () =
+  let n = ref 0 in
+  Vrun.hosts :=
+    fun _ ->
+      Vrun.Serve
+        (fun () ->
+          incr n;
+          let conn = !n in
+          print "connection %d opens at %gs" conn (Vrun.now ());
+          Server.create ?max_concurrent
+            ~h2:(fun reqd ->
+              let body = H2.Reqd.request_body reqd in
+              let rec read () =
+                H2.Body.Reader.schedule_read body
+                  ~on_read:(fun _ ~off:_ ~len:_ -> read ())
+                  ~on_eof:(fun () ->
+                    print "the server processes %s, on connection %d"
+                      (H2.Reqd.request reqd).target conn;
+                    H2.Reqd.respond_with_string reqd
+                      (H2.Response.create
+                         ~headers:
+                           (H2.Headers.of_list [ ("content-length", "2") ])
+                         `OK)
+                      "ok")
+              in
+              read ())
+            (fun _ -> assert false))
+
+let () =
+  test
+    "HTTP/2: a POST that times out behind a write that waits is sent: the \
+     server gets it later"
+    ~config:h2_only (fun client ->
+      serve_h2 ();
+      let* () = fetch client "http://example.test/warm" in
+      let s = the_socket () in
+      Vrun.stall s;
+      Vrun.spawn () (fun () -> report "/a" client (post_ "/a" (String "first")));
+      let* () = wait_for 0.1 in
+      let* () = report ~timeout:1. "/b" client (post_ "/b" (String "2nd")) in
+      Vrun.resume s;
+      wait_for 1.)
+
+let () =
+  test
+    "HTTP/2: a POST behind a write that waits, on a connection that fails, is \
+     not sent"
+    ~config:h2_only (fun client ->
+      serve_h2 ();
+      let* () = fetch client "http://example.test/warm" in
+      let s = the_socket () in
+      Vrun.stall s;
+      Vrun.spawn () (fun () -> report "/a" client (post_ "/a" (String "first")));
+      let* () = wait_for 0.1 in
+      Vrun.spawn () (fun () -> report "/b" client (post_ "/b" (String "2nd")));
+      let* () = wait_for 0.1 in
+      Vrun.break s;
+      Server.close s.server;
+      wait_for 1.)
+
+let () =
+  test
+    "HTTP/1.1: a POST that times out behind the write of an answered one is \
+     not sent, and never goes"
+    ~config:{ C.default_config with max_connections = 1 } (fun client ->
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               Server.raw (fun s ->
+                   print "the server gets %s"
+                     (List.hd (String.split_on_char '\r' s)))));
+      Vrun.stall_writes := true;
+      Vrun.spawn () (fun () -> report "/a" client (post_ "/a" (String "first")));
+      let* () = wait_for 0.1 in
+      let s = the_socket () in
+      Server.send s.server "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nearly";
+      let* () = wait_for 0.1 in
+      let* () = report ~timeout:1. "/b" client (post_ "/b" (String "2nd")) in
+      let* () = wait_for 0.5 in
+      Vrun.stall_writes := false;
+      Vrun.resume s;
+      wait_for 5.)
+
+let () =
+  test
+    "a stream is not pulled once the socket's writes fail, and the answer that \
+     comes is still read" (fun client ->
+      (Vrun.hosts := fun _ -> Vrun.Serve (fun () -> Server.raw ignore));
+      let calls = ref 0 in
+      let next () =
+        incr calls;
+        if !calls = 3 then Vrun.break (the_socket ());
+        Vrun.return (if !calls > 1000 then None else Some "piece")
+      in
+      Vrun.after 1. (fun () ->
+          let s = (the_socket ()).server in
+          Server.send s
+            "HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\n\r\nmuch";
+          Server.close s);
+      let* () =
+        report "/upload" client
+          (post_ "/upload" (Stream { length = None; next }))
+      in
+      print "pieces pulled: %d" !calls;
+      Vrun.return ())
+
+let () =
+  test
+    "a request's stream that ends with the runner's cancellation fails the \
+     request" (fun client ->
+      (Vrun.hosts := fun _ -> Vrun.Serve (fun () -> Server.raw ignore));
+      report "/upload" client
+        (post_ "/upload"
+           (Stream
+              { length = None; next = (fun () -> Vrun.fail Vrun.Cancelled) })))
+
+(* On an HTTP/2 connection that takes one stream, to a server that goes
+   silent, a POST waits behind a GET that ends in [how]: it waits for the
+   PING's answer too, and goes on a new connection. *)
+let () =
+  List.iter
+    (fun (how, first) ->
+      test
+        ("HTTP/2: a POST that waits for the place of a request that " ^ how
+       ^ " does not get it before the PING's answer")
+        ~config:{ h2_only with max_connections = 1 }
+        (fun client ->
+          serve_h2 ~max_concurrent:1 ();
+          let* () = fetch client "http://example.test/warm" in
+          (the_socket ()).server.silent <- true;
+          Vrun.spawn () (fun () -> first client);
+          let* () = wait_for 0.1 in
+          report "/b" client (post_ "/b" (String "2nd"))))
+    [
+      ( "times out",
+        fun client ->
+          report ~timeout:1. "/a" client
+            { (post_ "/a" Empty) with Client.meth = `GET } );
+      ( "is cancelled",
+        fun client ->
+          let p = get client "http://example.test/a" in
+          Vrun.after 1. (fun () -> Vrun.cancel p);
+          Vrun.catch
+            (fun () -> Vrun.bind p (fun _ -> Vrun.return ()))
+            (fun e ->
+              print "/a at %gs: %s" (Vrun.now ()) (show_exn e);
+              Vrun.return ()) );
+    ]
+
+(* The first response's body never ends, and its slice is held while a timer
+   ends it, then while the connection reads another response. *)
+let () =
+  List.iter
+    (fun (what, deadline, idle) ->
+      test
+        ("HTTP/2: a slice held past the body's " ^ what ^ " does not change")
+        ~config:h2_only
+        (fun client ->
+          (Vrun.hosts :=
+             fun _ ->
+               Vrun.Serve
+                 (fun () ->
+                   let s = Server.raw ignore in
+                   Server.send s (Server.frame ~typ:4 ~flags:0 ~stream:0 "");
+                   s));
+          Vrun.spawn () (fun () ->
+              let* () = wait_for 0.1 in
+              let s = (the_socket ()).server in
+              Server.send s (Server.frame ~typ:1 ~flags:4 ~stream:1 "\x88");
+              let* () = wait_for 0.1 in
+              Server.send s
+                (Server.frame ~typ:0 ~flags:0 ~stream:1 (String.make 16000 'a'));
+              let* () = wait_for 2. in
+              Server.send s (Server.frame ~typ:1 ~flags:4 ~stream:3 "\x88");
+              for _ = 1 to 8 do
+                Server.send s
+                  (Server.frame ~typ:0 ~flags:0 ~stream:3
+                     (String.make 16000 'b'))
+              done;
+              Server.send s (Server.frame ~typ:0 ~flags:1 ~stream:3 "");
+              Vrun.return ());
+          let* r =
+            Client.send client ?deadline
+              { (post_ "/a" Empty) with Client.meth = `GET }
+          in
+          match r with
+          | Error e ->
+              print "/a: %s" (C.error_to_string e);
+              Vrun.return ()
+          | Ok resp -> (
+              Option.iter (Client.Body.set_idle_timeout resp.body) idle;
+              let* slice = Client.Body.next_slice resp.body in
+              match slice with
+              | Ok (Some { buf; off; len }) ->
+                  let same () =
+                    Bigstringaf.substring buf ~off ~len = String.make len 'a'
+                  in
+                  print "a slice of %d bytes at %gs, as sent: %b" len
+                    (Vrun.now ()) (same ());
+                  let* () = wait_for 1.5 in
+                  let* r = get client "http://example.test/b" in
+                  let* () =
+                    match r with
+                    | Error e ->
+                        print "/b: %s" (C.error_to_string e);
+                        Vrun.return ()
+                    | Ok r ->
+                        let* b = Client.Body.to_string r.body in
+                        print "/b: %s"
+                          (match b with
+                          | Ok b -> Printf.sprintf "%d bytes" (String.length b)
+                          | Error e -> C.error_to_string e);
+                        Vrun.return ()
+                  in
+                  print "the slice at %gs, as sent: %b" (Vrun.now ()) (same ());
+                  let* next = Client.Body.next_slice resp.body in
+                  print "then: %s"
+                    (match next with
+                    | Ok _ -> "more"
+                    | Error e -> C.error_to_string e);
+                  Vrun.return ()
+              | _ ->
+                  print "no slice";
+                  Vrun.return ())))
+    [ ("deadline", Some 1., None); ("idle timeout", None, Some 1.) ]
+
+let () =
+  test "Keep-Alive: timeout=5 on the second response: closed 4 s after it"
+    (fun client ->
+      let n = ref 0 in
+      serve (fun _ _ reqd ->
+          incr n;
+          respond reqd `OK "ok"
+            ~headers:(if !n = 1 then [] else [ ("Keep-Alive", "timeout=5") ]));
+      let* () = fetch client "http://example.test/1" in
+      let* () = wait_for 1. in
+      let* () = fetch client "http://example.test/2" in
+      let* () = wait_for 3.9 in
+      print "at %gs, open: %d" (Vrun.now ()) (Client.connections client);
+      let* () = wait_for 0.2 in
+      print "at %gs, open: %d" (Vrun.now ()) (Client.connections client);
+      Vrun.return ())
+
+(* Connections whose writing is over, while the server keeps its side open:
+   they leave the pool at once, and close once their requests are done. *)
+
+let () =
+  test
+    "HTTP/1.1: an answer to a stream that goes on ends the connection, though \
+     the server keeps it open"
+    ~config:{ C.default_config with max_connections = 1 } (fun client ->
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               let answered = ref false in
+               let rec s =
+                 lazy
+                   (Server.raw (fun _ ->
+                        if not !answered then (
+                          answered := true;
+                          Server.send (Lazy.force s)
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")))
+               in
+               Lazy.force s));
+      let next () =
+        let* () = wait_for 1. in
+        Vrun.return (Some "piece")
+      in
+      let* () =
+        report "/upload" client
+          (post_ "/upload" (Stream { length = None; next }))
+      in
+      let* () = wait_for 0.1 in
+      print "open: %d, its socket closed: %b"
+        (Client.connections client)
+        (the_socket ()).closed;
+      report ~timeout:1. "/next" client (post_ "/next" (String "2nd")))
+
+let () =
+  test
+    "HTTP/2: a connection whose writes fail leaves the pool, and its answered \
+     request goes on" ~config:{ h2_only with max_connections = 1 }
+    (fun client ->
+      let n = ref 0 in
+      (Vrun.hosts :=
+         fun _ ->
+           Vrun.Serve
+             (fun () ->
+               incr n;
+               let conn = !n in
+               Server.create
+                 ~h2:(fun reqd ->
+                   if conn = 1 then (
+                     let w =
+                       H2.Reqd.respond_with_streaming reqd
+                         (H2.Response.create `OK)
+                     in
+                     H2.Body.Writer.write_string w "the beginning, ";
+                     Vrun.after 2. (fun () ->
+                         H2.Body.Writer.write_string w "the end";
+                         H2.Body.Writer.close w))
+                   else
+                     H2.Reqd.respond_with_string reqd (H2.Response.create `OK)
+                       "ok")
+                 (fun _ -> assert false)));
+      Vrun.spawn () (fun () ->
+          report "/long" client
+            { (post_ "/long" Empty) with Client.meth = `GET });
+      let* () = wait_for 0.5 in
+      let first = the_socket () in
+      Vrun.break first;
+      let* () = report "/a" client (post_ "/a" (String "a")) in
+      let* () = report "/b" client (post_ "/b" (String "b")) in
+      let* () = wait_for 3. in
+      print "open: %d, the first's socket closed: %b"
+        (Client.connections client)
+        first.closed;
+      Vrun.return ())

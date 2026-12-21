@@ -353,3 +353,41 @@ let () =
         Some { C.chain = [ Certs.client_cert ]; key = Certs.client_key } );
       ("none", None);
     ]
+
+(* The writes fail, as when the peer has reset the connection, but its last
+   bytes are still to be read. *)
+let () =
+  List.iter
+    (fun (how, read_first) ->
+      test ("a write fails, then the server's last bytes, " ^ how)
+        (fun client ->
+          switching ();
+          upgraded client "ws://example.test/chat" (fun u ->
+              let socket = List.hd !Vrun.sockets in
+              let read () =
+                let* r = Client.Upgraded.read u in
+                (match r with
+                | Ok (Some s) -> print "read at %gs: %s" (Vrun.now ()) s
+                | Ok None -> print "read at %gs: the end" (Vrun.now ())
+                | Error e -> print "read: %s" (C.error_to_string e));
+                Vrun.return ()
+              in
+              let wait d =
+                Vrun.wait (fun k ->
+                    Vrun.after d k;
+                    ignore)
+              in
+              if read_first then Vrun.spawn () read;
+              let* () = wait 0.1 in
+              Vrun.break socket;
+              let* w = Client.Upgraded.write u "lost" in
+              print "write: %s"
+                (match w with
+                | Ok () -> "done"
+                | Error e -> C.error_to_string e);
+              Vrun.after 1. (fun () ->
+                  Server.send socket.server "goodbye";
+                  Server.close socket.server);
+              let* () = if read_first then wait 2. else read () in
+              read ())))
+    [ ("to a read that waits", true); ("to a read made later", false) ]

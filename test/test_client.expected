@@ -492,3 +492,80 @@ connections opened: 1, open: 1, requests: 4, reused: 3
 == Client.stats counters across connect_failures, failures, and retired
 stats: opened=4 connect_failures=1 failures=0 retired=1
 connections opened: 4, open: 1, connect failures: 1, retired: 1, requests: 4, reused: 1
+== HTTP/2: a POST that times out behind a write that waits is sent: the server gets it later
+connection 1 opens at 0s
+the server processes /warm, on connection 1
+200 ok (at 0s)
+/b at 1.1s: timeout (on a reused connection), sent: true, may go again: false
+the server processes /a, on connection 1
+the server processes /b, on connection 1
+/a at 1.1s: 200 ok
+connections opened: 1, open: 1, requests: 3, reused: 2
+== HTTP/2: a POST behind a write that waits, on a connection that fails, is not sent
+connection 1 opens at 0s
+the server processes /warm, on connection 1
+200 ok (at 0s)
+/a at 0.2s: the connection closed before the response (on a reused connection), sent: true, may go again: false
+connection 2 opens at 0.2s
+the server processes /b, on connection 2
+/b at 0.2s: 200 ok
+connections opened: 2, open: 1, failures: 1, requests: 4, reused: 2, sent again: 1
+== HTTP/1.1: a POST that times out behind the write of an answered one is not sent, and never goes
+/a at 0.1s: 200 early
+/b at 1.2s: timeout (the request was not sent) (on a reused connection), sent: false, may go again: true
+the server gets POST /a HTTP/1.1
+connections opened: 1, open: 0, requests: 2, reused: 1
+== a stream is not pulled once the socket's writes fail, and the answer that comes is still read
+/upload at 1s: 413 much
+pieces pulled: 3
+connections opened: 1, open: 0, requests: 1
+== a request's stream that ends with the runner's cancellation fails the request
+/upload at 0s: the request's body failed: Dune__exe__Vrun.Cancelled, sent: true, may go again: false
+connections opened: 1, open: 0, requests: 1
+== HTTP/2: a POST that waits for the place of a request that times out does not get it before the PING's answer
+connection 1 opens at 0s
+the server processes /warm, on connection 1
+200 ok (at 0s)
+/a at 1s: timeout (on a reused connection), sent: true, may go again: false
+connection 2 opens at 6s
+the server processes /b, on connection 2
+/b at 6s: 200 ok
+connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, unanswered pings: 1
+== HTTP/2: a POST that waits for the place of a request that is cancelled does not get it before the PING's answer
+connection 1 opens at 0s
+the server processes /warm, on connection 1
+200 ok (at 0s)
+/a at 1s: cancelled
+connection 2 opens at 6s
+the server processes /b, on connection 2
+/b at 6s: 200 ok
+connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, unanswered pings: 1
+== HTTP/2: a slice held past the body's deadline does not change
+a slice of 16000 bytes at 0.2s, as sent: true
+/b: 128000 bytes
+the slice at 2.2s, as sent: true
+then: timeout
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a slice held past the body's idle timeout does not change
+a slice of 16000 bytes at 0.2s, as sent: true
+/b: 128000 bytes
+the slice at 2.2s, as sent: true
+then: timeout
+connections opened: 1, open: 1, requests: 2, reused: 1
+== Keep-Alive: timeout=5 on the second response: closed 4 s after it
+200 ok (at 0s)
+200 ok (at 1s)
+at 4.9s, open: 1
+at 5.1s, open: 0
+connections opened: 1, open: 0, requests: 2, reused: 1
+== HTTP/1.1: an answer to a stream that goes on ends the connection, though the server keeps it open
+/upload at 0s: 200 ok
+open: 0, its socket closed: true
+/next at 0.1s: 200 ok
+connections opened: 2, open: 1, requests: 2
+== HTTP/2: a connection whose writes fail leaves the pool, and its answered request goes on
+/long at 2s: 200 the beginning, the end
+/a at 60.5s: timeout (on a reused connection), sent: true, may go again: false
+/b at 60.5s: 200 ok
+open: 1, the first's socket closed: true
+connections opened: 2, open: 1, requests: 3, reused: 1

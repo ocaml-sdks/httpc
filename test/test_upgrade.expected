@@ -133,3 +133,27 @@ sent with a certificate, got WITH A CERTIFICATE
 == wss with ocaml-tls, to a server that asks for a certificate: none
 upgrade: cannot connect: TLS: alert bad certificate (the request was not sent) (sent: false)
   sockets closed: true, timers left: 0, opened: 1
+== a write fails, then the server's last bytes, to a read that waits
+switched: Upgrade: websocket, Connection: Upgrade
+write: write: write: broken pipe
+read at 1.1s: goodbye
+read at 2.1s: the end
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1
+== a write fails, then the server's last bytes, to a read made later
+switched: Upgrade: websocket, Connection: Upgrade
+write: write: write: broken pipe
+read at 1.1s: goodbye
+read at 1.1s: the end
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1

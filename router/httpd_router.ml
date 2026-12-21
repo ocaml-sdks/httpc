@@ -4,6 +4,13 @@ module Make (S : Httpd.Server.S) = struct
   let return = S.Io.return
   let ( let* ) = S.Io.bind
 
+  (* The path and the query of a target in absolute form ("GET
+     http://host/path"), as a client sends it to a proxy, and which a server
+     must take too (RFC 9112 §3.2.2). *)
+  let origin_form target =
+    if target = "" || target.[0] = '/' then target
+    else match Url.parse target with Ok u -> u.target | Error _ -> target
+
   module Req = struct
     type t = {
       raw : S.request;
@@ -13,7 +20,7 @@ module Make (S : Httpd.Server.S) = struct
     }
 
     let of_request ?(params = []) (raw : S.request) =
-      let path, _ = Query.split_target raw.target in
+      let path, _ = Query.split_target (origin_form raw.target) in
       let query = lazy (Query.of_target raw.target) in
       { raw; params; path; query }
 
@@ -434,14 +441,28 @@ module Make (S : Httpd.Server.S) = struct
   type segment = Literal of string | Param of string | Wildcard of string
   type route_handler = Req.t -> S.response S.io
 
+  (* A [scope]'s middleware, a record so that it can be told from another's by
+     its address. *)
+  type scope_mw = { wrap : Middleware.t }
+
   type leaf = {
     methods : Method.t list option; (* None = any method *)
     pattern : segment list;
     handler : route_handler;
-    scope_mw : Middleware.t;
+    scopes : scope_mw list; (* the outermost first *)
   }
 
   type route = leaf list
+
+  let decode_segment s =
+    match Pct.decode s with
+    | Some v when not (String.contains v '\000') -> Some v
+    | _ -> None
+
+  (* Literals are compared decoded, on both sides: "/%61dmin" is "/admin"
+     (RFC 3986 §6.2.2.2). It would otherwise miss the route, and the
+     middleware of its scope, and reach a wildcard that decodes it. *)
+  let literal s = Literal (Option.value (decode_segment s) ~default:s)
 
   let parse_pattern pat =
     let pat =
@@ -461,7 +482,7 @@ module Make (S : Httpd.Server.S) = struct
               "Httpd_router.route: wildcard segment must be last in pattern"
         | s :: rest when String.length s > 1 && s.[0] = ':' ->
             Param (String.sub s 1 (String.length s - 1)) :: go rest
-        | s :: rest -> Literal s :: go rest
+        | s :: rest -> literal s :: go rest
       in
       go raw
 
@@ -471,7 +492,7 @@ module Make (S : Httpd.Server.S) = struct
         methods = Some methods;
         pattern = parse_pattern pattern;
         handler;
-        scope_mw = Fun.id;
+        scopes = [];
       };
     ]
 
@@ -484,14 +505,7 @@ module Make (S : Httpd.Server.S) = struct
   let options p h = route [ `OPTIONS ] p h
 
   let any p h =
-    [
-      {
-        methods = None;
-        pattern = parse_pattern p;
-        handler = h;
-        scope_mw = Fun.id;
-      };
-    ]
+    [ { methods = None; pattern = parse_pattern p; handler = h; scopes = [] } ]
 
   let trim_trailing_slashes s =
     let rec go n = if n > 0 && s.[n - 1] = '/' then go (n - 1) else n in
@@ -502,20 +516,19 @@ module Make (S : Httpd.Server.S) = struct
     let prefix_segs = parse_pattern (trim_trailing_slashes prefix) in
     if List.exists (function Wildcard _ -> true | _ -> false) prefix_segs then
       invalid_arg "Httpd_router.scope: prefix cannot contain a wildcard segment";
-    let outer_mw =
+    let outer =
       match middlewares with
-      | [] -> Fun.id
-      | mws -> fun h -> Middleware.apply mws h
+      | [] -> []
+      | mws -> [ { wrap = Middleware.apply mws } ]
     in
-    let leaves = List.concat routes in
     List.map
       (fun leaf ->
-        let scope_mw =
-          if middlewares = [] then leaf.scope_mw
-          else fun h -> outer_mw (leaf.scope_mw h)
-        in
-        { leaf with pattern = prefix_segs @ leaf.pattern; scope_mw })
-      leaves
+        {
+          leaf with
+          pattern = prefix_segs @ leaf.pattern;
+          scopes = outer @ leaf.scopes;
+        })
+      (List.concat routes)
 
   let split_path path =
     let p =
@@ -524,11 +537,6 @@ module Make (S : Httpd.Server.S) = struct
       else path
     in
     if p = "" then [] else String.split_on_char '/' p
-
-  let decode_segment s =
-    match Pct.decode s with
-    | Some v when not (String.contains v '\000') -> Some v
-    | _ -> None
 
   let decode_segments segs =
     let rec go acc = function
@@ -548,7 +556,8 @@ module Make (S : Httpd.Server.S) = struct
           match decode_segments rest with
           | Some decoded -> Some (List.rev ((name, decoded) :: acc))
           | None -> None)
-      | Literal l :: pr, s :: sr when l = s -> go acc pr sr
+      | Literal l :: pr, s :: sr when l = s || decode_segment s = Some l ->
+          go acc pr sr
       | Param name :: pr, s :: sr when s <> "" -> (
           match decode_segment s with
           | Some v -> go ((name, v) :: acc) pr sr
@@ -564,6 +573,56 @@ module Make (S : Httpd.Server.S) = struct
     in
     go [] ms
 
+  (* The answer when the path matches, but no route has the method. *)
+  let no_method ~allowed (req : S.request) =
+    let allow =
+      let ms = if List.mem `GET allowed then allowed @ [ `HEAD ] else allowed in
+      dedup_methods (ms @ [ `OPTIONS ])
+    in
+    if req.meth = `OPTIONS then
+      let allow_val = String.concat ", " (List.map Method.to_string allow) in
+      return (Resp.empty ~status:204 ~headers:[ ("allow", allow_val) ] ())
+    else return (Resp.method_not_allowed ~allow ())
+
+  (* What answers a request: the scopes to go through, then the handler.
+     [None] if no path matches. *)
+  let find leaves (req : S.request) =
+    let path, _ = Query.split_target (origin_form req.target) in
+    let segs = split_path path in
+    let found = ref None in
+    let head_fallback = ref None in
+    let first_scopes = ref None in
+    let allowed = ref [] in
+    List.iter
+      (fun leaf ->
+        match match_pattern leaf.pattern segs with
+        | None -> ()
+        | Some params -> (
+            if Option.is_none !first_scopes then
+              first_scopes := Some leaf.scopes;
+            let this () =
+              Some
+                (leaf.scopes, fun r -> leaf.handler (Req.of_request ~params r))
+            in
+            match leaf.methods with
+            | None ->
+                (* HEAD goes where GET does: a catch-all does not take it from
+                   a GET route registered before. *)
+                if Option.is_none !found && Option.is_none !head_fallback then
+                  found := this ()
+            | Some ms ->
+                allowed := !allowed @ ms;
+                if List.mem req.meth ms then (
+                  if Option.is_none !found then found := this ())
+                else if req.meth = `HEAD && List.mem `GET ms then
+                  if Option.is_none !head_fallback then head_fallback := this ()
+            ))
+      leaves;
+    match (!found, !head_fallback, !first_scopes) with
+    | (Some _ as r), _, _ | None, (Some _ as r), _ -> r
+    | None, None, Some scopes -> Some (scopes, no_method ~allowed:!allowed)
+    | None, None, None -> None
+
   let to_handler ?not_found routes =
     let leaves = List.concat routes in
     let not_found =
@@ -571,60 +630,40 @@ module Make (S : Httpd.Server.S) = struct
       | Some nf -> nf
       | None -> fun _ -> return (Resp.not_found ())
     in
-    fun (req : S.request) ->
-      let path, _ = Query.split_target req.target in
-      let segs = split_path path in
-      let exact = ref None in
-      let head_fallback = ref None in
-      let first_mw = ref None in
-      let allowed = ref [] in
-      let any_path_matched = ref false in
-      List.iter
-        (fun leaf ->
-          match match_pattern leaf.pattern segs with
-          | None -> ()
-          | Some params -> (
-              any_path_matched := true;
-              if !first_mw = None then first_mw := Some leaf.scope_mw;
-              match leaf.methods with
-              | None ->
-                  if !exact = None then
-                    exact := Some (leaf.scope_mw, leaf.handler, params)
-              | Some ms ->
-                  allowed := !allowed @ ms;
-                  if List.mem req.meth ms then (
-                    if !exact = None then
-                      exact := Some (leaf.scope_mw, leaf.handler, params))
-                  else if req.meth = `HEAD && List.mem `GET ms then
-                    if !head_fallback = None then
-                      head_fallback := Some (leaf.scope_mw, leaf.handler, params)
-              ))
-        leaves;
-      match !exact with
-      | Some (mw, h, params) -> mw (fun r -> h (Req.of_request ~params r)) req
-      | None -> (
-          match !head_fallback with
-          | Some (mw, h, params) ->
-              mw (fun r -> h (Req.of_request ~params r)) req
+    (* Each scope's middleware is applied once, here, as [Middleware.apply]
+       does, so that what it keeps between requests, such as the counters of a
+       rate limiter, is shared by the scope's routes. The handler that it
+       wraps must then find the route again, from the request alone, which the
+       middleware may have changed. *)
+    let handlers = ref [] in
+    let rec go scopes last (req : S.request) =
+      match scopes with
+      | [] -> last req
+      | scope :: _ -> (List.assq scope !handlers) req
+    and inside scope (req : S.request) =
+      let rec after = function
+        | [] -> None
+        | s :: rest -> if s == scope then Some rest else after rest
+      in
+      match find leaves req with
+      | None -> not_found (Req.of_request req)
+      | Some (scopes, last) -> (
+          match after scopes with
+          | Some rest -> go rest last req
           | None ->
-              if !any_path_matched then
-                let allow =
-                  let ms = !allowed in
-                  let ms = if List.mem `GET ms then ms @ [ `HEAD ] else ms in
-                  dedup_methods (ms @ [ `OPTIONS ])
-                in
-                let fallback_handler _req =
-                  if req.meth = `OPTIONS then
-                    let allow_val =
-                      String.concat ", " (List.map Method.to_string allow)
-                    in
-                    return
-                      (Resp.empty ~status:204
-                         ~headers:[ ("allow", allow_val) ]
-                         ())
-                  else return (Resp.method_not_allowed ~allow ())
-                in
-                let mw = Option.value !first_mw ~default:Fun.id in
-                mw fallback_handler req
-              else not_found (Req.of_request req))
+              (* The middleware sent it out of the scope. *)
+              not_found (Req.of_request req))
+    in
+    List.iter
+      (fun leaf ->
+        List.iter
+          (fun scope ->
+            if not (List.mem_assq scope !handlers) then
+              handlers := (scope, scope.wrap (inside scope)) :: !handlers)
+          leaf.scopes)
+      leaves;
+    fun req ->
+      match find leaves req with
+      | None -> not_found (Req.of_request req)
+      | Some (scopes, last) -> go scopes last req
 end

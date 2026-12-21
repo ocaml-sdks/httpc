@@ -22,7 +22,8 @@ module Make (S : Httpd.Server.S) : sig
     val target : t -> string
 
     val path : t -> string
-    (** The request path without its query string. *)
+    (** The request path without its query string, nor the scheme and host of a
+        target in absolute form. *)
 
     val params : t -> (string * string) list
     (** Extracted path parameters ([:name] and [*wildcard]). *)
@@ -218,7 +219,8 @@ module Make (S : Httpd.Server.S) : sig
       and [pattern].
 
       Pattern segments are separated by ['/']:
-      - literal segment: ["users"] matches ["users"]
+      - literal segment: ["users"] matches ["users"], and any
+        percent-encoding of it, such as ["%75sers"]
       - parameter segment: [":id"] matches any single non-empty segment and
         percent-decodes it (rejecting invalid [%] escapes and NUL bytes)
       - wildcard segment (must be last): ["*path"] matches the rest of the
@@ -227,7 +229,10 @@ module Make (S : Httpd.Server.S) : sig
 
       Routes are matched in registration order. Decoded parameters may still
       contain ['/'] (from [%2F]); handlers that map parameters to filesystem
-      paths must validate them. Raises [Invalid_argument] if a [*wildcard]
+      paths must validate them. A wildcard also takes paths such as
+      ["/admin%2Fkey"], ["//admin/key"] or ["/x/../admin/key"], which are not
+      in a scope ["/admin"]: when it serves what the scope protects, the
+      scope's middleware is not enough. Raises [Invalid_argument] if a [*wildcard]
       segment is not last. *)
 
   val get : string -> route_handler -> route
@@ -242,13 +247,20 @@ module Make (S : Httpd.Server.S) : sig
   (** Matches any HTTP method for [pattern]. *)
 
   val scope : ?middlewares:Middleware.t list -> string -> route list -> route
-  (** Groups routes under a common path [prefix] and optional [middlewares]. *)
+  (** Groups routes under a common path [prefix] and optional [middlewares].
+      {!to_handler} applies the middlewares once, not at each request, so
+      that what they keep between requests is shared by the scope's routes.
+      The route is matched again on the request that they pass on: one whose
+      target they moved out of the scope is not found. *)
 
   val to_handler : ?not_found:route_handler -> route list -> S.handler
   (** Compiles a route table into an {!S.handler}.
 
       - Falls back from [HEAD] to a matching [GET] route when no explicit
-        [HEAD] route is registered.
+        [HEAD] route is registered. An {!any} route takes [HEAD] only if it
+        comes before the [GET] route, as it would take [GET].
+      - Takes a target in absolute form ([http://host/path]) for its path and
+        query.
       - Answers [OPTIONS] with [204 No Content] and an [Allow] header when
         the path matches at least one route and no explicit [OPTIONS] route
         is registered.

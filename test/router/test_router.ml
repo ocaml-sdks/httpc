@@ -538,3 +538,124 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+let () =
+  print "== router: one handler for each request, whatever its form";
+  Vrun.reset ();
+  let text s _ = return (App.Resp.text s) in
+  let show ctx =
+    return
+      (App.Resp.text
+         ("any:"
+         ^ Option.value (App.Req.param ctx "p") ~default:"-"
+         ^ ":" ^ App.Req.path ctx))
+  in
+  let deny _ _ = return (App.Resp.text ~status:401 "denied") in
+  (* Allows two requests, counted when the middleware is applied. *)
+  let limit handler =
+    let n = ref 0 in
+    fun req ->
+      incr n;
+      if !n > 2 then return (App.Resp.text ~status:429 "limited")
+      else handler req
+  in
+  let trace name handler req =
+    let* resp = handler req in
+    return (App.Resp.add_header "x-trace" name resp)
+  in
+  let move (req : S.request) = { req with target = "/open" } in
+  let app =
+    App.to_handler
+      [
+        App.scope ~middlewares:[ deny ] "/admin"
+          [ App.get "/*p" (text "secret") ];
+        App.scope ~middlewares:[ limit ] "/limited"
+          [ App.get "/a" (text "a"); App.get "/b" (text "b") ];
+        App.scope
+          ~middlewares:[ trace "outer" ]
+          "/t"
+          [
+            App.scope
+              ~middlewares:[ trace "inner" ]
+              "/:id"
+              [
+                App.get "/x" (fun ctx ->
+                    return
+                      (App.Resp.text
+                         (Option.value (App.Req.param ctx "id") ~default:"-")));
+              ];
+          ];
+        App.scope
+          ~middlewares:[ (fun handler req -> handler (move req)) ]
+          "/moved"
+          [ App.get "/" (text "moved") ];
+        App.get "/open" (text "open");
+        App.get "/page" (text "page");
+        App.get "/a%20b" (text "space");
+        App.get "/100%" (text "percent");
+        App.get "/late" (text "late");
+        App.any "/*p" show;
+        App.head "/late" (fun _ -> return (App.Resp.empty ~status:299 ()));
+      ]
+  in
+  Vrun.run (fun () ->
+      let call ?(meth = `GET) target =
+        let sent = ref None in
+        serve_single
+          (S.create () (fun req ->
+               let* resp = app { req with target } in
+               sent := Some resp;
+               return resp));
+        let client = make_client () in
+        let* r =
+          Client.with_response client
+            {
+              meth;
+              url = "http://app.example.test/";
+              headers = [];
+              body = Empty;
+            } (fun resp ->
+              let* b = Client.Body.to_string resp.body in
+              return (resp.status, Result.value b ~default:"ERR", resp.headers))
+        in
+        (match r with
+        | Ok (status, b, headers) ->
+            print "%s %s: %d %S%s" (Method.to_string meth) target status b
+              (match Headers.get_all headers "x-trace" with
+              | [] -> ""
+              | l -> " trace=" ^ String.concat ">" l)
+        | Error e -> print "%s: %s" target (C.error_to_string e));
+        Client.close client;
+        return ()
+      in
+      let rec each = function
+        | [] -> return ()
+        | (meth, target) :: rest ->
+            let* () = call ~meth target in
+            each rest
+      in
+      each
+        [
+          (* The encoding of a literal does not get around its scope. *)
+          (`GET, "/admin/k");
+          (`GET, "/%61dmin/k");
+          (`GET, "/a%20b");
+          (`GET, "/100%");
+          (* The scope's middleware is applied once, for all its routes. *)
+          (`GET, "/limited/a");
+          (`GET, "/limited/b");
+          (`GET, "/limited/a");
+          (`POST, "/limited/a");
+          (`GET, "/t/7/x");
+          (* A middleware that sends the request out of its scope. *)
+          (`GET, "/moved");
+          (* HEAD goes where GET does. *)
+          (`GET, "/page");
+          (`HEAD, "/page");
+          (`HEAD, "/late");
+          (* The absolute form. *)
+          (`GET, "http://app.example.test/page?q=1");
+          (`GET, "HTTP://app.example.test/other?q=1");
+          (`GET, "http://app.example.test/admin/k");
+        ]);
+  Vrun.settle ()

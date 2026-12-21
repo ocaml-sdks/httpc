@@ -36,3 +36,20 @@ chunked max-body: 413 stream too large
 wildcard bad_pct=404 nul=404
 nested scope order: 200 trace=handler>inner>outer
 h2 multi-inm: 304 body=""
+== router: one handler for each request, whatever its form
+GET /admin/k: 401 "denied"
+GET /%61dmin/k: 401 "denied"
+GET /a%20b: 200 "space"
+GET /100%: 200 "percent"
+GET /limited/a: 200 "a"
+GET /limited/b: 200 "b"
+GET /limited/a: 429 "limited"
+POST /limited/a: 200 "any:limited/a:/limited/a"
+GET /t/7/x: 200 "7" trace=inner>outer
+GET /moved: 404 "Not Found"
+GET /page: 200 "page"
+HEAD /page: 200 ""
+HEAD /late: 299 ""
+GET http://app.example.test/page?q=1: 200 "page"
+GET HTTP://app.example.test/other?q=1: 200 "any:other:/other"
+GET http://app.example.test/admin/k: 401 "denied"

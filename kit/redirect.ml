@@ -5,12 +5,12 @@ type 'body request = {
   body : 'body option;
 }
 
-type policy = { max : int; downgrade : bool; credentials : string list }
+type policy = { max : int; post_to_get : bool; credentials : string list }
 
 let default_credentials =
   [ "authorization"; "cookie"; "key"; "token"; "secret"; "password"; "session" ]
 
-let default = { max = 5; downgrade = false; credentials = default_credentials }
+let default = { max = 5; post_to_get = true; credentials = default_credentials }
 let is_redirect = function 301 | 302 | 303 | 307 | 308 -> true | _ -> false
 
 let contains_sub ~sub s =
@@ -33,7 +33,7 @@ let is_credential creds name =
 let is_body_header name =
   match String.lowercase_ascii name with
   | "content-length" | "content-type" | "content-encoding" | "content-language"
-  | "content-location" | "transfer-encoding" ->
+  | "content-location" | "content-range" | "transfer-encoding" ->
       true
   | _ -> false
 
@@ -56,7 +56,7 @@ let next policy req ~status ~headers =
                 | Ok s, Ok d -> s.https && not d.https
                 | _ -> false
               in
-              if is_downgrade && not policy.downgrade then Error `Downgrade
+              if is_downgrade then Error `Downgrade
               else
                 let same_origin = Url.same_origin req.url target_url in
                 let same_authority =
@@ -68,7 +68,7 @@ let next policy req ~status ~headers =
                   match (status, Method.to_string req.meth) with
                   | 303, ("GET" | "HEAD") -> false
                   | 303, _ -> true
-                  | (301 | 302), "POST" -> true
+                  | (301 | 302), "POST" -> policy.post_to_get
                   | _ -> false
                 in
                 let meth = if drop_body then `GET else req.meth in
@@ -78,7 +78,6 @@ let next policy req ~status ~headers =
                     (fun (name, _) ->
                       let lc = String.lowercase_ascii name in
                       if lc = "host" then same_authority
-                      else if is_downgrade && lc = "referer" then false
                       else if drop_body && is_body_header name then false
                       else if
                         (not same_origin)

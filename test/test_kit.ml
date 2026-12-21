@@ -393,6 +393,23 @@ let () =
       print "307 same-origin: %s %s body=%b hdrs=%s" (Method.to_string n.meth)
         n.url (n.body <> None) (show n.headers)
   | _ -> print "307 unexpected");
+  List.iter
+    (fun post_to_get ->
+      match
+        Redirect.next
+          { Redirect.default with post_to_get }
+          {
+            rreq with
+            headers = ("Content-Range", "bytes 0-1/2") :: rreq.headers;
+          }
+          ~status:301
+          ~headers:[ ("Location", "/moved") ]
+      with
+      | Ok (Some n) ->
+          print "301 post_to_get=%b: %s body=%b hdrs=%s" post_to_get
+            (Method.to_string n.meth) (n.body <> None) (show n.headers)
+      | _ -> print "301 unexpected")
+    [ true; false ];
   print "downgrade refused: %b"
     (Redirect.next Redirect.default rreq ~status:302
        ~headers:[ ("Location", "http://a.example.test/insec") ]

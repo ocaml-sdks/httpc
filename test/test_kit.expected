@@ -158,6 +158,8 @@ set_cookie: sid=xyz; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax
 == Redirect & Retry
 303 cross-origin: GET https://b.example.test/done body=false hdrs=[X-Trace: t1]
 307 same-origin: POST https://a.example.test/other body=true hdrs=[Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1; Content-Type: application/json; Content-Length: 2]
+301 post_to_get=true: GET body=false hdrs=[Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1]
+301 post_to_get=false: POST body=true hdrs=[Content-Range: bytes 0-1/2; Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1; Content-Type: application/json; Content-Length: 2]
 downgrade refused: true
 retry backoff deterministic: 0.50 1.00 1.50
 retry delay ra: 4.0

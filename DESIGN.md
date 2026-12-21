@@ -126,13 +126,18 @@ The modules fall in four groups:
 `Redirect.next` takes a policy, the request and the response's status
 and headers, and gives the next request, if any. A request is a record
 generic in its body, so that the runners' and the session's both fit.
-The default policy follows five redirects and refuses one from https to
-http. Across origins, it drops the headers whose name holds one of the
+A redirect from https to http is always refused: dropping the
+credentials would still leave the URL, the body and the response in
+clear, and a program that must follow one can read the `Location`
+itself. The default policy follows five redirects. Across origins, it drops the headers whose name holds one of the
 words of `Redirect.default_credentials`: `authorization`, `cookie`,
 `key`, `token`, `secret`, `password` and `session`, the words of httpc's
-`sensitive_headers`, so that one list says what a credential is. A 303,
-and a 301 or 302 after a POST, become a GET without a body and without
-the headers that describe it.
+`sensitive_headers`, so that one list says what a credential is. A 303
+becomes a GET without a body and without the headers that describe it,
+and so does a 301 or 302 after a POST, as browsers do, unless the policy
+says `post_to_get = false`. The runners say so: GitHub's API asks that
+the request be sent again as it was, and for an API, a POST that became
+a GET may succeed without doing what was asked.
 
 `Retry` computes when, not whether: whether a method may be sent twice,
 what `Retry-After` and `retry-after-ms` ask for, and a backoff with

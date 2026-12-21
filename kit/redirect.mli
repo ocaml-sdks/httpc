@@ -13,9 +13,12 @@ type 'body request = {
 
 type policy = {
   max : int;  (** Maximum number of redirects to follow (default [5]). *)
-  downgrade : bool;
-      (** Whether to allow [https://] to [http://] redirects (default
-          [false]). *)
+  post_to_get : bool;
+      (** Whether a [301] or [302] after a [POST] becomes a [GET] without the
+          body, as browsers do (default [true]). With [false], the method and
+          the body stay, as for a [307] or [308]: what GitHub's API asks, and
+          safer for an API, where a [POST] that became a [GET] may succeed
+          without doing what was asked. *)
   credentials : string list;
       (** Lowercase substrings of header names stripped when redirecting
           across origins. Defaults to {!default_credentials} (matching
@@ -27,7 +30,7 @@ val default_credentials : string list
     "session"]]. *)
 
 val default : policy
-(** [{ max = 5; downgrade = false; credentials = default_credentials }]. *)
+(** [{ max = 5; post_to_get = true; credentials = default_credentials }]. *)
 
 val is_redirect : int -> bool
 (** [true] for [301], [302], [303], [307], and [308]. *)
@@ -42,16 +45,18 @@ val next :
     response:
     - Returns [Ok None] when [status] is not a redirect or has no [Location]
       header.
-    - Returns [Error `Downgrade] when [req.url] is [https://], the resolved
-      target is [http://], and [policy.downgrade] is [false].
+    - Returns [Error `Downgrade] when [req.url] is [https://] and the
+      resolved target is [http://]: always, since the request, the URL and
+      the response would then go in clear. A program that must follow one
+      reads the [Location] itself.
     - Returns [Error (`Bad_location loc)] when [Location] cannot be resolved
       to a valid [http] or [https] URL.
-    - On [303], or on [301]/[302] for [POST], switches method to [`GET],
-      drops [body] and body-describing headers ([Content-Length],
-      [Content-Type], [Content-Encoding], [Content-Language],
-      [Content-Location], [Transfer-Encoding]).
-    - On [307]/[308] (and [301]/[302] for non-[POST]), preserves method and
-      body.
+    - On [303] (but after a [GET] or [HEAD]), or on [301]/[302] after a
+      [POST] when [policy.post_to_get], switches method to [`GET], drops
+      [body] and body-describing headers ([Content-Length], [Content-Type],
+      [Content-Encoding], [Content-Language], [Content-Location],
+      [Content-Range], [Transfer-Encoding]).
+    - Otherwise, preserves method and body.
     - Across origins ({!Url.same_origin} is [false]), strips any header whose
       lowercase name contains one of [policy.credentials], and strips [Host].
     - Always strips [Host] when the target authority changes. *)

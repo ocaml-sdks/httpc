@@ -643,6 +643,64 @@ let test_accept_errors () =
   let* () = listening in
   Lwt_unix.close sock
 
+(* Promises cancelled by something else, in a handler, in a response's
+   body and in a request's: they fail the request, not the program. *)
+let test_cancelled () =
+  print "== a handler or a body waits for a cancelled promise";
+  let cancelled () =
+    let p, _ = Lwt.task () in
+    Lwt.async (fun () ->
+        let* () = Lwt.pause () in
+        Lwt.cancel p;
+        Lwt.return ());
+    p
+  in
+  let errors = ref 0 in
+  let server =
+    Httpd_lwt.create
+      ~on_error:(fun _ -> incr errors)
+      (fun req ->
+        match req.target with
+        | "/handler" -> cancelled ()
+        | "/body" ->
+            Lwt.return
+              (Httpd_lwt.response 200
+                 (Stream { length = Some 5L; next = cancelled }))
+        | _ -> Lwt.return (Httpd_lwt.response 200 (String "ok")))
+  in
+  let s, p = tcp_socket () in
+  let sock = Lwt_unix.of_unix_file_descr ~blocking:false s in
+  let listening = Httpd_lwt.listen server sock in
+  let c = Httpc_lwt.create () in
+  let url path = Printf.sprintf "http://127.0.0.1:%d%s" p path in
+  let* () = fetch c (url "/handler") in
+  let* r =
+    Httpc_lwt.with_response c
+      { meth = `GET; url = url "/body"; headers = []; body = Empty }
+      (fun resp -> Httpc_lwt.Body.to_string resp.body)
+  in
+  print "the response failed: %b"
+    (match r with Ok (Ok _) -> false | Ok (Error _) | Error _ -> true);
+  print "errors: %d" !errors;
+  let* r =
+    Httpc_lwt.send c
+      {
+        meth = `POST;
+        url = url "/upload";
+        headers = [];
+        body = Stream { length = None; next = cancelled };
+      }
+  in
+  (match r with
+  | Error { reason = `Body _; _ } -> print "the request's body failed"
+  | Error e -> print "err: %s" (C.error_to_string e)
+  | Ok resp -> print "%d" resp.status);
+  let* () = fetch c (url "/ok") in
+  Httpc_lwt.close c;
+  Httpd_lwt.close server;
+  let* () = listening in
+  Lwt_unix.close sock
+
 (* The output ends, and the input goes on; and a promise that something
    else cancelled fails a background task as any error does. *)
 let test_runner () =
@@ -688,5 +746,6 @@ let () =
     (let* () = main () in
      let* () = test_memory () in
      let* () = test_accept_errors () in
-     test_runner ());
+     let* () = test_runner () in
+     test_cancelled ());
   exit 0

@@ -66,3 +66,9 @@ the peer read "hello"
 it answered "bye"
 == a caller's function waits for a cancelled promise
 caught: true
+== a handler or a body waits for a cancelled promise
+500 
+the response failed: true
+errors: 2
+the request's body failed
+200 ok

@@ -617,7 +617,7 @@ module Make (R : RUNNER) = struct
                 if !done_ then return None
                 else
                   let st = get_state () in
-                  R.catch
+                  R.catch_all
                     (fun () ->
                       let* piece = next () in
                       match piece with
@@ -807,8 +807,8 @@ module Make (R : RUNNER) = struct
         length n
     | Stream { length = None; _ } -> (
         match Connection.request_protocol r with
-        | `Http1 -> chunked ()
-        | `Http2 -> headers)
+        | `Http1 when not (Connection.close_delimited r) -> chunked ()
+        | `Http1 | `Http2 -> headers)
 
   let send_with_trailers r ~status ~headers body trailers_fn =
     Connection.respond r ~status ~headers;
@@ -974,7 +974,7 @@ module Make (R : RUNNER) = struct
           }
         in
         let* result =
-          R.catch
+          R.catch_all
             (fun () ->
               let* resp = t.handler request in
               return (Ok resp))
@@ -1043,7 +1043,7 @@ module Make (R : RUNNER) = struct
                         waiter = None;
                       }
                     in
-                    R.catch
+                    R.catch_all
                       (fun () ->
                         R.protect
                           (fun () -> f u)
@@ -1078,13 +1078,31 @@ module Make (R : RUNNER) = struct
                      Connection.abort r);
                   return ())
                 else
-                  R.catch
+                  R.catch_all
                     (fun () -> send r ~head resp)
                     (fun e ->
                       (try t.on_error e with _ -> ());
                       (* The body failed: the client cannot take it for whole. *)
                       Connection.abort r;
                       return ())))
+
+  (* Reads and drops what the client still sends, until its end, or until
+     [close] ends the read. *)
+  let discard_input socket =
+    let buf = Bigstringaf.create 0x1000 in
+    fun ~on_activity ->
+      let rec loop () =
+        let* n =
+          R.catch
+            (fun () -> R.read socket buf ~off:0 ~len:(Bigstringaf.length buf))
+            (fun _ -> return 0)
+        in
+        if n > 0 then (
+          on_activity ();
+          loop ())
+        else return ()
+      in
+      loop ()
 
   let read_loop c socket ~on_activity =
     let in_read = ref false in
@@ -1114,8 +1132,8 @@ module Make (R : RUNNER) = struct
           ignore (Connection.next_read c);
           return ()))
 
-  let write_loop t c socket ~close ~arm_close_timer ~set_writing ~on_writer_idle
-      ~start_write_timer ~stop_write_timer =
+  let write_loop t c socket ~close ~start_lingering ~arm_close_timer
+      ~set_writing ~on_writer_idle ~start_write_timer ~stop_write_timer =
     let in_write = ref false in
     let armed_write = ref false in
     let timed_out = ref false in
@@ -1123,16 +1141,19 @@ module Make (R : RUNNER) = struct
       match Connection.next_write c with
       | `Close ->
           set_writing false;
-          close ();
-          return ()
+          if start_lingering () then R.shutdown_write socket
+          else (
+            close ();
+            return ())
       | `Yield ->
-          on_writer_idle ();
-          let* () =
-            R.wait (fun k ->
-                Connection.on_writable c k;
-                fun () -> Connection.cancel_writable c)
-          in
-          loop ()
+          if on_writer_idle () then loop ()
+          else
+            let* () =
+              R.wait (fun k ->
+                  Connection.on_writable c k;
+                  fun () -> Connection.cancel_writable c)
+            in
+            loop ()
       | (`Write _ | `Write_iovecs _) as op ->
           set_writing true;
           let len =
@@ -1191,13 +1212,88 @@ module Make (R : RUNNER) = struct
           close ();
           return ()))
 
-  type timer_mode = None_ | Initial | Partial_head | Idle
+  type timer_mode =
+    | None_
+    | Initial
+    | Partial_head
+    | Discarding (* the rest of a request's body, after the response *)
+    | Idle
+    | Lingering (* the output has ended: what the client still sends *)
 
-  type read_deadline = {
-    at : float;
-    mutable live : bool;
-    mutable on_expiry : unit -> unit;
-  }
+  (* Deadlines that all come the same time after they are set, so that the
+     first set is the first to come. *)
+  module Deadlines = struct
+    type deadline = {
+      at : float;
+      mutable live : bool;
+      mutable on_expiry : unit -> unit;
+    }
+
+    type t = {
+      delay : float;
+      queue : deadline Queue.t;
+      mutable cancelled : int; (* those in the queue *)
+    }
+
+    let create delay = { delay; queue = Queue.create (); cancelled = 0 }
+
+    let rec first t =
+      match Queue.peek_opt t.queue with
+      | Some d when not d.live ->
+          ignore (Queue.pop t.queue : deadline);
+          t.cancelled <- t.cancelled - 1;
+          first t
+      | d -> d
+
+    let next t = match first t with Some d -> d.at | None -> Float.infinity
+
+    (* The functions of those that have come, the first set first. *)
+    let take_due t ~now =
+      let rec take acc =
+        match first t with
+        | Some d when d.at <= now ->
+            ignore (Queue.pop t.queue : deadline);
+            d.live <- false;
+            let f = d.on_expiry in
+            d.on_expiry <- ignore;
+            take (f :: acc)
+        | _ -> List.rev acc
+      in
+      take []
+
+    let cancel t d =
+      if d.live then (
+        d.live <- false;
+        d.on_expiry <- ignore;
+        t.cancelled <- t.cancelled + 1;
+        let n = Queue.length t.queue in
+        if n > 32 && 2 * t.cancelled > n then (
+          let live = Queue.create () in
+          Queue.iter (fun d -> if d.live then Queue.push d live) t.queue;
+          Queue.clear t.queue;
+          Queue.transfer live t.queue;
+          t.cancelled <- 0))
+
+    let add t on_expiry =
+      let d = { at = R.now () +. t.delay; live = true; on_expiry } in
+      Queue.push d t.queue;
+      d
+
+    let clear t =
+      Queue.iter
+        (fun d ->
+          d.live <- false;
+          d.on_expiry <- ignore)
+        t.queue;
+      Queue.clear t.queue;
+      t.cancelled <- 0
+  end
+
+  (* How long a connection whose output has ended goes on reading: until the
+     client has sent nothing for the first, and the second at most. Over
+     HTTP/2, what it sends, short of an upload, is only what was on its way. *)
+  let linger_idle = function Some `Http2 -> 1. | _ -> 5.
+  let linger_total = 30.
 
   let serve_connection ?external_tls t socket =
     if t.closed || t.draining || List.length t.conns >= t.config.max_connections
@@ -1210,17 +1306,22 @@ module Make (R : RUNNER) = struct
       let writing = ref false in
       let conn_draining = ref false in
       let closing = ref false in
+      let closed = ref false in
+      let input_ended = ref false in
       (* One lazy deadline timer per connection covers header_timeout,
          idle_timeout, write_timeout, and read_timeout. Extending a deadline
-         only updates a float or pushes onto a FIFO queue; a new R.timer is
+         only updates a float or pushes onto a FIFO queue ([Deadlines]: the
+         reads of requests' bodies, and HTTP/2 responses that the client's
+         windows hold back); a new R.timer is
          only armed when a deadline moves earlier than [scheduled_at],
          avoiding per-request, per-read, and per-write timer churn. *)
       let conn_mode = ref None_ in
       let conn_deadline = ref Float.infinity in
       let write_deadline = ref Float.infinity in
       let write_on_timeout = ref ignore in
-      let read_deadlines : read_deadline Queue.t = Queue.create () in
-      let read_cancelled = ref 0 in
+      let linger_until = ref None in
+      let read_deadlines = Deadlines.create t.config.read_timeout in
+      let window_deadlines = Deadlines.create t.config.write_timeout in
       let scheduled_at = ref Float.infinity in
       let timer_cancel = ref ignore in
       let cancel_timer () =
@@ -1231,37 +1332,62 @@ module Make (R : RUNNER) = struct
         write_deadline := Float.infinity;
         write_on_timeout := ignore;
         conn_mode := None_;
-        Queue.iter
-          (fun d ->
-            d.live <- false;
-            d.on_expiry <- ignore)
-          read_deadlines;
-        Queue.clear read_deadlines;
-        read_cancelled := 0
+        Deadlines.clear read_deadlines;
+        Deadlines.clear window_deadlines
       in
       let update_conn_timer_ref = ref (fun ~activity:_ () -> ()) in
       let maybe_finish_drain_ref = ref (fun () -> ()) in
       let start_read_timer_ref = ref (fun _ -> ignore) in
+      (* HTTP/2: the requests past [max_concurrent_streams]. A client can have
+         more, by resetting streams: the slot is free at once, and the handler
+         still runs. *)
+      let max_in_flight = max 1 t.config.max_concurrent_streams in
+      let waiting : Connection.request Queue.t = Queue.create () in
+      let drop_ended_waiting () =
+        let live = Queue.create () in
+        Queue.iter
+          (fun r -> if Connection.ended r = None then Queue.push r live)
+          waiting;
+        Queue.clear waiting;
+        Queue.transfer live waiting
+      in
+      let rec start_request r =
+        in_flight := !in_flight + 1;
+        !update_conn_timer_ref ~activity:false ();
+        R.spawn t.scope (fun () ->
+            R.protect
+              (fun () -> handle t ~start_read_timer:!start_read_timer_ref r)
+              ~finally:(fun () ->
+                in_flight := !in_flight - 1;
+                start_waiting ();
+                !update_conn_timer_ref ~activity:false ();
+                !maybe_finish_drain_ref ()))
+      and start_waiting () =
+        if !in_flight < max_in_flight then
+          match Queue.take_opt waiting with
+          | None -> ()
+          | Some r ->
+              if Connection.ended r = None then start_request r;
+              start_waiting ()
+      in
       let c =
         Connection.create ?tls:t.tls ?external_tls ~protocols:t.config.protocols
           ~max_concurrent:t.config.max_concurrent_streams
           ~window:t.config.stream_window ~now:R.now
           ~on_request:(fun r ->
             requests_seen := !requests_seen + 1;
-            in_flight := !in_flight + 1;
-            !update_conn_timer_ref ~activity:false ();
-            R.spawn t.scope (fun () ->
-                R.protect
-                  (fun () -> handle t ~start_read_timer:!start_read_timer_ref r)
-                  ~finally:(fun () ->
-                    in_flight := !in_flight - 1;
-                    !update_conn_timer_ref ~activity:false ();
-                    !maybe_finish_drain_ref ())))
+            if
+              !in_flight < max_in_flight
+              || Connection.request_protocol r = `Http1
+            then start_request r
+            else (
+              if Queue.length waiting >= 2 * max_in_flight then
+                drop_ended_waiting ();
+              Queue.push r waiting))
           ()
       in
       (* The socket closes once the writing is over: a read that waits then
          ends. *)
-      let closed = ref false in
       let close () =
         if not !closed then (
           closed := true;
@@ -1280,32 +1406,21 @@ module Make (R : RUNNER) = struct
       in
       let timer_armed = ref false in
       let arm_close_timer () =
-        if not !timer_armed then (
+        (* The server's [close] has set its own. *)
+        if not (!timer_armed || t.closed) then (
           timer_armed := true;
           entry.close_timer ();
           entry.close_timer <-
             R.timer t.scope (Float.min 1. t.config.write_timeout) close)
       in
-      let rec drop_read_cancelled () =
-        match Queue.peek_opt read_deadlines with
-        | Some d when not d.live ->
-            ignore (Queue.pop read_deadlines : read_deadline);
-            decr read_cancelled;
-            drop_read_cancelled ()
-        | _ -> ()
-      in
-      let next_read_deadline () =
-        drop_read_cancelled ();
-        match Queue.peek_opt read_deadlines with
-        | Some d -> d.at
-        | None -> Float.infinity
-      in
       let rec ensure_timer () =
-        if not !closing then
+        if not !closed then
           let next =
             Float.min
               (Float.min !write_deadline !conn_deadline)
-              (next_read_deadline ())
+              (Float.min
+                 (Deadlines.next read_deadlines)
+                 (Deadlines.next window_deadlines))
           in
           if next < !scheduled_at then (
             !timer_cancel ();
@@ -1319,22 +1434,13 @@ module Make (R : RUNNER) = struct
                     scheduled_at := Float.infinity;
                     on_timer ()))
       and on_timer () =
-        if not !closing then (
+        if not !closed then (
           let now = R.now () in
-          let rec due_reads acc =
-            drop_read_cancelled ();
-            match Queue.peek_opt read_deadlines with
-            | Some d when d.at <= now ->
-                ignore (Queue.pop read_deadlines : read_deadline);
-                d.live <- false;
-                let f = d.on_expiry in
-                d.on_expiry <- ignore;
-                due_reads (f :: acc)
-            | _ -> List.rev acc
-          in
-          let reads = due_reads [] in
+          let reads = Deadlines.take_due read_deadlines ~now in
+          let windows = Deadlines.take_due window_deadlines ~now in
           List.iter (fun f -> f ()) reads;
-          if not !closing then
+          List.iter (fun f -> f ()) windows;
+          if not !closed then
             if now >= !write_deadline then (
               let f = !write_on_timeout in
               write_deadline := Float.infinity;
@@ -1348,6 +1454,10 @@ module Make (R : RUNNER) = struct
               | Initial | Partial_head ->
                   Connection.timeout c "header timeout";
                   arm_close_timer ()
+              | Discarding ->
+                  Connection.timeout c "read timeout";
+                  arm_close_timer ()
+              | Lingering -> close ()
               | Idle ->
                   Connection.shutdown c;
                   arm_close_timer ()
@@ -1357,25 +1467,16 @@ module Make (R : RUNNER) = struct
       (start_read_timer_ref :=
          if not (Float.is_finite t.config.read_timeout) then fun _ -> ignore
          else fun on_expiry ->
-           let d =
-             { at = R.now () +. t.config.read_timeout; live = true; on_expiry }
-           in
-           Queue.push d read_deadlines;
+           let d = Deadlines.add read_deadlines on_expiry in
            ensure_timer ();
-           fun () ->
-             if d.live then (
-               d.live <- false;
-               d.on_expiry <- ignore;
-               incr read_cancelled;
-               let n = Queue.length read_deadlines in
-               if n > 32 && 2 * !read_cancelled > n then (
-                 let live = Queue.create () in
-                 Queue.iter
-                   (fun x -> if x.live then Queue.push x live)
-                   read_deadlines;
-                 Queue.clear read_deadlines;
-                 Queue.transfer live read_deadlines;
-                 read_cancelled := 0)));
+           fun () -> Deadlines.cancel read_deadlines d);
+      let start_window_timer on_expiry =
+        if not (Float.is_finite t.config.write_timeout) then ignore
+        else
+          let d = Deadlines.add window_deadlines on_expiry in
+          ensure_timer ();
+          fun () -> Deadlines.cancel window_deadlines d
+      in
       let start_write_timer on_timeout =
         write_on_timeout := on_timeout;
         write_deadline := R.now () +. t.config.write_timeout;
@@ -1404,7 +1505,11 @@ module Make (R : RUNNER) = struct
              !update_conn_timer_ref ~activity:false ();
              maybe_finish_drain ()));
       let desired_mode () =
-        if !closing || !conn_draining || !in_flight > 0 then None_
+        if !linger_until <> None then Lingering
+        else if !closing || !in_flight > 0 then None_
+        else if Connection.discarding c then
+          if !writing then None_ else Discarding
+        else if !conn_draining || Connection.has_unsent c then None_
         else if !requests_seen = 0 then Initial
         else if Connection.has_partial_head c then Partial_head
         else if !writing then None_
@@ -1412,7 +1517,8 @@ module Make (R : RUNNER) = struct
       in
       let update_conn_timer ~activity () =
         let mode = desired_mode () in
-        if mode <> !conn_mode || (activity && mode = Idle) then (
+        if mode <> !conn_mode || (activity && (mode = Idle || mode = Lingering))
+        then (
           conn_mode := mode;
           (match mode with
           | None_ -> conn_deadline := Float.infinity
@@ -1421,11 +1527,20 @@ module Make (R : RUNNER) = struct
                 if Float.is_finite t.config.header_timeout then
                   R.now () +. t.config.header_timeout
                 else Float.infinity
+          | Discarding -> conn_deadline := R.now () +. t.config.read_timeout
           | Idle ->
               conn_deadline :=
                 if Float.is_finite t.config.idle_timeout then
                   R.now () +. t.config.idle_timeout
-                else Float.infinity);
+                else Float.infinity
+          | Lingering ->
+              conn_deadline :=
+                Float.min
+                  (Option.value !linger_until ~default:Float.infinity)
+                  (R.now ()
+                  +. Float.min
+                       (linger_idle (Connection.protocol c))
+                       t.config.read_timeout));
           ensure_timer ())
       in
       update_conn_timer_ref := update_conn_timer;
@@ -1436,7 +1551,23 @@ module Make (R : RUNNER) = struct
       in
       let on_writer_idle () =
         set_writing false;
-        maybe_finish_drain ()
+        let more = Connection.check_unsent c ~start:start_window_timer in
+        update_conn_timer ~activity:false ();
+        maybe_finish_drain ();
+        more
+      in
+      (* The time that [arm_close_timer] gives the last write must not cut
+         this short, but that of the server's [close] must. *)
+      let start_lingering () =
+        Connection.should_linger c && (not !input_ended) && (not !closed)
+        &&
+        (if not t.closed then (
+           entry.close_timer ();
+           entry.close_timer <- ignore);
+         linger_until :=
+           Some (R.now () +. Float.min linger_total t.config.read_timeout);
+         update_conn_timer ~activity:false ();
+         true)
       in
       t.conns <- entry :: t.conns;
       update_conn_timer ~activity:false ();
@@ -1446,8 +1577,9 @@ module Make (R : RUNNER) = struct
             (fun () ->
               R.protect
                 (fun () ->
-                  write_loop t c socket ~close ~arm_close_timer ~set_writing
-                    ~on_writer_idle ~start_write_timer ~stop_write_timer)
+                  write_loop t c socket ~close ~start_lingering ~arm_close_timer
+                    ~set_writing ~on_writer_idle ~start_write_timer
+                    ~stop_write_timer)
                 ~finally:(fun () ->
                   stop_write_timer ();
                   writer_ended := true;
@@ -1463,14 +1595,27 @@ module Make (R : RUNNER) = struct
                 read_loop c socket ~on_activity:(fun activity ->
                     update_conn_timer ~activity ())
               in
-              if !writer_ended then return ()
-              else
-                R.wait (fun k ->
-                    writer_done := Some k;
-                    fun () -> writer_done := None))
+              let wait_for_writer () =
+                if !writer_ended then return ()
+                else
+                  R.wait (fun k ->
+                      writer_done := Some k;
+                      fun () -> writer_done := None)
+              in
+              if Connection.should_linger c && not !closed then (
+                (* From now on, as the client may read the response only once
+                   it has sent all of its request. *)
+                let* () =
+                  discard_input socket ~on_activity:(fun () ->
+                      update_conn_timer ~activity:true ())
+                in
+                input_ended := true;
+                wait_for_writer ())
+              else wait_for_writer ())
             ~finally:(fun () ->
               closing := true;
               cancel_timer ();
+              Queue.clear waiting;
               if not !writer_ended then Connection.shutdown c;
               entry.close_timer ();
               entry.close_timer <- ignore;

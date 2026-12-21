@@ -106,7 +106,11 @@ let create
   let writer = Writer.create ~buffer_size:response_buffer_size () in
   let request_queue = Queue.create () in
   let response_body_buffer = Bigstringaf.create response_body_buffer_size in
-  let rec reader = lazy (Reader.request handler)
+  let rec reader =
+    lazy
+      (Reader.request
+         ~stop_between_messages:config.stop_between_requests
+         handler)
   and handler request request_body =
     let reqd =
       Reqd.create
@@ -151,6 +155,8 @@ let shutdown_writer t =
     Reqd.flush_response_body reqd);
   Writer.close t.writer;
   wakeup_writer t
+
+let pending_output_bytes t = Writer.pending_bytes t.writer
 
 let error_code t =
   if is_active t then Reqd.error_code (current_reqd_exn t) else None

@@ -410,6 +410,9 @@ module Reader = struct
          if any), or -1 to fall back to [parser]. *)
     ; mutable parse_state : 'error parse_state
       (* The state of the parse for the current request *)
+    ; stop_between_messages : bool
+      (* Whether a read ends at the end of a message: see
+       * [Config.stop_between_requests]. *)
     ; mutable closed : bool
       (* Whether the input source has left the building, indicating that no *
          further input will be received. *)
@@ -421,9 +424,14 @@ module Reader = struct
 
   let no_fast_start _ ~off:_ ~len:_ = -1
 
-  let create ?(fast_start = no_fast_start) parser =
+  let create
+        ?(fast_start = no_fast_start)
+        ?(stop_between_messages = false)
+        parser
+    =
     { parser
     ; fast_start
+    ; stop_between_messages
     ; parse_state = Done
     ; closed = false
     ; wakeup = Optional_thunk.none
@@ -576,7 +584,7 @@ module Reader = struct
     t.wakeup <- Optional_thunk.none;
     Optional_thunk.call_if_some f
 
-  let request handler =
+  let request ?stop_between_messages handler =
     let rec parser t handler =
       request <* commit >>= fun request ->
       match Request.validate_headers request with
@@ -686,6 +694,7 @@ module Reader = struct
     and t =
       lazy
         (create
+           ?stop_between_messages
            ~fast_start:(fun bs ~off ~len -> fast_start t bs ~off ~len)
            (parser t handler))
     in
@@ -910,7 +919,10 @@ module Reader = struct
        * If we were already in a `Partial` state, return the error. *)
     if initial && len = 0 then t.parse_state <- Done;
     match t.parse_state with
-    | Done when consumed < len && not t.closed ->
+    | Done
+      when consumed < len
+           && (not t.closed)
+           && not (t.stop_between_messages && consumed > 0) ->
       let off = off + consumed
       and len = len - consumed in
       consumed + _read_with_more t bs ~off ~len more

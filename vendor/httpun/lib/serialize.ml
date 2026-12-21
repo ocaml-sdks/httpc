@@ -108,6 +108,7 @@ module Writer = struct
     { buffer; encoder; drained_bytes = 0; wakeup = Optional_thunk.none }
 
   let faraday t = t.encoder
+  let pending_bytes t = Faraday.pending_bytes t.encoder
   let write_request t request = write_request t.encoder request
   let write_response t response = write_response t.encoder response
   let write_string t ?off ?len string = write_string t.encoder ?off ?len string

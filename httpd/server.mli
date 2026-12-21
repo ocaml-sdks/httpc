@@ -27,11 +27,18 @@
 
     The server sets the response's length: [Content-Length] for a body of
     a known length, [Transfer-Encoding: chunked] for a stream without a
-    length over HTTP/1.1. Over HTTP/2, the headers that HTTP/2 does not
+    length over HTTP/1.1. A client of HTTP/1.0 does not know chunks: the end
+    of the connection is then that of the stream. Over HTTP/2, the headers that HTTP/2 does not
     allow, such as [Connection], are left out, and names go in lowercase.
     The response to a HEAD request has the headers of the body, which is
     not sent. An HTTP/2 request's [:authority] is given as its [Host]
-    header, when it has none.
+    header, when it has none, and its [Cookie] fields, which HTTP/2 lets a
+    client split, as one.
+
+    A connection closes after the response to a request with both
+    [Transfer-Encoding] and [Content-Length] (RFC 9112 §6.1), or to a
+    [CONNECT] request, unless the handler upgrades it: what follows may not be
+    a request.
 
     A request with [Expect: 100-continue] gets [100 Continue] automatically
     when the handler begins reading its body (over HTTP/1.1 and HTTP/2, never
@@ -52,10 +59,28 @@
     the response's stream for more.
 
     Over HTTP/2, per-connection token buckets rate-limit stream resets
-    ([RST_STREAM]) and control frames ([PING], [SETTINGS], [PRIORITY],
+    ([RST_STREAM] from the client, and those that its errors make the server
+    send) and control frames ([PING], [SETTINGS], [PRIORITY],
     zero-length non-[END_STREAM] [DATA], and non-[END_HEADERS]
     [CONTINUATION]). A client that exceeds these limits receives
-    [GOAWAY(ENHANCE_YOUR_CALM)] and is disconnected.
+    [GOAWAY(ENHANCE_YOUR_CALM)] and is disconnected. A reset does not stop
+    the request's handler: at most [max_concurrent_streams] handlers run at
+    once for a connection, and further requests wait for one to end.
+
+    A request's head may take 1 MiB over HTTP/1.1, past which the connection
+    closes, and 256 KiB over HTTP/2, uncompressed
+    ([SETTINGS_MAX_HEADER_LIST_SIZE]), past which the request gets a [431]
+    response. A client that does not read its responses is not read from
+    either, past 256 KiB of output.
+
+    When a connection closes while the client may still be sending, such as
+    the rest of a body that the handler did not want, the server ends its
+    output, and reads and drops what comes for a while: closing the socket at
+    once could make the client lose the response. This lasts until the client
+    closes, is silent for 5 seconds (1 second over HTTP/2), or for 30 seconds,
+    or [read_timeout] if it is shorter. The connection still counts in
+    {!S.connections}, and {!S.drain} waits for it. {!S.close} does not
+    wait.
 
     {1 Protocol upgrades}
 
@@ -82,8 +107,8 @@ type config = {
           clear fails. Without [`Http1], a client in clear must speak
           HTTP/2, and over TLS, ALPN must choose it. *)
   max_concurrent_streams : int;
-      (** HTTP/2: the requests that a connection carries at once, 100 by
-          default. *)
+      (** HTTP/2: the requests that a connection carries at once, and the
+          handlers that run at once for it, 100 by default. *)
   stream_window : int;
       (** HTTP/2: the bytes of a request's body that a client may send
           before the handler reads them, 1 MiB by default. *)
@@ -101,11 +126,16 @@ type config = {
   read_timeout : float;
       (** Seconds each read of a request's body ({!S.Body.next},
           {!S.Body.next_slice}) may wait for bytes before aborting the
-          request with [`Ended "read timeout"], 30 by default. [infinity]
-          disables this timeout. *)
+          request with [`Ended "read timeout"], 30 by default. Over HTTP/1.1,
+          also the time that the rest of a body may take to come once the
+          response is over, before the connection closes. [infinity] disables
+          this timeout. *)
   write_timeout : float;
       (** Seconds each write to a client socket may take before failing the
-          connection, 30 by default. [infinity] disables this timeout. *)
+          connection, 30 by default. Over HTTP/2, also the time that a response
+          may wait for the client to open its window: it starts again each time
+          the client lets some of the response through, and past it, the stream
+          is reset. [infinity] disables this timeout. *)
 }
 
 val default_config : config

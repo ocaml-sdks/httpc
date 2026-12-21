@@ -301,6 +301,14 @@ module Config : sig
     ; response_buffer_size : int  (** Default is [1024] *)
     ; response_body_buffer_size : int  (** Default is [4096] *)
     ; proxy : bool
+    ; stop_between_requests : bool
+      (** Whether {!Server_connection.read} stops at the end of a request,
+          body included, and leaves the bytes that follow, although they may
+          be the next request's: the caller then calls it again with them.
+          A runtime that looks at a request's head before the parser does,
+          to bound its size or the time it takes, needs to know where it
+          starts. Default is [false]: a read goes on with the next request.
+          Clients do not use it. *)
     }
 
   val default : t
@@ -383,6 +391,12 @@ module Server_connection : sig
       shutdown. When this is the case {!next_read_operation} will return
       [`Close _] and {!next_write_operation} will return [`Write _] until all
       buffered output has been flushed. *)
+
+  val pending_output_bytes : t -> int
+  (** [pending_output_bytes t] is how many bytes of responses wait to be
+      written, those of the write in progress included. A client that pipelines
+      requests and reads nothing makes them pile up, unless the runtime stops
+      reading. *)
 
   val error_code : t -> error option
   (** [error_code t] returns the [error_code] that caused the connection to

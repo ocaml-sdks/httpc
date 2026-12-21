@@ -381,6 +381,7 @@ module Lwt_bench = struct
                     loop (off + k) (len - k)
                 in
                 loop off len);
+            finish = Lwt.return;
             shutdown = (fun () -> ());
           },
           Some "h2" )

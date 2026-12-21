@@ -106,6 +106,7 @@ let trace ~initial_window ~interleave_writes ~in_place ?(max_write = max_int)
     let label =
       match err with
       | `Bad_request -> "bad_request"
+      | `Request_header_fields_too_large -> "request_header_fields_too_large"
       | `Internal_server_error -> "internal_server_error"
       | `Exn e -> "exn " ^ Printexc.to_string e
     in

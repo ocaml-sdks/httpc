@@ -981,6 +981,40 @@ buckets bound the resets and the control frames that a connection may
 send, as in the "rapid reset" and flood attacks; a client that goes over
 gets a GOAWAY with ENHANCE_YOUR_CALM, and is disconnected.
 
+What a client can make the server do is bounded too. A reset frees the
+stream's slot in h2 while the handler still runs, and a client can cause
+one without a RST_STREAM, with a wrong frame ("MadeYouReset"): these
+cost it the same, and the server runs at most `max_concurrent_streams`
+handlers at once for a connection, the other requests waiting for one to
+end. A small block of HPACK can stand for megabytes of headers, so the
+decoder has a limit, which the server advertises; past it, the request
+gets a 431 response, and the block is still decoded to its end, for the
+table to stay right. While a write waits, the server stops reading once
+the output that piles up behind it passes 256 KiB. And a client may keep
+its window shut: a response that it holds back has `write_timeout` to
+make progress. The deadlines of all the streams share the connection's
+one timer: those of a kind last the same time, so that a queue keeps them
+in order.
+
+httpun reads one request at a time (`stop_between_requests`), so that the
+server sees each head before httpun does, even one that comes in the same
+bytes as the end of a body, and applies the limits on its size and its
+time. The bytes of the next request wait in the server's buffer.
+
+A socket closed with bytes not read, or before those on their way, resets
+the connection, and the client may lose the end of the response. So when
+the client may still be sending, the server only ends its output
+(`shutdown_write`), and drops what comes until the client closes, for a
+limited time: after a response that comes before the end of the request's
+body, after a 400, and at the end of an HTTP/2 connection, where
+WINDOW_UPDATE frames are always on their way.
+
+`test/httpd/test_httpd_limits.ml` has each of these cases, and
+`test_httpd_random.ml` runs clients and handlers drawn at random, as
+`test/test_random.ml` does for httpc: what a handler reads is what the
+client sent, a response is whole or visibly cut, and in the end, nothing
+is left, neither a connection nor a timer.
+
 The rest follows the client's side: `Expect: 100-continue` answered once
 the handler reads the body, trailers both ways, a connection handed over
 after `101 Switching Protocols` (`upgrade`), on which `navette-ws`

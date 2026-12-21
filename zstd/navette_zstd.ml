@@ -47,6 +47,120 @@ let validate_window_log wlog =
 
 let empty_ba = Bigstringaf.create 0
 
+(* The structure of the frames, followed through the bytes that libzstd
+   consumes. libzstd's streaming decoder takes a compressed block of size 0
+   for an empty block, which RFC 8878 does not allow (such a block has at
+   least the headers of its literals and its sequences) and which libzstd
+   refuses when it decodes the frame in one go: the scanner refuses it
+   whichever way the frame comes. It stops following a stream that it does
+   not recognize, which libzstd then refuses. *)
+module Scan = struct
+  type stage =
+    | Magic  (** The 4 bytes of a frame's magic number. *)
+    | Descriptor  (** A zstd frame's header descriptor. *)
+    | Skippable_size  (** The 4 bytes of a skippable frame's size. *)
+    | Block_header  (** The 3 bytes of a block's header. *)
+    | Skip  (** [skip] bytes, then [after]. *)
+    | Off
+
+  type t = {
+    mutable stage : stage;
+    mutable acc : int;  (** The bytes of the field so far, little-endian. *)
+    mutable got : int;  (** How many. *)
+    mutable skip : int;
+    mutable after : stage;
+    mutable checksum : bool;  (** Whether the current frame has one. *)
+  }
+
+  let create () =
+    {
+      stage = Magic;
+      acc = 0;
+      got = 0;
+      skip = 0;
+      after = Magic;
+      checksum = false;
+    }
+
+  let skip t n after =
+    if n = 0 then t.stage <- after
+    else (
+      t.stage <- Skip;
+      t.skip <- n;
+      t.after <- after)
+
+  (* A field of [n] bytes, once complete. *)
+  let field t n c =
+    t.acc <- t.acc lor (Char.code c lsl (8 * t.got));
+    t.got <- t.got + 1;
+    if t.got < n then None
+    else
+      let v = t.acc in
+      t.acc <- 0;
+      t.got <- 0;
+      Some v
+
+  (* Follows [len] bytes of [buf] from [off]. [Error] for a compressed
+     block of size 0. *)
+  let feed t buf ~off ~len =
+    let i = ref off and stop = off + len and bad = ref false in
+    while !i < stop && not !bad do
+      (match t.stage with
+      | Off -> i := stop
+      | Skip ->
+          let n = min t.skip (stop - !i) in
+          t.skip <- t.skip - n;
+          i := !i + n;
+          if t.skip = 0 then t.stage <- t.after
+      | Magic ->
+          (match field t 4 (Bigstringaf.get buf !i) with
+          | Some 0xFD2FB528 -> t.stage <- Descriptor
+          | Some m when m land 0xFFFFFFF0 = 0x184D2A50 ->
+              t.stage <- Skippable_size
+          | Some _ -> t.stage <- Off
+          | None -> ());
+          incr i
+      | Skippable_size ->
+          (match field t 4 (Bigstringaf.get buf !i) with
+          | Some n -> skip t n Magic
+          | None -> ());
+          incr i
+      | Descriptor ->
+          let d = Char.code (Bigstringaf.get buf !i) in
+          incr i;
+          let single_segment = d land 0x20 <> 0 in
+          t.checksum <- d land 0x04 <> 0;
+          let window = if single_segment then 0 else 1 in
+          let dictionary = [| 0; 1; 2; 4 |].(d land 3) in
+          let content_size =
+            match d lsr 6 with
+            | 0 -> if single_segment then 1 else 0
+            | 1 -> 2
+            | 2 -> 4
+            | _ -> 8
+          in
+          skip t (window + dictionary + content_size) Block_header
+      | Block_header ->
+          (match field t 3 (Bigstringaf.get buf !i) with
+          | Some h ->
+              let last = h land 1 = 1
+              and kind = (h lsr 1) land 3
+              and size = h lsr 3 in
+              if kind = 2 && size = 0 then bad := true
+              else
+                (* Its content (one byte for RLE), then, after the last
+                   block, the frame's checksum, if any. *)
+                let content = if kind = 1 then 1 else size in
+                let checksum = if last && t.checksum then 4 else 0 in
+                skip t (content + checksum)
+                  (if last then Magic else Block_header)
+          | None -> ());
+          incr i);
+      ()
+    done;
+    if !bad then Error () else Ok ()
+end
+
 let make_decoder_instance ~window_log_max ~buffer_size () :
     Httpc.Client.decoder_instance =
   let d = dstream_create window_log_max in
@@ -65,6 +179,7 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
      pieces, so the decoder checks it at the frame's end. *)
   let header = Buffer.create 18 in
   let frame_out = ref 0 in
+  let scan = Scan.create () in
   let close () =
     if not !closed then (
       closed := true;
@@ -100,22 +215,25 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
           | Some buf -> (
               match dstream_decompress d buf !in_off !in_len out with
               | Error m -> fail m
-              | Ok (consumed, produced, frame_done) ->
-                  let keep = min consumed (18 - Buffer.length header) in
-                  if keep > 0 then
-                    Buffer.add_string header
-                      (Bigstringaf.substring buf ~off:!in_off ~len:keep);
-                  in_off := !in_off + consumed;
-                  in_len := !in_len - consumed;
-                  if !in_len = 0 then in_buf := None;
-                  in_frame := not frame_done;
-                  pending_out := produced = buffer_size && not frame_done;
-                  if not (frame_end produced frame_done) then
-                    fail "Data corruption detected"
-                  else if produced > 0 then `Output (out, 0, produced)
-                  else if consumed = 0 && not frame_done then
-                    fail "zstd decoder made no progress"
-                  else next ())
+              | Ok (consumed, produced, frame_done) -> (
+                  match Scan.feed scan buf ~off:!in_off ~len:consumed with
+                  | Error () -> fail "Data corruption detected"
+                  | Ok () ->
+                      let keep = min consumed (18 - Buffer.length header) in
+                      if keep > 0 then
+                        Buffer.add_string header
+                          (Bigstringaf.substring buf ~off:!in_off ~len:keep);
+                      in_off := !in_off + consumed;
+                      in_len := !in_len - consumed;
+                      if !in_len = 0 then in_buf := None;
+                      in_frame := not frame_done;
+                      pending_out := produced = buffer_size && not frame_done;
+                      if not (frame_end produced frame_done) then
+                        fail "Data corruption detected"
+                      else if produced > 0 then `Output (out, 0, produced)
+                      else if consumed = 0 && not frame_done then
+                        fail "zstd decoder made no progress"
+                      else next ()))
         else if !pending_out then (
           match dstream_decompress d empty_ba 0 0 out with
           | Error m -> fail m

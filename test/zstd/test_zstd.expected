@@ -12,6 +12,9 @@ trailing garbage err=true
 declared size not met: err=true, in pieces err=true
 skippable frame, then a frame, in pieces: true
 a frame of a declared size, in pieces: true
+empty compressed block: err=true, in pieces err=true
+empty raw blocks: true, in pieces true
+frames of each kind, in pieces: true
 max cap enforced=true
 window_log_max cap enforced=true default_ok=true
 invalid args level=true wlog=true buf=true

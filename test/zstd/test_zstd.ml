@@ -140,6 +140,42 @@ let () =
          decode_chunked ~chunk_size:cs z_sample
          = Ok "hello zstd truncation check")
        [ 1; 3; 7 ]);
+  (* A compressed block of size 0 has not even the headers of its literals
+     and sequences: libzstd refuses it in one piece, but its streaming
+     decoder takes it for an empty block when it comes in pieces. *)
+  let empty_compressed =
+    "\x28\xb5\x2f\xfd\x24\x00\x05\x00\x00\x99\xe9\xd8\x51"
+  in
+  print "empty compressed block: err=%b, in pieces err=%b"
+    (Result.is_error (Navette_zstd.decompress_string empty_compressed))
+    (List.for_all
+       (fun cs ->
+         Result.is_error (decode_chunked ~chunk_size:cs empty_compressed))
+       [ 1; 3; 7 ]);
+  (* Empty raw blocks are allowed. *)
+  let empty_raw =
+    "\x28\xb5\x2f\xfd\x24\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x99\xe9\xd8\x51"
+  in
+  print "empty raw blocks: %b, in pieces %b"
+    (Navette_zstd.decompress_string empty_raw = Ok "")
+    (List.for_all
+       (fun cs -> decode_chunked ~chunk_size:cs empty_raw = Ok "")
+       [ 1; 3; 7 ]);
+  (* A streamed frame declares no size, and has a window descriptor. *)
+  let streamed =
+    let e = (Navette_zstd.encoder ()).create_stream () in
+    let a = Option.value (e.feed (String.make 5000 'q' ^ "tail")) ~default:"" in
+    a ^ Option.value (e.finish ()) ~default:""
+  in
+  print "frames of each kind, in pieces: %b"
+    (List.for_all
+       (fun cs ->
+         decode_chunked ~chunk_size:cs
+           (z_sample ^ streamed ^ skippable ^ empty_raw ^ z_sample)
+         = Ok
+             ("hello zstd truncation check" ^ String.make 5000 'q' ^ "tail"
+            ^ "hello zstd truncation check"))
+       [ 1; 3; 7; 4096 ]);
 
   (* Decompression bomb cap (max) & window_log_max cap *)
   let bomb = Navette_zstd.compress_string (String.make 100_000 'Z') in

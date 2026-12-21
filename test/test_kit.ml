@@ -235,6 +235,16 @@ let () =
   print "retry_after past: %s"
     (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
        (retry_after ~now:800000000. "Sun, 06 Nov 1994 08:49:37 GMT"));
+  print "retry_after decimals: %s"
+    (String.concat " "
+       (List.map
+          (fun v ->
+            Option.fold ~none:"-" ~some:(Printf.sprintf "%.2f")
+              (retry_after ~now:1000. v))
+          [ "1.5"; " 2.25 "; "3."; ".5"; "1.2.3"; "-1.5"; "1e3"; "0x10" ]));
+  print "retry_after date without now: %s"
+    (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
+       (retry_after ~now:Float.nan "Sun, 06 Nov 1994 08:49:37 GMT"));
 
   print "== Link";
   let links =

@@ -18,4 +18,8 @@ val to_string : float -> string
 val retry_after : now:float -> string -> float option
 (** [retry_after ~now value] parses a [Retry-After] header value (either
     non-negative delta-seconds or an HTTP-date) and returns the number of
-    seconds to wait (clamped to [>= 0.]). Returns [None] on invalid input. *)
+    seconds to wait (clamped to [>= 0.]). Decimal seconds such as ["1.5"],
+    which RFC 9110 does not allow but some servers send, are read too. An
+    HTTP-date needs [now], the current time in seconds since the epoch: with
+    a [now] that is not finite, such as [nan], a date gives [None]. Returns
+    [None] on invalid input. *)

@@ -258,13 +258,30 @@ let to_string ts =
   Printf.sprintf "%s, %02d %s %04d %02d:%02d:%02d GMT" dow_names.(dow) day
     month_names.(month) year hour min sec
 
+(* Digits, then maybe a dot and more digits: "1.5" is not RFC 9110's
+   delta-seconds, but some servers send it. *)
+let decimal_seconds s =
+  match String.index_opt s '.' with
+  | None -> None
+  | Some i ->
+      let digits a b =
+        let rec go k = k >= b || (s.[k] >= '0' && s.[k] <= '9' && go (k + 1)) in
+        go a
+      in
+      if i > 0 && digits 0 i && digits (i + 1) (String.length s) then
+        float_of_string_opt s
+      else None
+
 let retry_after ~now s =
   let s = trim_ows s in
   match parse_uint64 s with
   | Some secs -> Some (Int64.to_float secs)
   | None -> (
-      if not (Float.is_finite now) then None
-      else
-        match parse s with
-        | Some target -> Some (Float.max 0. (target -. now))
-        | None -> None)
+      match decimal_seconds s with
+      | Some _ as d -> d
+      | None -> (
+          if not (Float.is_finite now) then None
+          else
+            match parse s with
+            | Some target -> Some (Float.max 0. (target -. now))
+            | None -> None))

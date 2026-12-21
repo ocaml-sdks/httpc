@@ -127,6 +127,8 @@ Sun, 31 Feb 2024 00:00:00 GMT -> NONE
 retry_after delta: 120
 retry_after date: 77
 retry_after past: 0
+retry_after decimals: 1.50 2.25 3.00 - - - - -
+retry_after date without now: -
 == Link
 link next=https://api.example/items?page=2 last=https://api.example/items?page=5 prev=https://api.example/items?page=5 count=2
 link fmt: <https://api.example/items?page=2>; rel="next", <https://api.example/items?page=5>; rel="last prev"; title="end, page"

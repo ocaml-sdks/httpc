@@ -155,7 +155,10 @@ and pass = {
   mutable marks : (int * (unit -> unit)) list;
       (* flushes, waiting for [done_] to reach their count *)
   mutable writer_waiting : (unit -> unit) option; (* [yield_writer]'s *)
-  mutable closed : bool;
+  mutable write_failed : bool;
+      (* the socket takes no more bytes, but the server's last ones may
+         still come: only the writing is over *)
+  mutable closed : bool; (* both ways *)
 }
 
 and t = {
@@ -1501,7 +1504,7 @@ let pass_codec p =
           let data = List.of_seq (Queue.to_seq p.queue) in
           Queue.clear p.queue;
           `Write data)
-        else if p.closed then `Close
+        else if p.closed || p.write_failed then `Close
         else `Yield);
     report_write_result =
       (function
@@ -1511,7 +1514,7 @@ let pass_codec p =
           p.done_ <- p.done_ + n - theirs;
           pass_flushed p
       | `Closed ->
-          p.closed <- true;
+          p.write_failed <- true;
           Queue.clear p.queue;
           p.done_ <- p.queued;
           pass_flushed p);
@@ -1543,6 +1546,7 @@ let switch t r =
       skip = Option.value t.writing ~default:0;
       marks = [];
       writer_waiting = None;
+      write_failed = false;
       closed = false;
     }
   in
@@ -1789,7 +1793,7 @@ let write r s =
     | W2 w -> H2.Body.Writer.write_string w s
     | W_pass -> (
         match r.conn.pass with
-        | Some p when (not p.closed) && s <> "" ->
+        | Some p when (not (p.closed || p.write_failed)) && s <> "" ->
             Queue.push s p.queue;
             p.queued <- p.queued + String.length s;
             let w = p.writer_waiting in

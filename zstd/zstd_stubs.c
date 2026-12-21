@@ -172,6 +172,19 @@ CAMLprim value navette_zstd_dstream_decompress(value v_d, value v_in,
   CAMLreturn(alloc_ok(tup));
 }
 
+/* The content size that a frame's header declares, from the frame's first
+   bytes (at most ZSTD_FRAMEHEADERSIZE_MAX of them): -1 when the header
+   does not say, or cannot be read; 0 for a skippable frame. */
+CAMLprim value navette_zstd_frame_content_size(value v_s) {
+  CAMLparam1(v_s);
+  unsigned long long n =
+      ZSTD_getFrameContentSize(String_val(v_s), caml_string_length(v_s));
+  if (n == ZSTD_CONTENTSIZE_UNKNOWN || n == ZSTD_CONTENTSIZE_ERROR ||
+      n > (unsigned long long)Max_long)
+    CAMLreturn(Val_long(-1));
+  CAMLreturn(Val_long((intnat)n));
+}
+
 CAMLprim value navette_zstd_cstream_create(value v_level) {
   CAMLparam1(v_level);
   CAMLlocal1(v);

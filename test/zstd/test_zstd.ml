@@ -118,6 +118,29 @@ let () =
   print "trailing garbage err=%b"
     (Result.is_error (Navette_zstd.decompress_string (z_sample ^ "junk")));
 
+  (* A frame whose header declares 85 bytes, with an empty block: libzstd
+     refuses it in one piece, and the decoder in pieces too. *)
+  let lying = "\x28\xb5\x2f\xfd\x24\x55\x01\x00\x00\x99\xe9\xd8\x51" in
+  print "declared size not met: err=%b, in pieces err=%b"
+    (Result.is_error (Navette_zstd.decompress_string lying))
+    (List.for_all
+       (fun cs -> Result.is_error (decode_chunked ~chunk_size:cs lying))
+       [ 1; 3; 7 ]);
+  (* A skippable frame declares its own length, and gives no output. *)
+  let skippable = "\x50\x2a\x4d\x18\x03\x00\x00\x00abc" in
+  print "skippable frame, then a frame, in pieces: %b"
+    (List.for_all
+       (fun cs ->
+         decode_chunked ~chunk_size:cs (skippable ^ z_sample)
+         = Ok "hello zstd truncation check")
+       [ 1; 3; 7 ]);
+  print "a frame of a declared size, in pieces: %b"
+    (List.for_all
+       (fun cs ->
+         decode_chunked ~chunk_size:cs z_sample
+         = Ok "hello zstd truncation check")
+       [ 1; 3; 7 ]);
+
   (* Decompression bomb cap (max) & window_log_max cap *)
   let bomb = Navette_zstd.compress_string (String.make 100_000 'Z') in
   print "max cap enforced=%b"

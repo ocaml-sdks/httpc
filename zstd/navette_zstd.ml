@@ -15,6 +15,7 @@ external dstream_decompress :
   Bigstringaf.t ->
   (int * int * bool, string) result = "navette_zstd_dstream_decompress"
 
+external frame_content_size : string -> int = "navette_zstd_frame_content_size"
 external cstream_create : int -> cstream = "navette_zstd_cstream_create"
 external cstream_close : cstream -> unit = "navette_zstd_cstream_close"
 
@@ -58,6 +59,12 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
   let finished = ref false in
   let state = ref `Run in
   let closed = ref false in
+  (* The current frame's first bytes, enough for its header, and the bytes
+     it gave so far: libzstd checks the content size that a frame declares
+     when it decodes the frame in one go, but not when the frame comes in
+     pieces, so the decoder checks it at the frame's end. *)
+  let header = Buffer.create 18 in
+  let frame_out = ref 0 in
   let close () =
     if not !closed then (
       closed := true;
@@ -69,6 +76,18 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
     state := `Error m;
     close ();
     `Error m
+  in
+  (* Counts the frame's output; at its end, whether it gave what its header
+     declared, if it declared a size. *)
+  let frame_end produced frame_done =
+    frame_out := !frame_out + produced;
+    if not frame_done then true
+    else
+      let declared = frame_content_size (Buffer.contents header) in
+      let ok = declared < 0 || declared = !frame_out in
+      Buffer.clear header;
+      frame_out := 0;
+      ok
   in
   let rec next () =
     match !state with
@@ -82,12 +101,18 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
               match dstream_decompress d buf !in_off !in_len out with
               | Error m -> fail m
               | Ok (consumed, produced, frame_done) ->
+                  let keep = min consumed (18 - Buffer.length header) in
+                  if keep > 0 then
+                    Buffer.add_string header
+                      (Bigstringaf.substring buf ~off:!in_off ~len:keep);
                   in_off := !in_off + consumed;
                   in_len := !in_len - consumed;
                   if !in_len = 0 then in_buf := None;
                   in_frame := not frame_done;
                   pending_out := produced = buffer_size && not frame_done;
-                  if produced > 0 then `Output (out, 0, produced)
+                  if not (frame_end produced frame_done) then
+                    fail "Data corruption detected"
+                  else if produced > 0 then `Output (out, 0, produced)
                   else if consumed = 0 && not frame_done then
                     fail "zstd decoder made no progress"
                   else next ())
@@ -97,7 +122,9 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
           | Ok (_consumed, produced, frame_done) ->
               in_frame := not frame_done;
               pending_out := produced = buffer_size && not frame_done;
-              if produced > 0 then `Output (out, 0, produced)
+              if not (frame_end produced frame_done) then
+                fail "Data corruption detected"
+              else if produced > 0 then `Output (out, 0, produced)
               else (
                 pending_out := false;
                 next ()))

@@ -2,7 +2,7 @@
    1. Any arbitrary input must decode or return Error cleanly without crashing,
       leaking memory, or hanging; output is bounded by [max].
    2. Split invariance: decoding whole input vs decoding 7-byte chunks must
-      yield the exact same Ok/Error outcome and bytes.
+      both succeed with the same bytes, or both fail.
    3. Roundtrip: compressing any input (one-shot and streaming) must decode
       back to the exact input. *)
 
@@ -59,9 +59,18 @@ let check input =
   let r_split = decode_split ~chunk_size:7 ~max input in
   (match (r_whole, r_split) with
   | Ok a, Ok b when a = b -> ()
-  | Error `Too_large, Error `Too_large -> ()
-  | Error (`Err _), Error (`Err _) -> ()
-  | _ -> abort "zstd whole vs split mismatch");
+  (* Both refuse the input, maybe for different reasons: a decoder in
+     pieces gives what it has decoded before it finds a fault at the end of
+     a frame, so it may reach [max] first. *)
+  | Error _, Error _ -> ()
+  | _ ->
+      let show = function
+        | Ok s -> Printf.sprintf "%d bytes" (String.length s)
+        | Error `Too_large -> "too large"
+        | Error (`Err m) -> "error: " ^ m
+      in
+      abort "zstd whole vs split mismatch: %s, then %s" (show r_whole)
+        (show r_split));
 
   (* Roundtrip on bounded inputs *)
   if String.length input <= 16384 then

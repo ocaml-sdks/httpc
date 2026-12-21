@@ -1022,18 +1022,18 @@ protocols: paths with `./`, `%2F` and `//`, queries out of order,
 duplicate headers, explicit ports, a redirect to another host and a
 retry, each signed again, and a stream framed as `aws-chunked`.
 
-### openapi-gen's backends
+### openapi-gen's runner
 
-openapi-gen gets one more backend per runner, next to libcurl and
-cohttp, which an SDK opts into. The glue lives in openapi-gen: httpc does
-not depend on it. For Eio, `Openapi_eio.make` takes a transport, and the
-package openapi-eio-httpc makes one from an httpc client. For Lwt, the
-package openapi-lwt-httpc implements openapi-lwt's backend
-(`Openapi_http`), with one client for the program, as libcurl's backend
-has one multi handle; a request that httpc did not send raises
-`Openapi_http.Not_sent`, so that the runner sends it again whatever its
-method. These are on openapi-gen's `httpc` branch, until httpc is
-released. Async's backend is not written yet.
+openapi-gen gets one more runner, next to those on libcurl and cohttp,
+which an SDK opts into. It lives in openapi-gen, in the package
+openapi-navette: httpc does not depend on it. It is written once, over
+`Client.S`, so that `Openapi_navette.Make_driver (Httpc_lwt)` is a
+runner for Lwt, and the same functor gives one for Eio, for Async, or
+for the virtual runner in its tests. A request that httpc did not send
+is sent again whatever its method. On the fault-injection checks that
+every runner of openapi-gen passes, it has the outcomes of the others.
+It replaced the three backends, one per runner, that the first glue
+was. It is on openapi-gen's `httpc` branch, until httpc is released.
 
 httpc becomes the runners' default only once it has earned it: h2spec,
 an HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the
@@ -1043,7 +1043,7 @@ The runners' redirect rules, their reading of `Retry-After` and HTTP
 dates, and their reading of `Link` for pagination are `navette-kit`'s,
 on openapi-gen's `httpc` branch, under the runners' own names. The
 runners still build each request themselves, header by header, and
-their httpc backends call httpc directly, never the session. Before
+openapi-navette calls httpc directly, never the session. Before
 the move, a test compared the runners' old functions with the kit's on
 some forty thousand inputs, and the runners' tests then showed what
 changed: the runners no longer follow a redirect from https to http,

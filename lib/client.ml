@@ -451,6 +451,7 @@ module Make (R : RUNNER) = struct
     mutable served : int;
     mutable is_idle : bool;
     mutable idle_timer : (unit -> unit) option; (* cancels it *)
+    mutable idle_due : float; (* when that timer goes off *)
     mutable idle_ping : unit -> unit; (* cancels the next idle PING *)
     mutable busy_ping : (unit -> unit) option;
         (* HTTP/2, while requests are in progress: cancels the timer that
@@ -1068,21 +1069,30 @@ module Make (R : RUNNER) = struct
       conn.is_idle <- true;
       conn.last_used <- R.now ();
       let http2 = Connection.protocol conn.c = Some `Http2 in
-      let timeout =
+      (* Read each time: a response may have lowered it since the timer was
+         set ([keep_alive]). *)
+      let timeout () =
         if http2 then t.config.http2_idle_timeout else conn.idle_timeout
       in
-      (if conn.idle_timer = None && Float.is_finite timeout then
-         let rec arm_idle d =
-           let cancel =
-             deadline t d (fun () ->
+      let rec arm d =
+        conn.idle_due <- R.now () +. d;
+        conn.idle_timer <-
+          Some
+            (deadline t d (fun () ->
                  conn.idle_timer <- None;
                  if (not conn.gone) && (not conn.shut) && unused conn then
-                   let left = conn.last_used +. timeout -. R.now () in
-                   if left <= 0. then shutdown conn else arm_idle left)
-           in
-           conn.idle_timer <- Some cancel
-         in
-         arm_idle timeout);
+                   let left = conn.last_used +. timeout () -. R.now () in
+                   if left <= 0. then shutdown conn else arm left))
+      in
+      let d = timeout () in
+      (* A timer already set stays, and is set again for what is left when it
+         goes off, unless it would go off too late. *)
+      (match conn.idle_timer with
+      | Some cancel when conn.idle_due > R.now () +. d ->
+          conn.idle_timer <- None;
+          cancel ()
+      | _ -> ());
+      if conn.idle_timer = None && Float.is_finite d then arm d;
       if http2 then idle_ping_later t h conn t.config.http2_idle_ping)
 
   (* An idle HTTP/2 connection is checked with a PING, after
@@ -1311,6 +1321,7 @@ module Make (R : RUNNER) = struct
         served = 0;
         is_idle = false;
         idle_timer = None;
+        idle_due = infinity;
         idle_ping = ignore;
         busy_ping = None;
         last_heard = R.now ();

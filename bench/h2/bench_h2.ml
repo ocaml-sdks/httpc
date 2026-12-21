@@ -372,6 +372,15 @@ module Lwt_bench = struct
         ( {
             Httpc_lwt.read = (fun buf ~off ~len -> Lwt_bytes.read fd buf off len);
             write = (fun s -> write s 0);
+            write_bigstring =
+              (fun buf ~off ~len ->
+                let rec loop off len =
+                  if len = 0 then Lwt.return ()
+                  else
+                    let* k = Lwt_bytes.write fd buf off len in
+                    loop (off + k) (len - k)
+                in
+                loop off len);
             shutdown = (fun () -> ());
           },
           Some "h2" )

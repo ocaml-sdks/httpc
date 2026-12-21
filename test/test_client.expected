@@ -111,6 +111,21 @@ connections opened: 2, open: 1, requests: 3, reused: 1, sent again: 1
 200 first (at 0s)
 the connection closed before the response (on a reused connection)
 connections opened: 1, open: 0, requests: 2, reused: 1
+== a reused connection reset before the response: a GET goes again
+200 first (at 0s)
+200 sent again, conn 2
+connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, sent again: 1
+== a reused connection reset before the response: a POST does not
+200 first (at 0s)
+the connection closed before the response (on a reused connection), sent: true
+connections opened: 1, open: 0, failures: 1, requests: 2, reused: 1
+== a new connection reset before the response
+read: connection reset by peer, sent: true
+connections opened: 1, open: 0, failures: 1, requests: 1
+== a reused connection reset in the head of the response
+200 first (at 0s)
+read: connection reset by peer (on a reused connection), sent: true
+connections opened: 1, open: 0, failures: 1, requests: 2, reused: 1
 == a request body that fails
 the request's body failed: the file went away
 connections opened: 1, open: 0, requests: 1
@@ -510,6 +525,18 @@ connections opened: 1, open: 1, requests: 4, reused: 3
 == Client.stats counters across connect_failures, failures, and retired
 stats: opened=4 connect_failures=1 failures=0 retired=1
 connections opened: 4, open: 1, connect failures: 1, retired: 1, requests: 4, reused: 1
+== a reused connection whose writes fail: a GET goes again
+200 1 (at 0s)
+200 2 (at 1s)
+connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, sent again: 1
+== HTTP/2: a reused connection whose writes fail: a GET goes again
+connection 1 opens at 0s
+the server processes /warm, on connection 1
+200 ok (at 0s)
+connection 2 opens at 1s
+the server processes /again, on connection 2
+200 ok (at 1s)
+connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, sent again: 1
 == HTTP/2: a POST that times out behind a write that waits is sent: the server gets it later
 connection 1 opens at 0s
 the server processes /warm, on connection 1

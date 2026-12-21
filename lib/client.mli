@@ -538,7 +538,8 @@ type error = {
       (** A limit passed: [queue_timeout], [response_timeout],
           [read_timeout], or the request's own [timeout]. *)
     | `Closed_before_response
-      (** The connection closed before any byte of the response. *)
+      (** The connection closed before any byte of the response, or, if it had
+          carried a request before, was reset. *)
     | `Malformed_response of string
       (** The response breaks HTTP: a bad status line or header, a body
           shorter than its length, or headers too large, for instance. *)

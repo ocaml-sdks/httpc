@@ -309,9 +309,10 @@ of it had left when it ended, unless the connection fails with it.
 
 Two of those failures say little about the server, and the client sends
 the request again at once, a single time, before it reports anything: a
-refused stream, and a connection that had carried requests and closes
-before any byte of the response. Servers close idle connections, and
-one may do so just as a request goes; the other idle connections are
+refused stream, and a connection that had carried requests and closes, or
+is reset, before any byte of the response. Servers close idle
+connections, and one may do so just as a request goes: the request then
+meets the closed socket, which resets the connection. The other idle connections are
 likely closed too, so over HTTP/1.1 the second time goes on a connection
 that has carried no request. A request that may not be sent twice, and
 was written, is not sent again, nor one whose body is streamed. A runner

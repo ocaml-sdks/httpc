@@ -626,6 +626,45 @@ let () =
       | Ok _ -> print "a response?");
       Vrun.return ())
 
+(* As a server that closes an idle connection does when a request comes at the
+   same time: the reads fail. *)
+let () =
+  let resets label ?(first = true) ?(answer = "") meth =
+    test label (fun client ->
+        serve (fun s conn reqd ->
+            if (H.Reqd.request reqd).target = "/1" then respond reqd `OK "first"
+            else if conn = 1 then (
+              if answer <> "" then Server.send s answer;
+              Vrun.resets := [ s ])
+            else respond reqd `OK (Printf.sprintf "sent again, conn %d" conn));
+        let* () =
+          if first then fetch client "http://example.test/1" else Vrun.return ()
+        in
+        let* r =
+          Client.send client
+            {
+              meth;
+              url = "http://example.test/2";
+              headers = [];
+              body = (if meth = `GET then Empty else String "{}");
+            }
+        in
+        match r with
+        | Error e ->
+            print "%s, sent: %b" (C.error_to_string e) e.sent;
+            Vrun.return ()
+        | Ok resp ->
+            let* body = Client.Body.to_string resp.body in
+            print "%d %s" resp.status
+              (match body with Ok s -> s | Error e -> C.error_to_string e);
+            Vrun.return ())
+  in
+  resets "a reused connection reset before the response: a GET goes again" `GET;
+  resets "a reused connection reset before the response: a POST does not" `POST;
+  resets "a new connection reset before the response" ~first:false `GET;
+  resets "a reused connection reset in the head of the response" `GET
+    ~answer:"HTTP/1.1 200 O"
+
 let () =
   test "a request body that fails" (fun client ->
       serve (fun _ _ _ -> ());
@@ -2859,6 +2898,24 @@ let serve_h2 ?max_concurrent () =
               in
               read ())
             (fun _ -> assert false))
+
+let () =
+  let lost label ~config f =
+    test label ~config (fun client ->
+        if config == h2_only then serve_h2 ()
+        else serve (fun _ conn reqd -> respond reqd `OK (string_of_int conn));
+        let* () = fetch client "http://example.test/warm" in
+        f (the_socket ());
+        fetch client "http://example.test/again")
+  in
+  lost "a reused connection whose writes fail: a GET goes again"
+    ~config:C.default_config (fun s ->
+      Vrun.break s;
+      Vrun.after 1. (fun () -> Vrun.resets := [ s.server ]));
+  lost "HTTP/2: a reused connection whose writes fail: a GET goes again"
+    ~config:h2_only (fun s ->
+      Vrun.break s;
+      Vrun.after 1. (fun () -> Vrun.resets := [ s.server ]))
 
 let () =
   test

@@ -227,6 +227,9 @@ type error = {
   reason :
     [ `Closed_before_response
       (** The connection closed before any byte of the response. *)
+    | `Lost of string
+      (** The same, but by an error of the socket, such as a reset: a server
+          that closes an idle connection while a request comes does either. *)
     | `Malformed_response of string
     | `Failed of string
       (** The connection failed (TLS, the socket), or the stream (HTTP/2). *)

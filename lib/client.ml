@@ -1882,6 +1882,10 @@ module Make (R : RUNNER) = struct
       reason =
         (match e.reason with
         | `Closed_before_response -> `Closed_before_response
+        (* On a reused connection, a server that closed it, idle, is the
+           likely cause, and the reset hides nothing else. *)
+        | `Lost _ when reused -> `Closed_before_response
+        | `Lost m -> `Failed m
         | `Malformed_response m -> `Malformed_response m
         | `Failed m -> `Failed m
         | `Refused -> `Refused

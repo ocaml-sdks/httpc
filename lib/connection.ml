@@ -33,6 +33,7 @@ type error = {
   sent : bool;
   reason :
     [ `Closed_before_response
+    | `Lost of string
     | `Malformed_response of string
     | `Failed of string
     | `Refused
@@ -48,7 +49,7 @@ let error_to_string e =
         match reason with
         | `Closed_before_response -> "the connection closed before the response"
         | `Malformed_response m -> "malformed response: " ^ m
-        | `Failed m | `Handshake_refused m -> m
+        | `Lost m | `Failed m | `Handshake_refused m -> m
         | `Aborted -> "aborted"
         | `Refused -> assert false
       in
@@ -472,7 +473,7 @@ let end_reading t =
         if t.codec <> None && r.id > 0 && not (r.server_ended && not r.cut) then
           request_error r
             (match t.write_failure with
-            | Some m when not r.responded -> `Failed m
+            | Some m when not r.responded -> `Lost m
             | _ ->
                 if r.responded then `Failed "the connection closed"
                 else `Closed_before_response))
@@ -1049,8 +1050,25 @@ let read_eof t =
     end_reading t;
     wake_writer t)
 
+(* Whether no byte of the response has come. *)
+let unanswered r =
+  let t = r.conn in
+  (not r.responded)
+  &&
+  match t.proto with
+  | P2 _ -> true
+  | P1 _ | Pending -> t.codec_read = r.start_read && t.plain_len = 0
+
+(* A request without an answer is lost with the socket: the server may have
+   closed the connection, idle, just before. *)
 let read_failed t msg =
-  fail t ("read: " ^ msg);
+  let msg = "read: " ^ msg in
+  if t.failure = None && not t.handshake_refused then (
+    t.failure <- Some msg;
+    List.iter
+      (fun r -> if unanswered r then request_error r (`Lost msg))
+      (in_order t));
+  fail t msg;
   read_eof t
 
 (* The socket's end, without TLS's closing message: it may come from anyone
@@ -1655,7 +1673,7 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
                  && t.codec_read = r.start_read
                  && not t.cut_at_eof -> (
               match t.write_failure with
-              | Some m -> `Failed m
+              | Some m -> `Lost m
               | None -> `Closed_before_response)
           | `Malformed_response m -> `Malformed_response (parse_error m)
           | `Invalid_response_body_length resp ->
@@ -1734,7 +1752,7 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
           | `Malformed_response "unexpected eof"
             when (not r.responded) && t.failure = None -> (
               match t.write_failure with
-              | Some m -> `Failed m
+              | Some m -> `Lost m
               | None -> `Closed_before_response)
           | `Malformed_response m -> `Malformed_response m
           | `Invalid_response_body_length _ ->

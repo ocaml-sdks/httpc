@@ -285,6 +285,10 @@ let read_pipe s (inbox : pipe) buf ~off ~len =
     blocked := (s, fun () -> attempt (resolve p)) :: !blocked;
   p
 
+(* The servers that reset the connection: once what they sent is read, reads
+   fail. *)
+let resets : Server.t list ref = ref []
+
 let rec read s buf ~off ~len =
   match s.link with
   | Some (inbox, _) -> read_pipe s inbox buf ~off ~len
@@ -294,6 +298,9 @@ and read_server s buf ~off ~len =
   let attempt k =
     if s.closed then (
       k (Error (Failure "read on a closed socket"));
+      true)
+    else if List.memq s.server !resets && not (Server.has_output s.server) then (
+      k (Error (Failure "connection reset by peer"));
       true)
     else if Server.has_output s.server then (
       let data = Server.take s.server len in
@@ -519,6 +526,7 @@ let reset () =
   stall_writes := false;
   stalled := [];
   faults := [];
+  resets := [];
   partial := [];
   connects := 0;
   connects_stopped := 0;

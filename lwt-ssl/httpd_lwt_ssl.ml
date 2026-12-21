@@ -243,6 +243,9 @@ let ssl_flow fd ssl =
           Lwt.fail exn
       | exception exn -> Lwt.fail exn
   in
+  (* What a read found after a full record, as it filled the buffer: the
+     next read fails with it, so that the record is not lost. *)
+  let later = ref None in
   let read buf ~off ~len =
     let rec drain_more total =
       if total >= len then total
@@ -257,9 +260,15 @@ let ssl_flow fd ssl =
               ( Ssl.Error_want_read | Ssl.Error_want_write
               | Ssl.Error_zero_return ) ->
             total
+        | exception exn ->
+            fatal := true;
+            drain_errors ();
+            later := Some exn;
+            total
     in
     let rec loop () =
       if len = 0 then Lwt.return 0
+      else if Option.is_some !later then Lwt.fail (Option.get !later)
       else
         match Ssl.read_into_bigarray ssl buf off len with
         | n ->
@@ -286,6 +295,19 @@ let ssl_flow fd ssl =
     write =
       (fun str -> write (Bytes.unsafe_of_string str) 0 (String.length str));
     write_bigstring = (fun b ~off ~len -> write_bigstring b off len);
+    finish =
+      (fun () ->
+        (* All of close_notify, which a full socket holds back. *)
+        let rec notify () =
+          match Ssl.close_notify ssl with
+          | (_ : bool) -> Lwt.return ()
+          | exception Ssl.Connection_error Ssl.Error_want_write ->
+              Lwt.bind (Lwt_unix.wait_write fd) notify
+          | exception _ ->
+              drain_errors ();
+              Lwt.return ()
+        in
+        if !fatal then Lwt.return () else notify ());
     shutdown =
       (fun () ->
         if not !fatal then
@@ -395,35 +417,49 @@ let listen t sock =
         let rec loop () =
           if !stopped || t.closed || t.draining then Lwt.return ()
           else
-            Lwt.catch
-              (fun () ->
-                let p = Lwt_unix.accept ~cloexec:true sock in
-                (cancel_accept := fun () -> Lwt.cancel p);
-                Lwt.bind p (fun (fd, _) ->
-                    cancel_accept := ignore;
-                    if !stopped || t.closed || t.draining then (
-                      close_fd fd;
-                      Lwt.return ())
-                    else (
-                      Lwt.async (fun () -> serve t fd);
-                      loop ())))
-              (function
-                | Lwt.Canceled when !stopped -> Lwt.return ()
-                | Lwt.Canceled as e -> Lwt.fail e
-                | Unix.Unix_error
-                    ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
-                      _,
-                      _ ) ->
-                    loop ()
-                | Unix.Unix_error ((EMFILE | ENFILE), _, _) ->
-                    Lwt.bind (Lwt_unix.sleep 0.05) loop
-                | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
-                | Invalid_argument _ ->
-                    Lwt.return ()
-                | e ->
-                    (if not (!stopped || t.closed || t.draining) then
-                       try t.on_error e with _ -> ());
+            (* Only the wait for a connection is under [Lwt.catch]: the rest
+               of the loop, called from there, would keep its handler, and
+               memory, for each connection. *)
+            Lwt.bind (accept ()) (function
+              | `Accepted fd ->
+                  cancel_accept := ignore;
+                  if !stopped || t.closed || t.draining then (
+                    close_fd fd;
                     Lwt.return ())
+                  else (
+                    Lwt.async (fun () -> serve t fd);
+                    loop ())
+              | `Again -> loop ()
+              | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop
+              | `Stop -> Lwt.return ())
+        and accept () =
+          Lwt.catch
+            (fun () ->
+              let p = Lwt_unix.accept ~cloexec:true sock in
+              (cancel_accept := fun () -> Lwt.cancel p);
+              Lwt.map (fun (fd, _) -> `Accepted fd) p)
+            (function
+              | Lwt.Canceled when !stopped -> Lwt.return `Stop
+              | Lwt.Canceled as e -> Lwt.fail e
+              | Unix.Unix_error
+                  ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
+                    _,
+                    _ ) ->
+                  Lwt.return `Again
+              | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
+              | Invalid_argument _ ->
+                  (* The listening socket is no longer one. *)
+                  Lwt.return `Stop
+              | Unix.Unix_error _ as e ->
+                  (* The system's or the network's, not the socket's, so it
+                     may pass: no descriptor or memory left, or an error of
+                     the new connection, which accept gives on Linux. *)
+                  (try t.on_error e with _ -> ());
+                  Lwt.return `Later
+              | e ->
+                  (if not (!stopped || t.closed || t.draining) then
+                     try t.on_error e with _ -> ());
+                  Lwt.return `Stop)
         in
         loop ())
       (fun () ->

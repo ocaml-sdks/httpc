@@ -13,6 +13,10 @@
   x509
   lwt
   lwt.unix
+  bigstringaf
+  ssl
+  threads.posix
+  unix
   str))
 
 (rule
@@ -40,6 +44,10 @@
   ptime.clock.os
   lwt
   lwt.unix
+  lwt_ssl
+  ssl
+  bigstringaf
+  threads.posix
   unix))
 
 (rule

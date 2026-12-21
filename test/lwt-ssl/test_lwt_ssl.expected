@@ -68,3 +68,8 @@ h2: 200 len=150000 match=true
 200 HTTP/2, you asked for /connect-h2
 200 HTTP/1.1, you asked for /socks-h1
 200 HTTP/2, you asked for /socks-h2
+== a response whose last TLS record is full, then TCP's end
+49152 bytes
+== the output ends, the input goes on
+the peer read "hello", close_notify, TCP's end: true
+it answered "bye"

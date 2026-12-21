@@ -180,6 +180,10 @@ module Openssl = struct
             in
             (* Reads raise [Handshake_refused] for a refusal. *)
             let heard = ref false in
+            (* What a read found after a full record, as it filled the
+               buffer: the next read fails with it, so that the record is
+               not lost. *)
+            let later = ref None in
             let read buf ~off ~len =
               let rec drain_more total =
                 if total >= len then total
@@ -197,9 +201,15 @@ module Openssl = struct
                         ( Ssl.Error_want_read | Ssl.Error_want_write
                         | Ssl.Error_zero_return ) ->
                       total
+                  | exception exn ->
+                      fatal := true;
+                      ignore (drain_errors () : Ssl.Error.t);
+                      later := Some exn;
+                      total
               in
               let rec loop () =
                 if len = 0 then Lwt.return 0
+                else if Option.is_some !later then Lwt.fail (Option.get !later)
                 else
                   match Ssl.read_into_bigarray ssl buf off len with
                   | n ->
@@ -235,6 +245,19 @@ module Openssl = struct
                   (fun str ->
                     write (Bytes.unsafe_of_string str) 0 (String.length str));
                 write_bigstring = (fun b ~off ~len -> write_bigstring b off len);
+                finish =
+                  (fun () ->
+                    (* All of close_notify, which a full socket holds back. *)
+                    let rec notify () =
+                      match Ssl.close_notify ssl with
+                      | (_ : bool) -> Lwt.return ()
+                      | exception Ssl.Connection_error Ssl.Error_want_write ->
+                          Lwt.bind (Lwt_unix.wait_write fd) notify
+                      | exception _ ->
+                          ignore (drain_errors ());
+                          Lwt.return ()
+                    in
+                    if !fatal then Lwt.return () else notify ());
                 shutdown =
                   (fun () ->
                     if not !fatal then
@@ -249,6 +272,8 @@ module Openssl = struct
             ignore (drain_errors () : Ssl.Error.t);
             Lwt.fail (Failure ("TLS: " ^ message e)))
 end
+
+let openssl ctx = { Openssl.ctx = Lazy.from_val ctx }
 
 module Runner = Httpc_lwt.Make_runner (Openssl)
 include Httpc.Client.Make (Runner)

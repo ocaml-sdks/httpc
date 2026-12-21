@@ -354,10 +354,129 @@ let main ca_file =
   Httpc_lwt_ssl.close c_socks;
   Lwt.return ()
 
+(* A blocking server of OpenSSL's, in a thread: [f] gets each connection's
+   descriptor and TLS. *)
+let ssl_server f =
+  let ctx =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Server_context
+  in
+  Ssl.use_certificate_from_string ctx
+    (X509.Certificate.encode_pem Certs.cert)
+    (X509.Private_key.encode_pem Certs.key);
+  let sock = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen sock 16;
+  let rec accept () =
+    let fd, _ = Unix.accept ~cloexec:true sock in
+    Unix.setsockopt fd Unix.TCP_NODELAY true;
+    (try
+       let ssl = Ssl.embed_socket fd ctx in
+       Ssl.accept ssl;
+       f fd ssl
+     with Ssl.Accept_error _ | Ssl.Read_error _ | Ssl.Write_error _ -> ());
+    Unix.close fd;
+    accept ()
+  in
+  ignore (Thread.create accept () : Thread.t);
+  match Unix.getsockname sock with
+  | Unix.ADDR_INET (_, p) -> p
+  | _ -> assert false
+
+let ssl_write ssl s =
+  ignore (Ssl.write_substring ssl s 0 (String.length s) : int)
+
+(* What OpenSSL reads until the end, and how it ends. *)
+let ssl_read_all ssl =
+  let buf = Bytes.create 4096 and all = Buffer.create 100 in
+  let rec loop () =
+    match Ssl.read ssl buf 0 4096 with
+    | n ->
+        Buffer.add_subbytes all buf 0 n;
+        loop ()
+    | exception Ssl.Read_error Ssl.Error_zero_return ->
+        (Buffer.contents all, "close_notify")
+    | exception Ssl.Read_error _ -> (Buffer.contents all, "no close_notify")
+  in
+  loop ()
+
+(* A response whose last record is full, and then the end of TCP without
+   TLS's, all there when the client reads. *)
+let test_last_record context =
+  print "== a response whose last TLS record is full, then TCP's end";
+  let size = 3 * 16384 in
+  let ready = Atomic.make false and sent = Atomic.make false in
+  let wait flag =
+    while not (Atomic.get flag) do
+      Thread.delay 0.001
+    done
+  in
+  let port =
+    ssl_server (fun fd ssl ->
+        ignore (Ssl.read ssl (Bytes.create 4096) 0 4096 : int);
+        ssl_write ssl
+          (Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" size);
+        wait ready;
+        ssl_write ssl (String.make size 'x');
+        Unix.shutdown fd Unix.SHUTDOWN_SEND;
+        Atomic.set sent true;
+        ignore (ssl_read_all ssl : string * string))
+  in
+  let client = Httpc_lwt_ssl.create ~context () in
+  let* r =
+    Httpc_lwt_ssl.with_response client
+      {
+        meth = `GET;
+        url = Printf.sprintf "https://127.0.0.1:%d/" port;
+        headers = [];
+        body = Empty;
+      }
+      (fun resp ->
+        Atomic.set ready true;
+        (* Blocks the thread that reads. *)
+        wait sent;
+        Httpc_lwt_ssl.Body.to_string resp.body)
+  in
+  (match r with
+  | Ok (Ok s) -> print "%d bytes" (String.length s)
+  | Ok (Error e) | Error e -> print "%s" (C.error_to_string e));
+  Httpc_lwt_ssl.close client;
+  Lwt.return ()
+
+(* The output ends with close_notify and TCP's end, and the input goes
+   on. *)
+let test_shutdown_write context =
+  print "== the output ends, the input goes on";
+  let module R = Httpc_lwt_ssl.Runner in
+  let seen = Atomic.make "" in
+  let port =
+    ssl_server (fun fd ssl ->
+        let read, how = ssl_read_all ssl in
+        let tcp_end = Unix.read fd (Bytes.create 1) 0 1 = 0 in
+        Atomic.set seen
+          (Printf.sprintf "the peer read %S, %s, TCP's end: %b" read how tcp_end);
+        ssl_write ssl "bye")
+  in
+  let scope = { R.tls = Httpc_lwt_ssl.openssl context } in
+  let host = "127.0.0.1" in
+  let* s = R.connect scope ~host ~port ~local_only:true ~on_cancel:ignore in
+  let* s, _ = R.start_tls scope s ~host ~port ~alpn:[] in
+  let* () = R.write s [ "hello" ] in
+  let* () = R.shutdown_write s in
+  let buf = Bigstringaf.create 100 in
+  let* n = R.read s buf ~off:0 ~len:100 in
+  print "%s" (Atomic.get seen);
+  print "it answered %S" (Bigstringaf.substring buf ~off:0 ~len:n);
+  R.close s;
+  Lwt.return ()
+
 let () =
   let ca_file = Filename.temp_file "httpc" ".pem" in
   at_exit (fun () -> Sys.remove ca_file);
   Out_channel.with_open_bin ca_file (fun oc ->
       output_string oc (X509.Certificate.encode_pem Certs.ca));
-  Lwt_main.run (main ca_file);
+  Lwt_main.run
+    (let* () = main ca_file in
+     let context = Httpc_lwt_ssl.context ~ca_file () in
+     let* () = test_last_record context in
+     test_shutdown_write context);
   exit 0

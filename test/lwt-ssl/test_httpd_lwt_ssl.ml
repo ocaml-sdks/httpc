@@ -366,6 +366,236 @@ let main ca_file cert_file key_file =
       Httpc_lwt.close c;
       Lwt.return ())
 
+(* A listening TCP socket, and its port. *)
+let tcp_socket () =
+  let s = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.bind s (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen s 16;
+  Unix.set_nonblock s;
+  match Unix.getsockname s with
+  | Unix.ADDR_INET (_, p) -> (s, p)
+  | _ -> assert false
+
+(* What the accept loop keeps of each connection, once it has closed. *)
+let test_memory () =
+  print "== memory after many connections";
+  let server =
+    Httpd_lwt_ssl.create (fun _ ->
+        Lwt.return (Httpd_lwt_ssl.response 200 Empty))
+  in
+  let s, p = tcp_socket () in
+  let sock = Lwt_unix.of_unix_file_descr ~blocking:false s in
+  let listening = Httpd_lwt_ssl.listen server sock in
+  let rec connections n =
+    if n = 0 then Lwt.return ()
+    else
+      let c = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+      let* () =
+        Lwt_unix.connect c (Unix.ADDR_INET (Unix.inet_addr_loopback, p))
+      in
+      let* () = Lwt_unix.close c in
+      connections (n - 1)
+  in
+  let rec idle () =
+    let* () = Lwt_unix.sleep 0.01 in
+    if Httpd_lwt_ssl.connections server > 0 then idle () else Lwt.return ()
+  in
+  let live () =
+    let* () = idle () in
+    Gc.compact ();
+    Lwt.return ((Gc.stat ()).live_words * (Sys.word_size / 8))
+  in
+  let* () = connections 200 in
+  let* before = live () in
+  let* () = connections 1000 in
+  let* after = live () in
+  let each = (after - before) / 1000 in
+  if each < 60 then print "nothing kept" else print "%d bytes each" each;
+  Httpd_lwt_ssl.close server;
+  let* () = listening in
+  Lwt_unix.close sock
+
+(* A UDP socket, on which accept fails with EOPNOTSUPP; then a TCP one
+   takes its descriptor. *)
+let test_accept_errors () =
+  print "== accept fails for a time";
+  let errors = ref 0 in
+  let server =
+    Httpd_lwt_ssl.create
+      ~on_error:(fun _ -> incr errors)
+      (fun _ ->
+        Lwt.return (Httpd_lwt_ssl.response 200 (String "accepted at last")))
+  in
+  let udp = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_DGRAM 0 in
+  let sock = Lwt_unix.of_unix_file_descr udp in
+  let listening = Httpd_lwt_ssl.listen server sock in
+  let* () = Lwt_unix.sleep 0.12 in
+  print "reported: %b, without a busy loop: %b" (!errors > 0) (!errors <= 10);
+  let s, p = tcp_socket () in
+  Unix.dup2 ~cloexec:true s udp;
+  Unix.close s;
+  let c = Httpc_lwt.create () in
+  let* r =
+    Httpc_lwt.send c
+      {
+        meth = `GET;
+        url = Printf.sprintf "http://127.0.0.1:%d/" p;
+        headers = [];
+        body = Empty;
+      }
+  in
+  let* () =
+    match r with
+    | Error e ->
+        print "err: %s" (C.error_to_string e);
+        Lwt.return ()
+    | Ok resp ->
+        let* b = Httpc_lwt.Body.to_string resp.body in
+        print "%d %s" resp.status (Result.value ~default:"failed" b);
+        Lwt.return ()
+  in
+  Httpc_lwt.close c;
+  Httpd_lwt_ssl.close server;
+  let* () = listening in
+  Lwt_unix.close sock
+
+(* A blocking client of OpenSSL's, for a thread. *)
+let ssl_connect ?(max = Ssl.TLSv1_3) port =
+  let ctx =
+    Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"]) Ssl.Client_context
+  in
+  Ssl.set_max_protocol_version ctx max;
+  let fd = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.connect fd (Unix.ADDR_INET (Unix.inet_addr_loopback, port));
+  let ssl = Ssl.embed_socket fd ctx in
+  Ssl.connect ssl;
+  (fd, ssl)
+
+(* All that OpenSSL reads, and how it ends. *)
+let ssl_read_all ssl =
+  let buf = Bytes.create 4096 and all = Buffer.create 100 in
+  let rec loop () =
+    match Ssl.read ssl buf 0 4096 with
+    | n ->
+        Buffer.add_subbytes all buf 0 n;
+        loop ()
+    | exception Ssl.Read_error Ssl.Error_zero_return ->
+        (Buffer.contents all, "close_notify")
+    | exception Ssl.Read_error _ -> (Buffer.contents all, "no close_notify")
+  in
+  loop ()
+
+(* The server's side of a connection. *)
+let accept_ssl context sock =
+  let* fd, _ = Lwt_unix.accept ~cloexec:true sock in
+  let u = Lwt_ssl.embed_uninitialized_socket fd context in
+  let* _ = Lwt_ssl.ssl_accept_handshake u in
+  let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
+  Lwt.return (fd, Httpd_lwt_ssl.ssl_flow fd ssl)
+
+(* A full record, and then the end of TCP without TLS's, both there when
+   the server's flow reads: it gives the record, and then fails. *)
+let test_last_record context =
+  print "== a full TLS record, then TCP's end";
+  let s, p = tcp_socket () in
+  let sock = Lwt_unix.of_unix_file_descr ~blocking:false s in
+  let peer =
+    Lwt_preemptive.detach
+      (fun () ->
+        (* TLS 1.2, where nothing follows the handshake: unread bytes, such
+           as a ticket's, would make the close a reset. *)
+        let fd, ssl = ssl_connect ~max:Ssl.TLSv1_2 p in
+        ignore (Ssl.write_substring ssl (String.make 16384 'x') 0 16384 : int);
+        Unix.close fd)
+      ()
+  in
+  let* fd, flow = accept_ssl context sock in
+  let* () = peer in
+  let buf = Bigstringaf.create 65536 in
+  let* n = flow.Httpd_lwt.read buf ~off:0 ~len:65536 in
+  print "%d bytes" n;
+  let* () =
+    Lwt.catch
+      (fun () ->
+        let* n = flow.read buf ~off:0 ~len:65536 in
+        print "then %d" n;
+        Lwt.return ())
+      (fun _ ->
+        print "then an error";
+        Lwt.return ())
+  in
+  let* () = Lwt_unix.close fd in
+  Lwt_unix.close sock
+
+(* The output ends with close_notify and TCP's end, also when the socket
+   is full at first, and the input goes on. *)
+let test_shutdown_write context =
+  let module R = Httpd_lwt.Runner in
+  print "== the output ends, the input goes on";
+  let s, p = tcp_socket () in
+  let sock = Lwt_unix.of_unix_file_descr ~blocking:false s in
+  let accept () =
+    let* fd, flow = accept_ssl context sock in
+    Lwt.return (fd, R.of_fd ~flow fd)
+  in
+  let peer =
+    Lwt_preemptive.detach
+      (fun () ->
+        let fd, ssl = ssl_connect p in
+        let read, how = ssl_read_all ssl in
+        let tcp_end = Unix.read fd (Bytes.create 1) 0 1 = 0 in
+        ignore (Ssl.write_substring ssl "bye" 0 3 : int);
+        Unix.close fd;
+        Printf.sprintf "the peer read %S, %s, TCP's end: %b" read how tcp_end)
+      ()
+  in
+  let* _, t = accept () in
+  let* () = R.write t [ "hello" ] in
+  let* () = R.shutdown_write t in
+  let* line = peer in
+  print "%s" line;
+  let buf = Bigstringaf.create 100 in
+  let* n = R.read t buf ~off:0 ~len:100 in
+  print "it answered %S" (Bigstringaf.substring buf ~off:0 ~len:n);
+  R.close t;
+  let go, set_go = Lwt.wait () in
+  let peer =
+    (* TLS 1.2, where nothing follows the handshake, such as a ticket. *)
+    let* fd, _ = Lwt_preemptive.detach (ssl_connect ~max:Ssl.TLSv1_2) p in
+    let* () = go in
+    (* TCP's bytes, without TLS. *)
+    Lwt_preemptive.detach
+      (fun () ->
+        let buf = Bytes.create 65536 in
+        let rec count n =
+          match Unix.read fd buf 0 65536 with 0 -> n | k -> count (n + k)
+        in
+        let n = count 0 in
+        Unix.close fd;
+        n)
+      ()
+  in
+  let* fd, t = accept () in
+  let ufd = Lwt_unix.unix_file_descr fd in
+  let junk = Bytes.make 65536 'x' in
+  let rec fill n =
+    match Unix.write ufd junk 0 65536 with
+    | k -> fill (n + k)
+    | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK), _, _) -> n
+  in
+  let filled = fill 0 in
+  let* () = Lwt_unix.sleep 0.01 in
+  let filled = fill filled in
+  let ending = R.shutdown_write t in
+  let* () = Lwt_unix.sleep 0.02 in
+  print "the socket is full: it waits: %b" (Lwt.is_sleeping ending);
+  Lwt.wakeup_later set_go ();
+  let* () = ending in
+  let* n = peer in
+  print "then the peer got close_notify: %b" (n > filled);
+  R.close t;
+  Lwt_unix.close sock
+
 let () =
   let ca_file = Filename.temp_file "httpd_lwt_ssl_ca" ".pem" in
   let cert_file = Filename.temp_file "httpd_lwt_ssl_cert" ".pem" in
@@ -380,5 +610,13 @@ let () =
       output_string oc (X509.Certificate.encode_pem Certs.cert));
   Out_channel.with_open_bin key_file (fun oc ->
       output_string oc (X509.Private_key.encode_pem Certs.key));
-  Lwt_main.run (main ca_file cert_file key_file);
+  Lwt_main.run
+    (let* () = main ca_file cert_file key_file in
+     let* () = test_memory () in
+     let* () = test_accept_errors () in
+     let context =
+       Httpd_lwt_ssl.context ~certificate:([ Certs.cert ], Certs.key) ()
+     in
+     let* () = test_last_record context in
+     test_shutdown_write context);
   exit 0

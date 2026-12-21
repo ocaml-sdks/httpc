@@ -67,6 +67,9 @@ val configure : ?ca_file:string -> Ssl.context -> unit
    it may change in any version. *)
 
 module Openssl : Httpc_lwt.TLS
+
+val openssl : Ssl.context -> Openssl.config
+
 module Runner : module type of Httpc_lwt.Make_runner (Openssl)
 
 (**/**)

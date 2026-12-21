@@ -38,3 +38,16 @@ listen stopped
 200 http1 https=true close
 cert checks: 1
 listen stopped
+== memory after many connections
+nothing kept
+== accept fails for a time
+reported: true, without a busy loop: true
+200 accepted at last
+== a full TLS record, then TCP's end
+16384 bytes
+then an error
+== the output ends, the input goes on
+the peer read "hello", close_notify, TCP's end: true
+it answered "bye"
+the socket is full: it waits: true
+then the peer got close_notify: true

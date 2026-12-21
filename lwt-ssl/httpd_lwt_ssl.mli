@@ -64,6 +64,15 @@ val context :
     [Ssl.set_password_callback] or requiring client certificates), make a
     context yourself, pass it to {!configure}, and hand it to {!create}. *)
 
+(**/**)
+
+(* For the tests: not for programs, and it may change in any version. *)
+
+val ssl_flow : Lwt_unix.file_descr -> Ssl.socket -> Httpd_lwt.flow
+(** The flow that the server uses, once the handshake is over. *)
+
+(**/**)
+
 type t
 (** A server: a handler, its connections, and any active {!listen} loops. *)
 
@@ -84,7 +93,7 @@ val create :
     - Neither serves cleartext HTTP.
     - [config] defaults to {!Httpd.Server.default_config}.
     - [on_error], if given, is called when [handler] or a response stream
-      raises.
+      raises, or when {!listen} fails to accept a connection.
 
     It also makes the program ignore [SIGPIPE]
     ({{!Httpd_lwt.ignore_sigpipe}[Httpd_lwt.ignore_sigpipe]}). Raises

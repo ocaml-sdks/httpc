@@ -1022,7 +1022,9 @@ module Make (R : RUNNER) = struct
   (* After a request's timeout on an HTTP/2 connection: a PING tells a slow
      request from a connection whose server is gone, which takes every
      request until TCP gives up. Without an acknowledgement in time, the
-     connection fails, and its requests with it. *)
+     connection fails, and its requests with it. The PING comes before the end
+     of the request that timed out, which frees a place on the connection: a
+     request waiting for a place would get it, and be lost with it. *)
   and check_alive ?(busy = false) t h conn =
     if
       conn.suspect = None
@@ -1883,7 +1885,9 @@ module Make (R : RUNNER) = struct
       mutable cancel_idle : unit -> unit;
       mutable on_body_timeout : (error -> unit) option;
       timer : float -> (unit -> unit) -> unit -> unit;
-      stalled : unit -> unit; (* after a read's timeout *)
+      stalled : unit -> unit;
+          (* at a read's timeout, before the body is aborted (see
+             [check_alive]) *)
       mutable decoder : decoder_instance option; (* the body is decompressed *)
       max_decompressed : int;
       mutable decompressed : int; (* bytes given so far, decompressed *)
@@ -2030,9 +2034,9 @@ module Make (R : RUNNER) = struct
                               reason = `Timeout;
                             }
                           in
+                          if deadline_remaining b > 0. then b.stalled ();
                           abort b;
                           b.error <- Some e;
-                          if deadline_remaining b > 0. then b.stalled ();
                           k (Error e)));
                 fun () ->
                   settled := true;
@@ -2159,9 +2163,9 @@ module Make (R : RUNNER) = struct
                                   reason = `Timeout;
                                 }
                               in
+                              if deadline_remaining b > 0. then b.stalled ();
                               abort b;
                               b.error <- Some e;
-                              if deadline_remaining b > 0. then b.stalled ();
                               k (`Error e)))
                 in
                 arm_timer (effective_wait b ~last_progress:!last_progress);
@@ -2305,9 +2309,9 @@ module Make (R : RUNNER) = struct
                                   reason = `Timeout;
                                 }
                               in
+                              if deadline_remaining b > 0. then b.stalled ();
                               abort b;
                               b.error <- Some e;
-                              if deadline_remaining b > 0. then b.stalled ();
                               k (Error e)))
                 in
                 arm_timer (effective_wait b ~last_progress:!last_progress);
@@ -2626,6 +2630,11 @@ module Make (R : RUNNER) = struct
                   b.error <- Some e;
                   Body.stop ~keep_slice:true b)
               in
+              let timed_out () =
+                let sent = Connection.sent r in
+                check_alive t h conn;
+                fail_with { sent; reused; reason = `Timeout }
+              in
               (* [response_timeout]: no progress for that long before the
              response's head, where progress is a piece of the body written
              to the socket. *)
@@ -2634,28 +2643,13 @@ module Make (R : RUNNER) = struct
                   !cancel_progress_timer ();
                   cancel_progress_timer :=
                     deadline t response_timeout (fun () ->
-                        if not !settled then (
-                          fail_with
-                            {
-                              sent = Connection.sent r;
-                              reused;
-                              reason = `Timeout;
-                            };
-                          check_alive t h conn)))
+                        if not !settled then timed_out ()))
               in
               progress ();
               (match effective_head_timeout with
               | Some d when Float.is_finite d ->
                   cancel_timer :=
-                    deadline t d (fun () ->
-                        if not !settled then (
-                          fail_with
-                            {
-                              sent = Connection.sent r;
-                              reused;
-                              reason = `Timeout;
-                            };
-                          check_alive t h conn))
+                    deadline t d (fun () -> if not !settled then timed_out ())
               | _ -> ());
               (* Nothing takes the rest of the body: the response has ended, the
              server reads no more of the request, or the socket's writes
@@ -2798,8 +2792,8 @@ module Make (R : RUNNER) = struct
                 settled := true;
                 !cancel_timer ();
                 !cancel_progress_timer ();
-                Body.abort b;
-                if before_response then check_alive t h conn)
+                if before_response then check_alive t h conn;
+                Body.abort b)
         in
         match (result, !body_ref) with
         | Ok { status = 101; headers }, Some body -> (

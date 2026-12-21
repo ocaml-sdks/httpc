@@ -404,7 +404,7 @@ the request's stream: the connection carries other requests. If its
 server is gone, though, the connection would take every request until
 TCP gives up. So after a timeout, or a cancellation before the
 response (how openapi-gen's runners time requests out), the client sends
-a PING, and gives the connection no request until the answer; requests
+a PING, before it frees the request's place, and gives the connection no request until the answer; requests
 wait for it as they wait for a connection that opens. A `GOAWAY` counts
 as an answer. Without one within `ping_timeout` (5 s), the connection
 fails with its requests, and the next requests go to a new one. A body

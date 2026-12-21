@@ -145,8 +145,10 @@ val error_to_string : error -> string
 
 type encoder_stream = {
   feed : string -> string option;
-      (** Feeds a chunk of uncompressed bytes, returning any compressed bytes
-          ready to emit. *)
+      (** Feeds a chunk of uncompressed bytes. Must return all of its compressed
+          bytes, flushed: a client that receives them can decompress the whole
+          chunk. The stream may give nothing more for long, as one of
+          server-sent events does. *)
   finish : unit -> string option;
       (** Flushes and finalizes the compressed stream, releasing resources. *)
   close : unit -> unit;
@@ -321,13 +323,16 @@ module type S = sig
       equal quality — updating [Content-Encoding], merging
       [Vary: Accept-Encoding], and weakening any strong [ETag] to [W/...].
 
-      Responses with [Empty] or [Upgrade] bodies, [1xx]/[204]/[304] statuses,
+      Responses with [Empty] or [Upgrade] bodies, [1xx]/[204]/[206]/[304]
+      statuses,
       an existing [Content-Encoding] or [Content-Range] header,
       [Cache-Control: no-transform], or bodies shorter than [min_size] bytes
       (256 by default) are returned unchanged. Eligible responses whose
       client did not accept any offered encoding keep their body and receive
       [Vary: Accept-Encoding]. [Stream] responses are compressed
-      incrementally without buffering the whole body. [level] defaults to 6
+      incrementally without buffering the whole body, and each piece is
+      flushed, so that the client gets it at once. This costs a few bytes for
+      each: give pieces of some kilobytes when nothing waits for them. [level] defaults to 6
       (for built-in gzip/deflate; must be in [1..9], and [min_size] must be
       non-negative, or [Invalid_argument] is raised). *)
 

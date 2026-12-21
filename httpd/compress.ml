@@ -242,7 +242,9 @@ type stream_state = {
 let end_stream st =
   if not st.ended then (
     st.ended <- true;
-    Zlib.deflate_end st.zs)
+    (* It frees the stream, but fails if it had more to write, as when the
+       response did not go to its end; and this may run from the GC. *)
+    try Zlib.deflate_end st.zs with Zlib.Error _ -> ())
 
 let create_stream ~level encoding =
   let use_zlib_header = match encoding with Gzip -> false | Deflate -> true in
@@ -274,14 +276,17 @@ let stream_feed st s =
         st.crc <- Zlib.update_crc_string st.crc s 0 len;
         st.isize <- Int32.add st.isize (Int32.of_int len)
     | Deflate -> ());
+    (* Flushed, so that the client can decompress all of [s] now: a stream
+       may stop there for long, as one of events does. The flush is over when
+       it leaves room in the output. *)
     let rec loop off =
-      if off < len then (
-        let _finished, used_in, used_out =
-          Zlib.deflate_string st.zs s off (len - off) st.out 0 chunk_buf_size
-            Zlib.Z_NO_FLUSH
-        in
-        if used_out > 0 then Buffer.add_subbytes st.buf st.out 0 used_out;
-        loop (off + used_in))
+      let _finished, used_in, used_out =
+        Zlib.deflate_string st.zs s off (len - off) st.out 0 chunk_buf_size
+          Zlib.Z_SYNC_FLUSH
+      in
+      if used_out > 0 then Buffer.add_subbytes st.buf st.out 0 used_out;
+      if used_out = chunk_buf_size || off + used_in < len then
+        loop (off + used_in)
     in
     loop 0);
   if Buffer.length st.buf > 0 then (
@@ -334,8 +339,12 @@ let validate_options ~level ~min_size ~encoders =
     invalid_arg "Httpd.Server.compress: min_size must be non-negative";
   List.iter
     (fun (e : encoder) ->
+      (* [*] is a token, but in Accept-Encoding, it is any coding. *)
       let lc = String.lowercase_ascii e.encoding in
-      if (not (Navette_kit.Headers.is_name e.encoding)) || lc = "identity" then
+      if
+        (not (Navette_kit.Headers.is_name e.encoding))
+        || lc = "identity" || lc = "*"
+      then
         invalid_arg
           (Printf.sprintf "Httpd.Server.compress: invalid encoder encoding %S"
              e.encoding))

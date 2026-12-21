@@ -564,6 +564,9 @@ module Make (R : RUNNER) = struct
     Compress.validate_options ~level ~min_size ~encoders;
     let eligible =
       (not (is_bodiless resp.status))
+      (* The ranges of a 206 response are those of the representation, and a
+         multipart one has no Content-Range. *)
+      && resp.status <> 206
       && (not (Compress.has_header resp.headers "content-encoding"))
       && (not (Compress.has_header resp.headers "content-range"))
       && (not (Compress.has_no_transform resp.headers))

@@ -548,6 +548,116 @@ let main () =
   let* () = listening in
   Async_unix.Fd.close (Socket.fd sock)
 
+(* A listening TCP socket, and its port. *)
+let tcp_socket () =
+  let s = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.bind s (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen s 16;
+  Unix.set_nonblock s;
+  match Unix.getsockname s with
+  | Unix.ADDR_INET (_, p) -> (s, p)
+  | _ -> assert false
+
+let passive fd =
+  Socket.of_fd
+    (Async_unix.Fd.create (Socket `Passive) fd (Core.Info.of_string "test"))
+    Socket.Type.tcp
+
+let sleep d = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec d)
+
+(* What the accept loop keeps of each connection, once it has closed. *)
+let test_memory () =
+  print "== memory after many connections";
+  let server =
+    Httpd_async.create (fun _ -> return (Httpd_async.response 200 Empty))
+  in
+  let s, p = tcp_socket () in
+  let sock = passive s in
+  let listening = Httpd_async.listen server sock in
+  (* One after the other, each until the server closes it. *)
+  let connections n =
+    Async_unix.In_thread.run (fun () ->
+        for _ = 1 to n do
+          let c = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+          Unix.connect c (Unix.ADDR_INET (Unix.inet_addr_loopback, p));
+          Unix.shutdown c Unix.SHUTDOWN_SEND;
+          ignore (Unix.read c (Bytes.create 1) 0 1 : int);
+          Unix.close c
+        done)
+  in
+  let live () =
+    let rec idle () =
+      let* () = sleep 0.02 in
+      if Httpd_async.connections server > 0 then idle () else return ()
+    in
+    let* () = idle () in
+    Gc.compact ();
+    return ((Gc.stat ()).live_words * (Sys.word_size / 8))
+  in
+  let* () = connections 200 in
+  let* before = live () in
+  let* () = connections 1000 in
+  let* after = live () in
+  let each = (after - before) / 1000 in
+  if each < 100 then print "nothing kept" else print "%d bytes each" each;
+  Httpd_async.close server;
+  let* () = listening in
+  Async_unix.Fd.close (Socket.fd sock)
+
+(* A UDP socket, on which accept fails with EOPNOTSUPP; then a TCP one
+   takes its descriptor. *)
+let test_accept_errors () =
+  print "== accept fails for a time";
+  let errors = ref 0 in
+  let server =
+    Httpd_async.create
+      ~on_error:(fun _ -> incr errors)
+      (fun _ -> return (Httpd_async.response 200 (String "accepted at last")))
+  in
+  let udp = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_DGRAM 0 in
+  let sock = passive udp in
+  let listening = Httpd_async.listen server sock in
+  let* () = sleep 0.12 in
+  print "reported: %b, without a busy loop: %b" (!errors > 0) (!errors <= 10);
+  let s, p = tcp_socket () in
+  Unix.dup2 ~cloexec:true s udp;
+  Unix.close s;
+  let c = Httpc_async.create () in
+  let* () = fetch c (Printf.sprintf "http://127.0.0.1:%d/" p) in
+  Httpc_async.close c;
+  Httpd_async.close server;
+  let* () = listening in
+  Async_unix.Fd.close (Socket.fd sock)
+
+let test_shutdown_write () =
+  let module R = Httpd_async.Runner in
+  print "== the output ends, the input goes on";
+  let ours, theirs =
+    Unix.socketpair ~cloexec:true Unix.PF_UNIX Unix.SOCK_STREAM 0
+  in
+  let s =
+    R.of_fd
+      (Async_unix.Fd.create (Socket `Active) ours (Core.Info.of_string "test"))
+  in
+  let* () = R.write s [ "hello" ] in
+  let* () = R.shutdown_write s in
+  print "the peer read %S"
+    (In_channel.input_all (Unix.in_channel_of_descr theirs));
+  ignore (Unix.write_substring theirs "bye" 0 3 : int);
+  let buf = Bigstringaf.create 100 in
+  let* n = R.read s buf ~off:0 ~len:100 in
+  print "it answered %S" (Bigstringaf.substring buf ~off:0 ~len:n);
+  let* () = R.shutdown_write s in
+  R.close s;
+  let* () = R.shutdown_write s in
+  Unix.close theirs;
+  return ()
+
 let () =
-  Deferred.upon (main ()) (fun () -> Async_unix.Shutdown.shutdown 0);
+  Deferred.upon
+    (let* () = main () in
+     let* () = test_memory () in
+     let* () = test_accept_errors () in
+     test_shutdown_write ())
+    (fun () -> Async_unix.Shutdown.shutdown 0);
   Core.never_returns (Async_unix.Scheduler.go ())

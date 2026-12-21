@@ -57,6 +57,7 @@
   async_kernel
   async_unix
   core
+  bigstringaf
   unix))
 
 (rule

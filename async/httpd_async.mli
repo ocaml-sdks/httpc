@@ -81,7 +81,7 @@ val create :
       ocaml-tls's random number generator ({!seed_rng}).
     - [config] defaults to {!Httpd.Server.default_config}.
     - [on_error], if given, is called when [handler] or a response stream
-      raises. *)
+      raises, or when {!listen} fails to accept a connection. *)
 
 val serve : t -> Async_unix.Fd.t -> unit Async_kernel.Deferred.t
 (** Serves a single connection on an already-accepted file descriptor until

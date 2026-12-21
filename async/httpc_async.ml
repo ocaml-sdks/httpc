@@ -8,6 +8,7 @@ type flow = {
   read : Bigstringaf.t -> off:int -> len:int -> int Deferred.t;
   write : string -> unit Deferred.t;
   write_bigstring : Bigstringaf.t -> off:int -> len:int -> unit Deferred.t;
+  finish : unit -> unit Deferred.t;
   shutdown : unit -> unit;
 }
 
@@ -289,10 +290,10 @@ let rec plain_write_iovecs fd iovecs =
       in
       writev_chunk ()
 
-let shutdown_fd fd =
+let shutdown_fd ?(how = Unix.SHUTDOWN_ALL) fd =
   ignore
     (Fd.with_file_descr fd (fun ufd ->
-         try Unix.shutdown ufd Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ()));
+         try Unix.shutdown ufd how with Unix.Unix_error _ -> ()));
   ()
 
 let plain fd =
@@ -300,6 +301,7 @@ let plain fd =
     read = plain_read fd;
     write = (fun s -> plain_write fd s 0);
     write_bigstring = (fun b ~off ~len -> plain_write_bigstring fd b off len);
+    finish = Deferred.return;
     shutdown = (fun () -> shutdown_fd fd);
   }
 
@@ -319,6 +321,10 @@ module Make_runner (T : TLS) = struct
   let bind d f = Deferred.bind d ~f
   let fail = raise
   let catch = catch
+
+  (* Nothing is cancelled with Async: a wait that an interrupt stops never
+     ends, and no handler sees it. *)
+  let catch_all = catch
   let protect = protect
   let wait = wait
 
@@ -366,6 +372,7 @@ module Make_runner (T : TLS) = struct
     flow : flow;
     plain : bool;
     mutable wbuf : Bigstringaf.t option;
+    mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
   }
 
@@ -471,7 +478,14 @@ module Make_runner (T : TLS) = struct
     >>= function
     | `Ok fd ->
         return
-          { fd; flow = plain fd; plain = true; wbuf = None; closed = false }
+          {
+            fd;
+            flow = plain fd;
+            plain = true;
+            wbuf = None;
+            ended = false;
+            closed = false;
+          }
     | `Interrupted ->
         Option.iter (fun d -> Deferred.upon d close_fd) !attempt;
         failwith "the connection attempt was stopped"
@@ -580,11 +594,27 @@ module Make_runner (T : TLS) = struct
 
   let write_last = write
 
+  (* Ends the output: TLS's close_notify, within a second in case the
+     server no longer reads, then TCP's end. *)
+  let shutdown_write s =
+    if s.closed || s.ended then return ()
+    else (
+      s.ended <- true;
+      (if s.plain then return ()
+       else
+         Deferred.ignore_m
+           (Async_kernel.Clock_ns.with_timeout
+              (Core.Time_ns.Span.of_sec 1.)
+              (catch s.flow.finish (fun _ -> return ()))))
+      >>= fun () ->
+      shutdown_fd ~how:Unix.SHUTDOWN_SEND s.fd;
+      return ())
+
   (* TLS's close, then TCP's, which also wakes a read in progress. *)
   let close s =
     if not s.closed then (
       s.closed <- true;
-      (try s.flow.shutdown () with _ -> ());
+      (if not s.ended then try s.flow.shutdown () with _ -> ());
       shutdown_fd s.fd;
       close_fd s.fd)
 end

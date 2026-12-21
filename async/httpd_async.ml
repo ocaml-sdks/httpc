@@ -138,10 +138,10 @@ let rec plain_write_iovecs fd iovecs =
       in
       writev_chunk ()
 
-let shutdown_fd fd =
+let shutdown_fd ?(how = Unix.SHUTDOWN_ALL) fd =
   ignore
     (Fd.with_file_descr fd (fun ufd ->
-         try Unix.shutdown ufd Unix.SHUTDOWN_ALL with Unix.Unix_error _ -> ()));
+         try Unix.shutdown ufd how with Unix.Unix_error _ -> ()));
   ()
 
 let close_fd fd =
@@ -159,6 +159,9 @@ module Runner = struct
   let bind d f = Deferred.bind d ~f
   let fail = raise
   let catch = catch
+
+  (* Nothing is cancelled with Async. *)
+  let catch_all = catch
   let protect = protect
 
   let wait register =
@@ -210,6 +213,10 @@ module Runner = struct
 
   let write_iovecs s iovecs = plain_write_iovecs s.fd iovecs
   let write_last = write
+
+  let shutdown_write s =
+    if not s.closed then shutdown_fd ~how:Unix.SHUTDOWN_SEND s.fd;
+    return ()
 
   let close s =
     if not s.closed then (
@@ -342,37 +349,51 @@ let listen t sock =
     in
     protect
       (fun () ->
+        let stopped () = t.closed || t.draining || Ivar.is_full stop_ivar in
         let rec loop () =
-          if t.closed || t.draining || Ivar.is_full stop_ivar then
-            Deferred.return ()
+          if stopped () then Deferred.return ()
           else
-            catch
-              (fun () ->
-                Socket.accept_interruptible sock ~interrupt >>= function
-                | `Socket_closed | `Interrupted -> Deferred.return ()
-                | `Ok (client, _) ->
-                    let fd = Socket.fd client in
-                    if t.closed || t.draining || Ivar.is_full stop_ivar then (
-                      close_fd fd;
-                      Deferred.return ())
-                    else (
-                      Deferred.don't_wait_for (serve t fd);
-                      loop ()))
-              (function
-                | Unix.Unix_error
-                    ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
-                      _,
-                      _ ) ->
-                    loop ()
-                | Unix.Unix_error ((EMFILE | ENFILE), _, _) ->
-                    Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.05)
-                    >>= loop
-                | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _) ->
-                    Deferred.return ()
-                | e ->
-                    (if not (t.closed || t.draining || Ivar.is_full stop_ivar)
-                     then try t.on_error e with _ -> ());
-                    Deferred.return ())
+            (* Only the wait for a connection is under [catch]: the rest of
+               the loop, called from there, would keep its monitor, and
+               memory, for each connection. *)
+            accept () >>= function
+            | `Accepted fd ->
+                if stopped () then (
+                  close_fd fd;
+                  Deferred.return ())
+                else (
+                  Deferred.don't_wait_for (serve t fd);
+                  loop ())
+            | `Again -> loop ()
+            | `Later ->
+                Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.05)
+                >>= loop
+            | `Stop -> Deferred.return ()
+        and accept () =
+          catch
+            (fun () ->
+              Socket.accept_interruptible sock ~interrupt >>= function
+              | `Socket_closed | `Interrupted -> Deferred.return `Stop
+              | `Ok (client, _) ->
+                  Deferred.return (`Accepted (Socket.fd client)))
+            (function
+              | Unix.Unix_error
+                  ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
+                    _,
+                    _ ) ->
+                  Deferred.return `Again
+              | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _) ->
+                  (* The listening socket is no longer one. *)
+                  Deferred.return `Stop
+              | Unix.Unix_error _ as e ->
+                  (* The system's or the network's, not the socket's, so it
+                     may pass: no descriptor or memory left, or an error of
+                     the new connection, which accept gives on Linux. *)
+                  (try t.on_error e with _ -> ());
+                  Deferred.return `Later
+              | e ->
+                  (if not (stopped ()) then try t.on_error e with _ -> ());
+                  Deferred.return `Stop)
         in
         loop ())
       ~finally:unregister

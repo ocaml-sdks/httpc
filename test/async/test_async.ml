@@ -395,6 +395,26 @@ let main () =
     [ client; capped; single; secure; secure2; shared; pinging ];
   return ()
 
+(* The runner's [catch_all] sees the failures, not the interrupts. *)
+let test_catch_all () =
+  let module R = Httpc_async.Runner in
+  print "== catch_all, a failure and an interrupt";
+  let try_ f =
+    R.catch_all f (fun e -> return ("caught " ^ Printexc.to_string e))
+  in
+  let* r = try_ (fun () -> R.bind (R.yield ()) (fun () -> failwith "no")) in
+  print "%s" r;
+  let interrupt = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.01) in
+  let* r =
+    Httpc_async.with_interrupt ~interrupt (fun () ->
+        try_ (fun () -> R.wait (fun _ -> ignore)))
+  in
+  (match r with `Interrupted -> print "interrupted" | `Ok s -> print "%s" s);
+  return ()
+
 let () =
-  Deferred.upon (main ()) (fun () -> Async_unix.Shutdown.shutdown 0);
+  Deferred.upon
+    (let* () = main () in
+     test_catch_all ())
+    (fun () -> Async_unix.Shutdown.shutdown 0);
   Core.never_returns (Async_unix.Scheduler.go ())

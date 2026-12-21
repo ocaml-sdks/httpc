@@ -18,8 +18,9 @@ The first version.
 - `httpc-session`, `Httpc_session`: high-level client sessions over any
   `Httpc.Client.S` driver (`Make`), with base URLs, default headers,
   credentials (Basic, Bearer, and custom auth headers, for the origin of the
-  base URL only, and stripped on cross-origin redirects), cookie jar, derived sessions (`with_`), safe redirect following,
-  idempotent retries with `Retry-After`/`retry-after-ms` and `max_elapsed`,
+  base URL only, and stripped on cross-origin redirects), cookie jar,
+  derived sessions (`with_`), safe redirect following, idempotent
+  retries with `Retry-After`/`retry-after-ms` and `max_elapsed`,
   `on_response`/`on_retry` hooks, non-scoped streaming `send`,
   JSON/form/multipart bodies, and a per-attempt `~prepare` signing hook
   (verified with AWS SigV4 vectors and end-to-end tests).
@@ -57,7 +58,9 @@ The first version.
   `compress_response`, with `Accept-Encoding` negotiation, `Vary`, and
   ETag weakening); per-body cumulative byte caps (`Body.set_limit`); default
   TLS 1.3 session resumption (`ticket_cache`);
-  HTTP/2 control/reset rate limiting; graceful `drain` and `close`; a
+  bounds on what a client can make it hold or run (headers uncompressed,
+  handlers, output not read, windows kept shut), HTTP/2 control/reset rate
+  limiting; graceful `drain` and `close`, without losing the last response; a
   handler that fails gets a 500, and a body that fails ends its response.
 - `httpc`: the connections, the pool and the client, written once
   without I/O and run by the drivers below.

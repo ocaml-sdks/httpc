@@ -24,11 +24,11 @@ let contains_sub ~sub s =
     in
     go 0
 
-let is_credential creds name =
+let is_credential policy name =
   let lc = String.lowercase_ascii name in
   List.exists
     (fun pat -> contains_sub ~sub:(String.lowercase_ascii pat) lc)
-    creds
+    policy.credentials
 
 let is_body_header name =
   match String.lowercase_ascii name with
@@ -78,9 +78,7 @@ let next policy req ~status ~headers =
                       let lc = String.lowercase_ascii name in
                       if lc = "host" then same_authority
                       else if drop_body && is_body_header name then false
-                      else if
-                        (not same_origin)
-                        && is_credential policy.credentials name
+                      else if (not same_origin) && is_credential policy name
                       then false
                       else true)
                     req.headers

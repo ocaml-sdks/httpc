@@ -233,6 +233,11 @@ module Parser = struct
     else
       let len = String.length chunk in
       let events = ref [] in
+      (* The events that came whole before the one too large: [p] has failed,
+         so the next call gives the error. *)
+      let too_large e =
+        match !events with [] -> Error e | l -> Ok (List.rev l)
+      in
       let rec go i =
         if i >= len then Ok (List.rev !events)
         else
@@ -251,7 +256,7 @@ module Parser = struct
                 go (i + 1)
             | _ -> (
                 match flush_bom_prefix p with
-                | Error _ as e -> e
+                | Error e -> too_large e
                 | Ok () ->
                     p.bom_state <- 3;
                     go i)
@@ -265,7 +270,7 @@ module Parser = struct
                 let line = Buffer.contents p.line in
                 Buffer.clear p.line;
                 match process_line p line with
-                | Error _ as e -> e
+                | Error e -> too_large e
                 | Ok None -> go (i + 1)
                 | Ok (Some ev) ->
                     events := ev :: !events;
@@ -281,7 +286,7 @@ module Parser = struct
                 in
                 let j = eol (i + 1) in
                 match add_line_sub p chunk i (j - i) with
-                | Error _ as e -> e
+                | Error e -> too_large e
                 | Ok () -> go j)
       in
       go 0

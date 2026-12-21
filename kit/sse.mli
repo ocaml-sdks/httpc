@@ -39,7 +39,9 @@ module Parser : sig
   (** [feed p chunk] feeds the next piece of the stream (which may split lines,
       ["\r\n"] sequences, or the leading UTF-8 BOM across chunks) and returns
       all events completed by blank lines in order. Returns [Error (`Too_large
-      max_event_size)] immediately if buffered data exceeds [max_event_size]. *)
+      max_event_size)] if buffered data exceeds [max_event_size]. If [chunk]
+      completed events before that, they are returned first, and the next call
+      to {!feed} or {!finish} returns the error. *)
 
   val finish : t -> (event option, [ `Too_large of int ]) result
   (** [finish p] flushes any final line without a trailing newline at EOF.

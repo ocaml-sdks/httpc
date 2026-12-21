@@ -19,7 +19,8 @@ val same_site : t -> same_site option
 val parse : now:float -> url:string -> string -> t option
 (** [parse ~now ~url set_cookie] parses a [Set-Cookie] response header value
     received from [url] at Unix timestamp [now]. Returns [None] if [url] is
-    invalid or the header has no valid [name=value] pair. *)
+    invalid or the header has no valid [name=value] pair. An attribute whose
+    value is longer than 1024 bytes is ignored, as RFC 6265bis asks. *)
 
 module Jar : sig
   type jar
@@ -36,8 +37,8 @@ module Jar : sig
 
       The jar enforces RFC 6265bis "leave Secure cookies alone" (plain
       [http://] responses cannot set or overwrite [Secure] cookies) and
-      bounds memory to at most 4096 bytes per cookie, 50 cookies per domain,
-      and 3000 cookies total. [SameSite] is parsed and exposed on {!t} but
+      bounds memory to at most 4096 bytes for a cookie's name and value, 1024
+      for its path, 50 cookies per domain, and 3000 cookies total. [SameSite] is parsed and exposed on {!t} but
       not enforced by this non-browser jar. *)
 
   val store : jar -> now:float -> url:string -> Headers.t -> unit

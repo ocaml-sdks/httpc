@@ -770,3 +770,43 @@ let () =
   print "media_type essence=%s is_sse=%b"
     (Media_type.essence mt_sse)
     (Media_type.is_event_stream mt_sse)
+
+let () =
+  print "== events before one too large, long attributes, jitter";
+  let p = Sse.Parser.create ~max_event_size:20 () in
+  let show = function
+    | Ok l -> String.concat "," (List.map (fun (e : Sse.event) -> e.data) l)
+    | Error (`Too_large n) -> Printf.sprintf "too large (%d)" n
+  in
+  let big = "data: one\n\ndata: two\n\ndata: " ^ String.make 50 'x' in
+  print "feed: %s" (show (Sse.Parser.feed p big));
+  print "then: %s" (show (Sse.Parser.feed p "data: three\n\n"));
+  print "finish fails: %b" (Result.is_error (Sse.Parser.finish p));
+  let url = "http://a.example.test/dir/page" in
+  let path n = "/" ^ String.make (n - 1) 'x' in
+  let cookie_path n =
+    match Cookie.parse ~now:0. ~url ("a=b; Path=" ^ path n) with
+    | Some c -> Cookie.path c
+    | None -> "refused"
+  in
+  print "cookie path: 1024 kept=%b, 1025 ignored: %s"
+    (cookie_path 1024 = path 1024)
+    (cookie_path 1025);
+  let stored url =
+    let jar = Cookie.Jar.create () in
+    Cookie.Jar.store jar ~now:0. ~url [ ("Set-Cookie", "a=b") ];
+    Cookie.Jar.header jar ~now:0. ~url <> None
+  in
+  print "long default path: 1024 stored=%b, 1025 stored=%b"
+    (stored ("http://a.example.test" ^ path 1024 ^ "/p"))
+    (stored ("http://a.example.test" ^ path 1025 ^ "/p"));
+  (* The default jitter does not start from [Random]'s fixed seed, the same
+     in every program. *)
+  let draw () =
+    Random.init 42;
+    Retry.backoff ~initial:1. ~max_delay:1. 1
+  in
+  let l = List.init 5 (fun _ -> draw ()) in
+  print "jitter within bounds: %b, not from a fixed seed: %b"
+    (List.for_all (fun x -> x >= 0. && x <= 1.) l)
+    (List.length (List.sort_uniq compare l) = 5)

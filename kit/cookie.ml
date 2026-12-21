@@ -201,6 +201,8 @@ let parse_cookie_date s =
                  sec)
       | _ -> None)
 
+let max_attribute_bytes = 1024
+
 let parse ~now ~url header =
   match Url.parse url with
   | Error _ -> None
@@ -245,6 +247,10 @@ let parse ~now ~url header =
                         | None -> (String.lowercase_ascii attr, None)
                       in
                       match (k, v) with
+                      (* RFC 6265bis §5.6: ignored, so that a cookie's path
+                         does not take unbounded memory. *)
+                      | _, Some v when String.length v > max_attribute_bytes ->
+                          ()
                       | "max-age", Some v -> (
                           match parse_max_age ~now v with
                           | Some exp -> max_age := Some exp
@@ -329,6 +335,9 @@ module Jar = struct
 
   let accept_cookie jar (u : Url.t) c =
     if String.length c.name + String.length c.value > max_cookie_bytes then None
+    else if String.length c.path > max_attribute_bytes then
+      (* The default path, from the request's URL. *)
+      None
     else if c.secure && not u.https then None
     else if
       c.has_domain_attr && not (domain_matches ~host:u.host ~domain:c.domain)

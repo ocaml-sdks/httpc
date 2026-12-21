@@ -202,3 +202,10 @@ sse whole=byte: true
 sse roundtrip: ok=true
 sse cap: true
 media_type essence=text/event-stream is_sse=true
+== events before one too large, long attributes, jitter
+feed: one,two
+then: too large (20)
+finish fails: true
+cookie path: 1024 kept=true, 1025 ignored: /dir
+long default path: 1024 stored=true, 1025 stored=false
+jitter within bounds: true, not from a fixed seed: true

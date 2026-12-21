@@ -26,6 +26,10 @@ val default_credentials : string list
 val default : policy
 (** [{ max = 5; credentials = default_credentials }]. *)
 
+val is_credential : policy -> string -> bool
+(** Whether a header of this name holds a credential, by the policy's
+    [credentials]. *)
+
 val is_redirect : int -> bool
 (** [true] for [301], [302], [303], [307], and [308]. *)
 

@@ -7,14 +7,16 @@
   test_httpd
   test_httpd_conformance
   test_httpd_h2_conformance
-  test_httpd_limits)
+  test_httpd_limits
+  test_httpd_random)
  (modules
   vrun
   frames
   test_httpd
   test_httpd_conformance
   test_httpd_h2_conformance
-  test_httpd_limits)
+  test_httpd_limits
+  test_httpd_random)
  (flags
   (:standard -open Navette_wire))
  (libraries
@@ -52,4 +54,8 @@
    (with-stdout-to
     test_httpd_limits.output
     (run %{exe:test_httpd_limits.exe}))
-   (diff test_httpd_limits.expected test_httpd_limits.output))))
+   (diff test_httpd_limits.expected test_httpd_limits.output)
+   (with-stdout-to
+    test_httpd_random.output
+    (run %{exe:test_httpd_random.exe}))
+   (diff test_httpd_random.expected test_httpd_random.output))))

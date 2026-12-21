@@ -1224,6 +1224,28 @@ let h2_request_headers (req : H2.Request.t) =
   | Some a when not (List.mem_assoc "host" l) -> ("host", a) :: l
   | _ -> l
 
+(* Whether the request's [host] fields, if any, name the host of
+   [:authority], or, without it, one host: a server SHOULD refuse a request
+   where they differ (RFC 9113 §8.3.1). A proxy may have chosen this server, or
+   let the request in, by the one, while the handler reads the other. *)
+let one_host (req : H2.Request.t) =
+  let default_port = if req.scheme = "https" then ":443" else ":80" in
+  let normal s =
+    let s = String.lowercase_ascii s in
+    if String.ends_with ~suffix:default_port s then
+      String.sub s 0 (String.length s - String.length default_port)
+    else s
+  in
+  let hosts =
+    List.filter_map
+      (fun (n, v) ->
+        if n = ":authority" || n = "host" then Some (normal v) else None)
+      (H2.Headers.to_list req.headers)
+  in
+  match hosts with
+  | [] -> true
+  | host :: others -> List.for_all (String.equal host) others
+
 let request_of_h2 t q =
   let req = H2.Reqd.request q in
   let headers = h2_request_headers req in
@@ -1345,7 +1367,11 @@ let h2_codec t =
     H2.Server_connection.create ~config:t.h2_config ~error_handler (fun q ->
         let r = request_of_h2 t q in
         add_active r;
-        after_codec t (fun () -> t.on_request r))
+        if one_host (H2.Reqd.request q) then
+          after_codec t (fun () -> t.on_request r)
+        else
+          after_codec t (fun () ->
+              respond_string r ~status:400 ~headers:[] "bad request\n"))
   in
   {
     next_read_operation =

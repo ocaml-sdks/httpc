@@ -114,6 +114,33 @@ connections: 0 after 60 s
 connections: 0 after 60 s
 == a body that nobody reads, a byte at a time, 100000 bytes
 closed within 40 s: true
+== Host and :authority
+handler: /authority, host a.test
+handler: /host, host a.test
+handler: /same, host a.test
+handler: /case, host A.Test
+handler: /port, host a.test
+  HEADERS 11: 400
+  HEADERS 13: 400
+  HEADERS 15: 400
+  HEADERS 17: 400
+  DATA 11: 12 bytes, the end
+  DATA 13: 12 bytes, the end
+  DATA 15: 12 bytes, the end
+  DATA 17: 12 bytes, the end
+  HEADERS 1: 200
+  HEADERS 3: 200
+  HEADERS 5: 200
+  HEADERS 7: 200
+  HEADERS 9: 200
+  DATA 1: 2 bytes, the end
+  DATA 3: 2 bytes, the end
+  DATA 5: 2 bytes, the end
+  DATA 7: 2 bytes, the end
+  DATA 9: 2 bytes, the end
+  HEADERS 101: 400
+  DATA 101: 12 bytes, the end
+  RST_STREAM 101: NO_ERROR
 == cookies in several fields
 handler: cookie: a=1; b=2; c=3
 handler: x-a: 1

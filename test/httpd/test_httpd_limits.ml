@@ -475,6 +475,52 @@ let () =
   in
   trickle "100000 bytes" 100_000
 
+(* {1 [Host] and [:authority]} *)
+
+let () =
+  run "Host and :authority"
+    (fun r ->
+      print "handler: %s, host %s" r.target
+        (String.concat "+" (Navette_kit.Headers.get_all r.headers "host"));
+      ok r)
+    (fun c ->
+      let request i (path, extra) =
+        headers_frame ~end_stream:true
+          ~stream:((2 * i) + 1)
+          (h2_get ~path ~extra ())
+      in
+      send c
+        (start ()
+        ^ String.concat ""
+            (List.mapi request
+               [
+                 ("/authority", [ (":authority", "a.test") ]);
+                 ("/host", [ ("host", "a.test") ]);
+                 ("/same", [ (":authority", "a.test"); ("host", "a.test") ]);
+                 ("/case", [ (":authority", "a.test"); ("host", "A.Test") ]);
+                 ("/port", [ (":authority", "a.test:80"); ("host", "a.test") ]);
+                 ("/other", [ (":authority", "a.test"); ("host", "b.test") ]);
+                 ( "/other-port",
+                   [ (":authority", "a.test"); ("host", "a.test:81") ] );
+                 ( "/second",
+                   [
+                     (":authority", "a.test");
+                     ("host", "a.test");
+                     ("host", "b.test");
+                   ] );
+                 ("/two-hosts", [ ("host", "a.test"); ("host", "b.test") ]);
+               ]));
+      let* () = sleep 0.1 in
+      (* One with a body, which nobody reads: its stream ends too. *)
+      send c
+        (headers_frame ~end_stream:false ~stream:101
+           (h2_get ~path:"/body"
+              ~extra:[ (":authority", "a.test"); ("host", "b.test") ]
+              ()));
+      let* () = sleep 0.1 in
+      print_frames (received c);
+      return ())
+
 (* {1 9: cookies} *)
 
 let () =

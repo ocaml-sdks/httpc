@@ -33,7 +33,8 @@
     The response to a HEAD request has the headers of the body, which is
     not sent. An HTTP/2 request's [:authority] is given as its [Host]
     header, when it has none, and its [Cookie] fields, which HTTP/2 lets a
-    client split, as one.
+    client split, as one. A request whose [Host] is not its [:authority] gets
+    a [400] response, and does not reach the handler.
 
     A connection closes after the response to a request with both
     [Transfer-Encoding] and [Content-Length] (RFC 9112 §6.1), or to a

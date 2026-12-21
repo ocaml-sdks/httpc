@@ -411,8 +411,8 @@ module Make (C : Httpc.Client.S) = struct
         if is_retryable_status then
           let ra = Retry.retry_after_headers ~now:(t.now ()) resp.headers in
           let wait =
-            Retry.delay ?jitter:t.jitter ?retry_after:ra ~base:t.retry_base
-              ~cap:t.retry_cap attempt
+            Retry.delay ?jitter:t.jitter ?retry_after:ra ~initial:t.retry_base
+              ~max_delay:t.retry_cap (attempt + 1)
           in
           let within_budget =
             Float.is_finite wait && wait <= t.retry_cap
@@ -434,8 +434,8 @@ module Make (C : Httpc.Client.S) = struct
     if not retryable then None
     else
       let wait =
-        Retry.backoff ?jitter:t.jitter ~base:t.retry_base ~cap:t.retry_cap
-          attempt
+        Retry.backoff ?jitter:t.jitter ~initial:t.retry_base
+          ~max_delay:t.retry_cap (attempt + 1)
       in
       let within_budget =
         Float.is_finite wait && wait <= t.retry_cap

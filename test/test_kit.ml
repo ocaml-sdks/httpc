@@ -423,12 +423,24 @@ let () =
     (Redirect.next Redirect.default rreq ~status:302
        ~headers:[ ("Location", "http://a.example.test/insec") ]
     = Error `Downgrade);
-  print "retry backoff deterministic: %.2f %.2f %.2f"
-    (Retry.backoff ~jitter:Fun.id ~base:0.5 ~cap:1.5 0)
-    (Retry.backoff ~jitter:Fun.id ~base:0.5 ~cap:1.5 1)
-    (Retry.backoff ~jitter:Fun.id ~base:0.5 ~cap:1.5 2);
+  print "retry backoff deterministic: %.2f %.2f %.2f %.2f"
+    (Retry.backoff ~jitter:Fun.id ~initial:0.5 ~max_delay:1.5 1)
+    (Retry.backoff ~jitter:Fun.id ~initial:0.5 ~max_delay:1.5 2)
+    (Retry.backoff ~jitter:Fun.id ~initial:0.5 ~max_delay:1.5 3)
+    (Retry.backoff ~jitter:Fun.id ~initial:0.5 ~max_delay:1.5 1000);
+  print "retry backoff x1.5: %.2f %.2f %.2f"
+    (Retry.backoff ~jitter:Fun.id ~multiplier:1.5 ~initial:1. ~max_delay:20. 1)
+    (Retry.backoff ~jitter:Fun.id ~multiplier:1.5 ~initial:1. ~max_delay:20. 2)
+    (Retry.backoff ~jitter:Fun.id ~multiplier:1.5 ~initial:1. ~max_delay:20. 3);
+  (* The default jitter keeps 75% to 100% of the delay. *)
+  let draws =
+    List.init 200 (fun _ -> Retry.backoff ~initial:4. ~max_delay:10. 1)
+  in
+  print "retry jitter within [3, 4]: %b, varies: %b"
+    (List.for_all (fun d -> d >= 3. && d <= 4.) draws)
+    (List.exists (fun d -> d <> List.hd draws) draws);
   print "retry delay ra: %.1f"
-    (Retry.delay ~jitter:Fun.id ~retry_after:4.0 ~base:0.5 ~cap:10. 0);
+    (Retry.delay ~jitter:Fun.id ~retry_after:4.0 ~initial:0.5 ~max_delay:10. 1);
 
   print "== security & RFC edge cases";
   let raises_invalid f =
@@ -577,7 +589,7 @@ let () =
     | Ok (Some n) -> not (Headers.mem n.headers "host")
     | _ -> false);
   print "retry nan=%.1f"
-    (Retry.backoff ~jitter:Fun.id ~base:Float.nan ~cap:10. 0);
+    (Retry.backoff ~jitter:Fun.id ~initial:Float.nan ~max_delay:10. 1);
 
   print "== Cookie.Jar caps, creation order, and 32-bit-safe values";
   let ord_jar = Cookie.Jar.create () in

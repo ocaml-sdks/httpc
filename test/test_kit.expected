@@ -164,7 +164,9 @@ set_cookie: sid=xyz; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax
 302 after POST: POST body=true hdrs=[Content-Range: bytes 0-1/2; Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1; Content-Type: application/json; Content-Length: 2]
 308 after POST: POST body=true hdrs=[Content-Range: bytes 0-1/2; Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1; Content-Type: application/json; Content-Length: 2]
 downgrade refused: true
-retry backoff deterministic: 0.50 1.00 1.50
+retry backoff deterministic: 0.50 1.00 1.50 1.50
+retry backoff x1.5: 1.00 1.50 2.25
+retry jitter within [3, 4]: true, varies: true
 retry delay ra: 4.0
 == security & RFC edge cases
 reject crlf bearer=true challenge=true mt=true link=true sc_semi=true

@@ -83,12 +83,14 @@ module Make (C : Httpc.Client.S) : sig
       - [retries]: maximum number of retries on unsent errors and idempotent
         [429]/[503] responses (default [2]).
       - [retry_base] / [retry_cap]: exponential backoff parameters in seconds
-        (defaults [0.5] and [30.]). A [Retry-After] / [retry-after-ms] delay
+        (defaults [0.5] and [30.]): the first retry waits [retry_base], each
+        one after twice as long, up to [retry_cap]. A [Retry-After] / [retry-after-ms] delay
         longer than [retry_cap] is not slept; the [429]/[503] response is
         returned immediately.
       - [max_elapsed]: optional total time budget in seconds across all
         attempts and retry sleeps (no retry starts once exceeded).
-      - [jitter]: optional backoff jitter function (defaults to full jitter).
+      - [jitter]: optional backoff jitter function (by default, keeps 75% to
+        100% of the delay; see {!Navette_kit.Retry.backoff}).
       - [now]: wall-clock Unix timestamp source for cookies and HTTP-date
         [Retry-After] (defaults to [Unix.gettimeofday]).
       - [boundary]: generator for multipart boundaries (random by default).

@@ -140,8 +140,11 @@ that the request be sent again as it was, and for an API, a POST that
 became a GET may succeed without doing what was asked.
 
 `Retry` computes when, not whether: whether a method may be sent twice,
-what `Retry-After` and `retry-after-ms` ask for, and a backoff with
-jitter. What decides a retry stays with the caller, since the runners'
+what `Retry-After` and `retry-after-ms` ask for, and the runners'
+backoff: the first retry waits a given delay, each one after twice as
+long, up to a maximum, less up to a quarter at random, drawn from a
+generator seeded from the system so that clients that fail together do
+not retry together. What decides a retry stays with the caller, since the runners'
 rules know GitHub's rate limits and GraphQL's error codes, which a
 general library should not.
 

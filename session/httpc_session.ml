@@ -41,16 +41,17 @@ module Make (C : Httpc.Client.S) = struct
     prepare : (request -> request C.io) option;
   }
 
-  let make_default_boundary () =
+  (* A generator for each boundary: domains that share a session cannot
+     share one. *)
+  let default_boundary () =
     let rng = Random.State.make_self_init () in
     let hex = "0123456789abcdef" in
-    fun () ->
-      let b = Bytes.create 32 in
-      Bytes.blit_string "----Navette" 0 b 0 11;
-      for i = 11 to 31 do
-        Bytes.unsafe_set b i (String.unsafe_get hex (Random.State.int rng 16))
-      done;
-      Bytes.unsafe_to_string b
+    let b = Bytes.create 32 in
+    Bytes.blit_string "----Navette" 0 b 0 11;
+    for i = 11 to 31 do
+      Bytes.unsafe_set b i (String.unsafe_get hex (Random.State.int rng 16))
+    done;
+    Bytes.unsafe_to_string b
 
   let validate_auth = function
     | Some (`Headers hs) ->
@@ -93,7 +94,7 @@ module Make (C : Httpc.Client.S) = struct
     let custom_boundary, boundary =
       match boundary with
       | Some b -> (true, b)
-      | None -> (false, make_default_boundary ())
+      | None -> (false, default_boundary)
     in
     {
       client;
@@ -255,9 +256,12 @@ module Make (C : Httpc.Client.S) = struct
 
   let auth_header_names = function
     | Some (`Headers hs) -> List.map (fun (k, _) -> String.lowercase_ascii k) hs
-    | Some (`Basic _ | `Bearer _) | None -> []
+    | Some (`Basic _ | `Bearer _) -> [ "authorization" ]
+    | None -> []
 
-  let strip_custom_auth_if_cross_origin t ~from_url ~to_url headers =
+  (* Whatever the redirect policy's [credentials], which may be a list of the
+     caller's own. *)
+  let strip_auth_if_cross_origin t ~from_url ~to_url headers =
     match auth_header_names t.auth with
     | [] -> headers
     | names ->
@@ -277,6 +281,12 @@ module Make (C : Httpc.Client.S) = struct
             match Url.resolve ~base target with
             | Some resolved -> Ok resolved
             | None -> Error target))
+
+  (* Whether the session's credentials go with a request to [url]: only to the
+     origin of [base_url], if there is one. An absolute URL may come from a
+     response, a [Link] to the next page for instance, and lead elsewhere. *)
+  let trusted t url =
+    match t.base_url with None -> true | Some base -> Url.same_origin base url
 
   let setup_call t ~query ~headers ~body ~timeout ~deadline ~target =
     (match timeout with
@@ -330,8 +340,10 @@ module Make (C : Httpc.Client.S) = struct
                 Headers.with_defaults ~defaults:[ ("Content-Type", ct) ] headers
             | None -> headers
           in
+          let trusted = trusted t initial_url in
           let h =
             match t.auth with
+            | _ when not trusted -> h
             | None -> h
             | Some (`Basic (user, password)) ->
                 Headers.with_defaults
@@ -343,7 +355,14 @@ module Make (C : Httpc.Client.S) = struct
                   h
             | Some (`Headers hs) -> Headers.with_defaults ~defaults:hs h
           in
-          Headers.with_defaults ~defaults:t.headers h
+          let defaults =
+            if trusted then t.headers
+            else
+              List.filter
+                (fun (k, _) -> not (Redirect.is_credential t.redirects k))
+                t.headers
+          in
+          Headers.with_defaults ~defaults h
         in
         Ok
           ( initial_url,
@@ -398,7 +417,7 @@ module Make (C : Httpc.Client.S) = struct
                  (`Redirect_refused "cannot redirect a streamed request body"))
           else
             let next_headers =
-              strip_custom_auth_if_cross_origin t ~from_url:prepared.url
+              strip_auth_if_cross_origin t ~from_url:prepared.url
                 ~to_url:next_req.url next_req.headers
             in
             `Redirect ({ next_req with headers = next_headers }, next_body)

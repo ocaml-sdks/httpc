@@ -802,3 +802,74 @@ let () =
   Vrun.settle ~d:100. ();
   if List.length !Vrun.timers <> 0 then
     print "LEAKED TIMERS: %d" (List.length !Vrun.timers)
+
+let () =
+  print "== credentials stay with the origin they are for";
+  Vrun.reset ();
+  let seen (req : S.request) =
+    String.concat " "
+      (List.filter_map
+         (fun n ->
+           Option.map (fun v -> n ^ "=" ^ v) (Headers.get req.headers n))
+         [ "authorization"; "x-app"; "x-default-key"; "x-own-key"; "x-plain" ])
+  in
+  let api =
+    S.create () (fun req ->
+        if req.target = "/away" then
+          return
+            (S.response
+               ~headers:[ ("Location", "http://other.test/r") ]
+               302 Empty)
+        else return (S.response 200 (String (seen req))))
+  in
+  let other =
+    S.create () (fun req -> return (S.response 200 (String (seen req))))
+  in
+  serve_by_host [ ("api.test", api); ("other.test", other) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let show label r =
+        match r with
+        | Ok (st, b) -> print "%s: %d [%s]" label st b
+        | Error e -> print "%s: %s" label (Session.error_to_string e)
+      in
+      let headers = [ ("X-Default-Key", "dk"); ("X-Plain", "p") ] in
+      (* A policy whose list does not name the session's own credentials. *)
+      let redirects = { Redirect.default with credentials = [ "x-mine" ] } in
+      let auths =
+        [
+          ("bearer", `Bearer "tok");
+          ("basic", `Basic ("u", "p"));
+          ("headers", `Headers [ ("X-App", "a") ]);
+        ]
+      in
+      let rec each = function
+        | [] -> return ()
+        | (name, auth) :: rest ->
+            let s =
+              Session.create ~base_url:"http://api.test/" ~headers ~auth client
+            in
+            let* r = Session.get_string s "/here" in
+            show (name ^ ", base_url") r;
+            let* r = Session.get_string s "http://api.test:80/here" in
+            show (name ^ ", absolute, same origin") r;
+            let* r =
+              Session.get_string s
+                ~headers:[ ("X-Own-Key", "mine") ]
+                "http://other.test/there"
+            in
+            show (name ^ ", absolute, elsewhere") r;
+            let* r =
+              Session.get_string
+                (Session.with_ ~base_url:None s)
+                "http://other.test/there"
+            in
+            show (name ^ ", no base_url") r;
+            let* r = Session.get_string (Session.with_ ~redirects s) "/away" in
+            show (name ^ ", redirect, own policy") r;
+            each rest
+      in
+      let* () = each auths in
+      Client.close client;
+      return ());
+  Vrun.settle ()

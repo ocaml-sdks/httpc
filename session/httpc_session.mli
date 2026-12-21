@@ -30,7 +30,9 @@ module Make (C : Httpc.Client.S) : sig
         [api-key]).
 
       All credential headers — including custom [`Headers] — are automatically
-      stripped on cross-origin redirects. *)
+      stripped on cross-origin redirects, whatever the redirect policy's
+      [credentials]. With a [base_url], they go only to its origin: a request
+      to an absolute URL elsewhere is sent without them. *)
 
   type prepared_body =
     [ `Empty
@@ -71,9 +73,12 @@ module Make (C : Httpc.Client.S) : sig
 
       - [base_url]: optional absolute base URL used to resolve relative URLs.
       - [headers]: default headers merged into every request (per-request
-        headers win).
-      - [auth]: credentials sent with requests and automatically stripped
-        across origins on redirects.
+        headers win). Those that hold a credential, by the redirect policy's
+        [credentials], follow the rule of [auth].
+      - [auth]: credentials sent with requests, to the origin of [base_url]
+        only if there is one, and automatically stripped across origins on
+        redirects. To send credentials elsewhere, give them in the request's
+        own [headers], or use a session without [base_url].
       - [cookies]: optional {!Navette_kit.Cookie.Jar.jar}; cookies are stored
         from every response (redirects included) and attached to matching
         requests.

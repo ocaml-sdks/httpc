@@ -51,3 +51,19 @@ session.send sse: hello,world
 idle_timeout pause: c1=true aborted_mid_pause=true c2=timeout
 io.with_timeout: slow=true fast=fast
 io.semaphore: done=5 peak=2
+== credentials stay with the origin they are for
+bearer, base_url: 200 [authorization=Bearer tok x-default-key=dk x-plain=p]
+bearer, absolute, same origin: 200 [authorization=Bearer tok x-default-key=dk x-plain=p]
+bearer, absolute, elsewhere: 200 [x-own-key=mine x-plain=p]
+bearer, no base_url: 200 [authorization=Bearer tok x-default-key=dk x-plain=p]
+bearer, redirect, own policy: 200 [x-default-key=dk x-plain=p]
+basic, base_url: 200 [authorization=Basic dTpw x-default-key=dk x-plain=p]
+basic, absolute, same origin: 200 [authorization=Basic dTpw x-default-key=dk x-plain=p]
+basic, absolute, elsewhere: 200 [x-own-key=mine x-plain=p]
+basic, no base_url: 200 [authorization=Basic dTpw x-default-key=dk x-plain=p]
+basic, redirect, own policy: 200 [x-default-key=dk x-plain=p]
+headers, base_url: 200 [x-app=a x-default-key=dk x-plain=p]
+headers, absolute, same origin: 200 [x-app=a x-default-key=dk x-plain=p]
+headers, absolute, elsewhere: 200 [x-own-key=mine x-plain=p]
+headers, no base_url: 200 [x-app=a x-default-key=dk x-plain=p]
+headers, redirect, own policy: 200 [x-default-key=dk x-plain=p]

@@ -290,7 +290,9 @@ module Make (C : Httpc.Client.S) : sig
       - its status is 2xx;
       - it has an [ETag] or a [Last-Modified] header;
       - it has neither [Cache-Control: no-store] nor [Vary: *];
-      - it did not come from another URL, after a redirect.
+      - it did not come after a redirect;
+      - the cookies did not change since the call, as when a response that is
+        retried sets one.
 
       With a [prepare] function, the response must have an [ETag]. The session
       cannot tell which user a request is for when [prepare] adds the

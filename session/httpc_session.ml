@@ -545,16 +545,25 @@ module Make (C : Httpc.Client.S) = struct
       in
       if within_budget then Some wait else None
 
-  let prepare_attempt t ~initial_url ~meth ~url ~headers ~body =
+  (* How a request came to its URL: the call's own, or a redirect's. Once a
+     redirect has left the origin, one that comes back is not trusted: the
+     other origin chose the URL. *)
+  type via = Call | Redirected | Crossed
+
+  let via_redirect via ~initial_url ~url =
+    if via = Crossed || not (Url.same_origin initial_url url) then Crossed
+    else Redirected
+
+  let jar_cookie t ~url =
+    Option.bind t.cookies (fun jar ->
+        Cookie.Jar.header jar ~now:(t.now ()) ~url)
+
+  let prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~cookie ~body =
     let hdrs_with_cookies =
-      match t.cookies with
-      | None -> headers
-      | Some jar -> (
-          match Cookie.Jar.header jar ~now:(t.now ()) ~url with
-          | None -> headers
-          | Some cookie_val ->
-              if Headers.mem headers "cookie" then headers
-              else Headers.add headers "Cookie" cookie_val)
+      match cookie with
+      | Some c when not (Headers.mem headers "cookie") ->
+          Headers.add headers "Cookie" c
+      | _ -> headers
     in
     let pre =
       {
@@ -565,7 +574,9 @@ module Make (C : Httpc.Client.S) = struct
         body;
         (* Where the session sends its own credentials: the origin of
            [base_url], and not past a redirect to another origin. *)
-        trusted = trusted t initial_url && Url.same_origin initial_url url;
+        trusted =
+          trusted t initial_url && via <> Crossed
+          && Url.same_origin initial_url url;
       }
     in
     match t.prepare with Some p -> p pre | None -> return pre
@@ -574,8 +585,19 @@ module Make (C : Httpc.Client.S) = struct
     Error
       (`Http { Httpc.Client.sent = false; reused = false; reason = `Timeout })
 
-  let request t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
-      ?idempotent ?decompress meth target f =
+  (* What a stored response needs: the jar's cookies that its key holds, and
+     its validators. They go with the request only as long as it is the one
+     that the key describes: to the call's own URL, and with these cookies,
+     which a redirect or a response that is retried may change. *)
+  type conditional = {
+    for_cookie : string option;
+    validators : (string * string) list;
+  }
+
+  (* [f] is told whether the response is to the request that [conditional]
+     describes. *)
+  let request_conditional t ?(query = []) ?(headers = []) ?(body = Empty)
+      ?timeout ?deadline ?idempotent ?decompress ?conditional meth target f =
     match setup_call t ~query ~headers ~body ~timeout ~deadline ~target with
     | Error _ as e -> return e
     | Ok
@@ -585,12 +607,20 @@ module Make (C : Httpc.Client.S) = struct
           remaining_head_timeout,
           remaining_deadline,
           remaining_budget ) ->
-        let rec step ~redirects_left ~attempt ~meth ~url ~headers ~body =
+        let rec step ~via ~redirects_left ~attempt ~meth ~url ~headers ~body =
           match remaining_head_timeout () with
           | Some rem when rem <= 0. -> return timeout_error
           | _ -> (
+              let cookie = jar_cookie t ~url in
+              let described, validators =
+                match conditional with
+                | Some c when via = Call && c.for_cookie = cookie ->
+                    (true, c.validators)
+                | _ -> (false, [])
+              in
               let* prepared =
-                prepare_attempt t ~initial_url ~meth ~url ~headers ~body
+                prepare_attempt t ~initial_url ~via ~meth ~url
+                  ~headers:(headers @ validators) ~cookie ~body
               in
               let eff_idem =
                 match idempotent with
@@ -626,7 +656,7 @@ module Make (C : Httpc.Client.S) = struct
                         | `Retry wait -> return (`Retry wait)
                         | `Deliver ->
                             let* v =
-                              f
+                              f ~described
                                 {
                                   status = resp.status;
                                   headers = resp.headers;
@@ -639,14 +669,16 @@ module Make (C : Httpc.Client.S) = struct
                   match outcome with
                   | Ok (`Done res) -> return res
                   | Ok (`Redirect (next_req, next_body)) ->
-                      step ~redirects_left:(redirects_left - 1) ~attempt:0
+                      step
+                        ~via:(via_redirect via ~initial_url ~url:next_req.url)
+                        ~redirects_left:(redirects_left - 1) ~attempt:0
                         ~meth:next_req.meth ~url:next_req.url
                         ~headers:next_req.headers ~body:next_body
                   | Ok (`Retry wait) ->
                       notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                       let* () = C.Io.sleep t.client wait in
-                      step ~redirects_left ~attempt:(attempt + 1) ~meth ~url
-                        ~headers ~body
+                      step ~via ~redirects_left ~attempt:(attempt + 1) ~meth
+                        ~url ~headers ~body
                   | Error e -> (
                       match
                         can_retry_error t ~attempt ~orig_body:body
@@ -656,11 +688,16 @@ module Make (C : Httpc.Client.S) = struct
                       | Some wait ->
                           notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                           let* () = C.Io.sleep t.client wait in
-                          step ~redirects_left ~attempt:(attempt + 1) ~meth ~url
-                            ~headers ~body)))
+                          step ~via ~redirects_left ~attempt:(attempt + 1) ~meth
+                            ~url ~headers ~body)))
         in
-        step ~redirects_left:t.redirects.max ~attempt:0 ~meth ~url:initial_url
-          ~headers:initial_headers ~body:initial_body
+        step ~via:Call ~redirects_left:t.redirects.max ~attempt:0 ~meth
+          ~url:initial_url ~headers:initial_headers ~body:initial_body
+
+  let request t ?query ?headers ?body ?timeout ?deadline ?idempotent ?decompress
+      meth target f =
+    request_conditional t ?query ?headers ?body ?timeout ?deadline ?idempotent
+      ?decompress meth target (fun ~described:_ resp -> f resp)
 
   let send t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
       ?idempotent ?decompress meth target =
@@ -673,12 +710,14 @@ module Make (C : Httpc.Client.S) = struct
           remaining_head_timeout,
           remaining_deadline,
           remaining_budget ) ->
-        let rec step ~redirects_left ~attempt ~meth ~url ~headers ~body =
+        let rec step ~via ~redirects_left ~attempt ~meth ~url ~headers ~body =
           match remaining_head_timeout () with
           | Some rem when rem <= 0. -> return timeout_error
           | _ -> (
+              let cookie = jar_cookie t ~url in
               let* prepared =
-                prepare_attempt t ~initial_url ~meth ~url ~headers ~body
+                prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~cookie
+                  ~body
               in
               let eff_idem =
                 match idempotent with
@@ -721,15 +760,18 @@ module Make (C : Httpc.Client.S) = struct
                           return err
                       | `Redirect (next_req, next_body) ->
                           C.Body.abort resp.body;
-                          step ~redirects_left:(redirects_left - 1) ~attempt:0
+                          step
+                            ~via:
+                              (via_redirect via ~initial_url ~url:next_req.url)
+                            ~redirects_left:(redirects_left - 1) ~attempt:0
                             ~meth:next_req.meth ~url:next_req.url
                             ~headers:next_req.headers ~body:next_body
                       | `Retry wait ->
                           C.Body.abort resp.body;
                           notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                           let* () = C.Io.sleep t.client wait in
-                          step ~redirects_left ~attempt:(attempt + 1) ~meth ~url
-                            ~headers ~body
+                          step ~via ~redirects_left ~attempt:(attempt + 1) ~meth
+                            ~url ~headers ~body
                       | `Deliver ->
                           return
                             (Ok
@@ -748,11 +790,11 @@ module Make (C : Httpc.Client.S) = struct
                       | Some wait ->
                           notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                           let* () = C.Io.sleep t.client wait in
-                          step ~redirects_left ~attempt:(attempt + 1) ~meth ~url
-                            ~headers ~body)))
+                          step ~via ~redirects_left ~attempt:(attempt + 1) ~meth
+                            ~url ~headers ~body)))
         in
-        step ~redirects_left:t.redirects.max ~attempt:0 ~meth ~url:initial_url
-          ~headers:initial_headers ~body:initial_body
+        step ~via:Call ~redirects_left:t.redirects.max ~attempt:0 ~meth
+          ~url:initial_url ~headers:initial_headers ~body:initial_body
 
   let string_result res =
     match res with
@@ -787,25 +829,25 @@ module Make (C : Httpc.Client.S) = struct
         | Error _ -> get_uncached t ?query ?headers ?max ?timeout url
         | Ok (url', headers', _, _, _, _) ->
             (* The jar's cookies tell users apart as credentials do. *)
+            let for_cookie = jar_cookie t ~url:url' in
             let cookie =
-              match t.cookies with
-              | Some jar -> (
-                  match Cookie.Jar.header jar ~now:(t.now ()) ~url:url' with
-                  | Some c -> [ ("cookie", c) ]
-                  | None -> [])
-              | None -> []
+              match for_cookie with Some c -> [ ("cookie", c) ] | None -> []
             in
             let key = Cache.key ~url:url' (headers' @ cookie) in
-            (* A response worth keeping: not one from elsewhere after a
-               redirect, nor one that varies on anything ([Vary: *]). A
-               [prepare] hook may add credentials that the key cannot
+            (* A [prepare] hook may add credentials that the key cannot
                hold, as a signer's change at each attempt: then only an
                [ETag], which names a representation, says that a 304 is
                about the same one, where [If-Modified-Since] would take
-               another user's version as unchanged. *)
+               another user's version as unchanged. Another session, without
+               a hook, may have stored the entry. *)
+            let names_version headers =
+              Option.is_none t.prepare
+              || Option.is_some (Headers.get headers "etag")
+            in
+            (* A response worth keeping: not one that varies on anything
+               ([Vary: *]). *)
             let keep (resp : response) =
-              resp.url = url'
-              && Conditional.storable ~status:resp.status resp.headers
+              Conditional.storable ~status:resp.status resp.headers
               && (not
                     (List.exists
                        (fun v ->
@@ -813,15 +855,15 @@ module Make (C : Httpc.Client.S) = struct
                            (fun s -> String.trim s = "*")
                            (String.split_on_char ',' v))
                        (Headers.get_all resp.headers "vary")))
-              && (Option.is_none t.prepare
-                 || Option.is_some (Headers.get resp.headers "etag"))
+              && names_version resp.headers
             in
-            let fits (e : Cache.entry) =
+            let usable (e : Cache.entry) =
               String.length e.body <= Option.value max ~default:max_int
+              && names_version e.headers
             in
             let entry =
               match Cache.find cache key with
-              | Some e when fits e -> Some e
+              | Some e when usable e -> Some e
               | _ -> None
             in
             let validators =
@@ -830,10 +872,11 @@ module Make (C : Httpc.Client.S) = struct
               | None -> []
             in
             let* res =
-              request t ?query ~headers:(own @ validators) ?timeout `GET url
-                (fun resp ->
+              request_conditional t ?query ~headers:own ?timeout
+                ~conditional:{ for_cookie; validators } `GET url
+                (fun ~described resp ->
                   match entry with
-                  | Some e when resp.status = 304 && resp.url = url' ->
+                  | Some e when resp.status = 304 && described ->
                       let e =
                         {
                           e with
@@ -846,7 +889,7 @@ module Make (C : Httpc.Client.S) = struct
                   | _ ->
                       let* body = C.Body.to_string ?max resp.body in
                       (match body with
-                      | Ok body when keep resp ->
+                      | Ok body when described && keep resp ->
                           Cache.add cache key
                             {
                               status = resp.status;

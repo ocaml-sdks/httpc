@@ -151,6 +151,32 @@ redirect elsewhere again: 200 [data of nobody]
 vary *: 200 [data of nobody]
   app.test/vary: ims=- inm=- who=nobody
 vary * again: 200 [data of nobody]
+== response cache, a request that changes on the way
+  /self: ims=- inm=- who=nobody
+  /self: ims=- inm=- who=user=alice
+a redirect sets a cookie: 200 [data of user=alice]
+  /self: ims=- inm=- who=nobody
+  /self: ims=- inm=- who=user=alice
+another user: 200 [data of user=alice]
+  /busy: ims=- inm=- who=nobody
+  /busy: ims=- inm=- who=user=bob
+a retry sets a cookie: 200 [data of user=bob]
+  /busy: ims=- inm=- who=nobody
+another user: 200 [data of nobody]
+  /page: ims=- inm=- who=nobody
+no hook: 200 [data of nobody]
+  /page: ims=- inm=- who=Bearer eve
+a hook, no ETag: 200 [data of Bearer eve]
+  /moves: ims=- inm=- who=nobody
+before the move: 200 [data of nobody]
+  /moves: ims=- inm="v" who=nobody
+stored: 200 [data of nobody]
+  /moves: ims=- inm="v" who=nobody
+  /new: ims=- inm=- who=nobody
+moved: 200 [data of nobody]
+  /moves: ims=- inm="v" who=nobody
+  /new: ims=- inm=- who=nobody
+moved, again: 200 [data of nobody]
 == prepare hook, trusted
   prepare http://api.test/here trusted=true
   api.test/here auth=Bearer fresh
@@ -160,6 +186,13 @@ base_url: 200
   prepare http://other.test/x trusted=false
   other.test/x auth=-
 redirect elsewhere: 200
+  prepare http://api.test/around trusted=true
+  api.test/around auth=Bearer fresh
+  prepare http://other.test/back trusted=false
+  other.test/back auth=-
+  prepare http://api.test/y trusted=false
+  api.test/y auth=-
+elsewhere and back: 200
   prepare http://other.test/direct trusted=false
   other.test/direct auth=-
 absolute elsewhere: 200

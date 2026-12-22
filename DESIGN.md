@@ -305,7 +305,8 @@ name.
 its limit:
 
 - `queue_timeout`, off by default, for the wait for a place, which never
-  ends if an HTTP/2 server allows no stream;
+  ends if an HTTP/2 server allows no stream; if the request is sent again,
+  both waits together, without the time in between;
 - `connect_timeout` (20 s), for a new connection's TCP and TLS, and a
   proxy's tunnel;
 - `response_timeout` (60 s), for the time without progress until the
@@ -1276,8 +1277,11 @@ does.
   an `ETag` is kept. An `ETag` names one representation, and a server
   compares it; `If-Modified-Since` only asks whether something changed
   since a date, and another user's version, as old, would pass. A
-  response that came from another URL after a redirect, or that says
-  `Vary: *`, is not kept either. Only
+  response that came after a redirect, or after a retry once a response has
+  changed the cookies, is not kept, as it may be another user's than the
+  key's; one that says `Vary: *` is not either. The validators go only
+  with the request that the key describes: followed through a redirect,
+  they could bring a 304 for another page. Only
   `get_string` uses the cache: a cached response has no connection
   behind its body, which `request` and `send` give as a `C.Body.t`. The
   store is an immutable map in an `Atomic`, as the cookie jar is, and

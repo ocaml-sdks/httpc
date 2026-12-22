@@ -1153,6 +1153,83 @@ let () =
       return ());
   Vrun.settle ()
 
+(* What a stored response needs does not change under it: a redirect or a
+   retry that sets a cookie does not store one user's page for another, a
+   session with a hook does not use an entry without an ETag, and a URL that
+   begins to redirect is not answered with a 304. *)
+let () =
+  print "== response cache, a request that changes on the way";
+  Vrun.reset ();
+  let moved = ref false and busy = ref true in
+  let app =
+    S.create () (fun req ->
+        let h = Headers.get req.headers in
+        let who =
+          match (h "authorization", h "cookie") with
+          | Some a, _ -> a
+          | None, Some c -> c
+          | None, None -> "nobody"
+        in
+        let ims = h "if-modified-since" and inm = h "if-none-match" in
+        print "  %s: ims=%s inm=%s who=%s" req.target
+          (Option.value ims ~default:"-")
+          (Option.value inm ~default:"-")
+          who;
+        let page v = S.response ~headers:v 200 (String ("data of " ^ who)) in
+        let dated = [ ("last-modified", "Tue, 01 Dec 2026 10:00:00 GMT") ] in
+        return
+          (match req.target with
+          | "/self" when who = "nobody" ->
+              S.response
+                ~headers:[ ("location", "/self"); ("set-cookie", "user=alice") ]
+                302 Empty
+          | "/busy" when !busy ->
+              busy := false;
+              S.response
+                ~headers:[ ("retry-after", "1"); ("set-cookie", "user=bob") ]
+                503 Empty
+          | "/moves" when !moved ->
+              S.response ~headers:[ ("location", "/new") ] 302 Empty
+          | _ when ims <> None || inm <> None -> S.response 304 Empty
+          | "/moves" | "/new" -> page [ ("etag", "\"v\"") ]
+          | _ -> page dated))
+  in
+  serve_by_host [ ("app.test", app) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let cache = Httpc_session.Cache.create () in
+      let session () =
+        Session.create ~base_url:"http://app.test/"
+          ~cookies:(Cookie.Jar.create ()) ~cache ~retries:1 ~now:Vrun.now client
+      in
+      let get s label url =
+        let* r = Session.get_string s url in
+        (match r with
+        | Ok (st, b) -> print "%s: %d [%s]" label st b
+        | Error e -> print "%s: %s" label (Session.error_to_string e));
+        return ()
+      in
+      let* () = get (session ()) "a redirect sets a cookie" "/self" in
+      let* () = get (session ()) "another user" "/self" in
+      let* () = get (session ()) "a retry sets a cookie" "/busy" in
+      let* () = get (session ()) "another user" "/busy" in
+      let plain = Session.create ~base_url:"http://app.test/" ~cache client in
+      let* () = get plain "no hook" "/page" in
+      let hook (r : Session.request) =
+        return { r with headers = ("Authorization", "Bearer eve") :: r.headers }
+      in
+      let* () =
+        get (Session.with_ ~prepare:hook plain) "a hook, no ETag" "/page"
+      in
+      let* () = get plain "before the move" "/moves" in
+      let* () = get plain "stored" "/moves" in
+      moved := true;
+      let* () = get plain "moved" "/moves" in
+      let* () = get plain "moved, again" "/moves" in
+      Client.close client;
+      return ());
+  Vrun.settle ()
+
 (* The prepare hook knows where the session's own credentials go: a hook
    that adds a token only when [trusted] sends none past a redirect to
    another origin, nor to an absolute URL outside [base_url]. *)
@@ -1168,6 +1245,10 @@ let () =
           | "/away" ->
               S.response
                 ~headers:[ ("location", "http://other.test/x") ]
+                302 Empty
+          | "/around" ->
+              S.response
+                ~headers:[ ("location", "http://other.test/back") ]
                 302 Empty
           | "/back" ->
               S.response
@@ -1198,6 +1279,7 @@ let () =
       in
       let* () = get s "base_url" "/here" in
       let* () = get s "redirect elsewhere" "/away" in
+      let* () = get s "elsewhere and back" "/around" in
       let* () = get s "absolute elsewhere" "http://other.test/direct" in
       let no_base = Session.with_ ~base_url:None s in
       let* () =

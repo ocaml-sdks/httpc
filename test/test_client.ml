@@ -2774,6 +2774,31 @@ let () =
       let* () = p1 in
       Vrun.return ());
 
+  test "deadlines of their own leave no timer behind"
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    (fun client ->
+      serve2 (fun _ _ reqd -> respond2 reqd `OK "ok");
+      let rec go i =
+        if i > 12 then Vrun.return ()
+        else
+          let* _ =
+            Client.with_response client
+              ~deadline:(100. +. float_of_int i)
+              {
+                meth = `GET;
+                url = "http://example.test/";
+                headers = [];
+                body = Empty;
+              }
+              (fun resp -> Client.Body.to_string resp.body)
+          in
+          go (i + 1)
+      in
+      let* () = go 1 in
+      print "timers pending after 12 requests, each with its deadline: %d"
+        (List.length (List.filter (fun (at, _, _) -> at > 50.) !Vrun.timers));
+      Vrun.return ());
+
   test "Client.stats counters across connect_failures, failures, and retired"
     ~config:
       {

@@ -675,6 +675,14 @@ module Make (R : RUNNER) = struct
         Hashtbl.remove t.deadlines k)
       empty
 
+  (* The durations that the client's own timers use, request after
+     request. *)
+  let configured t d =
+    let c = t.config in
+    d = c.response_timeout || d = c.read_timeout || d = c.queue_timeout
+    || d = c.connect_timeout || d = c.ping_timeout || d = c.idle_timeout
+    || d = c.http2_idle_timeout
+
   (* As [R.timer t.scope]. Durations of all sorts, which a caller may give,
      would make as many queues: past a few, they get a timer each. *)
   let deadline t duration on_expiry =
@@ -714,8 +722,13 @@ module Make (R : RUNNER) = struct
                 if
                   (* Keep the timer armed while the client still has open
                    connections so back-to-back serial requests reuse the same
-                   timer without spawning and cancelling one per request. *)
-                  t.closing || connections t = 0
+                   timer without spawning and cancelling one per request; but
+                   only for the configuration's durations: one that a caller
+                   gives, such as a deadline, may never come again, and would
+                   keep a place in the table. *)
+                  t.closing
+                  || connections t = 0
+                  || not (configured t q.duration)
                 then (
                   q.armed <- false;
                   q.cancel_timer ();

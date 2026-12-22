@@ -522,6 +522,9 @@ r2(stall,0.2s): timeout (on a reused connection) (t=0.2)
 r3(mid,1.0s): ok mid (t=0.3)
 r1(stall,1.0s): timeout (t=1.0)
 connections opened: 1, open: 1, requests: 4, reused: 3
+== deadlines of their own leave no timer behind
+timers pending after 12 requests, each with its deadline: 3
+connections opened: 1, open: 1, requests: 12, reused: 11
 == Client.stats counters across connect_failures, failures, and retired
 stats: opened=4 connect_failures=1 failures=0 retired=1
 connections opened: 4, open: 1, connect failures: 1, retired: 1, requests: 4, reused: 1

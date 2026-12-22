@@ -216,6 +216,30 @@ let () =
   run c server;
   print "sent: %b, closed: %b" (C.sent r2) (C.is_closed c)
 
+(* A request made as the first one's response ends, within httpun's own call,
+   before httpun knows that the connection closes: it waits behind the first
+   one, and httpun does not report it. *)
+let () =
+  print "== closed with a request behind another one";
+  let server =
+    Server.create (fun reqd ->
+        respond ~headers:[ ("Connection", "close") ] reqd `OK "first")
+  in
+  let c = C.create () in
+  let r = ref None in
+  r :=
+    Some
+      (get c ~target:"/1" ~on_error:report_error (fun _ ->
+           read_all (Option.get !r) (fun body ->
+               print "body: %s" body;
+               let r2 =
+                 get c ~target:"/2" ~on_error:report_error (fun _ -> ())
+               in
+               C.close_body r2)));
+  C.close_body (Option.get !r);
+  run c server;
+  print "closed: %b" (C.is_closed c)
+
 (* A write fails: its bytes may have left, so the request counts as sent;
    the error comes once the reading ends. *)
 let () =
@@ -368,6 +392,35 @@ let () =
   C.close_body (Option.get !r);
   run c s;
   print "closed: %b, can take: %b" (C.is_closed c) (C.can_take c)
+
+(* The same, just after the response, before the reading loop closes the
+   connection: it takes no request, and says that it never will. *)
+let () =
+  print "== Connection: close, before the reading loop goes on";
+  let state c = Printf.sprintf "%b, %b" (C.can_take c) (C.is_spent c) in
+  let try_ headers =
+    let s = Server.create (fun reqd -> respond ~headers reqd `OK "bye") in
+    let c = C.create () in
+    let r = ref None in
+    r := Some (get c ~target:"/" (fun _ -> read_all (Option.get !r) ignore));
+    C.close_body (Option.get !r);
+    let during = state c in
+    (match C.next_write c with
+    | `Write strings ->
+        List.iter (Server.input s) strings;
+        C.write_done c
+    | `Yield | `Close -> ());
+    (match C.next_read c with
+    | `Read (buf, off, len) ->
+        let data = Server.take s len in
+        Bigstringaf.blit_from_string data ~src_off:0 buf ~dst_off:off
+          ~len:(String.length data);
+        C.read_done c (String.length data)
+    | `Yield | `Close -> ());
+    print "can take, spent: during the request %s; after it %s" during (state c)
+  in
+  try_ [];
+  try_ [ ("Connection", "close") ]
 
 (* TLS *)
 

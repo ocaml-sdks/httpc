@@ -1188,6 +1188,12 @@ let () =
               S.response
                 ~headers:[ ("retry-after", "1"); ("set-cookie", "user=bob") ]
                 503 Empty
+          | "/lies" when !busy ->
+              busy := false;
+              S.response
+                ~headers:[ ("retry-after", "1"); ("set-cookie", "user=bob") ]
+                503 Empty
+          | "/lies" when who <> "nobody" -> S.response 304 Empty
           | "/moves" when !moved ->
               S.response ~headers:[ ("location", "/new") ] 302 Empty
           | _ when ims <> None || inm <> None -> S.response 304 Empty
@@ -1213,6 +1219,9 @@ let () =
       let* () = get (session ()) "another user" "/self" in
       let* () = get (session ()) "a retry sets a cookie" "/busy" in
       let* () = get (session ()) "another user" "/busy" in
+      let* () = get (session ()) "stored for nobody" "/lies" in
+      busy := true;
+      let* () = get (session ()) "bob, and a 304 not asked for" "/lies" in
       let plain = Session.create ~base_url:"http://app.test/" ~cache client in
       let* () = get plain "no hook" "/page" in
       let hook (r : Session.request) =

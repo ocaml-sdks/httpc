@@ -11,6 +11,12 @@ listen stopped
 == records in many segments
 200, the same bytes back: true
 listen stopped
+== a handshake in many segments
+200, http1 https=true /small
+listen stopped
+== a write that gives up twice
+client: 16384 bytes written, asked for 16384, 16384, 16384
+server: 16384 bytes written, asked for 16384, 16384, 16384
 == a large write to a slow reader
 all the bytes came: true, to the end: true
 == behind a proxy that runs TLS: tls_proxy

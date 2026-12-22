@@ -72,6 +72,10 @@ val openssl : Ssl.context -> Openssl.config
 
 module Runner : module type of Httpc_eio.Make_runner (Openssl)
 
+val write_record : _ Eio.Flow.sink -> Cstruct.t list -> int
+(** Writes the first bytes, a TLS record at most, to eio-ssl's flow, again if
+    it gives up. *)
+
 (**/**)
 
 type t

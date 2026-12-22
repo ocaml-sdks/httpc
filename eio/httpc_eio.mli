@@ -149,7 +149,9 @@ val create :
 
     [getaddrinfo] cannot be interrupted. If a request times out or is
     cancelled while a name is being resolved, neither the request nor the end
-    of [sw] waits for it: its thread ends later, by itself. *)
+    of [sw] waits for it: its thread ends later, by itself. But OCaml ends a
+    domain once its threads have ended: if the client is in another domain
+    than the main one, the end of that domain waits. *)
 
 include Httpc.Client.S with type 'a io = 'a and type t := t
 

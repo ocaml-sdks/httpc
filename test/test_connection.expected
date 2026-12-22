@@ -26,6 +26,10 @@ closed: true
 body: first
 error: the connection closed before the response
 sent: true, closed: true
+== closed with a request behind another one
+body: first
+error: the connection closed before the response (the request was not sent)
+closed: true
 == a write fails
 sent: true, can take: false
 error: write: broken pipe
@@ -51,6 +55,9 @@ closed: true, can take: false
 == Connection: close
 body: bye
 closed: true, can take: false
+== Connection: close, before the reading loop goes on
+can take, spent: during the request false, false; after it true, false
+can take, spent: during the request false, false; after it false, true
 == TLS
 ready before the handshake: false
 ready after it: true (no failure)

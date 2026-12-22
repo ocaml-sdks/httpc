@@ -68,6 +68,9 @@ val secured :
   Eio.Flow.two_way_ty Eio.Resource.t
 (** The flow that the server uses, over eio-ssl's. *)
 
+val write_record : _ Eio.Flow.sink -> Cstruct.t list -> int
+(** As [Httpc_eio_ssl]'s. *)
+
 (**/**)
 
 type t

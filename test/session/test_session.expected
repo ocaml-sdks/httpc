@@ -163,6 +163,11 @@ another user: 200 [data of user=alice]
 a retry sets a cookie: 200 [data of user=bob]
   /busy: ims=- inm=- who=nobody
 another user: 200 [data of nobody]
+  /lies: ims=- inm=- who=nobody
+stored for nobody: 200 [data of nobody]
+  /lies: ims=Tue, 01 Dec 2026 10:00:00 GMT inm=- who=nobody
+  /lies: ims=- inm=- who=user=bob
+bob, and a 304 not asked for: 304 []
   /page: ims=- inm=- who=nobody
 no hook: 200 [data of nobody]
   /page: ims=- inm=- who=Bearer eve

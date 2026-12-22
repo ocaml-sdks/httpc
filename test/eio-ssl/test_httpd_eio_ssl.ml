@@ -141,58 +141,93 @@ let () =
       Httpc_eio_ssl.close c);
   (* eio-ssl gives up after 64 waits for the socket: a record of 12 KB in
      segments of 100 bytes makes it wait more. *)
+  let through_segments ~size ~meth ~body ~path ~show =
+    with_server ~net ~clock ~context:ctx_h1
+      ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
+      (fun ~sw ~port ~server:_ ->
+        let relay =
+          Eio.Net.listen ~sw ~backlog:1 net
+            (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+        in
+        let relay_port =
+          match Eio.Net.listening_addr relay with
+          | `Tcp (_, p) -> p
+          | _ -> assert false
+        in
+        Eio.Fiber.fork_daemon ~sw (fun () ->
+            let near, _ = Eio.Net.accept ~sw relay in
+            let far =
+              Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+            in
+            Eio.Net.setsockopt near Eio.Net.Sockopt.TCP_NODELAY true;
+            Eio.Net.setsockopt far Eio.Net.Sockopt.TCP_NODELAY true;
+            let pump from into =
+              let buf = Cstruct.create size in
+              try
+                while true do
+                  let n = Eio.Flow.single_read from buf in
+                  Eio.Flow.write into [ Cstruct.sub buf 0 n ];
+                  Eio.Time.sleep clock 0.001
+                done
+              with End_of_file | Eio.Io _ -> ()
+            in
+            Eio.Fiber.both (fun () -> pump near far) (fun () -> pump far near);
+            `Stop_daemon);
+        let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
+        (match
+           Httpc_eio_ssl.send c
+             {
+               meth;
+               url = Printf.sprintf "https://127.0.0.1:%d%s" relay_port path;
+               headers = [];
+               body;
+             }
+         with
+        | Error e -> print "err: %s" (C.error_to_string e)
+        | Ok resp -> (
+            match Httpc_eio_ssl.Body.to_string resp.body with
+            | Ok b -> print "%d, %s" resp.status (show b)
+            | Error e -> print "body err: %s" (C.error_to_string e)));
+        Httpc_eio_ssl.close c)
+  in
   print "== records in many segments";
-  with_server ~net ~clock ~context:ctx_h1
-    ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
-    (fun ~sw ~port ~server:_ ->
-      let relay =
-        Eio.Net.listen ~sw ~backlog:1 net (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+  let sent = String.init 12_000 (fun i -> Char.chr (97 + (i mod 26))) in
+  through_segments ~size:100 ~meth:`POST ~body:(String sent) ~path:"/echo"
+    ~show:(fun b ->
+      Printf.sprintf "the same bytes back: %b" (String.ends_with ~suffix:sent b));
+  print "== a handshake in many segments";
+  through_segments ~size:3 ~meth:`GET ~body:Empty ~path:"/small" ~show:Fun.id;
+  (* A write that gives up, as a record that leaves in many segments may, goes
+     on with the same bytes. *)
+  print "== a write that gives up twice";
+  let module Tired = struct
+    type t = { mutable left : int; mutable asked : string list }
+
+    let single_write t bufs =
+      let s = Cstruct.copyv bufs in
+      t.asked <- s :: t.asked;
+      if t.left > 0 then (
+        t.left <- t.left - 1;
+        raise Eio_ssl.Exn.Too_many_polls);
+      String.length s
+
+    let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
+  end in
+  List.iter
+    (fun (name, write) ->
+      let t = { Tired.left = 2; asked = [] } in
+      let flow = Eio.Resource.T (t, Eio.Flow.Pi.sink (module Tired)) in
+      let n =
+        write flow [ Cstruct.empty; Cstruct.of_string (String.make 20_000 'x') ]
       in
-      let relay_port =
-        match Eio.Net.listening_addr relay with
-        | `Tcp (_, p) -> p
-        | _ -> assert false
-      in
-      Eio.Fiber.fork_daemon ~sw (fun () ->
-          let near, _ = Eio.Net.accept ~sw relay in
-          let far =
-            Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
-          in
-          Eio.Net.setsockopt near Eio.Net.Sockopt.TCP_NODELAY true;
-          Eio.Net.setsockopt far Eio.Net.Sockopt.TCP_NODELAY true;
-          let pump from into =
-            let buf = Cstruct.create 100 in
-            try
-              while true do
-                let n = Eio.Flow.single_read from buf in
-                Eio.Flow.write into [ Cstruct.sub buf 0 n ];
-                Eio.Time.sleep clock 0.001
-              done
-            with End_of_file | Eio.Io _ -> ()
-          in
-          Eio.Fiber.both (fun () -> pump near far) (fun () -> pump far near);
-          `Stop_daemon);
-      let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
-      let sent = String.init 12_000 (fun i -> Char.chr (97 + (i mod 26))) in
-      (match
-         Httpc_eio_ssl.send c
-           {
-             meth = `POST;
-             url = Printf.sprintf "https://127.0.0.1:%d/echo" relay_port;
-             headers = [];
-             body = String sent;
-           }
-       with
-      | Error e -> print "err: %s" (C.error_to_string e)
-      | Ok resp -> (
-          match Httpc_eio_ssl.Body.to_string resp.body with
-          | Ok b ->
-              print "%d, the same bytes back: %b" resp.status
-                (String.ends_with ~suffix:sent b)
-          | Error e -> print "body err: %s" (C.error_to_string e)));
-      Httpc_eio_ssl.close c);
-  (* A client that reads slowly, over small buffers: the write of a large
-     piece waits more than 64 times. *)
+      print "%s: %d bytes written, asked for %s" name n
+        (String.concat ", "
+           (List.rev_map (fun s -> string_of_int (String.length s)) t.asked)))
+    [
+      ("client", fun f -> Httpc_eio_ssl.write_record f);
+      ("server", fun f -> Httpd_eio_ssl.write_record f);
+    ];
+  (* A client that reads slowly, over small buffers. *)
   print "== a large write to a slow reader";
   let piece = String.init 4_000_000 (fun i -> Char.chr (97 + (i mod 26))) in
   Eio.Switch.run (fun sw ->

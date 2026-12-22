@@ -230,3 +230,12 @@ prepare: timeout sent=false after 0.1s
   got /user/bob
   /user/ validator="1"
   got /user/
+== sent, over the attempts
+a redirect, then no time, request: error, sent=true, received: 1
+a redirect, then no time, send: error, sent=true, received: 1
+a redirect, then no connection, request: error, sent=true, received: 1
+a redirect, then no connection, send: error, sent=true, received: 1
+a 503, then no time, request: error, sent=true, received: 1
+a 503, then no time, send: error, sent=true, received: 1
+a 503, then no connection, request: error, sent=true, received: 1
+a 503, then no connection, send: error, sent=true, received: 1

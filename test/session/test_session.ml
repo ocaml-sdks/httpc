@@ -1438,3 +1438,85 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* The error says that the request was sent if an earlier attempt was: the
+   server may have processed it. *)
+let () =
+  print "== sent, over the attempts";
+  let check label ~status ?(headers = []) ?(slow_prepare = false)
+      ?(refuse_second = false) ?timeout () =
+    Vrun.reset ();
+    let hits = ref 0 in
+    let app =
+      S.create () (fun _ ->
+          incr hits;
+          return
+            (S.response
+               ~headers:(("connection", "close") :: headers)
+               status Empty))
+    in
+    serve_by_host [ ("api.test", app) ];
+    let hosts = !Vrun.hosts in
+    let opened = ref 0 in
+    (Vrun.hosts :=
+       fun h ->
+         incr opened;
+         if refuse_second && !opened > 1 then Vrun.Refuse else hosts h);
+    Vrun.run (fun () ->
+        let client = make_client () in
+        let one how =
+          hits := 0;
+          opened := 0;
+          let prepared = ref 0 in
+          let prepare r =
+            incr prepared;
+            let* () =
+              if slow_prepare && !prepared > 1 then Client.Io.sleep client 5.
+              else return ()
+            in
+            return r
+          in
+          let s = Session.create ~prepare ~retries:1 client in
+          let url = "http://api.test/pay" in
+          let body = Session.Json "{}" in
+          let* r =
+            match how with
+            | `Request ->
+                Session.request s ~body ?timeout ~idempotent:true `POST url
+                  (fun r -> return r.status)
+            | `Send ->
+                let* r =
+                  Session.send s ~body ?timeout ~idempotent:true `POST url
+                in
+                return
+                  (Result.map
+                     (fun (r : Session.response) ->
+                       Client.Body.abort r.body;
+                       r.status)
+                     r)
+          in
+          print "%s, %s: %s, received: %d" label
+            (match how with `Request -> "request" | `Send -> "send")
+            (match r with
+            | Ok n -> string_of_int n
+            | Error (`Http e) -> Printf.sprintf "error, sent=%b" e.sent
+            | Error e -> Session.error_to_string e)
+            !hits;
+          return ()
+        in
+        let* () = one `Request in
+        let* () = one `Send in
+        Client.close client;
+        return ());
+    Vrun.settle ()
+  in
+  let redirect = [ ("location", "/next") ]
+  and later = [ ("retry-after", "1") ] in
+  check "a redirect, then no time" ~status:307 ~headers:redirect
+    ~slow_prepare:true ~timeout:1. ();
+  check "a redirect, then no connection" ~status:307 ~headers:redirect
+    ~refuse_second:true ();
+  check "a 503, then no time" ~status:503 ~headers:later ~slow_prepare:true
+    ~timeout:2. ();
+  check "a 503, then no connection" ~status:503 ~headers:later
+    ~refuse_second:true ()

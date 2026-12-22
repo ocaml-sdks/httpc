@@ -569,15 +569,19 @@ module Make (C : Httpc.Client.S) = struct
       headers = finalize_headers_for_prepare ~meth ~url ~body hdrs_with_cookies;
       body;
       (* Where the session sends its own credentials: the origin of
-           [base_url], and not past a redirect to another origin. *)
+         [base_url], and not past a redirect to another origin. *)
       trusted =
         trusted t initial_url && via <> Crossed
         && Url.same_origin initial_url url;
     }
 
-  let timeout_error =
-    Error
-      (`Http { Httpc.Client.sent = false; reused = false; reason = `Timeout })
+  (* [sent]: whether an earlier attempt was. The server may have processed that
+     one, whatever became of the last. *)
+  let http_error ~sent (e : Httpc.Client.error) =
+    Error (`Http { e with sent = sent || e.sent })
+
+  let timeout_error ~sent =
+    Error (`Http { Httpc.Client.sent; reused = false; reason = `Timeout })
 
   (* What a stored response needs: the jar's cookies that its key holds, and
      its validators. They go with the request only as long as it is the one
@@ -639,17 +643,18 @@ module Make (C : Httpc.Client.S) = struct
           initial_body,
           remaining_deadline,
           remaining_budget ) ->
-        let rec step ~via ~redirects_left ~attempt ~meth ~url ~headers ~body =
+        let rec step ~sent ~via ~redirects_left ~attempt ~meth ~url ~headers
+            ~body =
           match remaining_budget () with
-          | Some d when d <= 0. -> return timeout_error
+          | Some d when d <= 0. -> return (timeout_error ~sent)
           | _ -> (
               let* result =
                 prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~body
                   ~conditional ~remaining_budget
               in
               match (result, remaining_budget ()) with
-              | `Timeout, _ -> return timeout_error
-              | _, Some d when d <= 0. -> return timeout_error
+              | `Timeout, _ -> return (timeout_error ~sent)
+              | _, Some d when d <= 0. -> return (timeout_error ~sent)
               | `Ok (prepared, described), head_deadline -> (
                   let eff_idem =
                     match idempotent with
@@ -693,7 +698,7 @@ module Make (C : Httpc.Client.S) = struct
                   match outcome with
                   | Ok (`Done res) -> return res
                   | Ok (`Redirect (next_req, next_body)) ->
-                      step
+                      step ~sent:true
                         ~via:(via_redirect via ~initial_url ~url:next_req.url)
                         ~redirects_left:(redirects_left - 1) ~attempt:0
                         ~meth:next_req.meth ~url:next_req.url
@@ -701,22 +706,22 @@ module Make (C : Httpc.Client.S) = struct
                   | Ok (`Retry wait) ->
                       notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                       let* () = C.Io.sleep t.client wait in
-                      step ~via ~redirects_left ~attempt:(attempt + 1) ~meth
-                        ~url ~headers ~body
+                      step ~sent:true ~via ~redirects_left
+                        ~attempt:(attempt + 1) ~meth ~url ~headers ~body
                   | Error e -> (
                       match
                         can_retry_error t ~attempt ~orig_body:body
                           ~remaining_budget e
                       with
-                      | None -> return (Error (`Http e))
+                      | None -> return (http_error ~sent e)
                       | Some wait ->
                           notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                           let* () = C.Io.sleep t.client wait in
-                          step ~via ~redirects_left ~attempt:(attempt + 1) ~meth
-                            ~url ~headers ~body)))
+                          step ~sent:(sent || e.sent) ~via ~redirects_left
+                            ~attempt:(attempt + 1) ~meth ~url ~headers ~body)))
         in
-        step ~via:Call ~redirects_left:t.redirects.max ~attempt:0 ~meth
-          ~url:initial_url ~headers:initial_headers ~body:initial_body
+        step ~sent:false ~via:Call ~redirects_left:t.redirects.max ~attempt:0
+          ~meth ~url:initial_url ~headers:initial_headers ~body:initial_body
 
   let request t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
       ?idempotent ?decompress meth target f =
@@ -734,17 +739,18 @@ module Make (C : Httpc.Client.S) = struct
           initial_body,
           remaining_deadline,
           remaining_budget ) ->
-        let rec step ~via ~redirects_left ~attempt ~meth ~url ~headers ~body =
+        let rec step ~sent ~via ~redirects_left ~attempt ~meth ~url ~headers
+            ~body =
           match remaining_budget () with
-          | Some d when d <= 0. -> return timeout_error
+          | Some d when d <= 0. -> return (timeout_error ~sent)
           | _ -> (
               let* result =
                 prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~body
                   ~conditional:None ~remaining_budget
               in
               match (result, remaining_budget ()) with
-              | `Timeout, _ -> return timeout_error
-              | _, Some d when d <= 0. -> return timeout_error
+              | `Timeout, _ -> return (timeout_error ~sent)
+              | _, Some d when d <= 0. -> return (timeout_error ~sent)
               | `Ok (prepared, _), head_deadline -> (
                   let eff_idem =
                     match idempotent with
@@ -781,7 +787,7 @@ module Make (C : Httpc.Client.S) = struct
                           return err
                       | `Redirect (next_req, next_body) ->
                           C.Body.abort resp.body;
-                          step
+                          step ~sent:true
                             ~via:
                               (via_redirect via ~initial_url ~url:next_req.url)
                             ~redirects_left:(redirects_left - 1) ~attempt:0
@@ -791,8 +797,8 @@ module Make (C : Httpc.Client.S) = struct
                           C.Body.abort resp.body;
                           notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                           let* () = C.Io.sleep t.client wait in
-                          step ~via ~redirects_left ~attempt:(attempt + 1) ~meth
-                            ~url ~headers ~body
+                          step ~sent:true ~via ~redirects_left
+                            ~attempt:(attempt + 1) ~meth ~url ~headers ~body
                       | `Deliver ->
                           return
                             (Ok
@@ -807,15 +813,15 @@ module Make (C : Httpc.Client.S) = struct
                         can_retry_error t ~attempt ~orig_body:body
                           ~remaining_budget e
                       with
-                      | None -> return (Error (`Http e))
+                      | None -> return (http_error ~sent e)
                       | Some wait ->
                           notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                           let* () = C.Io.sleep t.client wait in
-                          step ~via ~redirects_left ~attempt:(attempt + 1) ~meth
-                            ~url ~headers ~body)))
+                          step ~sent:(sent || e.sent) ~via ~redirects_left
+                            ~attempt:(attempt + 1) ~meth ~url ~headers ~body)))
         in
-        step ~via:Call ~redirects_left:t.redirects.max ~attempt:0 ~meth
-          ~url:initial_url ~headers:initial_headers ~body:initial_body
+        step ~sent:false ~via:Call ~redirects_left:t.redirects.max ~attempt:0
+          ~meth ~url:initial_url ~headers:initial_headers ~body:initial_body
 
   let string_result res =
     match res with

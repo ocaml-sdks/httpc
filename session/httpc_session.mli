@@ -220,6 +220,8 @@ module Make (C : Httpc.Client.S) : sig
     [ `Http of Httpc.Client.error
     | `Too_many_redirects of string
     | `Redirect_refused of string ]
+  (** In [`Http e], [e.sent] is [true] if any attempt was sent: the one that
+      failed, or an earlier one, answered by a redirect or a retried status. *)
 
   val error_to_string : error -> string
   (** A message that can go in a log: the secrets in its URLs are hidden with

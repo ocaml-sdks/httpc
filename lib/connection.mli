@@ -75,6 +75,15 @@ val read_done : t -> int -> unit
 (** [n] bytes were read where {!next_read} said, [0] at the end of the
     input. *)
 
+val is_spent : t -> bool
+(** Over HTTP/1.1, whether the connection has no request, and will take none:
+    its last response closes it, or the server sent bytes that no request
+    asked for. The reading loop is about to close it. *)
+
+val early : t -> string -> unit
+(** Bytes from the host that came before the connection's loops start, with
+    a proxy's answer. The connection has no TLS of its own. *)
+
 val handed_over : t -> bool
 (** Whether, since the last call, a read handed a caller a response or a
     chunk of a body as a slice of the bytes read, over HTTP/2, with more

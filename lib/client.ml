@@ -1526,26 +1526,28 @@ module Make (R : RUNNER) = struct
             in
             conn.stop_connect <- ignore;
             conn.socket <- Some socket;
-            let* () =
-              if stopped () then return ()
+            (* What the host sent already, with the proxy's answer: an HTTP/2
+               server need not wait for the client. *)
+            let* early =
+              if stopped () then return ""
               else
                 match (h.route, proxy_tls) with
-                | Direct, _ -> return ()
+                | Direct, _ -> return ""
                 | Socks _, _ ->
                     socks (raw_channel socket) (Option.get socks_exchange)
                 | Tunnel p, None ->
                     tunnel (raw_channel socket) p ~host:h.name ~port:h.port
-                | Forward _, None -> return ()
+                | Forward _, None -> return ""
                 | (Forward p | Tunnel p), Some (`Ocaml_tls config) ->
                     let* channel, state = proxy_handshake socket config in
-                    let* () =
+                    let* early =
                       match h.route with
                       | Tunnel _ when not (stopped ()) ->
                           tunnel channel p ~host:h.name ~port:h.port
-                      | _ -> return ()
+                      | _ -> return ""
                     in
                     Connection.set_proxy_tls c (state ());
-                    return ()
+                    return early
                 | (Forward p | Tunnel p), Some `Runner -> (
                     let* secured, _ =
                       start_tls socket ~host:p.host ~port:p.port
@@ -1554,8 +1556,16 @@ module Make (R : RUNNER) = struct
                     match h.route with
                     | Tunnel _ when not (stopped ()) ->
                         tunnel (raw_channel secured) p ~host:h.name ~port:h.port
-                    | _ -> return ())
+                    | _ -> return "")
                 | (Forward _ | Tunnel _), Some (`Error m) -> R.fail (Failure m)
+            in
+            let* () =
+              (* With TLS, the client speaks first. *)
+              if early <> "" && h.https then
+                R.fail
+                  (Failure
+                     "bytes after the answer that opens the tunnel, before TLS")
+              else return ()
             in
             at_proxy := false;
             let* () =
@@ -1581,6 +1591,11 @@ module Make (R : RUNNER) = struct
               conn.connected <- true;
               R.spawn t.scope (fun () -> write_loop conn);
               changed t h conn;
+              (* Once a request that waits was given the connection, as if
+                 they had come just after: bytes that make it useless fail
+                 the request, which would open another one otherwise, and so
+                 on. *)
+              Connection.early c early;
               let* () = read_loop conn in
               cancel_connect_timer ();
               return ()))
@@ -1699,7 +1714,7 @@ module Make (R : RUNNER) = struct
       else
         match Proxy.feed reader data with
         | `More -> loop ()
-        | `Established -> return ()
+        | `Established early -> return early
         | `Refused 407 ->
             R.fail
               (Failure
@@ -1725,7 +1740,7 @@ module Make (R : RUNNER) = struct
         | `Send bytes ->
             let* () = channel.send [ bytes ] in
             loop ()
-        | `Established -> return ()
+        | `Established early -> return early
         | `Failed m -> R.fail (Failure m)
     in
     loop ()
@@ -3007,21 +3022,19 @@ module Make (R : RUNNER) = struct
            ~decompress:(Option.value decompress ~default:t.config.decompress)
            req
     in
-    (* One wait for a place for both attempts. *)
-    let queued_until =
-      let q = R.now () +. t.config.queue_timeout in
-      match deadline_at with Some at -> Float.min q at | None -> q
-    in
+    (* What is left of the wait for a place, for both attempts: the time
+       that the first one takes once it has its place does not count. *)
+    let queue_left = ref t.config.queue_timeout in
     let* r =
       attempt t ?timeout ~response_timeout ~read_timeout ~deadline_at ~gzip
-        ~upgrade ~queued_until ~idempotent ~unused_only:false req
+        ~upgrade ~queue_left ~idempotent ~unused_only:false req
     in
     match r with
     | Error e when send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
           attempt t ?timeout ~response_timeout ~read_timeout ~deadline_at ~gzip
-            ~upgrade ~queued_until ~idempotent ~unused_only:true req
+            ~upgrade ~queue_left ~idempotent ~unused_only:true req
         in
         match r with
         | Error e' ->
@@ -3031,7 +3044,7 @@ module Make (R : RUNNER) = struct
     | r -> return r
 
   and attempt ?(check_down = true) t ?timeout ~response_timeout ~read_timeout
-      ~deadline_at ~gzip ~upgrade ~queued_until ~idempotent ~unused_only
+      ~deadline_at ~gzip ~upgrade ~queue_left ~idempotent ~unused_only
       (req : request) =
     match Url.parse req.url with
     | Error m ->
@@ -3110,7 +3123,12 @@ module Make (R : RUNNER) = struct
                     let not_placed =
                       { sent = false; reused = false; reason = `Timeout }
                     in
-                    let left = queued_until -. R.now () in
+                    let from = R.now () in
+                    let left =
+                      match deadline_at with
+                      | Some at -> Float.min !queue_left (at -. from)
+                      | None -> !queue_left
+                    in
                     let* acquired =
                       if left < 0. then return (Error not_placed)
                       else
@@ -3146,6 +3164,8 @@ module Make (R : RUNNER) = struct
                               !cancel_timer ();
                               compact_waiters h)
                     in
+                    queue_left :=
+                      Float.max 0. (!queue_left -. (R.now () -. from));
                     match acquired with
                     | Error e -> return (Error e)
                     | Ok conn ->
@@ -3167,18 +3187,17 @@ module Make (R : RUNNER) = struct
                             || Connection.failure conn.c <> None
                             || Connection.write_failure conn.c <> None
                             || Connection.is_going_away conn.c
-                            || conn.shut
+                            || Connection.is_spent conn.c || conn.shut
                           in
                           if not unusable then
                             attempt ~check_down:false t ?timeout
                               ~response_timeout ~read_timeout ~deadline_at ~gzip
-                              ~upgrade ~queued_until ~idempotent ~unused_only
-                              req
+                              ~upgrade ~queue_left ~idempotent ~unused_only req
                           else if conn.served > 0 && not unused_only then
                             attempt ~check_down:false t ?timeout
                               ~response_timeout ~read_timeout ~deadline_at ~gzip
-                              ~upgrade ~queued_until ~idempotent
-                              ~unused_only:true req
+                              ~upgrade ~queue_left ~idempotent ~unused_only:true
+                              req
                           else
                             let reason =
                               if Connection.handshake_refused conn.c then

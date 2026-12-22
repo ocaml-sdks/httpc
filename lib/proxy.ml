@@ -470,10 +470,7 @@ let feed r s =
       in
       match status (Buffer.sub b 0 (line_end 0)) with
       | None -> `Malformed "the answer to CONNECT is not HTTP/1"
-      | Some s when s >= 200 && s < 300 ->
-          if e < n then
-            `Malformed "bytes after the answer to CONNECT, before TLS"
-          else `Established
+      | Some s when s >= 200 && s < 300 -> `Established (Buffer.sub b e (n - e))
       | Some s -> `Refused s)
 
 (* SOCKS5 (RFC 1928), with a user and a password (RFC 1929) *)
@@ -557,8 +554,9 @@ let socks_reply = function
 let bytes_after = "SOCKS5: bytes after the proxy's answer, before the client's"
 
 (* Each phase's answer is decided as soon as its bytes allow: a failure,
-   from its first bytes; a success, once whole, and then only if no byte
-   follows it, as the proxy must wait for the client. *)
+   from its first bytes; a success, once whole. No byte may follow it, as
+   the proxy must wait for the client, but after the last answer: they come
+   from the host. *)
 let socks_feed s data =
   Buffer.add_string s.input data;
   let b = s.input in
@@ -572,7 +570,9 @@ let socks_feed s data =
       `Send send)
   in
   match s.phase with
-  | Done -> `Failed bytes_after
+  | Done ->
+      Buffer.clear b;
+      `Established data
   | Method -> (
       if n >= 1 && at 0 <> 5 then
         `Failed "SOCKS5: the proxy's answer is not SOCKS5"
@@ -630,8 +630,8 @@ let socks_feed s data =
         match length with
         | None -> `Failed "SOCKS5: an address of unknown type in the reply"
         | Some l when n < l -> `More
-        | Some l when n > l -> `Failed bytes_after
-        | Some _ ->
+        | Some l ->
+            let rest = Buffer.sub b l (n - l) in
             Buffer.clear b;
             s.phase <- Done;
-            `Established)
+            `Established rest)

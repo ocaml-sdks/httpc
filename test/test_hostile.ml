@@ -445,6 +445,13 @@ let () =
   case ~requests:3 "a few bytes after a chunked body"
     (fun s ~conn:_ ~stream:_ ~n:_ ->
       Server.send s ("HTTP/1.1 200 OK\r\n" ^ chunked ^ "HT"));
+  (* The second attempt, on a new connection, still has the time to wait for
+     its place that the first one did not use. *)
+  case ~requests:2 "queue_timeout, a kept connection that closes after it"
+    ~config:(fun c -> { c with queue_timeout = 1. })
+    (fun s ~conn ~stream:_ ~n ->
+      if conn = 1 && n = 2 then Vrun.after 1.5 (fun () -> Server.close s)
+      else Server.send s ok1);
   case ~requests:2 "a response before the request, then the request"
     (fun s ~conn ~stream:_ ~n ->
       Server.send s

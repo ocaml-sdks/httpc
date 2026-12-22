@@ -720,7 +720,8 @@ host, as direct connections are, and by proxy. A status other than 2xx
 fails the request as a failure to connect, not sent, with the status in
 the message; the answer's body is not read, and the connection closes.
 Bytes after the head of a 2xx, before the client has started its TLS
-handshake, are an error: they cannot come from the host. The answer's
+handshake, are an error: they cannot come from the host. Without TLS,
+they do, as an HTTP/2 server may send its settings first. The answer's
 head has the same limit as a response's, 256 KiB, and the connect
 timeout covers the tunnel. The proxy's credentials go with each request
 in absolute form, or with the CONNECT request, never through a tunnel;

@@ -24,7 +24,7 @@ let guard name f =
 
 let show = function
   | `More -> "more"
-  | `Established -> "established"
+  | `Established s -> Printf.sprintf "established, then %S" s
   | `Refused s -> Printf.sprintf "refused %d" s
   | `Malformed m -> "malformed: " ^ m
 
@@ -42,9 +42,8 @@ let answer data pieces =
   guard "feed" (fun () -> go 0 pieces)
 
 (* Whole, in two pieces, and one byte at a time, the reader decides the
-   same. A 2xx whose head ends where a piece ends is established, where
-   the same bytes with more after them, at once, are not: the client stops
-   reading at the head, and the bytes after it go to TLS. *)
+   same. A 2xx is established at the piece where its head ends: the bytes
+   after it in that piece are the host's, as are the pieces that follow. *)
 let check_answer cut data =
   let n = String.length data in
   let cut = if n = 0 then 0 else cut mod (n + 1) in
@@ -61,7 +60,8 @@ let check_answer cut data =
         outcome = reference
         ||
         match (outcome, reference) with
-        | `Established, `Malformed _ -> given < n
+        | `Established rest, `Established all ->
+            rest ^ String.sub data given (n - given) = all
         | _ -> false
       in
       if not same then
@@ -198,13 +198,16 @@ let check_socks variant cut data =
                 if !request = "" then request := b
                 else if b <> !request then abort "sent %S" b;
               go (given + len) rest
-          | (`Established | `Failed _) as o -> (o, given + len))
+          | `Established s ->
+              let from = given + len in
+              (`Established (s ^ String.sub data from (n - from)), n)
+          | `Failed _ as o -> (o, given + len))
     in
     go 0 pieces
   in
   let show = function
     | `More -> "more"
-    | `Established -> "established"
+    | `Established s -> Printf.sprintf "established, then %S" s
     | `Failed m -> "failed: " ^ m
   in
   let bytes_after = function

@@ -302,6 +302,11 @@ let capacity t =
 
 let can_take t = capacity t > 0
 
+let is_spent t =
+  match t.proto with
+  | P1 h1 -> Hashtbl.length t.active = 0 && not (h1_persists t h1)
+  | Pending | P2 _ -> false
+
 let wake_writer t =
   match t.writer_waiter with
   | None -> ()
@@ -1269,6 +1274,8 @@ let received t data =
               data;
           wake_writer t;
           if eof <> None then read_eof t)
+
+let early t s = if s <> "" then received t (Str s)
 
 let set_proxy_tls t st =
   t.proxy_tls <- Some { state = Some st; records = Queue.create () }

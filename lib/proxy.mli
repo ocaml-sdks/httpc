@@ -104,13 +104,12 @@ val feed :
   reader ->
   string ->
   [ `More  (** The head is not whole yet. *)
-  | `Established  (** A 2xx: the tunnel is open. *)
+  | `Established of string
+    (** A 2xx: the tunnel is open. The bytes after its head come from the
+        host. *)
   | `Refused of int  (** Another status; what follows its head is not read. *)
   | `Malformed of string
-    (** Not an HTTP/1 status line, a head larger than {!max_head}, or bytes
-        after a 2xx's head, which can only come once the client has started
-        its TLS handshake. *)
-  ]
+    (** Not an HTTP/1 status line, or a head larger than {!max_head}. *) ]
 (** Adds bytes from the proxy. A 2xx's [Content-Length] and
     [Transfer-Encoding] are ignored, as RFC 9110 asks: the tunnel starts
     after its head. *)
@@ -142,11 +141,13 @@ val socks_feed :
   string ->
   [ `More  (** The answer is not whole yet. *)
   | `Send of string  (** Send these bytes, then read on. *)
-  | `Established  (** The proxy connected: the tunnel is open. *)
+  | `Established of string
+    (** The proxy connected: the tunnel is open. The bytes after its reply
+        come from the host. *)
   | `Failed of string
     (** The proxy refused, by its reply's code or the authentication, or
-        sent what SOCKS5 does not allow, bytes after an answer included. *)
+        sent what SOCKS5 does not allow, bytes after an answer that is not
+        the last included. *)
   ]
 (** Adds bytes from the proxy. A failure is decided from the first bytes
-    that show it; a success once its answer is whole, and only if no byte
-    came after it. *)
+    that show it; a success once its answer is whole. *)

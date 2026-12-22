@@ -283,7 +283,8 @@ let () =
 
 let show_feed = function
   | `More -> "more"
-  | `Established -> "established"
+  | `Established "" -> "established"
+  | `Established s -> Printf.sprintf "established, then %S" s
   | `Refused s -> Printf.sprintf "refused: %d" s
   | `Malformed m -> "malformed: " ^ m
 
@@ -345,7 +346,8 @@ let () =
 let show_socks = function
   | `More -> "more"
   | `Send b -> Printf.sprintf "send %S" b
-  | `Established -> "established"
+  | `Established "" -> "established"
+  | `Established s -> Printf.sprintf "established, then %S" s
   | `Failed m -> "failed: " ^ m
 
 (* The exchange for [host], with the proxy's [answers], each given at once
@@ -365,6 +367,9 @@ let socks ?(url = "socks5h://proxy.test") ?address ~host answers =
               match P.socks_feed s piece with
               | `Send b -> go (b :: sent) rest
               | `More -> go sent rest
+              | `Established s ->
+                  let s = String.concat "" (s :: rest) in
+                  (List.rev sent, show_socks (`Established s))
               | o -> (List.rev sent, show_socks o))
         in
         go [ greeting ] pieces
@@ -588,6 +593,8 @@ let forward_proxy ?tls () =
 (* What a CONNECT proxy does once it has the request's head. *)
 type answer =
   | Open of (unit -> Server.t)  (** 200, then the tunnel to that server *)
+  | Open_with of string * (unit -> Server.t)
+      (** the same, with these bytes from the server right after the 200 *)
   | Answer of string  (** these bytes, then it closes *)
   | Then of string  (** these bytes, and nothing more *)
   | Close
@@ -609,6 +616,10 @@ let connect_proxy ?tls answer =
                    | Open origin ->
                        Server.send t
                          "HTTP/1.1 200 Connection established\r\n\r\n";
+                       Server.open_tunnel t (origin ())
+                   | Open_with (s, origin) ->
+                       Server.send t
+                         ("HTTP/1.1 200 Connection established\r\n\r\n" ^ s);
                        Server.open_tunnel t (origin ())
                    | Answer s ->
                        Server.send t s;
@@ -742,6 +753,17 @@ let () =
       connect_proxy (Open (origin ~h2:true));
       let* () = fetch client "http://example.test/a" in
       fetch client "http://example.test/b")
+
+(* An HTTP/2 server may send its settings first: here, in the same bytes
+   as the proxy's answer. The origin did not send them itself, and closes the
+   connection on their acknowledgement, after the first request. *)
+let settings = "\000\000\000\004\000\000\000\000\000"
+
+let () =
+  test "HTTP/2 in cleartext through a tunnel, the server speaks first"
+    ~protocols:[ `Http2_cleartext ] (fun client ->
+      connect_proxy (Open_with (settings, origin ~h2:true));
+      fetch client "http://example.test/")
 
 let ocaml_tls = C.Ocaml_tls authenticator
 
@@ -1299,7 +1321,7 @@ type socks_answer =
   | Script of string list
   | Script_then_close of string list
 
-let socks_proxy answer =
+let socks_proxy ?(early = "") answer =
   proxy_host (fun _ b ->
       let n = ref 0 in
       let rec server =
@@ -1336,7 +1358,8 @@ let socks_proxy answer =
                          Server.send t "\001\001";
                          Server.close t)
                    | _ ->
-                       Server.send t "\005\000\000\001\127\000\000\001\004\000";
+                       Server.send t
+                         ("\005\000\000\001\127\000\000\001\004\000" ^ early);
                        Server.open_tunnel t (origin ()))))
       in
       Lazy.force server)
@@ -1351,6 +1374,13 @@ let () =
       in
       let* () = fetch client "http://example.test/b" in
       fetch client "http://other.test:8080/c")
+
+let () =
+  test "socks5h, HTTP/2 in cleartext, the server speaks first" ~proxy:socks_url
+    ~protocols:[ `Http2_cleartext ] (fun client ->
+      socks_proxy ~early:settings
+        (Socks_open { auth = None; origin = origin ~h2:true });
+      fetch client "http://example.test/")
 
 let () =
   test "socks5h, https, ocaml-tls, HTTP/2, with a user and password"

@@ -101,6 +101,8 @@ type request = {
   mutable finished : bool; (* the response was sent in full *)
   mutable ended : string option; (* why the request ended early *)
   mutable flushes : (unit -> unit) list;
+  mutable watcher : (unit -> unit) option;
+  (* told when the request ends, or the client's side *)
   (* HTTP/2: in [unsent]; the bytes of the response that the client's window
      holds back, from the last time the writer was idle, or [max_int]; whether
      the time they may wait has passed; and what stops that time. *)
@@ -330,7 +332,8 @@ let end_early r why =
         r.pending_eof <- None;
         k ()
     | None -> ());
-    call_flushes r)
+    call_flushes r;
+    Option.iter (fun k -> k ()) r.watcher)
 
 (* The requests not ended end early: the connection is over. *)
 let end_requests t =
@@ -348,7 +351,8 @@ let end_requests t =
   go ()
 
 (* No more reading. Responses in progress go on: a client may end its side
-   once its requests are sent. *)
+   once its requests are sent. The server stops one whose stream is quiet,
+   as the client may also have left ([watch]). *)
 let end_reading t =
   if not t.reading_ended then (
     t.reading_ended <- true;
@@ -457,6 +461,15 @@ let response_done ?(drain = true) r =
   maybe_expect_h1_head r.conn
 
 let ended r = r.ended
+
+(* [k] is called when the request ends early, and when the client ends its
+   side of the connection, until the result is called. *)
+let watch r k =
+  r.watcher <- Some k;
+  fun () ->
+    match r.watcher with Some k' when k' == k -> r.watcher <- None | _ -> ()
+
+let client_ended r = r.conn.eof
 let meth r = r.meth
 let target r = r.target
 let headers r = r.headers
@@ -1187,6 +1200,7 @@ let request_of_h1 t q =
     finished = false;
     ended = None;
     flushes = [];
+    watcher = None;
     tracked = false;
     held_back = max_int;
     overdue = false;
@@ -1271,6 +1285,7 @@ let request_of_h2 t q =
     finished = false;
     ended = None;
     flushes = [];
+    watcher = None;
     tracked = false;
     held_back = max_int;
     overdue = false;
@@ -1647,6 +1662,7 @@ let take_input t =
     | None -> if t.tls_out = [] then end_writing t
 
 let read_done t n =
+  let had_ended = t.eof in
   if not t.reading_ended then (
     (if n = 0 then t.eof <- true
      else
@@ -1686,7 +1702,9 @@ let read_done t n =
                if eof <> None then (
                  if resp <> None then t.tls_close_sent <- true;
                  t.eof <- true)));
-    if not t.reading_ended then take_input t)
+    if not t.reading_ended then take_input t);
+  if t.eof && not had_ended then
+    iter_active (fun r -> Option.iter (fun k -> k ()) r.watcher) t
 
 let read_failed t msg = fail t msg
 
@@ -1705,6 +1723,16 @@ let output_piles_up t =
 let http1_waits t =
   t.protocol = Some `Http1 && t.pass = None
   && match t.h1_head with None -> true | Some n -> n = 0
+
+(* HTTP/1.1: httpun waits for a response before it reads on, but the server
+   reads, to see the client's end: a response that waits for its stream's next
+   piece then stops. What comes is the next request, which stays in the
+   buffer, and the server stops there. Not after a request whose connection
+   closes with its response, such as a CONNECT, where what follows may not be
+   a request. *)
+let watches_end t =
+  t.protocol = Some `Http1 && t.plen = 0 && at_h1_head t && t.active_count > 0
+  && for_all_active (fun r -> not r.must_close) t
 
 let rec next_read t =
   if t.reading_ended then `Close
@@ -1753,6 +1781,7 @@ let rec next_read t =
             else (
               end_reading t;
               `Close)
+        | `Yield when watches_end t -> read_from_socket ()
         | `Yield -> `Yield
         | `Read when t.plen > 0 && http1_waits t ->
             (* Bytes that httpun did not take before, as it waited for the

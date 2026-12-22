@@ -260,3 +260,40 @@ next: 66, released: 1
 == release: the client leaves, compressed
 next: 65, released: 1
 encoder closed: 1
+== a quiet stream, HTTP/1.1, the client ends its side
+  0.5 s after the end: connections 1, released 0
+  1.5 s after the end: connections 0, released 1
+  3.5 s after the end: connections 0, released 1
+  3600 s after the end: connections 0, released 1
+  events: 1
+== a quiet stream, HTTP/1.1, the client is gone
+  0.5 s after the end: connections 1, released 0
+  1.5 s after the end: connections 0, released 1
+  3.5 s after the end: connections 0, released 1
+  3600 s after the end: connections 0, released 1
+  events: 1
+== a quiet stream, HTTP/2, the client ends its side
+  0.5 s after the end: connections 1, released 0
+  1.5 s after the end: connections 0, released 1
+  3.5 s after the end: connections 0, released 1
+  3600 s after the end: connections 0, released 1
+  events: 1
+== events, then quiet, HTTP/1.1, the end in between
+  0.5 s after the end: connections 1, released 0
+  1.5 s after the end: connections 1, released 0
+  3.5 s after the end: connections 0, released 1
+  3600 s after the end: connections 0, released 1
+  events: 11
+== events, then quiet, HTTP/2, the end in between
+  0.5 s after the end: connections 1, released 0
+  1.5 s after the end: connections 1, released 0
+  3.5 s after the end: connections 0, released 1
+  3600 s after the end: connections 0, released 1
+  events: 11
+== a slow stream, to a client that ended its side
+events: 4, the end: true, released: 1
+connections: 0
+== a quiet stream, HTTP/2, the client resets it
+released: 1
+== a quiet stream, the server closes
+released: 1, connections: 0

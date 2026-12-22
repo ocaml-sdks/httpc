@@ -921,7 +921,108 @@ module Make (R : RUNNER) = struct
     Connection.close_body ~trailers r;
     return ()
 
-  let send r ~head (resp : response) =
+  (* The pieces of a response's stream, asked for in a task of their own: the
+     wait for one can then end without it, when the client leaves. [next] is
+     called once the last piece is taken, and asked for again. *)
+  type pieces = {
+    mutable got : (string option, exn) result option;
+    mutable on_got : (unit -> unit) option;
+    mutable asked : (unit -> unit) option;
+    mutable stopped : bool;
+  }
+
+  let pieces t next =
+    let p = { got = None; on_got = None; asked = None; stopped = false } in
+    let rec produce () =
+      let* v =
+        R.catch_all
+          (fun () ->
+            let* piece = next () in
+            return (Ok piece))
+          (fun e -> return (Error e))
+      in
+      if p.stopped then return ()
+      else (
+        p.got <- Some v;
+        Option.iter (fun k -> k ()) p.on_got;
+        match v with
+        | Ok (Some _) ->
+            let* () =
+              R.wait (fun k ->
+                  p.asked <- Some k;
+                  fun () -> p.asked <- None)
+            in
+            if p.stopped then return () else produce ()
+        | Ok None | Error _ -> return ())
+    in
+    R.spawn t.scope produce;
+    p
+
+  let ask_more p =
+    match p.asked with
+    | Some k ->
+        p.asked <- None;
+        k ()
+    | None -> ()
+
+  let stop_pieces p =
+    p.stopped <- true;
+    ask_more p
+
+  (* The client may have left without a word, while its side ended, once the
+     stream gives nothing for this long: Go's server takes the end of the
+     client's side as its leaving at once. A stream that gives its pieces as
+     it reads them, such as a file's, still goes to a client that only ended
+     its side. *)
+  let quiet_after_end t = Float.min 1. t.config.read_timeout
+
+  (* The next piece, or [None] once the request has ended, or the client's
+     side has, and the stream is quiet. *)
+  let next_piece t r p =
+    match p.got with
+    | Some v ->
+        p.got <- None;
+        return (Some v)
+    | None -> (
+        if Connection.ended r <> None then return None
+        else
+          let* got =
+            R.wait (fun k ->
+                let fired = ref false and stop_timer = ref None in
+                let unwatch = ref ignore in
+                let undo () =
+                  fired := true;
+                  Option.iter (fun f -> f ()) !stop_timer;
+                  !unwatch ();
+                  p.on_got <- None
+                in
+                let fire v =
+                  if not !fired then (
+                    undo ();
+                    k v)
+                in
+                let arm () =
+                  if !stop_timer = None then
+                    stop_timer :=
+                      Some
+                        (R.timer t.scope (quiet_after_end t) (fun () ->
+                             fire false))
+                in
+                p.on_got <- Some (fun () -> fire true);
+                unwatch :=
+                  Connection.watch r (fun () ->
+                      if Connection.ended r <> None then fire false
+                      else if Connection.client_ended r then arm ());
+                if Connection.client_ended r then arm ();
+                undo)
+          in
+          match p.got with
+          | Some v when got ->
+              p.got <- None;
+              return (Some v)
+          | _ -> return None)
+
+  let send t r ~head (resp : response) =
     let status = resp.status in
     let suppress = head || is_bodiless status in
     let has_trailers =
@@ -971,13 +1072,26 @@ module Make (R : RUNNER) = struct
     | Upgrade _ -> invalid_arg "Httpd.Server: unexpected Upgrade in send"
     | Stream { next; length; _ } ->
         Connection.respond r ~status ~headers;
+        let p = pieces t next in
         let written = ref 0L in
-        let rec loop () =
+        (* The stream is asked for its next piece only if the request goes
+           on. *)
+        let rec loop ~more =
           if Connection.ended r <> None then return ()
           else
-            let* piece = next () in
-            match piece with
-            | None -> (
+            let () = if more then ask_more p in
+            let* got = next_piece t r p in
+            match got with
+            | None ->
+                (* The request has ended, or the client has left. *)
+                if Connection.ended r = None then
+                  Connection.abort
+                    ~reason:
+                      "the client ended its side while the stream was quiet"
+                    r;
+                return ()
+            | Some (Error e) -> R.fail e
+            | Some (Ok None) -> (
                 match length with
                 | Some n when !written < n ->
                     failwith
@@ -993,10 +1107,10 @@ module Make (R : RUNNER) = struct
                     in
                     Connection.close_body ~trailers r;
                     return ())
-            | Some "" ->
+            | Some (Ok (Some "")) ->
                 let* () = R.yield () in
-                loop ()
-            | Some s -> (
+                loop ~more:true
+            | Some (Ok (Some s)) -> (
                 match length with
                 | Some n
                   when Int64.of_int (String.length s) > Int64.sub n !written ->
@@ -1014,9 +1128,11 @@ module Make (R : RUNNER) = struct
                           Connection.flush r k;
                           ignore)
                     in
-                    loop ())
+                    loop ~more:true)
         in
-        loop ()
+        R.protect
+          (fun () -> loop ~more:false)
+          ~finally:(fun () -> stop_pieces p)
 
   (* The [release] of a response's stream, to call once, whatever happens. *)
   let release_once t = function
@@ -1169,7 +1285,7 @@ module Make (R : RUNNER) = struct
                       return ())
                     else
                       R.catch_all
-                        (fun () -> send r ~head resp)
+                        (fun () -> send t r ~head resp)
                         (fun e ->
                           (try t.on_error e with _ -> ());
                           (* The body failed: the client cannot take it for

@@ -889,3 +889,117 @@ let () =
   in
   leave "release: the client leaves" ();
   leave "release: the client leaves, compressed" ~compress:true ()
+
+(* {1 A client that leaves while the response's stream is quiet}
+
+   The server cannot tell a client that has left from one that has only ended
+   its side, short of writing to it: it takes the end of the client's side
+   for its leaving, once the stream gives nothing for a second. *)
+
+let count_events s =
+  let rec go i n =
+    match String.index_from_opt s i 'd' with
+    | Some j when j + 5 <= String.length s && String.sub s j 5 = "data:" ->
+        go (j + 5) (n + 1)
+    | Some j -> go (j + 1) n
+    | None -> n
+  in
+  go 0 0
+
+(* A stream of events: [first], then one every [every] seconds, [count] of
+   them, then nothing for ever. *)
+let events ?(first = 1) ?(every = 0.) ?(count = 0) released =
+  let n = ref 0 in
+  let next () =
+    incr n;
+    if !n <= first then return (Some "data: x\n\n")
+    else if !n <= first + count then
+      let* () = sleep every in
+      return (Some "data: y\n\n")
+    else Vrun.wait (fun _ -> ignore)
+  in
+  S.stream ~release:(fun () -> incr released) next
+
+let () =
+  let quiet name ?(h2 = false) ?(gone = false) ?(at = 1.) ?every ?count () =
+    let released = ref 0 in
+    run name
+      (fun _ -> return (S.response 200 (events ?every ?count released)))
+      (fun c ->
+        send c (if h2 then start () ^ get_frame 1 else get "/");
+        let* () = sleep at in
+        c.up.eof <- true;
+        if gone then c.down.gone <- true;
+        let since = Vrun.now () in
+        let at d =
+          let* () = sleep (since +. d -. Vrun.now ()) in
+          print "  %g s after the end: connections %d, released %d" d
+            (connections c) !released;
+          return ()
+        in
+        let* () = at 0.5 in
+        let* () = at 1.5 in
+        let* () = at 3.5 in
+        let* () = at 3600. in
+        print "  events: %d" (count_events (received c));
+        return ())
+  in
+  quiet "a quiet stream, HTTP/1.1, the client ends its side" ();
+  quiet "a quiet stream, HTTP/1.1, the client is gone" ~gone:true ();
+  quiet "a quiet stream, HTTP/2, the client ends its side" ~h2:true ();
+  (* The end comes while the stream gives its pieces, then it is quiet. *)
+  quiet "events, then quiet, HTTP/1.1, the end in between" ~at:0.5 ~every:0.2
+    ~count:10 ();
+  quiet "events, then quiet, HTTP/2, the end in between" ~h2:true ~at:0.5
+    ~every:0.2 ~count:10 ()
+
+(* What the client may still read once it has ended its side: a stream that
+   gives its pieces, even slowly, as long as each comes within the second. *)
+let () =
+  let released = ref 0 in
+  let slow =
+    let n = ref 0 in
+    fun () ->
+      incr n;
+      if !n > 4 then return None
+      else
+        let* () = sleep 0.5 in
+        return (Some "data: y\n\n")
+  in
+  run "a slow stream, to a client that ended its side"
+    (fun _ ->
+      return (S.response 200 (S.stream ~release:(fun () -> incr released) slow)))
+    (fun c ->
+      send c (get "/");
+      c.up.eof <- true;
+      let* () = sleep 5. in
+      let s = received c in
+      print "events: %d, the end: %b, released: %d" (count_events s)
+        (String.ends_with ~suffix:"0\r\n\r\n" s)
+        !released;
+      print "connections: %d" (connections c);
+      return ())
+
+(* The wait for a quiet stream's piece ends with its request, however that
+   ends. *)
+let () =
+  let released = ref 0 in
+  run "a quiet stream, HTTP/2, the client resets it"
+    (fun _ -> return (S.response 200 (events released)))
+    (fun c ->
+      send c (start () ^ get_frame 1);
+      let* () = sleep 1. in
+      send c (rst_stream_frame ~stream:1 8);
+      let* () = sleep 0.1 in
+      print "released: %d" !released;
+      return ());
+  let released = ref 0 in
+  run "a quiet stream, the server closes"
+    (fun _ -> return (S.response 200 (events released)))
+    (fun c ->
+      send c (get "/");
+      let* () = sleep 1. in
+      S.close c.server;
+      let* () = sleep 2. in
+      print "released: %d, connections: %d" !released (connections c);
+      return ())

@@ -266,8 +266,8 @@ h2 slow: 200 len=100000
 raw goaways=(1,0) rsts=(3,7) conns=0
 client connections: 0, server connections: 0
 == drain timeout forces close on stuck handler
-drain finished in 1.0s, conns=0
 stuck: closed before the response
+drain finished in 1.0s, conns=0
 client connections: 0, server connections: 0
 == drain on empty server and invalid timeout
 drain(-1): rejected

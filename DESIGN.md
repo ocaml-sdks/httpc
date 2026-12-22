@@ -998,6 +998,26 @@ once the client has ended its side and has every response, the server
 closes the connection, which httpun would otherwise keep open, waiting
 for the rest of a body that nobody reads.
 
+A client that ends its side may be done sending, or gone, and the server
+cannot tell which short of writing to it. A response that goes on writing
+finds out, but one whose stream waits for its next piece, as one of
+server-sent events does between two events, would keep the connection,
+and its place among `max_connections`, until the next event, hours later
+perhaps. So once the client's side has ended, a stream that gives nothing
+for a second (from the end, or from the server's asking for the piece if
+the end came first) ends the request as if the client had left: the
+server stops waiting for it, calls its `release`, and closes the
+connection. The stream's `next` is called in a task of its own, so that
+its wait can end without it. Go's server goes further: the end of the
+client's side cancels the request's context at once. The second lets a
+stream that gives its pieces as it reads them, such as a file's, still
+reach a client that only ended its side. Over HTTP/2, the server always
+reads; over HTTP/1.1, it reads during a response for this, once the
+request's body has ended, and stops at the first byte of the next
+request, which waits in its buffer. A client that vanishes without a
+word, such as a laptop put to sleep, sends no end: a stream that may stay
+quiet should send something every few seconds, so that a write tells.
+
 A server faces clients that it does not trust, so each phase has a
 limit (`config`): the TLS handshake and a request's head, the wait for
 the next request, each read of a request's body, each write. The server

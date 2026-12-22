@@ -56,8 +56,24 @@
 
     A client may leave in the middle of a request: it closes the
     connection, or resets the request's stream over HTTP/2. A read of the
-    request's body then fails with [`Ended], and the server stops asking
-    the response's stream for more.
+    request's body then fails with [`Ended], and the server stops waiting
+    for the response's stream, and releases it, even while a call to its
+    [next] is in progress (see {!S.type-body}).
+
+    A client may also end its side of the connection once its requests
+    are sent, and still read the responses; the server cannot tell such a
+    client from one that has left, short of writing to it. So once the
+    client's side has ended, over HTTP/1.1 as over HTTP/2, a response whose
+    stream gives no piece for a second ([read_timeout], if shorter) ends as
+    if the client had left, and the connection closes, which frees its place
+    among [max_connections]. A stream that gives its pieces as it produces
+    them, such as a file's, still reaches a client that only ended its side,
+    and the writes tell whether it is there. A client may also vanish without
+    ending its side, as a machine that sleeps does: only a write tells then.
+    A stream that may stay quiet for long, such as one of server-sent events
+    or a long poll, should send something every few seconds, a comment for
+    server-sent events, so that a client that is gone does not keep its
+    connection.
 
     Over HTTP/2, per-connection token buckets rate-limit stream resets
     ([RST_STREAM] from the client, and those that its errors make the server

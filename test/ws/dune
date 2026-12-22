@@ -3,9 +3,9 @@
 
 (copy_files# ../vrun.ml)
 
-(executable
- (name test_ws)
- (modules vrun test_ws)
+(executables
+ (names test_ws test_ws_rng)
+ (modules vrun test_ws test_ws_rng)
  (flags
   (:standard -open Navette_wire))
  (libraries
@@ -33,3 +33,13 @@
     test_ws.output
     (run %{exe:test_ws.exe}))
    (diff test_ws.expected test_ws.output))))
+
+(rule
+ (alias runtest)
+ (package navette-ws)
+ (action
+  (progn
+   (with-stdout-to
+    test_ws_rng.output
+    (run %{exe:test_ws_rng.exe}))
+   (diff test_ws_rng.expected test_ws_rng.output))))

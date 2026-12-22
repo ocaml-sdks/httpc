@@ -19,7 +19,10 @@ module Frame = Frame
 
 let default_rng n =
   try Mirage_crypto_rng.generate n
-  with Mirage_crypto_rng.Unseeded_generator ->
+  with
+  | Mirage_crypto_rng.No_default_generator
+  | Mirage_crypto_rng.Unseeded_generator
+  ->
     Mirage_crypto_rng_unix.use_default ();
     Mirage_crypto_rng.generate n
 

@@ -314,3 +314,11 @@ released: 1
 == a handler that answers 103, over HTTP/2
 on_error: Invalid_argument("Httpd.Server: the interim status 103 as a response")
   HEADERS 1: 500, the end
+== a handshake of 8 s, then a head that does not end
+at 1.9 s: connections 1
+at 2.1 s: connections 0
+at 10.1 s: connections 0
+== a head that does not end, the handshake's time unknown
+at 1.9 s: connections 1
+at 2.1 s: connections 1
+at 10.1 s: connections 0

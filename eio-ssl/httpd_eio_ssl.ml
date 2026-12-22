@@ -246,6 +246,8 @@ let serve_openssl t ctx socket =
         Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_ctx)
     in
     let unregister = register_stop t stop in
+    (* The handshake and the first request's head share [header_timeout]. *)
+    let started = Httpd_eio.Runner.now () in
     let accepted =
       Fun.protect
         ~finally:(fun () ->
@@ -302,7 +304,7 @@ let serve_openssl t ctx socket =
                 Httpd_eio.Runner.of_flow ~clock:t.clock ~tcp
                   (secured (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl)
               in
-              S.serve_tls t.server ~protocol sock))
+              S.serve_tls ~started t.server ~protocol sock))
 
 let serve t socket =
   if t.closed || t.draining then shutdown_flow socket

@@ -1517,7 +1517,7 @@ module Make (R : RUNNER) = struct
   let linger_idle = function Some `Http2 -> 1. | _ -> 5.
   let linger_total = 30.
 
-  let serve_connection ?external_tls t socket =
+  let serve_connection ?external_tls ?(started = R.now ()) t socket =
     if t.closed || t.draining || List.length t.conns >= t.config.max_connections
     then (
       R.close socket;
@@ -1744,7 +1744,11 @@ module Make (R : RUNNER) = struct
           conn_mode := mode;
           (match mode with
           | None_ -> conn_deadline := Float.infinity
-          | Initial | Partial_head ->
+          | Initial ->
+              (* From the connection's start, the handshake's included, even
+                 if the mode changed in between, while the server wrote. *)
+              conn_deadline := started +. t.config.header_timeout
+          | Partial_head ->
               conn_deadline :=
                 if Float.is_finite t.config.header_timeout then
                   R.now () +. t.config.header_timeout
@@ -1850,10 +1854,10 @@ module Make (R : RUNNER) = struct
 
   let serve t socket = serve_connection t socket
 
-  let serve_tls t ~protocol socket =
+  let serve_tls ?started t ~protocol socket =
     if t.tls <> None then
       invalid_arg "Httpd.Server.serve_tls: server already has ocaml-tls";
     if not (List.mem protocol t.config.protocols) then
       invalid_arg "Httpd.Server.serve_tls: protocol not allowed";
-    serve_connection ~external_tls:protocol t socket
+    serve_connection ~external_tls:protocol ?started t socket
 end

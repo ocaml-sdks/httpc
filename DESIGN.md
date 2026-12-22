@@ -1020,7 +1020,12 @@ quiet should send something every few seconds, so that a write tells.
 
 A server faces clients that it does not trust, so each phase has a
 limit (`config`): the TLS handshake and a request's head, the wait for
-the next request, each read of a request's body, each write. The server
+the next request, each read of a request's body, each write. With
+OpenSSL, the driver does the handshake, and tells the server when it
+started, so that the handshake and the first head share their time. These
+limits are for each step: a client that reads a few bytes now and then
+keeps a response going for long, and `server.mli` says what is left to a
+proxy in front, or to the handler. The server
 takes at most `max_connections` connections at once. Over HTTP/2, token
 buckets bound the resets and the control frames that a connection may
 send, as in the "rapid reset" and flood attacks; a client that goes over

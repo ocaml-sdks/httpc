@@ -1032,3 +1032,36 @@ let () =
       let* () = sleep 0.1 in
       print_frames (received c);
       return ())
+
+(* {1 The TLS handshake of a driver, and the first head}
+
+   They share [header_timeout]: the driver tells when the handshake
+   started. *)
+
+let () =
+  let case name ?started () =
+    print "== %s" name;
+    Vrun.reset ();
+    let server = S.create () ok in
+    let pipe () : Vrun.pipe =
+      { data = Buffer.create 256; eof = false; gone = false }
+    in
+    let up = pipe () and down = pipe () in
+    let started = Option.map (fun d -> Vrun.now () -. d) started in
+    Vrun.spawn () (fun () ->
+        S.serve_tls ?started server ~protocol:`Http1
+          { server = Server.raw ignore; closed = false; link = Some (up, down) });
+    Vrun.run ~max_time:1e6 (fun () ->
+        Buffer.add_string up.data "GET / HTTP/1.1\r\n";
+        let* () = sleep 1.9 in
+        print "at 1.9 s: connections %d" (S.connections server);
+        let* () = sleep 0.2 in
+        print "at 2.1 s: connections %d" (S.connections server);
+        let* () = sleep 8. in
+        print "at 10.1 s: connections %d" (S.connections server);
+        up.eof <- true;
+        down.gone <- true;
+        sleep 10.)
+  in
+  case "a handshake of 8 s, then a head that does not end" ~started:8. ();
+  case "a head that does not end, the handshake's time unknown" ()

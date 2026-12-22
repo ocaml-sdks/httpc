@@ -334,6 +334,8 @@ let serve_openssl t ctx fd =
         !cancel_hs ())
     in
     let unregister = register_stop t stop in
+    (* The handshake and the first request's head share [header_timeout]. *)
+    let started = Httpd_lwt.Runner.now () in
     let timeout_p =
       if Float.is_finite t.config.header_timeout then (
         let p = Lwt_unix.sleep t.config.header_timeout in
@@ -396,7 +398,7 @@ let serve_openssl t ctx fd =
                 Lwt.return ()
             | Some protocol ->
                 let sock = Httpd_lwt.Runner.of_fd ~flow:(ssl_flow fd ssl) fd in
-                S.serve_tls t.server ~protocol sock)))
+                S.serve_tls ~started t.server ~protocol sock)))
 
 let serve t fd =
   if t.closed || t.draining then (

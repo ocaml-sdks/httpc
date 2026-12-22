@@ -95,10 +95,32 @@
     once for a connection, and further requests wait for one to end.
 
     A request's head may take 1 MiB over HTTP/1.1, past which the connection
-    closes, and 256 KiB over HTTP/2, uncompressed
+    closes, without a [431] response, and 256 KiB over HTTP/2, uncompressed
     ([SETTINGS_MAX_HEADER_LIST_SIZE]), past which the request gets a [431]
-    response. A client that does not read its responses is not read from
-    either, past 256 KiB of output.
+    response. The number of header fields has no limit of its own, and
+    {!Navette_kit.Headers.get} goes through the list: a handler that looks
+    up many names in a head of many thousand fields pays for each. A
+    client that does not read its responses is not read from either, past
+    256 KiB of output.
+
+    A request's body has no limit by default: {!S.Body.to_string} without
+    [max] reads all of it. Give [max], or {!S.Body.set_limit}, or use
+    [Httpd_router]'s [Middleware.max_body_size].
+
+    Some limits are for each step, not for the whole, and a client that
+    means harm can stretch them. [write_timeout] is for each write, and over
+    HTTP/2 it starts again whenever the client lets some of the response
+    through: a client that takes a few kilobytes every half minute keeps a
+    large response, its connection, and whatever the handler holds for it,
+    for days. There is no minimum rate, and no limit on a response's whole
+    time: a handler that must bound it ends its stream after a while.
+
+    [max_connections] bounds the memory that the connections take, not
+    what one client may take of them. A connection that sends nothing lasts
+    [header_timeout], 10 seconds by default: a client that opens a hundred
+    connections a second, and sends nothing, keeps a server of 1024
+    connections full, and others are then closed on accept. A server open
+    to the Internet wants a proxy in front, or a limit for each address.
 
     When a connection closes while the client may still be sending, such as
     the rest of a body that the handler did not want, the server ends its
@@ -513,10 +535,14 @@ module Make (R : RUNNER) : sig
   (** Serves a connection that the driver accepted, until it closes, and
       then closes the socket. It does not fail. *)
 
-  val serve_tls : t -> protocol:protocol -> R.socket -> unit R.io
+  val serve_tls :
+    ?started:float -> t -> protocol:protocol -> R.socket -> unit R.io
   (** Serves a connection whose TLS handshake was already performed by the
       driver (such as with OpenSSL), with the negotiated [protocol]. The
       socket reads and writes bytes in clear, and {!S.request}'s [https] is
-      [true]. Raises [Invalid_argument] if [t] was created with [~tls], or
-      if [protocol] is not in [config.protocols]. *)
+      [true]. [started] is when the handshake started, by [R.now]: the
+      handshake and the first request's head then share [header_timeout],
+      which the driver gives the handshake alone too. By default, the head
+      has it all. Raises [Invalid_argument] if [t] was created with [~tls],
+      or if [protocol] is not in [config.protocols]. *)
 end

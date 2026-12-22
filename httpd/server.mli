@@ -514,7 +514,7 @@ module type S = sig
     https : bool;
         (** Whether the client sent the request over TLS: whether the connection
             is, or what the proxy says, if the configuration has a
-            {!type-tls_proxy}. *)
+            {!Httpd.Server.type-tls_proxy}. *)
   }
 
   type response = {

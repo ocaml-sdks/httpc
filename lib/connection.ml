@@ -272,12 +272,27 @@ let is_active r =
 
 let active t = Hashtbl.length t.active
 
+(* Over HTTP/1.1, once no request is active: whether httpun keeps the
+   connection. It closes it after a response that is the last one
+   (Connection: close, HTTP/1.0), or bytes that no request asked for. The
+   reading loop learns it from the next read operation, but it may have
+   yielded since the bytes came: a request given to the connection meanwhile
+   would never be written. Within a call of the codec, its state is not
+   settled: the connection is asked again before a request starts. *)
+let h1_persists t h1 =
+  t.in_codec
+  || t.plain_len = 0
+     &&
+     match H.Client_connection.next_read_operation h1 with
+     | `Close -> false
+     | `Read | `Yield -> true
+
 let capacity t =
   if not (is_ready t) then 0
   else
     match t.proto with
     | Pending -> 0
-    | P1 _ -> if Hashtbl.length t.active = 0 then 1 else 0
+    | P1 h1 -> if Hashtbl.length t.active = 0 && h1_persists t h1 then 1 else 0
     | P2 h ->
         if h.streams_exhausted || H2.Client_connection.is_going_away h.h2 then 0
         else
@@ -464,13 +479,19 @@ let cut_short r =
 
 (* The requests still open when the reading ends, over HTTP/2: h2 does not
    fail them, and a response the server ended is still read from h2's
-   buffer. httpun reports its own: a response cut short, or none. *)
+   buffer. httpun reports its own, a response cut short, or none, but not a
+   request that waits behind another one. *)
 let end_reading t =
   if not t.reading_ended then (
     t.reading_ended <- true;
     List.iter
       (fun r ->
-        if t.codec <> None && r.id > 0 && not (r.server_ended && not r.cut) then
+        if
+          t.codec <> None
+          &&
+          if r.id > 0 then not (r.server_ended && not r.cut)
+          else not r.responded
+        then
           request_error r
             (match t.write_failure with
             | Some m when not r.responded -> `Lost m

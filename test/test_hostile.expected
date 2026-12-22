@@ -77,6 +77,36 @@
   200, 2 bytes "c1"
   200, 2 bytes "c2"
   read 166 bytes, at 0s
+== Connection: close and a chunked body, then other requests
+  200, 2 bytes "ok"
+  200, 2 bytes "ok"
+  200, 2 bytes "ok"
+  read 234 bytes, at 0s
+== Connection: close and a longer body, then other requests
+  200, 20000 bytes
+  200, 20000 bytes
+  200, 20000 bytes
+  read 60183 bytes, at 0s
+== HTTP/1.0 and a longer body, then other requests
+  200, 20000 bytes
+  200, 20000 bytes
+  200, 20000 bytes
+  read 60126 bytes, at 0s
+== the caller's Connection: close, and a chunked body
+  200, 2 bytes "ok"
+  200, 2 bytes "ok"
+  200, 2 bytes "ok"
+  read 177 bytes, at 0s
+== a second response after a chunked body
+  200, 2 bytes "ok"
+  200, 2 bytes "ok"
+  200, 2 bytes "ok"
+  read 303 bytes, at 0s
+== a few bytes after a chunked body
+  200, 2 bytes "ok"
+  200, 2 bytes "ok"
+  200, 2 bytes "ok"
+  read 183 bytes, at 0s
 == a response before the request, then the request
   200, 6 bytes "conn 1"
   200, 6 bytes "conn 2"

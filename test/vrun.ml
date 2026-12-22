@@ -103,11 +103,18 @@ let wait register =
 let cancel p = p.cancel ()
 let now () = !clock
 
-(* Resolved once the tasks ready now have run. *)
+(* Resolved once nothing else is ready, as [Lwt.pause] and
+   [Eio.Fiber.yield]: a task that waits for nothing goes on meanwhile. *)
+let paused : (unit -> unit) Queue.t = Queue.create ()
+
 let yield () =
   let p = { st = Pending []; cancel = ignore } in
-  Queue.push (fun () -> resolve p (Ok ())) ready;
+  Queue.push (fun () -> resolve p (Ok ())) paused;
   p
+
+let some_ready () =
+  if Queue.is_empty ready then Queue.transfer paused ready;
+  not (Queue.is_empty ready)
 
 type scope = unit
 
@@ -476,7 +483,7 @@ let run ?(max_time = 3600.) main =
     match !result with
     | Some v -> v
     | None -> (
-        if not (Queue.is_empty ready) then (
+        if some_ready () then (
           (Queue.pop ready) ();
           check_blocked ();
           loop ())
@@ -498,7 +505,7 @@ let run ?(max_time = 3600.) main =
 let settle ?(d = 0.) () =
   let until = !clock +. d in
   let rec loop () =
-    if not (Queue.is_empty ready) then (
+    if some_ready () then (
       (Queue.pop ready) ();
       check_blocked ();
       loop ())
@@ -521,6 +528,7 @@ let reset () =
   tls_started := [];
   resolved := 0;
   Queue.clear ready;
+  Queue.clear paused;
   timers := [];
   blocked := [];
   stall_writes := false;

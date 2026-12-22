@@ -417,6 +417,34 @@ let () =
         Server.send s
           (Printf.sprintf "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nconn %d"
              conn));
+  (* The whole response comes in one read, and its body is read before the
+     client's loop looks at the connection again. *)
+  let chunked = "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n" in
+  case ~requests:3 "Connection: close and a chunked body, then other requests"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s ("HTTP/1.1 200 OK\r\nConnection: close\r\n" ^ chunked));
+  case ~requests:3 "Connection: close and a longer body, then other requests"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 20000\r\n\r\n"
+       ^ String.make 20000 'x'));
+  case ~requests:3 "HTTP/1.0 and a longer body, then other requests"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        ("HTTP/1.0 200 OK\r\nContent-Length: 20000\r\n\r\n"
+       ^ String.make 20000 'x'));
+  case ~requests:3 "the caller's Connection: close, and a chunked body"
+    ~headers:[ ("Connection", "close") ]
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s ("HTTP/1.1 200 OK\r\n" ^ chunked));
+  case ~requests:3 "a second response after a chunked body"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s
+        ("HTTP/1.1 200 OK\r\n" ^ chunked
+       ^ "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"));
+  case ~requests:3 "a few bytes after a chunked body"
+    (fun s ~conn:_ ~stream:_ ~n:_ ->
+      Server.send s ("HTTP/1.1 200 OK\r\n" ^ chunked ^ "HT"));
   case ~requests:2 "a response before the request, then the request"
     (fun s ~conn ~stream:_ ~n ->
       Server.send s

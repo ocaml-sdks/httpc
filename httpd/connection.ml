@@ -1332,6 +1332,14 @@ let request_of_h1 t q =
     match checked with Ok th -> th | Error _ -> (req.target, headers)
   in
   t.h1_body <- Some b;
+  let h1_0 =
+    req.version.major < 1 || (req.version.major = 1 && req.version.minor < 1)
+  in
+  (* HTTP/1.0 has no upgrade: a server MUST ignore the field (RFC 9110 §7.8),
+     so the handler does not see it. *)
+  let headers =
+    if h1_0 then Navette_kit.Headers.remove headers "upgrade" else headers
+  in
   ( Result.map ignore checked,
     {
       conn = t;
@@ -1340,8 +1348,7 @@ let request_of_h1 t q =
       target;
       headers;
       expect = parse_expect headers;
-      h1_0 =
-        req.version.major < 1 || (req.version.major = 1 && req.version.minor < 1);
+      h1_0;
       must_close = String.equal meth "CONNECT" || has_both_lengths headers;
       has_body = not (H.Body.Reader.is_closed b);
       reader = R1 b;

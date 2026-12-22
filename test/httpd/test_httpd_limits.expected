@@ -53,6 +53,16 @@ after 60 s:
   RST_STREAM 1: INTERNAL_ERROR
 connections: 1
 after 120 s: connections: 0
+== no window for the response, a string and trailers
+a window for the second one:
+the trailers are computed
+after 29 s:
+  HEADERS 1: 200
+  HEADERS 3: 200
+  DATA 3: 1000 bytes
+  HEADERS 3: other, the end
+after 31 s:
+  RST_STREAM 1: INTERNAL_ERROR
 == a window that opens slowly
   HEADERS 1: 200
   DATA 1: 100 bytes
@@ -106,6 +116,9 @@ connections: 0
 == HTTP/1.0, a stream with a length
 "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"
 connections: 1
+== HTTP/1.0, an upgrade
+"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 10\r\n\r\nno upgrade"
+connections: 0
 == requests without end, and nothing read
 the server stopped reading: true
 every request has an answer: true

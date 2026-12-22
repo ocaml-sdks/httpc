@@ -16,7 +16,8 @@ type event =
   | Settings (* a SETTINGS frame, not an acknowledgement *)
   | Ping (* a PING frame, not an acknowledgement *)
   | Control_frame
-    (* a PRIORITY frame, empty non-END_STREAM DATA, or non-END_HEADERS CONTINUATION *)
+    (* a PRIORITY frame, non-END_STREAM DATA that is empty or only padding, or
+       non-END_HEADERS CONTINUATION *)
   | Header_block_too_large
 (* a block of headers larger than the limit given to [create] *)
 
@@ -92,6 +93,10 @@ let event t payload =
             (if id = 3 then Max_concurrent_streams v :: acc else acc)
       in
       Settings :: settings 0 []
+  | 0 when payload <> "" && Char.code payload.[0] >= String.length payload - 1
+    ->
+      (* The padding's length, then nothing else than the padding. *)
+      [ Control_frame ]
   | _ -> []
 
 (* The bytes come from [blit] and [add], which copy [k] of them from
@@ -158,7 +163,11 @@ let feed_from t n ~blit ~add =
         then
           (* [len] comes from the server, up to 16 MiB, before h2 refuses
              a frame that large: the buffer grows with the bytes that come. *)
-          t.keep <- Some (Buffer.create (min len 16384));
+          t.keep <- Some (Buffer.create (min len 16384))
+        else if
+          t.typ = 0 && t.flags land 0x9 = 0x8 && len > 0 && len <= 256
+          (* DATA with padding, which may be all there is; END_STREAM no. *)
+        then t.keep <- Some (Buffer.create len);
         if len = 0 then (
           events := List.rev_append (event t "") !events;
           frame_done t events))

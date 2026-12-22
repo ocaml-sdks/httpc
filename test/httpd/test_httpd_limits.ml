@@ -246,6 +246,30 @@ let () =
       let next () = return (Some (String.make 1000 'x')) in
       S.stream next)
 
+(* The same with trailers, which are computed once the body has left. *)
+let () =
+  run "no window for the response, a string and trailers"
+    (fun _ ->
+      return
+        (S.response
+           ~trailers:(fun () ->
+             print "the trailers are computed";
+             return [ ("x-sum", "1") ])
+           200
+           (String (String.make 1000 'x'))))
+    (fun c ->
+      send c (start ~settings:[ (4, 0l) ] () ^ get_frame 1 ^ get_frame 3);
+      let* () = sleep 1. in
+      print "a window for the second one:";
+      send c (window_update_frame ~stream:3 1000l);
+      let* () = sleep 28. in
+      print "after 29 s:";
+      print_frames (received c);
+      let* () = sleep 2. in
+      print "after 31 s:";
+      print_frames (received c);
+      return ())
+
 (* A client that reads slowly, but reads, has all the time. *)
 let () =
   run "a window that opens slowly"
@@ -374,7 +398,19 @@ let () =
     "GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n";
   h1 "HTTP/1.0, a stream with a length"
     (fun _ -> return (S.response 200 (stream_of ~length:5L [ "hel"; "lo" ])))
-    "GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n"
+    "GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n";
+  (* HTTP/1.0 has no upgrade: the handler does not see the field. *)
+  h1 "HTTP/1.0, an upgrade"
+    (fun r ->
+      return
+        (match Navette_kit.Headers.get r.headers "upgrade" with
+        | Some p -> S.upgrade ~protocol:p (fun _ -> return ())
+        | None -> S.response 426 (String "no upgrade")))
+    "GET / HTTP/1.0\r\n\
+     Host: a\r\n\
+     Connection: Upgrade\r\n\
+     Upgrade: websocket\r\n\
+     \r\n"
 
 (* {1 7: a client that sends and does not read} *)
 

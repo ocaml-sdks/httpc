@@ -148,6 +148,12 @@ let () =
   test "TLS, where ALPN chooses HTTP/1.1" ~tls:(C.Ocaml_tls authenticator)
     ~server_tls:(server_tls [ "http/1.1" ]) echo (fun client _ ->
       fetch client (request "https://example.test/"));
+  test "TLS, where ALPN has a protocol that the server does not speak"
+    ~tls:(C.Ocaml_tls authenticator)
+    ~server_tls:(server_tls [ "h2"; "http/1.1" ])
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
+    echo
+    (fun client _ -> fetch client (request "https://example.test/"));
   test "TLS, without ALPN" ~tls:(C.Ocaml_tls authenticator)
     ~protocols:[ `Http1 ] ~server_tls:(server_tls []) echo (fun client _ ->
       fetch client (request "https://example.test/"))
@@ -1581,6 +1587,13 @@ let () =
      in
      h2_frame ~typ:1 ~flags:4 ~stream:1 hdrs
      ^ repeat 101 (h2_frame ~typ:0 ~flags:0 ~stream:1 ""));
+  test_h2_flood "DATA flood, only padding"
+    (let hdrs =
+       h2_encode_headers
+         [ (":method", "POST"); (":scheme", "http"); (":path", "/") ]
+     in
+     h2_frame ~typ:1 ~flags:4 ~stream:1 hdrs
+     ^ repeat 101 (h2_frame ~typ:0 ~flags:8 ~stream:1 "\x04\x00\x00\x00\x00"));
   test_h2_flood "PRIORITY flood"
     (repeat 101 (h2_frame ~typ:2 ~flags:0 ~stream:1 "\x00\x00\x00\x00\x10"));
   test_h2_flood "CONTINUATION flood"
@@ -3143,6 +3156,16 @@ let () =
     in
     let* () =
       inspect "star-picks-gzip" ~headers:[ ("Accept-Encoding", "*") ] "/str"
+    in
+    let* () =
+      inspect "identity-first"
+        ~headers:[ ("Accept-Encoding", "identity, gzip;q=0.5") ]
+        "/str"
+    in
+    let* () =
+      inspect "identity-equal"
+        ~headers:[ ("Accept-Encoding", "identity, gzip") ]
+        "/str"
     in
     let* () = inspect "no-ae" "/str" in
     let* () =

@@ -574,7 +574,8 @@ module type S = sig
   (** [compress_response req resp] compresses the body of [resp], if the client
       accepts it. It uses the encoding that the request's [Accept-Encoding]
       header prefers. If the header prefers several equally, it uses the first
-      of [encoders] among them, then gzip, then deflate.
+      of [encoders] among them, then gzip, then deflate. If the header prefers
+      [identity], the body is not compressed.
 
       It sets [Content-Encoding], adds [Accept-Encoding] to the [Vary] header,
       and makes a strong [ETag] weak ([W/...]), since the bytes are no longer
@@ -662,7 +663,8 @@ module Make (R : RUNNER) : sig
   (** A server that calls [handler] for each request, in [scope].
 
       - With [tls], the connections use TLS. For HTTP/2, list ["h2"] in its
-        [alpn_protocols].
+        [alpn_protocols]. The server does not offer the protocols that are not
+        in [config.protocols].
       - [on_error] is called when a handler or the stream of a response raises
         an exception.
 

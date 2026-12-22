@@ -24,7 +24,8 @@ val create : ?preface:bool -> max_block:int -> unit -> t
 
 val feed : t -> string -> event list
 (** The events of the frames in these bytes, the peer's next ones. Most
-    events are emitted when a frame's payload ends; [Ping], [Control_frame],
+    events are emitted when a frame's payload ends, [Control_frame] for DATA
+    that is only padding included; [Ping], the other [Control_frame]s,
     and [Header_block_too_large] are emitted as soon as the 9-byte frame
     header is read. *)
 

@@ -66,7 +66,8 @@ let parse_q params =
 
 (* Negotiate the best supported encoding from all Accept-Encoding request
    headers, following RFC 9110 §12.5.3. Returns None if no Accept-Encoding
-   header is present or no offered encoder is acceptable (q > 0). Ties are
+   header is present, no offered encoder is acceptable (q > 0), or the client
+   prefers [identity]. Ties are
    broken by server preference order (earlier in [encoders] wins). *)
 let negotiate_encoders encoders headers =
   let has_ae = ref false in
@@ -106,6 +107,9 @@ let negotiate_encoders encoders headers =
   else
     let fallback = match !q_star with Some q -> q | None -> 0. in
     let best = ref None in
+    (* What the client says of no encoding: one that it likes less is not
+       used, one that it likes as much is. *)
+    let identity = Option.value (Hashtbl.find_opt qs "identity") ~default:0. in
     let best_q = ref 0. in
     List.iter
       (fun (enc : encoder) ->
@@ -113,7 +117,7 @@ let negotiate_encoders encoders headers =
         let q =
           match Hashtbl.find_opt qs lc with Some q -> q | None -> fallback
         in
-        if q > !best_q then (
+        if q > !best_q && q >= identity then (
           best_q := q;
           best := Some enc))
       encoders;

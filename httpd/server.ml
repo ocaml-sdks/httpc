@@ -152,19 +152,32 @@ let ticket_cache ?(max_tickets = 1024) ?(lifetime = 3600l) ~now () =
   in
   { Tls.Config.lookup; ticket_granted; lifetime; timestamp }
 
-let with_default_ticket_cache ~now tls =
+(* The server's TLS: with a ticket cache if it has none, and without the ALPN
+   names of the protocols that the server does not speak, which a client would
+   choose, for its connection to fail. *)
+let complete_tls ~now ~protocols tls =
   let c = Tls.Config.of_server tls in
+  let alpn_protocols =
+    List.filter
+      (function
+        | "h2" -> List.mem `Http2 protocols
+        | "http/1.1" -> List.mem `Http1 protocols
+        | _ -> true)
+      c.alpn_protocols
+  in
   match c.ticket_cache with
-  | Some _ -> tls
-  | None -> (
-      let tc = ticket_cache ~now () in
+  | Some _ when alpn_protocols = c.alpn_protocols -> tls
+  | cache -> (
+      let tc =
+        match cache with Some tc -> tc | None -> ticket_cache ~now ()
+      in
       match
         Tls.Config.server ~ciphers:c.ciphers ~version:c.protocol_versions
           ~signature_algorithms:c.signature_algorithms ~reneg:c.use_reneg
           ~certificates:c.own_certificates ~acceptable_cas:c.acceptable_cas
           ?authenticator:c.authenticator ~session_cache:c.session_cache
-          ~ticket_cache:tc ~alpn_protocols:c.alpn_protocols ~groups:c.groups
-          ~zero_rtt:c.zero_rtt ?ip:c.ip ()
+          ~ticket_cache:tc ~alpn_protocols ~groups:c.groups ~zero_rtt:c.zero_rtt
+          ?ip:c.ip ()
       with
       | Ok tls' -> tls'
       | Error _ -> tls)
@@ -830,7 +843,9 @@ module Make (R : RUNNER) = struct
     check_timeout "idle_timeout" config.idle_timeout;
     check_timeout "read_timeout" config.read_timeout;
     check_timeout "write_timeout" config.write_timeout;
-    let tls = Option.map (with_default_ticket_cache ~now:R.now) tls in
+    let tls =
+      Option.map (complete_tls ~now:R.now ~protocols:config.protocols) tls
+    in
     {
       handler;
       on_error;
@@ -954,7 +969,14 @@ module Make (R : RUNNER) = struct
         loop 0
       else (
         Connection.write r body;
-        return ())
+        match Connection.request_protocol r with
+        | `Http1 -> return ()
+        | `Http2 ->
+            (* Until the client's window has let it go: the trailers are
+               computed after the body, and [write_timeout] counts. *)
+            R.wait (fun k ->
+                Connection.flush r k;
+                ignore))
     in
     let* trailers =
       if Connection.supports_trailers r && Connection.ended r = None then

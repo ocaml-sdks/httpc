@@ -387,6 +387,7 @@ module type S = sig
   val upgrade :
     t ->
     ?timeout:float ->
+    ?head_deadline:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
     protocol:string ->
@@ -3481,8 +3482,8 @@ module Make (R : RUNNER) = struct
       "https://" ^ String.sub url 6 (String.length url - 6)
     else url
 
-  let upgrade t ?timeout ?response_timeout ?read_timeout ~protocol
-      (req : request) =
+  let upgrade t ?timeout ?head_deadline ?response_timeout ?read_timeout
+      ~protocol (req : request) =
     let invalid m =
       return
         (Error { sent = false; reused = false; reason = `Invalid_request m })
@@ -3495,8 +3496,8 @@ module Make (R : RUNNER) = struct
           invalid "a body, in a request that asks to switch protocols"
       | Empty -> (
           let* r =
-            send_ ~upgrade:(Some protocol) t ?timeout ?response_timeout
-              ?read_timeout ~decompress:false
+            send_ ~upgrade:(Some protocol) t ?timeout ?head_deadline
+              ?response_timeout ?read_timeout ~decompress:false
               { req with url = http_url req.url }
           in
           match r with

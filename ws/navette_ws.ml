@@ -687,8 +687,8 @@ module Client = struct
         ?max_message ?auto_pong ?on_pong ?rng ?close_timeout ?ping_interval
         ?ping_timeout u
 
-    let connect client ?timeout ?response_timeout ?read_timeout ?(headers = [])
-        ?(protocols = []) ?(max_message = default_max_message)
+    let connect client ?timeout ?head_deadline ?response_timeout ?read_timeout
+        ?(headers = []) ?(protocols = []) ?(max_message = default_max_message)
         ?(auto_pong = true) ?on_pong ?(rng = default_rng) ?close_timeout
         ?ping_interval ?ping_timeout url =
       if max_message < 0 then
@@ -714,7 +714,7 @@ module Client = struct
         { meth = `GET; url; headers = req_headers; body = C.Empty }
       in
       let* r =
-        C.upgrade client ?timeout ?response_timeout ?read_timeout
+        C.upgrade client ?timeout ?head_deadline ?response_timeout ?read_timeout
           ~protocol:"websocket" req
       in
       match r with

@@ -869,6 +869,7 @@ module type S = sig
   val upgrade :
     t ->
     ?timeout:float ->
+    ?head_deadline:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
     protocol:string ->

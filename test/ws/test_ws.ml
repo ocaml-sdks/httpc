@@ -1442,3 +1442,36 @@ let () =
   in
   cancelled "a Close to answer" "\x88\x02\x03\xe8";
   cancelled "an error to report" "\x83\x00"
+
+(* [head_deadline] covers the connection's opening, as [timeout] does not. *)
+let () =
+  print "== the limits of the opening";
+  let connect label ?timeout ?head_deadline () =
+    Vrun.reset ();
+    raw_scripted_server ~response:ok_101 ();
+    let hosts = !Vrun.hosts in
+    (Vrun.hosts :=
+       fun h ->
+         match hosts h with
+         | Vrun.Serve server -> Vrun.Slow (1., server)
+         | other -> other);
+    Vrun.run (fun () ->
+        let client = new_client () in
+        let* r =
+          Ws_client.connect client ?timeout ?head_deadline "ws://slow.test/ws"
+        in
+        print "  %s: %s after %gs" label
+          (match r with
+          | Ok (`Connected ws) ->
+              Ws_client.abort ws;
+              "connected"
+          | Ok (`Rejected _) -> "rejected"
+          | Error e -> Ws_client.error_to_string e)
+          (Vrun.now ());
+        Client.close client;
+        return ());
+    check_vrun_clean label
+  in
+  connect "timeout" ~timeout:0.5 ();
+  connect "head_deadline" ~head_deadline:0.5 ();
+  connect "a longer head_deadline" ~head_deadline:1.5 ()

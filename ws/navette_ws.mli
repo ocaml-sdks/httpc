@@ -230,6 +230,7 @@ module Client : sig
     val connect :
       C.t ->
       ?timeout:float ->
+      ?head_deadline:float ->
       ?response_timeout:float ->
       ?read_timeout:float ->
       ?headers:(string * string) list ->
@@ -256,8 +257,10 @@ module Client : sig
 
         The optional arguments are:
 
-        - [timeout], [response_timeout] and [read_timeout]: limits for the
-          opening, as in {!C.upgrade};
+        - [timeout], [head_deadline], [response_timeout] and [read_timeout]:
+          limits for the opening, as in {!C.upgrade}. [head_deadline] is the one
+          that covers it all, from the call: the wait for a connection, its
+          opening and the handshake;
         - [headers]: headers to add to the request;
         - [protocols]: the subprotocols that the client accepts, the preferred
           one first;

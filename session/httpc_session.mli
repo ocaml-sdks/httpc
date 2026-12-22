@@ -15,6 +15,25 @@
     [uri] opam package, pass [Uri.to_string u] (without [userinfo]
     credentials). *)
 
+(** A store of responses to revalidate, for {!Make.get_string}.
+
+    A session with a cache sends a [GET] whose response it has stored with
+    [If-None-Match] or [If-Modified-Since] ({!Navette_kit.Conditional}), and
+    answers a [304] with the stored response. It always asks the server,
+    and so never gives an outdated response: it saves the bytes of a
+    response that has not changed, and, with APIs such as GitHub's that do
+    not count a [304] against the rate limit, the quota. *)
+module Cache : sig
+  type t
+  (** Safe to share between sessions, across threads and OCaml 5 domains. *)
+
+  val create : ?size:int -> ?max_body:int -> unit -> t
+  (** [create ()] is an empty cache that keeps at most [size] responses
+      (by default 256), the least recently used going first, each of a
+      body of at most [max_body] bytes (by default 1 MiB). Raises
+      [Invalid_argument] if either is negative. *)
+end
+
 module Make (C : Httpc.Client.S) : sig
   type t
   (** A configured session wrapping a {!C.t} client pool. *)
@@ -67,6 +86,7 @@ module Make (C : Httpc.Client.S) : sig
     ?on_response:(status:int -> headers:(string * string) list -> unit) ->
     ?on_retry:(attempt:int -> delay:float -> unit) ->
     ?prepare:(request -> request C.io) ->
+    ?cache:Cache.t ->
     C.t ->
     t
   (** [create client] builds a session over [client].
@@ -104,7 +124,9 @@ module Make (C : Httpc.Client.S) : sig
       - [on_retry]: callback invoked before sleeping for a retry, with the
         1-based attempt number that failed and the delay in seconds.
       - [prepare]: hook run last on every attempt, after redirect and retry
-        decisions, for request signing or token refresh. *)
+        decisions, for request signing or token refresh.
+      - [cache]: a store of responses that {!get_string} revalidates (none by
+        default). *)
 
   val with_ :
     ?base_url:string option ->
@@ -118,6 +140,7 @@ module Make (C : Httpc.Client.S) : sig
     ?on_response:(status:int -> headers:(string * string) list -> unit) ->
     ?on_retry:(attempt:int -> delay:float -> unit) ->
     ?prepare:(request -> request C.io) ->
+    ?cache:Cache.t option ->
     t ->
     t
   (** [with_ session] derives a lightweight session sharing [session]'s
@@ -203,7 +226,16 @@ module Make (C : Httpc.Client.S) : sig
     string ->
     (int * string, error) result C.io
   (** [get_string t url] sends a [GET] and returns [(status, body)]. Non-2xx
-      statuses are returned as [Ok (status, body)], not errors. *)
+      statuses are returned as [Ok (status, body)], not errors.
+
+      With a {!Cache}, a stored response to the same URL, with the same
+      headers and credentials, is revalidated, and a [304] gives it, its
+      headers refreshed: [on_response] sees the [304], and [get_string] the
+      stored status and body. A 2xx with an [ETag] or a [Last-Modified], and
+      without [Cache-Control: no-store], is stored. A request with its own
+      [If-None-Match] or [If-Modified-Since] is left alone. Cookies and the
+      changes of a [prepare] hook are not part of the key: the server, which
+      compares the validators, decides. *)
 
   val post_json :
     t ->

@@ -67,3 +67,49 @@ headers, absolute, same origin: 200 [x-app=a x-default-key=dk x-plain=p]
 headers, absolute, elsewhere: 200 [x-own-key=mine x-plain=p]
 headers, no base_url: 200 [x-app=a x-default-key=dk x-plain=p]
 headers, redirect, own policy: 200 [x-default-key=dk x-plain=p]
+== response cache
+  server: /etag inm=- ims=- auth=Bearer alice
+first: 200 [body v1] (server said 200)
+  server: /etag inm="v1" ims=- auth=Bearer alice
+again, 304: 200 [body v1] (server said 304)
+  server: /etag inm=- ims=- auth=Bearer bob
+bob: 200 [body v1] (server said 200)
+  server: /etag inm=- ims=- auth=Bearer alice
+other header: 200 [body v1] (server said 200)
+  server: /etag inm="v1" ims=- auth=Bearer alice
+own validator: 304 [] (server said 304)
+  server: /etag inm="v1" ims=- auth=Bearer alice
+changed: 200 [body v2] (server said 200)
+  server: /etag inm="v2" ims=- auth=Bearer alice
+changed, 304: 200 [body v2] (server said 304)
+  server: /date inm=- ims=- auth=Bearer alice
+last-modified: 200 [dated] (server said 200)
+  server: /date inm=- ims=Tue, 01 Dec 2026 10:00:00 GMT auth=Bearer alice
+last-modified, 304: 200 [dated] (server said 304)
+  server: /no-store inm=- ims=- auth=Bearer alice
+no-store: 200 [secret] (server said 200)
+  server: /no-store inm=- ims=- auth=Bearer alice
+no-store again: 200 [secret] (server said 200)
+  server: /missing inm=- ims=- auth=Bearer alice
+404: 404 [gone] (server said 404)
+  server: /missing inm=- ims=- auth=Bearer alice
+404 again: 404 [gone] (server said 404)
+  server: /etag inm=- ims=- auth=Bearer alice
+no cache: 200 [body v2] (server said 200)
+  server: /etag inm=- ims=- auth=Bearer alice
+lru: etag: 200 [body v2] (server said 200)
+  server: /date inm=- ims=- auth=Bearer alice
+lru: date: 200 [dated] (server said 200)
+  server: /etag inm="v2" ims=- auth=Bearer alice
+lru: etag, used: 200 [body v2] (server said 304)
+  server: /other inm=- ims=- auth=Bearer alice
+lru: other: 200 [other] (server said 200)
+  server: /etag inm="v2" ims=- auth=Bearer alice
+lru: etag, kept: 200 [body v2] (server said 304)
+  server: /date inm=- ims=- auth=Bearer alice
+lru: date, dropped: 200 [dated] (server said 200)
+  server: /etag inm=- ims=- auth=Bearer alice
+too large: 200 [body v2] (server said 200)
+  server: /etag inm=- ims=- auth=Bearer alice
+too large again: 200 [body v2] (server said 200)
+size -1: Httpc_session.Cache.create: size < 0

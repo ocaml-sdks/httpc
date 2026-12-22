@@ -873,3 +873,108 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* The response cache: a stored response revalidated, a 304 answered with
+   it; keys apart by credentials; what is not stored. *)
+let () =
+  print "== response cache";
+  Vrun.reset ();
+  let version = ref "v1" in
+  let api =
+    S.create () (fun req ->
+        let h = Headers.get req.headers in
+        let path = req.target in
+        print "  server: %s inm=%s ims=%s auth=%s" path
+          (Option.value (h "if-none-match") ~default:"-")
+          (Option.value (h "if-modified-since") ~default:"-")
+          (Option.value (h "authorization") ~default:"-");
+        let etag = "\"" ^ !version ^ "\"" in
+        let r =
+          match path with
+          | "/etag" when h "if-none-match" = Some etag ->
+              S.response
+                ~headers:[ ("etag", etag); ("x-fresh", "yes") ]
+                304 Empty
+          | "/etag" ->
+              S.response
+                ~headers:[ ("etag", etag); ("x-fresh", "no") ]
+                200
+                (String ("body " ^ !version))
+          | "/date" when h "if-modified-since" <> None -> S.response 304 Empty
+          | "/date" ->
+              S.response
+                ~headers:[ ("last-modified", "Tue, 01 Dec 2026 10:00:00 GMT") ]
+                200 (String "dated")
+          | "/no-store" ->
+              S.response
+                ~headers:[ ("etag", "\"n\""); ("cache-control", "No-Store") ]
+                200 (String "secret")
+          | "/missing" ->
+              S.response ~headers:[ ("etag", "\"m\"") ] 404 (String "gone")
+          | _ -> S.response ~headers:[ ("etag", "\"o\"") ] 200 (String "other")
+        in
+        return r)
+  in
+  serve_by_host [ ("api.test", api) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let cache = Httpc_session.Cache.create () in
+      let responses = ref [] in
+      let s =
+        Session.create ~base_url:"http://api.test/" ~auth:(`Bearer "alice")
+          ~cache
+          ~on_response:(fun ~status ~headers:_ ->
+            responses := status :: !responses)
+          client
+      in
+      let get ?(s = s) ?headers label url =
+        responses := [];
+        let* r = Session.get_string s ?headers url in
+        (match r with
+        | Ok (st, b) ->
+            print "%s: %d [%s] (server said %s)" label st b
+              (String.concat "," (List.rev_map string_of_int !responses))
+        | Error e -> print "%s: %s" label (Session.error_to_string e));
+        return ()
+      in
+      let* () = get "first" "/etag" in
+      let* () = get "again, 304" "/etag" in
+      let* () =
+        get "bob" ~s:(Session.with_ ~auth:(Some (`Bearer "bob")) s) "/etag"
+      in
+      let* () =
+        get "other header" ~headers:[ ("Accept", "text/csv") ] "/etag"
+      in
+      let* () =
+        get "own validator" ~headers:[ ("If-None-Match", "\"v1\"") ] "/etag"
+      in
+      version := "v2";
+      let* () = get "changed" "/etag" in
+      let* () = get "changed, 304" "/etag" in
+      let* () = get "last-modified" "/date" in
+      let* () = get "last-modified, 304" "/date" in
+      let* () = get "no-store" "/no-store" in
+      let* () = get "no-store again" "/no-store" in
+      let* () = get "404" "/missing" in
+      let* () = get "404 again" "/missing" in
+      let* () = get "no cache" ~s:(Session.with_ ~cache:None s) "/etag" in
+      (* Two entries at most: /other drops /date, the least recently used. *)
+      let s3 =
+        Session.with_ ~cache:(Some (Httpc_session.Cache.create ~size:2 ())) s
+      in
+      let* () = get "lru: etag" ~s:s3 "/etag" in
+      let* () = get "lru: date" ~s:s3 "/date" in
+      let* () = get "lru: etag, used" ~s:s3 "/etag" in
+      let* () = get "lru: other" ~s:s3 "/other" in
+      let* () = get "lru: etag, kept" ~s:s3 "/etag" in
+      let* () = get "lru: date, dropped" ~s:s3 "/date" in
+      let small = Httpc_session.Cache.create ~max_body:3 () in
+      let s2 = Session.with_ ~cache:(Some small) s in
+      let* () = get "too large" ~s:s2 "/etag" in
+      let* () = get "too large again" ~s:s2 "/etag" in
+      (match Httpc_session.Cache.create ~size:(-1) () with
+      | _ -> print "size -1 accepted?!"
+      | exception Invalid_argument m -> print "size -1: %s" m);
+      Client.close client;
+      return ());
+  Vrun.settle ()

@@ -1079,6 +1079,21 @@ session, and stay small. Its choices:
   included, and sent with each request.
 - **Bodies**: a string with its content type, a form, JSON encoded by
   the caller, a multipart body, or a stream.
+- **A cache, if asked for**, and only to revalidate. A 2xx with an
+  `ETag` or a `Last-Modified` is stored; the next `get_string` of the
+  same URL sends `If-None-Match` or `If-Modified-Since`, and a 304 gives
+  the stored response, with the kit's `Conditional` for the rules. The
+  server is always asked, so the cache never gives a stale response:
+  what it saves is a body that has not changed, and, with an API that
+  does not count a 304 against its rate limit, as GitHub's, the quota.
+  Serving a response as fresh, by `max-age`, would need the whole of
+  RFC 9111 (ages, `Vary`, invalidation), and its mistakes are stale
+  data. The key holds the URL and a digest of the request's headers,
+  credentials included, so that two users never share an entry. Only
+  `get_string` uses the cache: a cached response has no connection
+  behind its body, which `request` and `send` give as a `C.Body.t`. The
+  store is an immutable map in an `Atomic`, as the cookie jar is, and
+  sessions may share it across domains.
 
 ### Signed requests
 

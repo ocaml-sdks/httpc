@@ -1,5 +1,73 @@
 open Navette_kit
 
+(* Responses kept to be revalidated: an immutable map in an [Atomic],
+   updated by compare-and-set, as the cookie jar is, so that sessions of
+   several domains may share it. *)
+module Cache = struct
+  type entry = { status : int; headers : (string * string) list; body : string }
+
+  module Keys = Map.Make (String)
+
+  type t = {
+    size : int;
+    max_body : int;
+    entries : (entry * int) Keys.t Atomic.t;  (** and when last used *)
+    clock : int Atomic.t;
+  }
+
+  let create ?(size = 256) ?(max_body = 1_048_576) () =
+    if size < 0 then invalid_arg "Httpc_session.Cache.create: size < 0";
+    if max_body < 0 then invalid_arg "Httpc_session.Cache.create: max_body < 0";
+    { size; max_body; entries = Atomic.make Keys.empty; clock = Atomic.make 0 }
+
+  let rec update a f =
+    let old = Atomic.get a in
+    if not (Atomic.compare_and_set a old (f old)) then update a f
+
+  let find t key =
+    match Keys.find_opt key (Atomic.get t.entries) with
+    | None -> None
+    | Some (e, _) ->
+        let now = Atomic.fetch_and_add t.clock 1 in
+        update t.entries (fun m ->
+            match Keys.find_opt key m with
+            | Some (e', _) when e' == e -> Keys.add key (e, now) m
+            | _ -> m);
+        Some e
+
+  (* Out with the least recently used, past [size]. *)
+  let add t key e =
+    if t.size > 0 && String.length e.body <= t.max_body then
+      let now = Atomic.fetch_and_add t.clock 1 in
+      update t.entries (fun m ->
+          let m = Keys.add key (e, now) m in
+          if Keys.cardinal m <= t.size then m
+          else
+            match
+              Keys.fold
+                (fun k (_, used) acc ->
+                  match acc with
+                  | Some (_, used') when used' <= used -> acc
+                  | _ -> Some (k, used))
+                m None
+            with
+            | Some (k, _) -> Keys.remove k m
+            | None -> m)
+
+  (* The URL and every header that the request starts with, credentials
+     included, digested: different users or representations never share
+     an entry, and no credential is kept in a key. *)
+  let key ~url headers =
+    let hs =
+      List.sort compare
+        (List.map (fun (k, v) -> (String.lowercase_ascii k, v)) headers)
+    in
+    url ^ " "
+    ^ Digest.to_hex
+        (Digest.string
+           (String.concat "\n" (List.map (fun (k, v) -> k ^ ": " ^ v) hs)))
+end
+
 module Make (C : Httpc.Client.S) = struct
   let return = C.Io.return
   let ( let* ) = C.Io.bind
@@ -39,6 +107,7 @@ module Make (C : Httpc.Client.S) = struct
     on_response : (status:int -> headers:(string * string) list -> unit) option;
     on_retry : (attempt:int -> delay:float -> unit) option;
     prepare : (request -> request C.io) option;
+    cache : Cache.t option;
   }
 
   (* A generator for each boundary: domains that share a session cannot
@@ -88,7 +157,7 @@ module Make (C : Httpc.Client.S) = struct
   let create ?base_url ?(headers = []) ?auth ?cookies
       ?(redirects = Redirect.default) ?(retries = 2) ?(retry_base = 0.5)
       ?(retry_cap = 30.) ?max_elapsed ?jitter ?(now = Unix.gettimeofday)
-      ?boundary ?on_response ?on_retry ?prepare client =
+      ?boundary ?on_response ?on_retry ?prepare ?cache client =
     validate_params ~redirects ~retries ~retry_base ~retry_cap ~max_elapsed
       ~auth;
     let custom_boundary, boundary =
@@ -114,6 +183,7 @@ module Make (C : Httpc.Client.S) = struct
       on_response;
       on_retry;
       prepare;
+      cache;
     }
 
   let chain_opt combine a b =
@@ -122,7 +192,7 @@ module Make (C : Httpc.Client.S) = struct
     | Some f, Some g -> Some (combine f g)
 
   let with_ ?base_url ?headers ?auth ?redirects ?retries ?retry_base ?retry_cap
-      ?max_elapsed ?on_response ?on_retry ?prepare t =
+      ?max_elapsed ?on_response ?on_retry ?prepare ?cache t =
     let base_url = Option.value base_url ~default:t.base_url in
     let headers =
       match headers with
@@ -152,6 +222,7 @@ module Make (C : Httpc.Client.S) = struct
         t.on_retry on_retry
     in
     let prepare = match prepare with Some _ -> prepare | None -> t.prepare in
+    let cache = Option.value cache ~default:t.cache in
     {
       t with
       base_url;
@@ -165,6 +236,7 @@ module Make (C : Httpc.Client.S) = struct
       on_response;
       on_retry;
       prepare;
+      cache;
     }
 
   type body =
@@ -667,16 +739,82 @@ module Make (C : Httpc.Client.S) = struct
         step ~redirects_left:t.redirects.max ~attempt:0 ~meth ~url:initial_url
           ~headers:initial_headers ~body:initial_body
 
-  let get_string t ?query ?headers ?max ?timeout url =
+  let string_result res =
+    match res with
+    | Error _ as e -> return e
+    | Ok (status, Ok s) -> return (Ok (status, s))
+    | Ok (_, Error e) -> return (Error (`Http e))
+
+  let get_uncached t ?query ?headers ?max ?timeout url =
     let* res =
       request t ?query ?headers ?timeout `GET url (fun resp ->
           let* body = C.Body.to_string ?max resp.body in
           return (resp.status, body))
     in
-    match res with
-    | Error _ as e -> return e
-    | Ok (status, Ok s) -> return (Ok (status, s))
-    | Ok (_, Error e) -> return (Error (`Http e))
+    string_result res
+
+  (* With a cache: the stored response, if any, revalidated, and a 304
+     answered with it; a response worth it stored. The key is the URL and
+     the headers that the request starts with: a [prepare] signer and
+     cookies change what is sent, not what is asked for. *)
+  let get_string t ?query ?headers ?max ?timeout url =
+    let own = Option.value headers ~default:[] in
+    match t.cache with
+    | None -> get_uncached t ?query ?headers ?max ?timeout url
+    | Some _ when Conditional.revalidates own ->
+        get_uncached t ?query ?headers ?max ?timeout url
+    | Some cache -> (
+        match
+          setup_call t
+            ~query:(Option.value query ~default:[])
+            ~headers:own ~body:Empty ~timeout ~deadline:None ~target:url
+        with
+        | Error _ -> get_uncached t ?query ?headers ?max ?timeout url
+        | Ok (url', headers', _, _, _, _) ->
+            let key = Cache.key ~url:url' headers' in
+            let fits (e : Cache.entry) =
+              String.length e.body <= Option.value max ~default:max_int
+            in
+            let entry =
+              match Cache.find cache key with
+              | Some e when fits e -> Some e
+              | _ -> None
+            in
+            let validators =
+              match entry with
+              | Some e -> Conditional.validators e.headers
+              | None -> []
+            in
+            let* res =
+              request t ?query ~headers:(own @ validators) ?timeout `GET url
+                (fun resp ->
+                  match entry with
+                  | Some e when resp.status = 304 ->
+                      let e =
+                        {
+                          e with
+                          headers =
+                            Conditional.refresh ~stored:e.headers resp.headers;
+                        }
+                      in
+                      Cache.add cache key e;
+                      return (e.status, Ok e.body)
+                  | _ ->
+                      let* body = C.Body.to_string ?max resp.body in
+                      (match body with
+                      | Ok body
+                        when Conditional.storable ~status:resp.status
+                               resp.headers ->
+                          Cache.add cache key
+                            {
+                              status = resp.status;
+                              headers = resp.headers;
+                              body;
+                            }
+                      | _ -> ());
+                      return (resp.status, body))
+            in
+            string_result res)
 
   let post_json t ?query ?headers ?max ?timeout url json =
     let* res =
@@ -685,10 +823,7 @@ module Make (C : Httpc.Client.S) = struct
           let* body = C.Body.to_string ?max resp.body in
           return (resp.status, body))
     in
-    match res with
-    | Error _ as e -> return e
-    | Ok (status, Ok s) -> return (Ok (status, s))
-    | Ok (_, Error e) -> return (Error (`Http e))
+    string_result res
 
   let header resp name = Headers.get resp.headers name
 

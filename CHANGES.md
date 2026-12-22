@@ -26,8 +26,10 @@ The first version.
   derived sessions (`with_`), safe redirect following, idempotent
   retries with `Retry-After`/`retry-after-ms` and `max_elapsed`,
   `on_response`/`on_retry` hooks, non-scoped streaming `send`,
-  JSON/form/multipart bodies, and a per-attempt `~prepare` signing hook
-  (verified with AWS SigV4 vectors and end-to-end tests).
+  JSON/form/multipart bodies, a per-attempt `~prepare` signing hook
+  (verified with AWS SigV4 vectors and end-to-end tests), and an optional
+  response cache (`Cache`) through which `get_string` revalidates the
+  responses it has stored.
 - `httpd-router`, `Httpd_router`: high-level server counterpart over any
   `Httpd.Server.S` driver (`Make`), with path routing (`:param`, `*wildcard`,
   `scope`, automatic `HEAD`/`OPTIONS`/`405 Allow`), `Req` and `Resp`

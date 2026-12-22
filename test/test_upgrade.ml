@@ -391,3 +391,29 @@ let () =
               let* () = if read_first then wait 2. else read () in
               read ())))
     [ ("to a read that waits", true); ("to a read made later", false) ]
+
+(* Writes that wait on a server that reads nothing: the connection's close
+   ends each of them, the one at the socket and the one queued behind. *)
+let () =
+  test "writes that wait, then close" (fun client ->
+      switching ();
+      upgraded client "ws://example.test/chat" (fun u ->
+          let socket = List.hd !Vrun.sockets in
+          Vrun.faults := [ (socket, Vrun.Stall) ];
+          let write name =
+            Vrun.spawn () (fun () ->
+                let* w = Client.Upgraded.write u (String.make 100_000 'x') in
+                print "write %s at %gs: %s" name (Vrun.now ())
+                  (match w with
+                  | Ok () -> "done"
+                  | Error e -> C.error_to_string e);
+                Vrun.return ())
+          in
+          write "first";
+          write "second";
+          Vrun.after 1. (fun () ->
+              print "close at %gs" (Vrun.now ());
+              Client.Upgraded.close u);
+          Vrun.wait (fun k ->
+              Vrun.after 2. k;
+              ignore)))

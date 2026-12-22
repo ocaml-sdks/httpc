@@ -1856,8 +1856,12 @@ let write r s =
 let flush r k =
   if r.ended || r.body_closed then k ()
   else
+    (* [k] once, by the codec or by [call_flushes], whichever comes
+       first: [call_flushes] empties the list before it calls. *)
+    let fired = ref false in
     let rec once () =
-      if List.memq once r.flushes then (
+      if not !fired then (
+        fired := true;
         r.flushes <- List.filter (fun f -> f != once) r.flushes;
         k ())
     in

@@ -157,3 +157,15 @@ read at 1.1s: the end
     Connection: Upgrade
     Upgrade: websocket
   sockets closed: true, timers left: 0, opened: 1
+== writes that wait, then close
+switched: Upgrade: websocket, Connection: Upgrade
+close at 1s
+write second at 1s: aborted
+write first at 1s: aborted
+  the server got:
+    GET /chat HTTP/1.1
+    Host: example.test
+    Sec-WebSocket-Version: 13
+    Connection: Upgrade
+    Upgrade: websocket
+  sockets closed: true, timers left: 0, opened: 1

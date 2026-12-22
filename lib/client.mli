@@ -816,7 +816,9 @@ module type S = sig
     val write : t -> string -> (unit, error) result io
     (** Sends bytes, and returns once they are handed to the socket. Writes
         go out in the order they are made, from any number of fibers, and
-        alongside a read in progress. *)
+        alongside a read in progress. A write has no time limit: to a peer
+        that reads nothing, it waits until {!close}, which ends it with an
+        error, as it ends every write that waits. *)
 
     val close : t -> unit
     (** Closes the connection at once. What was written and not sent yet is

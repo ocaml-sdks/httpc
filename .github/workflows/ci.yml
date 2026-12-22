@@ -51,6 +51,20 @@ jobs:
           opam exec -- js_of_ocaml _build/default/test/test_kit.bc -o "$RUNNER_TEMP/test_kit.js"
           node "$RUNNER_TEMP/test_kit.js" > "$RUNNER_TEMP/test_kit.js.out"
           diff -u test/test_kit.expected "$RUNNER_TEMP/test_kit.js.out"
+      # And under wasm_of_ocaml. Binaryen: wasm_of_ocaml needs version 119
+      # or later, and Ubuntu 24.04 has 108; the release goes first in PATH.
+      - if: matrix.ocaml != '4.14'
+        run: |
+          v=version_134.a
+          f=binaryen-$v-x86_64-linux.tar.gz
+          curl -fsSL -o "$RUNNER_TEMP/$f" "https://github.com/WebAssembly/binaryen/releases/download/$v/$f"
+          echo "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd  $RUNNER_TEMP/$f" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/binaryen-$v/bin:$PATH"
+          opam install wasm_of_ocaml-compiler
+          opam exec -- wasm_of_ocaml _build/default/test/test_kit.bc -o "$RUNNER_TEMP/test_kit_wasm.js"
+          node "$RUNNER_TEMP/test_kit_wasm.js" > "$RUNNER_TEMP/test_kit.wasm.out"
+          diff -u test/test_kit.expected "$RUNNER_TEMP/test_kit.wasm.out"
       # Formatting and generated .opam files.
       - if: matrix.ocaml != '4.14'
         run: |

@@ -42,7 +42,9 @@ with zero external dependencies (OCaml 4.14+, js_of_ocaml and
 wasm_of_ocaml): methods, headers, URLs (`resolve`, `same_origin`),
 percent-encoding, query strings, media types, HTTP dates & `Retry-After`,
 `Link`, Basic/Bearer auth & challenges, `Content-Disposition`, forms,
-multipart bodies, RFC 6265 cookies, redirect rules, and retry backoff.
+multipart bodies, RFC 6265 cookies, redirect rules, retry backoff,
+rate-limit headers, conditional requests, URL redaction for logs, and
+Server-Sent Events.
 `navette-wire` holds httpc's copies of httpun and h2, and the signature of
 the drivers' runners.
 
@@ -186,7 +188,7 @@ older than 1.4. Its development version, at the commit recorded in
 OCaml 4.14) and build the remaining packages:
 
 ```sh
-dune build -p navette-kit,navette-wire,httpc,httpd,navette-eio,navette-lwt,navette-lwt-ssl,navette-async @install @runtest
+dune build -p navette-kit,navette-wire,httpc,httpd,httpc-session,httpd-router,navette-zstd,navette-ws,navette-eio,navette-lwt,navette-lwt-ssl,navette-async @install @runtest
 ```
 
 ## License

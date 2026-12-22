@@ -56,10 +56,15 @@ let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_lwt.request) =
                | Ok None | Error _ -> Lwt.return ()
              in
              loop ()))
+  | _ when req.meth = `Other "CONNECT" ->
+      print "the proxy got: CONNECT %s, %s" req.target
+        (Option.value ~default:"no credentials"
+           (Navette_kit.Headers.get req.headers "proxy-authorization"));
+      Lwt.return (Httpd_lwt.response 403 (String "no tunnel"))
   | target -> Lwt.return (Httpd_lwt.response 200 (String (tag ^ " " ^ target)))
 
-let fetch ?(meth = `GET) ?(body = Httpc_lwt.Empty) client url =
-  let* r = Httpc_lwt.send client { meth; url; headers = []; body } in
+let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_lwt.Empty) client url =
+  let* r = Httpc_lwt.send client { meth; url; headers; body } in
   match r with
   | Error e ->
       print "err: %s" (C.error_to_string e);
@@ -135,6 +140,67 @@ let main () =
         in
         Httpc_lwt.close c2;
         Lwt.return ())
+  in
+  print "== behind a proxy that runs TLS: tls_proxy";
+  let* () =
+    with_server
+      ~config:
+        {
+          Httpd.Server.default_config with
+          tls_proxy = Proto_header "x-forwarded-proto";
+        } (fun ~port ~server:_ ->
+        let c = Httpc_lwt.create () in
+        let url = Printf.sprintf "http://127.0.0.1:%d/proxied" port in
+        let proto p = [ ("x-forwarded-proto", p) ] in
+        let* () = fetch ~headers:(proto "https") c url in
+        let* () = fetch ~headers:(proto "http") c url in
+        let* () = fetch c url in
+        Httpc_lwt.close c;
+        Lwt.return ())
+  in
+  (* The server is the proxy: it refuses the tunnel, once it has printed the
+     credentials. 192.0.2.1 is of TEST-NET-1: refused before any
+     connection. *)
+  print "== the password of a proxy: cleartext_proxy_password";
+  let* () =
+    with_server (fun ~port ~server:_ ->
+        let through ?(host = Printf.sprintf "127.0.0.1:%d" port) label cleartext
+            cleartext_proxy_password =
+          let c =
+            Httpc_lwt.create ~tls:client_tls
+              ~config:
+                {
+                  C.default_config with
+                  proxy =
+                    Proxy { url = "http://user:pass@" ^ host; no_proxy = "" };
+                  cleartext;
+                  cleartext_proxy_password;
+                }
+              ()
+          in
+          let* r =
+            Httpc_lwt.send c
+              {
+                meth = `GET;
+                url = "https://example.test/";
+                headers = [];
+                body = Empty;
+              }
+          in
+          (match r with
+          | Ok resp -> print "%s: %d" label resp.status
+          | Error e ->
+              print "%s: %s" label (Mask.port port (C.error_to_string e)));
+          Httpc_lwt.close c;
+          Lwt.return ()
+        in
+        let* () = through "local proxy, by default" C.Cleartext_local false in
+        let* () = through "local proxy, No_cleartext" C.No_cleartext false in
+        let* () =
+          through "local proxy, No_cleartext, allowed" C.No_cleartext true
+        in
+        through ~host:"192.0.2.1:9" "another proxy, by default"
+          C.Cleartext_local false)
   in
   print "== ocaml-tls HTTPS HTTP/1.1";
   let* () =

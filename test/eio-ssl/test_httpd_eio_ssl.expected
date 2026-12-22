@@ -8,6 +8,19 @@ listen stopped
 == OpenSSL HTTPS HTTP/1.1 (PEM files)
 200 http1 https=true /ssl1
 listen stopped
+== behind a proxy that runs TLS: tls_proxy
+200 http1 https=true /proxied
+200 http1 https=false /proxied
+200 http1 https=false /proxied
+listen stopped
+== the password of a proxy: cleartext_proxy_password
+the proxy got: CONNECT example.test:443, Basic dXNlcjpwYXNz
+local proxy, by default: cannot connect: proxy 127.0.0.1:PORT: it answered CONNECT with 403 (the request was not sent)
+local proxy, No_cleartext: cannot connect: proxy 127.0.0.1:PORT: its password is refused in cleartext: use an https:// proxy, or set cleartext_proxy_password (the request was not sent)
+the proxy got: CONNECT example.test:443, Basic dXNlcjpwYXNz
+local proxy, No_cleartext, allowed: cannot connect: proxy 127.0.0.1:PORT: it answered CONNECT with 403 (the request was not sent)
+another proxy, by default: cannot connect: proxy 192.0.2.1:9: 192.0.2.1: not a local address (192.0.2.1): refused in cleartext (http://), as the proxy's URL has a password: use an https:// proxy, or set cleartext_proxy_password (the request was not sent)
+listen stopped
 == OpenSSL HTTP/2-only rejects HTTP/1.1 client
 err: the connection closed before the response
 listen stopped

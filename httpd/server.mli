@@ -48,7 +48,9 @@
     reset over HTTP/2). Any other [Expect] value is rejected with [417
     Expectation Failed] without invoking the handler.
 
-    A handler that raises gets a [500] response with an empty body. A
+    A handler that raises gets a [500] response with an empty body, as does
+    one whose response has a status from [100] to [199]: the server sends
+    [100 Continue] itself, and [101] comes with {!S.upgrade}. A
     response's stream that raises ends the response: over HTTP/1.1, that
     closes the connection, and over HTTP/2, it resets the stream.
 

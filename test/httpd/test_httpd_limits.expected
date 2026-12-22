@@ -297,3 +297,20 @@ connections: 0
 released: 1
 == a quiet stream, the server closes
 released: 1, connections: 0
+== a handler that answers 103
+on_error: Invalid_argument("Httpd.Server: the interim status 103 as a response")
+on_error: Invalid_argument("Httpd.Server: the interim status 103 as a response")
+"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\nHTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"
+connections: 1
+== a handler that answers 101 without an upgrade
+on_error: Invalid_argument("Httpd.Server: the interim status 101 as a response")
+"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"
+connections: 1
+== a handler that answers 199 with a stream
+on_error: Invalid_argument("Httpd.Server: the interim status 199 as a response")
+"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"
+connections: 1
+released: 1
+== a handler that answers 103, over HTTP/2
+on_error: Invalid_argument("Httpd.Server: the interim status 103 as a response")
+  HEADERS 1: 500, the end

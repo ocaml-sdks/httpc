@@ -96,6 +96,7 @@ let print_frames s =
             match s.[pos + 9] with
             | '\x88' -> "200"
             | '\x8c' -> "400"
+            | '\x8e' -> "500"
             | '\x08' -> String.sub s (pos + 11) 3
             | _ -> "other"
           in
@@ -1002,4 +1003,32 @@ let () =
       S.close c.server;
       let* () = sleep 2. in
       print "released: %d, connections: %d" !released (connections c);
+      return ())
+
+(* {1 Interim statuses}
+
+   The client would wait for a final response: the handler's mistake is a
+   500. *)
+
+let () =
+  let released = ref 0 in
+  h1 "a handler that answers 103"
+    (fun _ -> return (S.response 103 (String "early")))
+    (get "/" ^ get "/");
+  h1 "a handler that answers 101 without an upgrade"
+    (fun _ -> return (S.response 101 Empty))
+    (get "/");
+  h1 "a handler that answers 199 with a stream"
+    (fun _ ->
+      return
+        (S.response 199
+           (S.stream ~release:(fun () -> incr released) (fun () -> return None))))
+    (get "/");
+  print "released: %d" !released;
+  run "a handler that answers 103, over HTTP/2"
+    (fun _ -> return (S.response 103 Empty))
+    (fun c ->
+      send c (start () ^ get_frame 1);
+      let* () = sleep 0.1 in
+      print_frames (received c);
       return ())

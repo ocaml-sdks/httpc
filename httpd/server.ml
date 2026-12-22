@@ -1184,6 +1184,21 @@ module Make (R : RUNNER) = struct
               return (Ok resp))
             (fun e -> return (Error e))
         in
+        (* An interim response would leave the client waiting for the final
+           one: the server sends [100 Continue] itself, and [101] goes with an
+           upgrade. *)
+        let result =
+          match result with
+          | Ok { status; body; _ }
+            when status >= 100 && status < 200
+                 && match body with Upgrade _ -> false | _ -> true ->
+              release_once t body ();
+              Error
+                (Invalid_argument
+                   (Printf.sprintf
+                      "Httpd.Server: the interim status %d as a response" status))
+          | result -> result
+        in
         match result with
         | Error e ->
             (try t.on_error e with _ -> ());

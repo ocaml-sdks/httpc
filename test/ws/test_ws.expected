@@ -85,3 +85,23 @@ done
   other site, any: 101
   listed: 101
   not listed: 403
+== the end of a server's handler
+  returns: Text(3,"bye"), then end, code 1000
+  on_error: 
+  raises: Text(3,"bye"), then end, code 1011
+  on_error: Failure("boom")
+  closes: Text(3,"bye"), then end, code 4000
+  on_error: 
+  silent client: the handler's connection closed after 3s
+== close_timeout
+  send_close: ok, receive: end after 5s
+  send_close, peer hangs up: ok, receive: end, timers left: 0
+  close: ok after 5s, socket closed: true
+  close_timeout 1: receive meanwhile: end; close: ok after 1s
+  client's close behind a full socket: WebSocket peer did not answer in time after 5s (true)
+  server's close behind a full socket: WebSocket peer did not answer in time after 5s (true)
+== keep-alive
+  answered: after 100s, pongs 9, receive waiting
+  unanswered: WebSocket peer did not answer in time after 15s, then WebSocket peer did not answer in time; send: WebSocket connection closed
+  nobody reads: pings 5, send: ok
+  server, client that does not read: WebSocket peer did not answer in time after 20s

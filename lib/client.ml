@@ -362,6 +362,12 @@ module type S = sig
     val read_slice : t -> (Body.slice option, error) result io
     val write : t -> string -> (unit, error) result io
     val close : t -> unit
+
+    val with_timeout :
+      t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+
+    val timer : t -> float -> (unit -> unit) -> unit -> unit
+    val spawn : t -> (unit -> unit io) -> unit
   end
 
   val upgrade :
@@ -3159,6 +3165,7 @@ module Make (R : RUNNER) = struct
     type t = {
       headers : (string * string) list;
       body : Body.t;
+      scope : R.scope;
       mutable stash : Body.slice option;
           (* bytes that came for a read cancelled meanwhile *)
       mutable final : (Body.slice option, error) result option;
@@ -3247,6 +3254,23 @@ module Make (R : RUNNER) = struct
                 (Error { sent = true; reused = b.reused; reason = `Failed m })
           | None, None -> if b.ended then return (closed ()) else return (Ok ())
           )
+
+    (* For a protocol that keeps time over the connection, such as a
+       WebSocket's closing handshake: the client's scope, as [Io]'s. *)
+    let with_timeout u d f =
+      if Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9) then
+        invalid_arg
+          "Httpc.Client.Upgraded.with_timeout: duration must be non-negative \
+           and < 1e9"
+      else if d = 0. then return `Timeout
+      else if not (Float.is_finite d) then
+        R.bind (f ()) (fun v -> return (`Ok v))
+      else R.with_timeout u.scope d f
+
+    let timer u d f = R.timer u.scope d f
+
+    let spawn u f =
+      R.spawn u.scope (fun () -> R.catch_all f (fun _ -> return ()))
   end
 
   (* ws and wss are http and https, for the request that switches. *)
@@ -3287,6 +3311,7 @@ module Make (R : RUNNER) = struct
                       {
                         Upgraded.headers;
                         body;
+                        scope = t.scope;
                         stash = None;
                         final = None;
                         reading = false;

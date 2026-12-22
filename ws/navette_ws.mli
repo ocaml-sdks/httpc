@@ -21,7 +21,31 @@
             Httpc_eio.Body.abort resp.body
         | Error e ->
             prerr_endline (Ws.error_to_string e)
-    ]} *)
+    ]}
+
+    {1:time Time limits}
+
+    What navette-ws limits in time:
+    - the closing handshake. Once a side has sent its Close frame, by
+      [send_close] or [close], the peer has [close_timeout] seconds (5 by
+      default) to answer with its own, after which the connection closes.
+      The Close frame itself, if the socket does not take it, has as long,
+      and so has the echo of a peer's Close, or the Close sent after a
+      protocol error.
+    - if asked, the peer's silence: with [ping_interval], a Ping goes out
+      after that many seconds without a byte from the peer, and if nothing
+      comes within [ping_timeout], the connection is dropped and
+      [receive] returns [Error `Timeout]. Only [receive] reads, and so sees
+      the Pong: the connection is dropped only if a [receive] has been
+      waiting since the Ping. Off by default.
+
+    What is the caller's: the time a message takes to come, and to go.
+    [receive] waits as long as the peer says nothing (the upgraded
+    connection has no read or idle timeout, on either side); [send] waits
+    as long as the peer does not read, on the client (the server has its
+    [write_timeout]), and so does the Pong that [receive] writes to answer
+    a Ping. To bound them, run them under the driver's own timeout, such as
+    {!Httpc.Client.S.Io.with_timeout}, and call [abort] when it passes. *)
 
 type message =
   | Text of string  (** Valid UTF-8 text message. *)
@@ -31,6 +55,9 @@ type protocol_error =
   [ `Protocol_error of string | `Invalid_utf8 | `Message_too_big ]
 (** Errors reported when a peer violates RFC 6455 framing, UTF-8, or message
     size rules. *)
+
+val default_close_timeout : float
+(** Default time for the closing handshake, in seconds: [5.]. *)
 
 val default_max_message : int
 (** Default maximum reassembled message size: 16 MiB ([16 * 1024 * 1024]).
@@ -185,6 +212,9 @@ module Client : sig
       | `Protocol_error of string
       | `Invalid_utf8
       | `Message_too_big
+      | `Timeout
+        (** The peer did not take a Close frame within [close_timeout], or
+              said nothing within [ping_timeout] of a keep-alive's Ping. *)
       | `Closed ]
 
     val error_to_string : error -> string
@@ -200,6 +230,9 @@ module Client : sig
       ?auto_pong:bool ->
       ?on_pong:(string -> unit) ->
       ?rng:(int -> string) ->
+      ?close_timeout:float ->
+      ?ping_interval:float ->
+      ?ping_timeout:float ->
       string ->
       ([ `Connected of t | `Rejected of C.response ], error) result C.io
     (** [connect client url] performs an RFC 6455 opening handshake over
@@ -223,8 +256,14 @@ module Client : sig
         pong frame. [rng] defaults to [Mirage_crypto_rng.generate], seeding
         from the OS via [Mirage_crypto_rng_unix.use_default] if needed.
 
-        Raises [Invalid_argument] if [max_message < 0] or [protocols] contains
-        an invalid or duplicate token. *)
+        [close_timeout] (default {!default_close_timeout}; [infinity] waits
+        without limit) bounds the closing handshake. [ping_interval], if
+        given, turns on the keep-alive, with [ping_timeout] (by default,
+        [ping_interval]) for the answer: see {{!section-time}Time limits}.
+
+        Raises [Invalid_argument] if [max_message < 0], [protocols] contains
+        an invalid or duplicate token, or a duration is not positive or is
+        [1e9] or more ([close_timeout] may be [infinity]). *)
 
     val of_upgraded :
       ?protocol:string ->
@@ -232,6 +271,9 @@ module Client : sig
       ?auto_pong:bool ->
       ?on_pong:(string -> unit) ->
       ?rng:(int -> string) ->
+      ?close_timeout:float ->
+      ?ping_interval:float ->
+      ?ping_timeout:float ->
       C.Upgraded.t ->
       t
     (** Wraps an already-upgraded client connection in WebSocket framing
@@ -259,10 +301,14 @@ module Client : sig
         Returns [Ok None] on a clean close (peer sent a Close frame, or the
         connection ended after {!send_close} / {!close}). Returns
         [Error `Closed] if the peer dropped the connection without a WebSocket
-        Close frame. On a protocol error, invalid UTF-8, or oversized message,
-        attempts to send a matching Close frame ([1002], [1007], or [1009]),
-        closes the connection, and returns the error, then and at each later
-        call.
+        Close frame, and [Error `Timeout] if the keep-alive gave up. On a
+        protocol error, invalid UTF-8, or oversized message, attempts to send
+        a matching Close frame ([1002], [1007], or [1009]), closes the
+        connection, and returns the error, then and at each later call.
+
+        It waits for as long as the peer sends nothing, without a time limit
+        of its own (see {{!section-time}Time limits}). While {!close} waits
+        for the peer's Close, it returns [Ok None].
 
         Only one fiber may call {!receive} at a time; concurrent calls raise
         [Invalid_argument]. *)
@@ -291,14 +337,23 @@ module Client : sig
       ?code:int -> ?reason:string -> t -> (unit, error) result C.io
     (** Sends a Close frame (default code [1000]) and prevents further sends,
         while leaving the read side open so {!receive} can read any in-flight
-        messages and the peer's Close frame. Idempotent if already closing or
-        closed. Raises [Invalid_argument] on invalid [code] or [reason]. *)
+        messages and the peer's Close frame. If that Close does not come
+        within [close_timeout], the connection closes, and {!receive} returns
+        [Ok None]. If the Close frame cannot be written within
+        [close_timeout], the connection closes, and the result is
+        [Error `Timeout]. Idempotent if already closing or closed. Raises
+        [Invalid_argument] on invalid [code] or [reason]. *)
 
     val close : ?code:int -> ?reason:string -> t -> (unit, error) result C.io
-    (** Sends a Close frame (default code [1000]) if not already sent, then
-        closes the underlying connection. Any blocked {!receive} returns
-        [Ok None]. Idempotent if already closed. Raises [Invalid_argument] on
-        invalid [code] or [reason]. *)
+    (** Sends a Close frame (default code [1000]) if not already sent, waits
+        for the peer's Close, dropping the messages that come before it, and
+        closes the connection. The whole takes [close_timeout] at most, from
+        the first Close frame sent. If another fiber is in {!receive}, [close]
+        returns once its Close frame is written, and that {!receive} goes on
+        with the messages that come before the peer's Close, then returns
+        [Ok None]. Results are as
+        {!send_close}'s. Idempotent if already closed. Raises
+        [Invalid_argument] on invalid [code] or [reason]. *)
 
     val abort : t -> unit
     (** Synchronously closes the underlying connection without sending a Close
@@ -318,7 +373,9 @@ module Server : sig
       | `Protocol_error of string
       | `Invalid_utf8
       | `Message_too_big
+      | `Timeout
       | `Closed ]
+    (** As {!Client.Make.error}. *)
 
     val error_to_string : error -> string
 
@@ -329,14 +386,16 @@ module Server : sig
       ?max_message:int ->
       ?auto_pong:bool ->
       ?on_pong:(string -> unit) ->
+      ?close_timeout:float ->
+      ?ping_interval:float ->
+      ?ping_timeout:float ->
       S.request ->
       (t -> unit S.io) ->
       S.response
     (** [upgrade req handler] validates [req] as an RFC 6455 opening handshake
         and returns either:
         - a [101 Switching Protocols] {!S.type-response} that runs [handler ws] on
-          the upgraded WebSocket connection (closing the underlying socket
-          when [handler] returns or raises); or
+          the upgraded WebSocket connection; or
         - an HTTP error response ([400], [405], or [426]) if [req] is not a
           valid WebSocket upgrade request, or [403] if its [Origin] is not
           allowed.
@@ -354,7 +413,14 @@ module Server : sig
         it is called with the offered list in preference order; returning
         [Some proto] negotiates [proto] (raising [Invalid_argument] if [proto]
         was not offered by the client). [headers] are extra headers included in
-        the [101] response. Raises [Invalid_argument] if [max_message < 0]. *)
+        the [101] response. [close_timeout], [ping_interval] and
+        [ping_timeout] are as {!Client.Make.connect}'s.
+
+        When [handler] returns, the connection is closed as {!close} does,
+        with [1000], unless it was already; when it raises, with [1011], and
+        the exception goes on to the server's [on_error]. If it is cancelled,
+        the connection is dropped. Raises [Invalid_argument] as
+        {!Client.Make.connect}. *)
 
     val of_upgraded :
       ?protocol:string ->
@@ -362,6 +428,9 @@ module Server : sig
       ?max_message:int ->
       ?auto_pong:bool ->
       ?on_pong:(string -> unit) ->
+      ?close_timeout:float ->
+      ?ping_interval:float ->
+      ?ping_timeout:float ->
       S.Upgraded.t ->
       t
     (** Wraps an already-upgraded server connection in WebSocket framing
@@ -375,8 +444,14 @@ module Server : sig
 
     val close_code : t -> int option
     val close_reason : t -> string option
+
     val receive : t -> (message option, error) result S.io
+    (** As {!Client.Make.receive}. *)
+
     val send : t -> message -> (unit, error) result S.io
+    (** As {!Client.Make.send}. A write that the client does not take fails
+        after the server's [write_timeout]. *)
+
     val send_text : t -> string -> (unit, error) result S.io
     val send_binary : t -> string -> (unit, error) result S.io
     val ping : ?payload:string -> t -> (unit, error) result S.io
@@ -384,8 +459,12 @@ module Server : sig
 
     val send_close :
       ?code:int -> ?reason:string -> t -> (unit, error) result S.io
+    (** As {!Client.Make.send_close}. *)
 
     val close : ?code:int -> ?reason:string -> t -> (unit, error) result S.io
+    (** As {!Client.Make.close}. *)
+
     val abort : t -> unit
+    (** As {!Client.Make.abort}. *)
   end
 end

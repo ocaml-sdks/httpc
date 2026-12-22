@@ -446,7 +446,7 @@
  (name navette-ws)
  (synopsis "RFC 6455 WebSocket client and server over httpc and httpd")
  (description
-  "Runtime-agnostic RFC 6455 WebSocket client and server built on top of httpc's and httpd's HTTP/1.1 Upgrade handover, working across Eio, Lwt, Async, and OpenSSL: opening handshake validation and subprotocol negotiation, incremental frame parsing and serialization, client masking, fragmentation reassembly with message size caps, UTF-8 validation, automatic ping/pong, and graceful close handshakes.")
+  "Runtime-agnostic RFC 6455 WebSocket client and server built on top of httpc's and httpd's HTTP/1.1 Upgrade handover, working across Eio, Lwt, Async, and OpenSSL: opening handshake validation and subprotocol negotiation, incremental frame parsing and serialization, client masking, fragmentation reassembly with message size caps, UTF-8 validation, automatic ping/pong, an optional keep-alive, and close handshakes with a time limit.")
  (depends
   (ocaml
    (>= 4.14))

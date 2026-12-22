@@ -107,7 +107,8 @@
   x509
   ptime.clock.os
   eio
-  eio_main))
+  eio_main
+  unix))
 
 (rule
  (alias runtest)

@@ -274,6 +274,32 @@ module type S = sig
     val close : t -> unit
     (** Closes the connection at once. What was written and not sent yet is
         sent first, and over TLS, the TLS closing message goes last. *)
+
+    (** {2 Time}
+
+        For a protocol over the connection that needs timers, such as a
+        WebSocket's closing handshake and its pings. They run in the
+        server's scope. *)
+
+    val with_timeout :
+      t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+    (** [with_timeout u d f] gives the result of [f ()] if it comes within
+        [d] seconds, and [`Timeout] otherwise. [f ()] is not interrupted
+        then: it goes on in the background, and its result is dropped. Use
+        it for a write, and not for a read, which would then take the next
+        bytes. Passing [infinity] waits without a
+        timer, and [0.] returns [`Timeout] at once. Raises
+        [Invalid_argument] if [d] is [nan], negative, or finite and
+        [>= 1e9]. *)
+
+    val timer : t -> float -> (unit -> unit) -> unit -> unit
+    (** [timer u d f] calls [f ()] in [d] seconds, unless the function it
+        returns is called first. [f] must not block or raise. *)
+
+    val spawn : t -> (unit -> unit io) -> unit
+    (** [spawn u f] runs [f ()] in the background. If it raises, the
+        exception is dropped. With Eio, it ends with the server's switch at
+        the latest. *)
   end
 
   (** A response's body. *)

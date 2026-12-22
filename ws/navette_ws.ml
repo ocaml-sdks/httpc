@@ -4,6 +4,7 @@ type protocol_error =
   [ `Protocol_error of string | `Invalid_utf8 | `Message_too_big ]
 
 let default_max_message = 16 * 1024 * 1024
+let default_close_timeout = 5.
 
 module Close_code = Frame.Close_code
 module Hs = Handshake
@@ -46,11 +47,28 @@ module type TRANSPORT = sig
   val read_slice : upgraded -> (slice option, http_error) result io
   val write : upgraded -> string -> (unit, http_error) result io
   val close : upgraded -> unit
+
+  val with_timeout :
+    upgraded -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+
+  val timer : upgraded -> float -> (unit -> unit) -> unit -> unit
+  val spawn : upgraded -> (unit -> unit io) -> unit
+  val now : unit -> float
   val return : 'a -> 'a io
   val bind : 'a io -> ('a -> 'b io) -> 'b io
   val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
   val http_error_to_string : http_error -> string
 end
+
+let check_duration what d =
+  if not (d > 0. && d < 1e9) then
+    invalid_arg
+      (Printf.sprintf "Navette_ws: %s must be positive and below 1e9" what)
+
+let check_close_timeout d =
+  if not (d > 0. && (d < 1e9 || d = infinity)) then
+    invalid_arg
+      "Navette_ws: close_timeout must be positive, and infinity or below 1e9"
 
 module Conn (T : TRANSPORT) = struct
   let ( let* ) = T.bind
@@ -60,12 +78,14 @@ module Conn (T : TRANSPORT) = struct
     | `Protocol_error of string
     | `Invalid_utf8
     | `Message_too_big
+    | `Timeout
     | `Closed ]
 
   let base_error_to_string = function
     | `Http e -> T.http_error_to_string e
     | (`Protocol_error _ | `Invalid_utf8 | `Message_too_big) as e ->
         Frame.protocol_error_to_string e
+    | `Timeout -> "WebSocket peer did not answer in time"
     | `Closed -> "WebSocket connection closed"
 
   type frag_kind = Frag_text | Frag_binary
@@ -79,59 +99,49 @@ module Conn (T : TRANSPORT) = struct
     on_pong : (string -> unit) option;
     protocol : string option;
     headers : (string * string) list;
+    close_timeout : float;
+    ping_interval : float option;
+    ping_timeout : float;
     parser : Frame.Parser.t;
     mutable buf : bytes;
     mutable pos : int;
     mutable len : int;
     mutable frag : (frag_kind * Buffer.t) option;
     mutable reading : bool;
+    mutable draining : bool; (* [close] reads until the peer's Close *)
     mutable closing : bool;
     mutable closed : bool;
     mutable broken : bool;
+    mutable timed_out : bool; (* no answer to a keep-alive's ping *)
+    mutable close_expired : bool; (* [close_timeout] ended the connection *)
     mutable failure : protocol_error option; (* the peer broke the protocol *)
     mutable close_code : int option;
     mutable close_reason : string option;
+    mutable close_timer : unit -> unit;
+    mutable ping_timer : unit -> unit;
+    mutable ping_pending : bool; (* a keep-alive's Ping being written *)
+    mutable last_heard : float; (* when bytes last came *)
+    mutable read_since : float; (* when the read in progress began *)
   }
 
-  let create ~mode ?protocol ?(headers = [])
-      ?(max_message = default_max_message) ?(auto_pong = true) ?on_pong
-      ?(rng = default_rng) u =
-    if max_message < 0 then
-      invalid_arg "Navette_ws: max_message must be non-negative";
-    let masked_send = match mode with `Client -> true | `Server -> false in
-    {
-      u;
-      masked_send;
-      rng;
-      max_message;
-      auto_pong;
-      on_pong;
-      protocol;
-      headers;
-      parser = Frame.Parser.create ~mode;
-      buf = Bytes.empty;
-      pos = 0;
-      len = 0;
-      frag = None;
-      reading = false;
-      closing = false;
-      closed = false;
-      broken = false;
-      failure = None;
-      close_code = None;
-      close_reason = None;
-    }
+  let stop_timers t =
+    let c = t.close_timer and p = t.ping_timer in
+    t.close_timer <- ignore;
+    t.ping_timer <- ignore;
+    c ();
+    p ()
 
-  let protocol t = t.protocol
-  let headers t = t.headers
-  let close_code t = t.close_code
-  let close_reason t = t.close_reason
+  (* Every way the connection ends goes through here, so that no timer
+     outlives it. *)
+  let shut t =
+    stop_timers t;
+    T.close t.u
 
   let abort t =
     t.closing <- true;
     t.closed <- true;
     t.broken <- true;
-    T.close t.u
+    shut t
 
   let write_raw t wire =
     let* r = T.write t.u wire in
@@ -140,7 +150,7 @@ module Conn (T : TRANSPORT) = struct
     | Error e ->
         t.broken <- true;
         t.closed <- true;
-        T.close t.u;
+        shut t;
         T.return (Error (`Http e))
 
   let write_frame t frame =
@@ -149,6 +159,144 @@ module Conn (T : TRANSPORT) = struct
       let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
       let wire = Frame.encode ~mask frame in
       write_raw t wire
+
+  (* A Close frame, which the peer may never read: [close_timeout] at
+     most, after which the connection closes. *)
+  let write_close t wire =
+    let* r = T.with_timeout t.u t.close_timeout (fun () -> T.write t.u wire) in
+    match r with
+    | `Ok (Ok ()) -> T.return (Ok ())
+    | `Ok (Error _) when t.close_expired ->
+        (* The close timer, whose shutdown ended the write. *)
+        T.return (Error `Timeout)
+    | `Ok (Error e) ->
+        t.broken <- true;
+        t.closed <- true;
+        shut t;
+        T.return (Error (`Http e))
+    | `Timeout ->
+        t.broken <- true;
+        t.closed <- true;
+        shut t;
+        T.return (Error `Timeout)
+
+  (* Once a Close is sent, the peer has [close_timeout] to answer with its
+     own, after which the connection closes; the pings stop. *)
+  let start_closing t =
+    t.closing <- true;
+    let p = t.ping_timer in
+    t.ping_timer <- ignore;
+    p ();
+    if Float.is_finite t.close_timeout then
+      t.close_timer <-
+        T.timer t.u t.close_timeout (fun () ->
+            t.close_timer <- ignore;
+            if not t.closed then (
+              t.close_expired <- true;
+              t.closed <- true;
+              shut t))
+
+  (* The keep-alive: a Ping after [ping_interval] seconds without a byte
+     from the peer. If nothing comes within [ping_timeout] while a read
+     waits, which would have seen the Pong, the connection is dropped;
+     without a read waiting since the Ping, nothing can be told. *)
+  let rec arm_ping t d =
+    t.ping_timer <-
+      T.timer t.u d (fun () ->
+          t.ping_timer <- ignore;
+          ping_check t)
+
+  and ping_check t =
+    match t.ping_interval with
+    | None -> ()
+    | Some interval ->
+        if not (t.closing || t.closed || t.broken) then (
+          let quiet = T.now () -. t.last_heard in
+          if quiet < interval then arm_ping t (interval -. quiet)
+          else
+            let sent = T.now () in
+            (* One at a time: a Ping that the socket does not take yet is
+               enough. *)
+            if not t.ping_pending then (
+              t.ping_pending <- true;
+              T.spawn t.u (fun () ->
+                  T.protect
+                    (fun () ->
+                      let* _ =
+                        write_frame t
+                          { fin = true; opcode = Ping; payload = "" }
+                      in
+                      T.return ())
+                    ~finally:(fun () -> t.ping_pending <- false)));
+            t.ping_timer <-
+              T.timer t.u t.ping_timeout (fun () ->
+                  t.ping_timer <- ignore;
+                  if not (t.closing || t.closed || t.broken) then
+                    if t.last_heard >= sent then ping_check t
+                    else if t.read_since <= sent then (
+                      t.timed_out <- true;
+                      t.closed <- true;
+                      t.broken <- true;
+                      shut t)
+                    else arm_ping t interval))
+
+  let create ~mode ?protocol ?(headers = [])
+      ?(max_message = default_max_message) ?(auto_pong = true) ?on_pong
+      ?(rng = default_rng) ?(close_timeout = default_close_timeout)
+      ?ping_interval ?ping_timeout u =
+    if max_message < 0 then
+      invalid_arg "Navette_ws: max_message must be non-negative";
+    check_close_timeout close_timeout;
+    Option.iter (check_duration "ping_interval") ping_interval;
+    Option.iter (check_duration "ping_timeout") ping_timeout;
+    let ping_timeout =
+      match (ping_timeout, ping_interval) with
+      | Some d, _ | None, Some d -> d
+      | None, None -> 1.
+    in
+    let masked_send = match mode with `Client -> true | `Server -> false in
+    let t =
+      {
+        u;
+        masked_send;
+        rng;
+        max_message;
+        auto_pong;
+        on_pong;
+        protocol;
+        headers;
+        close_timeout;
+        ping_interval;
+        ping_timeout;
+        parser = Frame.Parser.create ~mode;
+        buf = Bytes.empty;
+        pos = 0;
+        len = 0;
+        frag = None;
+        reading = false;
+        draining = false;
+        closing = false;
+        closed = false;
+        broken = false;
+        timed_out = false;
+        close_expired = false;
+        failure = None;
+        close_code = None;
+        close_reason = None;
+        close_timer = ignore;
+        ping_timer = ignore;
+        ping_pending = false;
+        last_heard = T.now ();
+        read_since = infinity;
+      }
+    in
+    Option.iter (arm_ping t) ping_interval;
+    t
+
+  let protocol t = t.protocol
+  let headers t = t.headers
+  let close_code t = t.close_code
+  let close_reason t = t.close_reason
 
   let send t msg =
     match msg with
@@ -181,35 +329,8 @@ module Conn (T : TRANSPORT) = struct
       t.closing <- true;
       T.return (Ok ()))
     else (
-      t.closing <- true;
-      write_raw t wire)
-
-  let close ?(code = Close_code.normal) ?(reason = "") t =
-    let wire = make_close_wire ~code ~reason t in
-    if t.closed || t.broken then (
-      t.closing <- true;
-      t.closed <- true;
-      T.close t.u;
-      T.return (Ok ()))
-    else if t.closing then (
-      t.closed <- true;
-      T.close t.u;
-      T.return (Ok ()))
-    else (
-      t.closing <- true;
-      T.protect
-        (fun () ->
-          let* r = T.write t.u wire in
-          t.closed <- true;
-          T.close t.u;
-          match r with
-          | Ok () -> T.return (Ok ())
-          | Error e ->
-              t.broken <- true;
-              T.return (Error (`Http e)))
-        ~finally:(fun () ->
-          t.closed <- true;
-          T.close t.u))
+      start_closing t;
+      write_close t wire)
 
   let fail_protocol t (err : protocol_error) =
     let code =
@@ -227,11 +348,11 @@ module Conn (T : TRANSPORT) = struct
     if should_send then (
       let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
       let wire = Frame.encode_close ~code ~mask () in
-      let* _ = T.write t.u wire in
-      T.close t.u;
+      let* _ = write_close t wire in
+      shut t;
       T.return (Error (err :> error)))
     else (
-      T.close t.u;
+      shut t;
       T.return (Error (err :> error)))
 
   let handle_close_frame t payload =
@@ -254,11 +375,11 @@ module Conn (T : TRANSPORT) = struct
             | None -> Frame.encode_close ~mask ()
             | Some (code, _) -> Frame.encode_close ~code ~mask ()
           in
-          let* _ = T.write t.u wire in
-          T.close t.u;
+          let* _ = write_close t wire in
+          shut t;
           T.return (Ok None))
         else (
-          T.close t.u;
+          shut t;
           T.return (Ok None))
 
   let stash_bigstring t bs ~off ~len =
@@ -336,14 +457,18 @@ module Conn (T : TRANSPORT) = struct
                 | Frag_binary -> `Message (Binary data))
               else `Continue))
 
-  let receive t =
+  (* What [receive] gives once the connection is closed. *)
+  let ended t =
+    match t.failure with
+    | Some err -> Error (err :> error)
+    | None ->
+        if t.timed_out then Error `Timeout
+        else if t.broken && not t.closing then Error `Closed
+        else Ok None
+
+  let receive_ t =
     if t.reading then invalid_arg "Navette_ws.receive: concurrent receive";
-    if t.closed then
-      match t.failure with
-      | Some err -> T.return (Error (err :> error))
-      | None ->
-          if t.broken && not t.closing then T.return (Error `Closed)
-          else T.return (Ok None)
+    if t.closed then T.return (ended t)
     else (
       t.reading <- true;
       T.protect
@@ -409,36 +534,86 @@ module Conn (T : TRANSPORT) = struct
                     | Ok () -> from_buf ()
                     | Error _ as e -> T.return e))
           and read_more () =
-            if t.closed then
-              if t.broken && not t.closing then T.return (Error `Closed)
-              else T.return (Ok None)
-            else
+            if t.closed then T.return (ended t)
+            else (
+              t.read_since <- T.now ();
               let* r = T.read_slice t.u in
+              t.read_since <- infinity;
               match r with
               | Ok (Some slice) ->
+                  t.last_heard <- T.now ();
                   let off = T.slice_off slice in
                   let len = T.slice_len slice in
                   if len = 0 then read_more ()
                   else from_slice (T.slice_buf slice) ~off ~len
               | Ok None ->
-                  t.closed <- true;
                   t.frag <- None;
-                  if t.closing then T.return (Ok None)
+                  if t.closed || t.closing then (
+                    t.closed <- true;
+                    shut t;
+                    T.return (ended t))
                   else (
+                    t.closed <- true;
                     t.broken <- true;
-                    T.close t.u;
+                    shut t;
                     T.return (Error `Closed))
               | Error e ->
-                  t.closed <- true;
                   t.frag <- None;
-                  if t.closing then T.return (Ok None)
+                  if t.closed || t.closing then (
+                    t.closed <- true;
+                    shut t;
+                    T.return (ended t))
                   else (
+                    t.closed <- true;
                     t.broken <- true;
-                    T.close t.u;
-                    T.return (Error (`Http e)))
+                    shut t;
+                    T.return (Error (`Http e))))
           in
           from_buf ())
-        ~finally:(fun () -> t.reading <- false))
+        ~finally:(fun () ->
+          t.reading <- false;
+          t.read_since <- infinity))
+
+  (* A receive while [close] waits for the peer's Close: the connection is
+     closing, and its messages are dropped. *)
+  let receive t = if t.draining then T.return (Ok None) else receive_ t
+
+  let close ?(code = Close_code.normal) ?(reason = "") t =
+    let wire = make_close_wire ~code ~reason t in
+    if t.closed || t.broken then (
+      t.closing <- true;
+      t.closed <- true;
+      shut t;
+      T.return (Ok ()))
+    else
+      let* r =
+        if t.closing then T.return (Ok ())
+        else (
+          start_closing t;
+          write_close t wire)
+      in
+      match r with
+      | Error _ as e -> T.return e
+      | Ok () ->
+          if t.closed || t.reading || t.draining then
+            (* The receive in progress reads the peer's Close, or the close
+               timer ends the wait. *)
+            T.return (Ok ())
+          else (
+            t.draining <- true;
+            T.protect
+              (fun () ->
+                let rec drain () =
+                  let* m = receive_ t in
+                  match m with
+                  | Ok (Some _) -> drain ()
+                  | Ok None | Error _ -> T.return (Ok ())
+                in
+                drain ())
+              ~finally:(fun () ->
+                t.draining <- false;
+                t.closed <- true;
+                shut t))
 end
 
 module Client = struct
@@ -457,6 +632,10 @@ module Client = struct
       let read_slice = C.Upgraded.read_slice
       let write = C.Upgraded.write
       let close = C.Upgraded.close
+      let with_timeout = C.Upgraded.with_timeout
+      let timer = C.Upgraded.timer
+      let spawn = C.Upgraded.spawn
+      let now = C.Io.now
       let return = C.Io.return
       let bind = C.Io.bind
       let protect = C.Io.protect
@@ -473,24 +652,31 @@ module Client = struct
       | `Protocol_error of string
       | `Invalid_utf8
       | `Message_too_big
+      | `Timeout
       | `Closed ]
 
     let error_to_string = function
       | `Handshake msg -> "WebSocket handshake error: " ^ msg
       | ( `Http _ | `Protocol_error _ | `Invalid_utf8 | `Message_too_big
-        | `Closed ) as e ->
+        | `Timeout | `Closed ) as e ->
           Core.base_error_to_string e
 
-    let of_upgraded ?protocol ?max_message ?auto_pong ?on_pong ?rng u =
+    let of_upgraded ?protocol ?max_message ?auto_pong ?on_pong ?rng
+        ?close_timeout ?ping_interval ?ping_timeout u =
       Core.create ~mode:`Client ?protocol ~headers:(C.Upgraded.headers u)
-        ?max_message ?auto_pong ?on_pong ?rng u
+        ?max_message ?auto_pong ?on_pong ?rng ?close_timeout ?ping_interval
+        ?ping_timeout u
 
     let connect client ?timeout ?response_timeout ?read_timeout ?(headers = [])
         ?(protocols = []) ?(max_message = default_max_message)
-        ?(auto_pong = true) ?on_pong ?(rng = default_rng) url =
+        ?(auto_pong = true) ?on_pong ?(rng = default_rng) ?close_timeout
+        ?ping_interval ?ping_timeout url =
       if max_message < 0 then
         invalid_arg
           "Navette_ws.Client.connect: max_message must be non-negative";
+      Option.iter check_close_timeout close_timeout;
+      Option.iter (check_duration "ping_interval") ping_interval;
+      Option.iter (check_duration "ping_timeout") ping_timeout;
       Hs.validate_client_protocols protocols;
       let key = Hs.generate_key ~rng in
       let expected_accept = Hs.accept_key key in
@@ -526,7 +712,7 @@ module Client = struct
               let ws =
                 Core.create ~mode:`Client ?protocol
                   ~headers:(C.Upgraded.headers u) ~max_message ~auto_pong
-                  ?on_pong ~rng u
+                  ?on_pong ~rng ?close_timeout ?ping_interval ?ping_timeout u
               in
               C.Io.return (Ok (`Connected ws)))
 
@@ -576,6 +762,8 @@ end
 
 module Server = struct
   module Make (S : Httpd.Server.S) = struct
+    let ( let* ) = S.Io.bind
+
     module Transport = struct
       type 'a io = 'a S.io
       type http_error = Httpd.Server.error
@@ -588,6 +776,10 @@ module Server = struct
       let read_slice = S.Upgraded.read_slice
       let write = S.Upgraded.write
       let close = S.Upgraded.close
+      let with_timeout = S.Upgraded.with_timeout
+      let timer = S.Upgraded.timer
+      let spawn = S.Upgraded.spawn
+      let now = S.Io.now
       let return = S.Io.return
       let bind = S.Io.bind
       let protect = S.Io.protect
@@ -601,16 +793,20 @@ module Server = struct
 
     let error_to_string = Core.base_error_to_string
 
-    let of_upgraded ?protocol ?headers ?max_message ?auto_pong ?on_pong u =
+    let of_upgraded ?protocol ?headers ?max_message ?auto_pong ?on_pong
+        ?close_timeout ?ping_interval ?ping_timeout u =
       Core.create ~mode:`Server ?protocol ?headers ?max_message ?auto_pong
-        ?on_pong u
+        ?on_pong ?close_timeout ?ping_interval ?ping_timeout u
 
     let upgrade ?(headers = []) ?(origins = `Same_host) ?select_protocol
         ?(max_message = default_max_message) ?(auto_pong = true) ?on_pong
-        (req : S.request) handler =
+        ?close_timeout ?ping_interval ?ping_timeout (req : S.request) handler =
       if max_message < 0 then
         invalid_arg
           "Navette_ws.Server.upgrade: max_message must be non-negative";
+      Option.iter check_close_timeout close_timeout;
+      Option.iter (check_duration "ping_interval") ping_interval;
+      Option.iter (check_duration "ping_timeout") ping_timeout;
       match
         Hs.check_server_request ~origins ~protocol:req.protocol ~meth:req.meth
           ~headers:req.headers
@@ -648,10 +844,27 @@ module Server = struct
           S.upgrade ~headers:resp_headers ~protocol:"websocket" (fun u ->
               let ws =
                 Core.create ~mode:`Server ?protocol:selected
-                  ~headers:req.headers ~max_message ~auto_pong ?on_pong u
+                  ~headers:req.headers ~max_message ~auto_pong ?on_pong
+                  ?close_timeout ?ping_interval ?ping_timeout u
               in
+              (* A handler that ends without closing closes with 1000, or
+                 with 1011 if it raised, and the exception goes on to the
+                 server's [on_error]. A cancellation goes through, and the
+                 connection is dropped. *)
               S.Io.protect
-                (fun () -> handler ws)
+                (fun () ->
+                  let* outcome =
+                    S.Io.catch
+                      (fun () -> S.Io.map (fun () -> Ok ()) (handler ws))
+                      (fun e -> S.Io.return (Error e))
+                  in
+                  match outcome with
+                  | Ok () ->
+                      let* _ = Core.close ws in
+                      S.Io.return ()
+                  | Error e ->
+                      let* _ = Core.close ~code:Close_code.internal_error ws in
+                      S.Io.fail e)
                 ~finally:(fun () -> Core.abort ws))
 
     let protocol = Core.protocol

@@ -2,3 +2,9 @@
 proto=realtime.v1 msgs_ok=true pongs=4 close_code=1000
 == eio wss
 proto=realtime.v1 msgs_ok=true pongs=4 close_code=1000
+== eio time limits
+  handler returns: message, end, code 1000
+  close, no answer: ok, in time: true
+  keep-alive, no answer: WebSocket peer did not answer in time, in time: true
+  client's close behind a full socket returned in time: true
+  server's close behind a full socket returned in time: true

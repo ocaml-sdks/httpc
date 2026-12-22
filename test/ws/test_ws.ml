@@ -711,7 +711,9 @@ let () =
         return
           (Ws_server.upgrade req (fun ws ->
                let* _ = Ws_server.send_text ws "last-event" in
-               (* Return without sending a WebSocket Close frame -> TCP FIN *)
+               (* Drop the connection without a WebSocket Close frame -> TCP
+                  FIN *)
+               Ws_server.abort ws;
                return ())))
   in
   (Vrun.hosts :=
@@ -1033,3 +1035,335 @@ let () =
   let listed = Some (`List [ "https://app.test" ]) in
   check "listed" listed (origin "https://app.test");
   check "not listed" listed (origin "http://ws.test:8080")
+
+(* The closing handshake's time limit, the keep-alive, and the end of a
+   server's handler. *)
+
+let new_client () =
+  Client.create ~tls:C.No_tls
+    ~config:{ C.default_config with cleartext = C.Cleartext_anywhere }
+    ()
+
+let serve srv =
+  Vrun.hosts :=
+    fun _ -> Vrun.Pipe (fun sock -> Vrun.spawn () (fun () -> S.serve srv sock))
+
+let show_recv = function
+  | Ok (Some m) -> show_msg m
+  | Ok None -> "end"
+  | Error e -> Ws_client.error_to_string e
+
+let show_unit = function
+  | Ok () -> "ok"
+  | Error e -> Ws_client.error_to_string e
+
+let show_code ws =
+  match Ws_client.close_code ws with
+  | Some c -> string_of_int c
+  | None -> "none"
+
+(* Connects to [url], and gives the connection to [f]. *)
+let with_ws ?close_timeout ?ping_interval ?ping_timeout ?on_pong url f =
+  Vrun.run (fun () ->
+      let client = new_client () in
+      let* r =
+        Ws_client.connect client ?close_timeout ?ping_interval ?ping_timeout
+          ?on_pong url
+      in
+      let* () =
+        match r with
+        | Ok (`Connected ws) -> f client ws
+        | _ ->
+            print "  connect failed";
+            return ()
+      in
+      Client.close client;
+      return ())
+
+let rec receive_all ws =
+  let* r = Ws_client.receive ws in
+  match r with Ok (Some _) -> receive_all ws | _ -> return r
+
+let forever () = Vrun.wait (fun _ -> ignore)
+
+let () =
+  print "== the end of a server's handler";
+  let run label handler =
+    Vrun.reset ();
+    let errors = ref [] in
+    let srv =
+      S.create
+        ~on_error:(fun e -> errors := Printexc.to_string e :: !errors)
+        ()
+        (fun req -> return (Ws_server.upgrade req handler))
+    in
+    serve srv;
+    with_ws "ws://end.test/ws" (fun _ ws ->
+        let* m = Ws_client.receive ws in
+        let* e = receive_all ws in
+        print "  %s: %s, then %s, code %s" label (show_recv m) (show_recv e)
+          (show_code ws);
+        return ());
+    Vrun.settle ();
+    print "  on_error: %s" (String.concat ", " !errors);
+    S.close srv;
+    check_vrun_clean label
+  in
+  run "returns" (fun ws ->
+      let* _ = Ws_server.send_text ws "bye" in
+      return ());
+  run "raises" (fun ws ->
+      let* _ = Ws_server.send_text ws "bye" in
+      failwith "boom");
+  run "closes" (fun ws ->
+      let* _ = Ws_server.send_text ws "bye" in
+      let* _ = Ws_server.close ~code:4000 ws in
+      return ());
+  (* A handler that returns waits for the client's Close, up to
+     close_timeout. *)
+  Vrun.reset ();
+  let started = ref nan and ended = ref nan in
+  let srv =
+    S.create () (fun req ->
+        return
+          ( Ws_server.upgrade ~close_timeout:3. req (fun _ ->
+                started := Vrun.now ();
+                return ())
+          |> fun resp ->
+            match resp.body with
+            | Upgrade f ->
+                {
+                  resp with
+                  body =
+                    Upgrade
+                      (fun u ->
+                        let* () = f u in
+                        ended := Vrun.now ();
+                        return ());
+                }
+            | _ -> resp ))
+  in
+  serve srv;
+  with_ws "ws://end.test/ws" (fun client _ ->
+      (* The client does not read, so never answers the Close. *)
+      let* () = Client.Io.sleep client 10. in
+      print "  silent client: the handler's connection closed after %gs"
+        (!ended -. !started);
+      S.close srv;
+      return ());
+  check_vrun_clean "silent client"
+
+let () =
+  print "== close_timeout";
+  (* A peer that takes everything and never answers a Close. *)
+  let mute () =
+    Vrun.reset ();
+    raw_scripted_server ~response:ok_101 ()
+  in
+  mute ();
+  with_ws "ws://mute.test/ws" (fun _ ws ->
+      let t0 = Vrun.now () in
+      let* r = Ws_client.send_close ws in
+      let* m = Ws_client.receive ws in
+      print "  send_close: %s, receive: %s after %gs" (show_unit r)
+        (show_recv m)
+        (Vrun.now () -. t0);
+      return ());
+  check_vrun_clean "send_close";
+  (* A peer that hangs up, without a Close, after send_close. *)
+  Vrun.reset ();
+  raw_scripted_server ~response:ok_101
+    ~on_client_data:(fun _ ->
+      match !Vrun.sockets with s :: _ -> Server.close s.Vrun.server | [] -> ())
+    ();
+  with_ws "ws://mute.test/ws" (fun _ ws ->
+      let* r = Ws_client.send_close ws in
+      let* m = Ws_client.receive ws in
+      print "  send_close, peer hangs up: %s, receive: %s, timers left: %d"
+        (show_unit r) (show_recv m) (List.length !Vrun.timers);
+      return ());
+  check_vrun_clean "send_close, peer hangs up";
+  mute ();
+  with_ws "ws://mute.test/ws" (fun _ ws ->
+      let t0 = Vrun.now () in
+      let* r = Ws_client.close ws in
+      print "  close: %s after %gs, socket closed: %b" (show_unit r)
+        (Vrun.now () -. t0)
+        (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets);
+      return ());
+  check_vrun_clean "close";
+  mute ();
+  with_ws ~close_timeout:1. "ws://mute.test/ws" (fun client ws ->
+      let t0 = Vrun.now () in
+      let closed = ref None in
+      Vrun.spawn () (fun () ->
+          let* r = Ws_client.close ws in
+          closed := Some (Vrun.now () -. t0, r);
+          return ());
+      let* () = Client.Io.sleep client 0.1 in
+      (* While close waits for the peer's Close. *)
+      let* m = Ws_client.receive ws in
+      let* () = Client.Io.sleep client 5. in
+      print "  close_timeout 1: receive meanwhile: %s; close: %s" (show_recv m)
+        (match !closed with
+        | Some (d, r) -> Printf.sprintf "%s after %gs" (show_unit r) d
+        | None -> "still waiting");
+      return ());
+  check_vrun_clean "close 1s";
+  (* The Close frame itself, behind a send that the server does not read:
+     the review's case, where close must return even though the write that
+     waits is never woken. *)
+  Vrun.reset ();
+  let srv =
+    S.create () (fun req ->
+        return (Ws_server.upgrade req (fun _ -> Vrun.bind (forever ()) return)))
+  in
+  serve srv;
+  with_ws "ws://full.test/ws" (fun client ws ->
+      let piece = String.make 16384 'x' in
+      let sent = ref 0 in
+      Vrun.spawn () (fun () ->
+          let rec loop () =
+            let* r = Ws_client.send_binary ws piece in
+            match r with
+            | Ok () ->
+                incr sent;
+                loop ()
+            | Error _ -> return ()
+          in
+          loop ());
+      let* () = Client.Io.sleep client 10. in
+      let t0 = Vrun.now () in
+      let* r = Ws_client.close ws in
+      print "  client's close behind a full socket: %s after %gs (%b)"
+        (show_unit r)
+        (Vrun.now () -. t0)
+        (!sent > 0);
+      Ws_client.abort ws;
+      S.close srv;
+      return ());
+  (* The same on the server, whose own write_timeout is 30 s. *)
+  Vrun.reset ();
+  let result = ref "" in
+  let srv =
+    S.create () (fun req ->
+        return
+          (Ws_server.upgrade req (fun ws ->
+               let piece = String.make 16384 'x' in
+               let rec loop n =
+                 let* r =
+                   Vrun.with_timeout () 10. (fun () ->
+                       Ws_server.send_binary ws piece)
+                 in
+                 match r with `Ok (Ok ()) -> loop (n + 1) | _ -> return n
+               in
+               let* n = loop 0 in
+               let t0 = Vrun.now () in
+               let* r = Ws_server.close ws in
+               result :=
+                 Printf.sprintf "%s after %gs (%b)"
+                   (match r with
+                   | Ok () -> "ok"
+                   | Error e -> Ws_server.error_to_string e)
+                   (Vrun.now () -. t0)
+                   (n > 0);
+               return ())))
+  in
+  serve srv;
+  with_ws "ws://full.test/ws" (fun client _ ->
+      (* Never reads. *)
+      let* () = Client.Io.sleep client 60. in
+      print "  server's close behind a full socket: %s" !result;
+      S.close srv;
+      return ())
+
+let () =
+  print "== keep-alive";
+  (* A server that answers pings: the connection stays. *)
+  Vrun.reset ();
+  let srv =
+    S.create () (fun req ->
+        return
+          (Ws_server.upgrade req (fun ws ->
+               let* _ = Ws_server.receive ws in
+               return ())))
+  in
+  serve srv;
+  let pongs = ref 0 in
+  with_ws ~ping_interval:10.
+    ~on_pong:(fun _ -> incr pongs)
+    "ws://ka.test/ws"
+    (fun client ws ->
+      let got = ref None in
+      Vrun.spawn () (fun () ->
+          let* r = Ws_client.receive ws in
+          got := Some r;
+          return ());
+      let* () = Client.Io.sleep client 100. in
+      print "  answered: after 100s, pongs %d, receive %s" !pongs
+        (match !got with Some r -> show_recv r | None -> "waiting");
+      let* _ = Ws_client.close ws in
+      S.close srv;
+      return ());
+  check_vrun_clean "keep-alive answered";
+  (* A peer that never answers, while a receive waits. *)
+  Vrun.reset ();
+  raw_scripted_server ~response:ok_101 ();
+  with_ws ~ping_interval:10. ~ping_timeout:5. "ws://ka.test/ws" (fun _ ws ->
+      let t0 = Vrun.now () in
+      let* r = Ws_client.receive ws in
+      let* again = Ws_client.receive ws in
+      let* s = Ws_client.send_text ws "x" in
+      print "  unanswered: %s after %gs, then %s; send: %s" (show_recv r)
+        (Vrun.now () -. t0)
+        (show_recv again) (show_unit s);
+      return ());
+  check_vrun_clean "keep-alive unanswered";
+  (* Nobody reads: the pings go, the connection stays. *)
+  Vrun.reset ();
+  let pings = ref 0 in
+  let parser = Frame.Parser.create ~mode:`Server in
+  raw_scripted_server ~response:ok_101
+    ~on_client_data:(fun data ->
+      let rec go off =
+        if off < String.length data then (
+          let c, ev =
+            Frame.Parser.step_string parser data ~off
+              ~len:(String.length data - off)
+          in
+          (match ev with `Frame { opcode = Ping; _ } -> incr pings | _ -> ());
+          if c > 0 then go (off + c))
+      in
+      go 0)
+    ();
+  with_ws ~ping_interval:10. "ws://ka.test/ws" (fun client ws ->
+      let* () = Client.Io.sleep client 100. in
+      let* s = Ws_client.send_text ws "still there" in
+      print "  nobody reads: pings %d, send: %s" !pings (show_unit s);
+      Ws_client.abort ws;
+      return ());
+  check_vrun_clean "keep-alive without reader";
+  (* On the server, against a client that does not read. *)
+  Vrun.reset ();
+  let result = ref "" in
+  let srv =
+    S.create () (fun req ->
+        return
+          (Ws_server.upgrade ~ping_interval:10. req (fun ws ->
+               let t0 = Vrun.now () in
+               let* r = Ws_server.receive ws in
+               result :=
+                 Printf.sprintf "%s after %gs"
+                   (match r with
+                   | Ok _ -> "ok"
+                   | Error e -> Ws_server.error_to_string e)
+                   (Vrun.now () -. t0);
+               return ())))
+  in
+  serve srv;
+  with_ws "ws://ka.test/ws" (fun client _ ->
+      let* () = Client.Io.sleep client 60. in
+      print "  server, client that does not read: %s" !result;
+      S.close srv;
+      return ());
+  check_vrun_clean "server keep-alive"

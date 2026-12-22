@@ -1056,6 +1056,21 @@ open a WebSocket only to its own host. A browser lets any page open one
 to any server, with the user's cookies, so a server that did not check
 would talk to any site as its user.
 
+`navette-ws` keeps time where the protocol says when to give up: once a
+side has sent its Close frame, the peer has `close_timeout` (5 s) to
+answer with its own, after which the connection closes (RFC 6455
+§7.1.1). The Close frame gets as long to be written, since it may wait
+behind a socket that the peer no longer reads, and `close` then returns
+whether or not the write that waits is ever woken. Pings, which tell a
+peer that has gone from one that is quiet, are off by default: only
+`receive` sees the Pong, so the keep-alive drops a connection only if a
+read has waited since its Ping. How long to wait for a message is the
+program's choice. A server's handler that ends without closing closes
+with 1000, or 1011 if it raised, so that the client sees a close, not a
+dropped connection. The timers come from the upgraded connection
+(`Upgraded.timer`, `spawn` and `with_timeout`), in the client's or the
+server's scope.
+
 ### The session
 
 `httpc-session` is a functor over the client of any driver:

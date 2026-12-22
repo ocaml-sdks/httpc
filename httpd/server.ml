@@ -195,6 +195,12 @@ module type S = sig
     val read_slice : t -> (Body.slice option, error) result io
     val write : t -> string -> (unit, error) result io
     val close : t -> unit
+
+    val with_timeout :
+      t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+
+    val timer : t -> float -> (unit -> unit) -> unit -> unit
+    val spawn : t -> (unit -> unit io) -> unit
   end
 
   type body =
@@ -439,6 +445,7 @@ module Make (R : RUNNER) = struct
   module Upgraded = struct
     type t = {
       r : Connection.request;
+      scope : R.scope;
       mutable closed : bool;
       mutable eof : bool;
       mutable reading : bool;
@@ -513,6 +520,50 @@ module Make (R : RUNNER) = struct
             match Connection.ended u.r with
             | Some m -> return (Error (`Ended m))
             | None -> return (Ok ()))
+
+    let timer u d f = R.timer u.scope d f
+
+    let spawn u f =
+      R.spawn u.scope (fun () -> R.catch_all f (fun _ -> return ()))
+
+    (* The runner has no [with_timeout]: [f ()] goes on in the background,
+       and its result is dropped. *)
+    let with_timeout u d f =
+      if Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9) then
+        invalid_arg
+          "Httpd.Server.Upgraded.with_timeout: duration must be non-negative \
+           and < 1e9"
+      else if d = 0. then return `Timeout
+      else if not (Float.is_finite d) then
+        R.bind (f ()) (fun v -> return (`Ok v))
+      else
+        let* r =
+          R.wait (fun k ->
+              let fired = ref false in
+              let once v =
+                if not !fired then (
+                  fired := true;
+                  k v)
+              in
+              let cancel = R.timer u.scope d (fun () -> once `Timeout) in
+              R.spawn u.scope (fun () ->
+                  R.catch_all
+                    (fun () ->
+                      let* v = f () in
+                      cancel ();
+                      once (`Ok v);
+                      return ())
+                    (fun e ->
+                      cancel ();
+                      once (`Failed e);
+                      return ()));
+              fun () ->
+                fired := true;
+                cancel ())
+        in
+        match r with
+        | (`Ok _ | `Timeout) as r -> return r
+        | `Failed e -> R.fail e
   end
 
   type body =
@@ -1035,6 +1086,7 @@ module Make (R : RUNNER) = struct
                     let u =
                       {
                         Upgraded.r;
+                        scope = t.scope;
                         closed = false;
                         eof = false;
                         reading = false;

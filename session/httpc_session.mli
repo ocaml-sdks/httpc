@@ -30,7 +30,8 @@ module Cache : sig
   val create : ?size:int -> ?max_body:int -> unit -> t
   (** [create ()] is an empty cache that keeps at most [size] responses
       (by default 256), the least recently used going first, each of a
-      body of at most [max_body] bytes (by default 1 MiB). Raises
+      body of at most [max_body] bytes (by default 1 MiB): up to
+      [size * max_body] bytes of bodies, 256 MiB by default. Raises
       [Invalid_argument] if either is negative. *)
 end
 
@@ -99,7 +100,11 @@ module Make (C : Httpc.Client.S) : sig
     t
   (** [create client] builds a session over [client].
 
-      - [base_url]: optional absolute base URL used to resolve relative URLs.
+      - [base_url]: optional absolute base URL used to resolve relative URLs,
+        as RFC 3986 does: with ["https://api.test/v1"], ["users"] gives
+        [/users], and ["/users"] drops [/v1] in any case. End the base with
+        [/] and give paths without one in front: ["https://api.test/v1/"]
+        and ["users"] give [/v1/users].
       - [headers]: default headers merged into every request (per-request
         headers win). Those that hold a credential, by the redirect policy's
         [credentials], follow the rule of [auth].

@@ -359,7 +359,9 @@ type config = {
           connection. A server may close a connection idle for longer just
           as the request goes out, and then nobody knows whether it
           processed the request. [0.] gives each such request a new
-          connection. *)
+          connection. The drivers' clock counts the time that the machine
+          spends suspended, so a connection idle since before a suspension
+          is not reused. *)
   queue_timeout : float;
       (** Seconds a request may wait for a connection. It then fails with
           [`Timeout], and [sent = false]. A request waits when its host has

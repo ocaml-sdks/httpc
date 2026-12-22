@@ -254,7 +254,11 @@ only if it was used in the last `non_idempotent_reuse` seconds (5), or
 else on a new one; at the cap, an idle connection makes room. libcurl's
 backend in openapi-gen gives each such request a new connection; reusing
 a connection that just served a request is safe enough, and saves the
-handshakes of a run of POSTs. Over HTTP/2, a `GOAWAY` or a refused stream
+handshakes of a run of POSTs. The drivers measure that time with
+`Mtime_clock.elapsed`, which on Linux and macOS goes on while the
+machine is suspended: after a laptop wakes, a connection idle for hours
+is seen as such, though `CLOCK_MONOTONIC` would count it as used a
+moment ago. Over HTTP/2, a `GOAWAY` or a refused stream
 says which requests the server did not process, so the rule does not
 apply. A POST that waits for a new connection does not hold back the
 requests behind it: the first waiting request that an open connection

@@ -36,7 +36,13 @@ module type S = sig
 
   val now : unit -> float
   (** Seconds, for timeouts, from a monotonic clock: only differences
-      count, and setting the system's clock must not change them. *)
+      count, and setting the system's clock must not change them. The time
+      a machine spends suspended must count too: a connection left idle
+      across a suspension is then old, and a request that may not be sent
+      twice does not go on it, which the server has likely closed.
+      [Mtime_clock.elapsed], from mtime 2.0.0 on, is such a clock on Linux
+      ([CLOCK_BOOTTIME]) and macOS ([mach_continuous_time]);
+      [CLOCK_MONOTONIC], on Linux, stops during a suspension. *)
 
   val yield : unit -> unit io
   (** Lets the other tasks that are ready run before this one goes on. A

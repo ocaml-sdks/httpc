@@ -6,6 +6,8 @@
 type part = {
   name : string;
   filename : string option;
+      (** As the peer sent it: see {!Content_disposition.basename} before
+          using it as a path. *)
   content_type : string option;
   data : string;
 }

@@ -252,3 +252,11 @@ __Secure-id=1 from https://a.test/: (none)
 __Secure-id=1; Secure from https://a.test/: __Secure-id=1
 Domain with a final dot, to another host: (none)
 and the host itself: (none)
+== Content_disposition.basename
+"attachment; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd%00%0D%0Ax" -> "../../etc/passwd\000\r\nx", basename refused
+"attachment; filename=\"C:\\\\x\\\\y.txt\"" -> "C:\\x\\y.txt", basename "y.txt"
+"attachment; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd" -> "../../etc/passwd", basename "passwd"
+"attachment; filename=\"report.pdf\"" -> "report.pdf", basename "report.pdf"
+"attachment; filename*=utf-8''%ff" -> "\255", basename refused
+"attachment; filename=\"a/..\"" -> "a/..", basename refused
+"attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.txt" -> "r\195\169sum\195\169.txt", basename "r\195\169sum\195\169.txt"

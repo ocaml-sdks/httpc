@@ -966,3 +966,26 @@ let () =
   print "Domain with a final dot, to another host: %s"
     (header jar "https://b.test./");
   print "and the host itself: %s" (header jar "https://www.a.test./")
+
+let () =
+  print "== Content_disposition.basename";
+  List.iter
+    (fun h ->
+      let f = Content_disposition.filename h in
+      print "%S -> %s" h
+        (match f with
+        | None -> "no filename"
+        | Some f ->
+            Printf.sprintf "%S, basename %s" f
+              (match Content_disposition.basename f with
+              | Some b -> Printf.sprintf "%S" b
+              | None -> "refused")))
+    [
+      "attachment; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd%00%0D%0Ax";
+      "attachment; filename=\"C:\\\\x\\\\y.txt\"";
+      "attachment; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd";
+      "attachment; filename=\"report.pdf\"";
+      "attachment; filename*=utf-8''%ff";
+      "attachment; filename=\"a/..\"";
+      "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.txt";
+    ]

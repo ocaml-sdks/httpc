@@ -153,3 +153,18 @@ let build kind ?filename () =
 
 let attachment ?filename () = build "attachment" ?filename ()
 let inline ?filename () = build "inline" ?filename ()
+
+let basename name =
+  let cut =
+    match (String.rindex_opt name '/', String.rindex_opt name '\\') with
+    | None, None -> 0
+    | Some i, None | None, Some i -> i + 1
+    | Some i, Some j -> max i j + 1
+  in
+  let base = String.sub name cut (String.length name - cut) in
+  if
+    base = "" || base = "." || base = ".."
+    || String.exists (fun c -> c < ' ' || c = '\x7f') base
+    || not (String.is_valid_utf_8 base)
+  then None
+  else Some base

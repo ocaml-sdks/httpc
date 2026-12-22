@@ -36,7 +36,11 @@ module Jar : sig
       server from setting cookies for a public suffix such as ["co.uk"].
 
       The jar enforces RFC 6265bis "leave Secure cookies alone" (plain
-      [http://] responses cannot set or overwrite [Secure] cookies) and
+      [http://] responses cannot set or overwrite [Secure] cookies, nor
+      set one of the same name on a longer path, which would be sent
+      first), the [__Secure-] and [__Host-] prefixes (a cookie so named
+      must be [Secure], and for [__Host-], without [Domain] and with
+      an explicit [Path=/]), refuses a [Domain] with a final dot, and
       bounds memory to at most 4096 bytes for a cookie's name and value, 1024
       for its path, 50 cookies per domain, and 3000 cookies total. [SameSite] is parsed and exposed on {!t} but
       not enforced by this non-browser jar. *)

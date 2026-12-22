@@ -11,6 +11,7 @@ type t = {
   http_only : bool;
   same_site : same_site option;
   has_domain_attr : bool;
+  has_path_attr : bool;
 }
 
 let name t = t.name
@@ -307,6 +308,7 @@ let parse ~now ~url header =
                     http_only = !http_only;
                     same_site = !same_site;
                     has_domain_attr;
+                    has_path_attr = Option.is_some !path_attr;
                   }))
 
 module Jar = struct
@@ -333,8 +335,28 @@ module Jar = struct
   let is_expired ~now c =
     match c.expires with Some exp -> exp <= now | None -> false
 
+  let has_prefix ~prefix name =
+    String.length name >= String.length prefix
+    && String.lowercase_ascii (String.sub name 0 (String.length prefix))
+       = prefix
+
   let accept_cookie jar (u : Url.t) c =
-    if String.length c.name + String.length c.value > max_cookie_bytes then None
+    if String.length c.name + String.length c.value > max_cookie_bytes then
+      None (* RFC 6265bis §4.1.3: the prefixes promise how a cookie was set. *)
+    else if has_prefix ~prefix:"__secure-" c.name && not c.secure then None
+    else if
+      has_prefix ~prefix:"__host-" c.name
+      && ((not c.secure) || c.has_domain_attr || (not c.has_path_attr)
+        || c.path <> "/")
+    then
+      None
+      (* A [Domain] with a final dot would match a host written with one,
+       past a [public_suffix] that knows the names without it. *)
+    else if
+      c.has_domain_attr
+      && String.length c.domain > 0
+      && c.domain.[String.length c.domain - 1] = '.'
+    then None
     else if String.length c.path > max_attribute_bytes then
       (* The default path, from the request's URL. *)
       None
@@ -371,54 +393,72 @@ module Jar = struct
       let victims = take excess [] matching in
       List.filter (fun e -> not (List.mem e.created victims)) entries
 
+  (* RFC 6265bis §5.7: from an insecure origin, a cookie may not go in
+     front of a [Secure] one of the same name, whose domain matches its
+     (either way) and whose path its path matches. *)
+  let shadows_secure ~now (u : Url.t) entries c =
+    (not u.https) && (not c.secure)
+    && List.exists
+         (fun e ->
+           e.cookie.secure
+           && (not (is_expired ~now e.cookie))
+           && e.cookie.name = c.name
+           && (domain_matches ~host:e.cookie.domain ~domain:c.domain
+              || domain_matches ~host:c.domain ~domain:e.cookie.domain)
+           && path_matches ~req_path:c.path ~cookie_path:e.cookie.path)
+         entries
+
   let apply_one jar ~now (u : Url.t) entries c =
-    let existing =
-      List.find_opt
-        (fun e ->
-          (not (is_expired ~now e.cookie))
-          && e.cookie.name = c.name && e.cookie.domain = c.domain
-          && e.cookie.path = c.path)
-        entries
-    in
-    match existing with
-    | Some e when e.cookie.secure && not u.https ->
-        (* RFC 6265bis §5.6: insecure origins cannot overwrite Secure cookies. *)
-        entries
-    | _ ->
-        let filtered =
-          List.filter
-            (fun e ->
-              not
-                (is_expired ~now e.cookie
-                || e.cookie.name = c.name && e.cookie.domain = c.domain
-                   && e.cookie.path = c.path))
-            entries
-        in
-        if is_expired ~now c then filtered
-        else
-          let created =
-            match existing with
-            | Some e -> e.created
-            | None -> Atomic.fetch_and_add jar.seq 1
+    if shadows_secure ~now u entries c then entries
+    else
+      let existing =
+        List.find_opt
+          (fun e ->
+            (not (is_expired ~now e.cookie))
+            && e.cookie.name = c.name && e.cookie.domain = c.domain
+            && e.cookie.path = c.path)
+          entries
+      in
+      match existing with
+      | Some e when e.cookie.secure && not u.https ->
+          (* RFC 6265bis §5.6: insecure origins cannot overwrite Secure cookies. *)
+          entries
+      | _ ->
+          let filtered =
+            List.filter
+              (fun e ->
+                not
+                  (is_expired ~now e.cookie
+                  || e.cookie.name = c.name && e.cookie.domain = c.domain
+                     && e.cookie.path = c.path))
+              entries
           in
-          let entries = { cookie = c; created } :: filtered in
-          let dom_count =
-            List.fold_left
-              (fun acc e -> if e.cookie.domain = c.domain then acc + 1 else acc)
-              0 entries
-          in
-          let entries =
-            if dom_count > max_per_domain then
-              drop_oldest
-                (fun e -> e.cookie.domain = c.domain)
-                (dom_count - max_per_domain)
-                entries
+          if is_expired ~now c then filtered
+          else
+            let created =
+              match existing with
+              | Some e -> e.created
+              | None -> Atomic.fetch_and_add jar.seq 1
+            in
+            let entries = { cookie = c; created } :: filtered in
+            let dom_count =
+              List.fold_left
+                (fun acc e ->
+                  if e.cookie.domain = c.domain then acc + 1 else acc)
+                0 entries
+            in
+            let entries =
+              if dom_count > max_per_domain then
+                drop_oldest
+                  (fun e -> e.cookie.domain = c.domain)
+                  (dom_count - max_per_domain)
+                  entries
+              else entries
+            in
+            let total = List.length entries in
+            if total > max_total then
+              drop_oldest (fun _ -> true) (total - max_total) entries
             else entries
-          in
-          let total = List.length entries in
-          if total > max_total then
-            drop_oldest (fun _ -> true) (total - max_total) entries
-          else entries
 
   let store jar ~now ~url headers =
     match Url.parse url with

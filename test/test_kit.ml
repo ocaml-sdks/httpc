@@ -921,3 +921,45 @@ let () =
     ];
   print "custom params: %s"
     (Url.redact ~params:[ "x" ] "https://h.test/a?x=1&key=k")
+
+(* The jar: no cookie from http in front of a Secure one; the __Secure- and
+   __Host- prefixes; no Domain with a final dot. *)
+let () =
+  print "== Cookie jar, secure cookies and prefixes";
+  let header jar url =
+    Option.value (Cookie.Jar.header jar ~now:1001. ~url) ~default:"(none)"
+  in
+  let set jar url v =
+    Cookie.Jar.store jar ~now:1000. ~url [ ("Set-Cookie", v) ]
+  in
+  let jar = Cookie.Jar.create () in
+  set jar "https://a.test/" "sid=secure; Secure; Path=/";
+  set jar "http://a.test/login/x" "sid=evil; Path=/login";
+  set jar "http://a.test/login/x" "other=fine; Path=/login";
+  print "http in front of a Secure cookie: %s"
+    (header jar "https://a.test/login/y");
+  set jar "https://a.test/login/x" "sid=newer; Secure; Path=/login";
+  print "https may: %s" (header jar "https://a.test/login/y");
+  List.iter
+    (fun (url, v) ->
+      let jar = Cookie.Jar.create () in
+      set jar url v;
+      print "%s from %s: %s" v url (header jar "https://a.test/"))
+    [
+      ("http://a.test/", "__Host-id=1");
+      ("https://a.test/", "__Host-id=1");
+      ("https://a.test/", "__Host-id=1; Secure; Path=/");
+      ("https://a.test/", "__host-id=1; Secure; Path=/");
+      ("https://a.test/", "__Host-id=1; Secure; Path=/; Domain=a.test");
+      ("https://a.test/x/", "__Host-id=1; Secure; Path=/x");
+      ("https://a.test/", "__Host-id=1; Secure");
+      ("http://a.test/", "__Secure-id=1");
+      ("https://a.test/", "__Secure-id=1");
+      ("https://a.test/", "__Secure-id=1; Secure");
+    ];
+  let jar = Cookie.Jar.create ~public_suffix:(fun d -> d = "test") () in
+  set jar "https://www.a.test./" "e=1; Domain=test.";
+  set jar "https://www.a.test./" "f=1; Domain=a.test";
+  print "Domain with a final dot, to another host: %s"
+    (header jar "https://b.test./");
+  print "and the host itself: %s" (header jar "https://www.a.test./")

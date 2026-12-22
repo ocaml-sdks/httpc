@@ -234,3 +234,18 @@ https://h.test/a?x=1 -> https://h.test/a?x=1
 https://u@h.test -> https://REDACTED@h.test
 not a url?password=p -> not a url?password=REDACTED
 custom params: https://h.test/a?x=REDACTED&key=k
+== Cookie jar, secure cookies and prefixes
+http in front of a Secure cookie: other=fine; sid=secure
+https may: other=fine; sid=newer; sid=secure
+__Host-id=1 from http://a.test/: (none)
+__Host-id=1 from https://a.test/: (none)
+__Host-id=1; Secure; Path=/ from https://a.test/: __Host-id=1
+__host-id=1; Secure; Path=/ from https://a.test/: __host-id=1
+__Host-id=1; Secure; Path=/; Domain=a.test from https://a.test/: (none)
+__Host-id=1; Secure; Path=/x from https://a.test/x/: (none)
+__Host-id=1; Secure from https://a.test/: (none)
+__Secure-id=1 from http://a.test/: (none)
+__Secure-id=1 from https://a.test/: (none)
+__Secure-id=1; Secure from https://a.test/: __Secure-id=1
+Domain with a final dot, to another host: (none)
+and the host itself: (none)

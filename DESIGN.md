@@ -1036,7 +1036,13 @@ stream's slot in h2 while the handler still runs, and a client can cause
 one without a RST_STREAM, with a wrong frame ("MadeYouReset"): these
 cost it the same, and the server runs at most `max_concurrent_streams`
 handlers at once for a connection, the other requests waiting for one to
-end. A small block of HPACK can stand for megabytes of headers, so the
+end. The server's own resets are not the client's errors: a handler that
+answers 413 without reading an upload has the stream reset, and the DATA
+frames that were on their way arrive after it. h2 remembers the last 1024
+streams that it reset while the client could still send, with what their
+window allowed: DATA within that only goes back to the connection's
+window, and only DATA past it, or on a stream that the client never
+opened, counts against the client. A small block of HPACK can stand for megabytes of headers, so the
 decoder has a limit, which the server advertises; past it, the request
 gets a 431 response, and the block is still decoded to its end, for the
 table to stay right. While a write waits, the server stops reading once

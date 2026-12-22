@@ -1065,3 +1065,93 @@ let () =
   in
   case "a handshake of 8 s, then a head that does not end" ~started:8. ();
   case "a head that does not end, the handshake's time unknown" ()
+
+(* {1 DATA on its way when the server reset the stream}
+
+   The handler answers without reading the upload: the server resets the
+   stream, and the client cannot take back what it sent meanwhile. That is
+   not its error, within the stream's window. *)
+
+(* The server's frames in [s], counted: RST_STREAM and GOAWAY by code. *)
+let summary s =
+  let counts = Hashtbl.create 8 in
+  let order = ref [] in
+  let add k =
+    match Hashtbl.find_opt counts k with
+    | Some n -> Hashtbl.replace counts k (n + 1)
+    | None ->
+        Hashtbl.add counts k 1;
+        order := k :: !order
+  in
+  let rec go pos =
+    if pos + 9 <= String.length s then (
+      let len =
+        (Int32.to_int (String.get_int32_be s pos) lsr 8) land 0xffffff
+      in
+      let code at =
+        error_code_name (Int32.to_int (String.get_int32_be s (pos + 9 + at)))
+      in
+      (match Char.code s.[pos + 3] with
+      | 3 -> add ("RST_STREAM(" ^ code 0 ^ ")")
+      | 7 -> add ("GOAWAY(" ^ code 4 ^ ")")
+      | _ -> ());
+      go (pos + 9 + len))
+  in
+  go 0;
+  List.iter
+    (fun k -> print "  %s x %d" k (Hashtbl.find counts k))
+    (List.rev !order)
+
+let () =
+  let refused name ?(uploads = 1) ?(past = 0) frame_size =
+    let calls = ref [] in
+    run name
+      (fun r ->
+        calls :=
+          (Navette_kit.Method.to_string r.meth ^ " " ^ r.target) :: !calls;
+        if r.meth = `POST then return (S.response 413 Empty) else ok r)
+      (fun c ->
+        send c (start ());
+        let window = 1024 * 1024 in
+        for i = 0 to uploads - 1 do
+          let stream = (2 * i) + 1 in
+          send c
+            (headers_frame ~stream (hpack_block (std_post ~path:"/upload" ())));
+          for _ = 1 to window / frame_size do
+            send c
+              (data_frame ~end_stream:false ~stream
+                 (String.make frame_size 'x'))
+          done;
+          (* Past the stream's window: the client's error. *)
+          for _ = 1 to past do
+            send c (data_frame ~end_stream:false ~stream "x")
+          done
+        done;
+        let* () = sleep 2. in
+        send c
+          (headers_frame ~end_stream:true
+             ~stream:((2 * uploads) + 1)
+             (hpack_block (std_get ~path:"/other" ())));
+        let* () = sleep 3. in
+        print "  handler calls: %s" (String.concat ", " (List.rev !calls));
+        summary (received c);
+        print "  connections after 5 s: %d" (connections c);
+        return ())
+  in
+  refused "one refused upload, 1 MiB in flight in frames of 16 KiB" 16384;
+  refused "one refused upload, 1 MiB in flight in frames of 4 KiB" 4096;
+  refused "four refused uploads, 1 MiB each in flight in frames of 16 KiB"
+    ~uploads:4 16384;
+  refused "one refused upload, then 300 frames past its window" ~past:300 16384
+
+(* Streams that the client skipped are closed: DATA on them is its error. *)
+let () =
+  run "DATA on streams that were never opened" ok (fun c ->
+      send c (start () ^ get_frame 601);
+      for i = 0 to 299 do
+        send c (data_frame ~end_stream:false ~stream:((2 * i) + 1) "x")
+      done;
+      let* () = sleep 1. in
+      summary (received c);
+      print "  connections: %d" (connections c);
+      return ())

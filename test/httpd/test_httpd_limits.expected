@@ -322,3 +322,25 @@ at 10.1 s: connections 0
 at 1.9 s: connections 1
 at 2.1 s: connections 1
 at 10.1 s: connections 0
+== one refused upload, 1 MiB in flight in frames of 16 KiB
+  handler calls: POST /upload, GET /other
+  RST_STREAM(NO_ERROR) x 1
+  connections after 5 s: 1
+== one refused upload, 1 MiB in flight in frames of 4 KiB
+  handler calls: POST /upload, GET /other
+  RST_STREAM(NO_ERROR) x 1
+  connections after 5 s: 1
+== four refused uploads, 1 MiB each in flight in frames of 16 KiB
+  handler calls: POST /upload, POST /upload, POST /upload, POST /upload, GET /other
+  RST_STREAM(NO_ERROR) x 4
+  connections after 5 s: 1
+== one refused upload, then 300 frames past its window
+  handler calls: POST /upload
+  RST_STREAM(NO_ERROR) x 1
+  RST_STREAM(STREAM_CLOSED) x 300
+  GOAWAY(ENHANCE_YOUR_CALM) x 1
+  connections after 5 s: 0
+== DATA on streams that were never opened
+  RST_STREAM(STREAM_CLOSED) x 300
+  GOAWAY(ENHANCE_YOUR_CALM) x 1
+  connections: 0

@@ -90,7 +90,10 @@
     send) and control frames ([PING], [SETTINGS], [PRIORITY],
     zero-length non-[END_STREAM] [DATA], and non-[END_HEADERS]
     [CONTINUATION]). A client that exceeds these limits receives
-    [GOAWAY(ENHANCE_YOUR_CALM)] and is disconnected. A reset does not stop
+    [GOAWAY(ENHANCE_YOUR_CALM)] and is disconnected. The [DATA] that was on
+    its way when the server reset a stream, such as after a response that
+    did not read the upload, does not count, up to the stream's window. A
+    reset does not stop
     the request's handler: at most [max_concurrent_streams] handlers run at
     once for a connection, and further requests wait for one to end.
 

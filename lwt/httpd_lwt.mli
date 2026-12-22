@@ -83,7 +83,7 @@ include Httpd.Server.S with type 'a io = 'a Lwt.t and type t := t
 val create :
   ?tls:Tls.Config.server ->
   ?config:Httpd.Server.config ->
-  ?on_error:(exn -> unit) ->
+  ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
   handler ->
   t
 (** [create handler] makes a server that runs [handler] for each request.
@@ -91,14 +91,18 @@ val create :
     - [tls] secures connections with ocaml-tls. When given, {!create} seeds
       ocaml-tls's random number generator ({!seed_rng}).
     - [config] defaults to {!Httpd.Server.default_config}.
-    - [on_error], if given, is called when [handler] or a response stream
-      raises, or when {!listen} fails to accept a connection.
+    - [on_error] is called when [handler] or a response stream
+      raises, or when {!listen} fails to accept a connection. It gets the
+      request, if there is one, and a backtrace, which may be empty (see
+      {!Httpd.Server.Make.create}). By default, {!default_on_error} writes the
+      exception to the standard error.
 
     It also makes the program ignore [SIGPIPE] ({!ignore_sigpipe}). *)
 
-val serve : t -> Lwt_unix.file_descr -> unit Lwt.t
+val serve : ?peer:Unix.sockaddr -> t -> Lwt_unix.file_descr -> unit Lwt.t
 (** Serves a single connection on an already-accepted socket until it
-    closes, then closes the file descriptor. Does not fail. *)
+    closes, then closes the file descriptor. Does not fail.
+    [peer] is the client's address, for the handler: {!listen} gives it. *)
 
 val listen : t -> Lwt_unix.file_descr -> unit Lwt.t
 (** Accepts connections from a listening socket (already bound and

@@ -17,7 +17,10 @@ let server_tls alpn =
        ~alpn_protocols:alpn ())
 
 let with_server ?tls ?on_slow_retry f =
-  let server = Httpd_lwt.create ?tls (Suite.make_handler ?on_slow_retry ()) in
+  let server =
+    Httpd_lwt.create ?tls
+      (Suite.make_handler ?on_slow_retry ~pause:Lwt_unix.sleep ())
+  in
   let sock = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
   let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
@@ -50,10 +53,11 @@ let test_mid_retry_cancel () =
       let sess =
         Session.create
           ~base_url:(Printf.sprintf "http://127.0.0.1:%d" port)
-          ~retries:2 ~retry_cap:15. client
+          ~retry:{ Httpc_session.default_retry with max_delay = 15. }
+          client
       in
       let t0 = Unix.gettimeofday () in
-      let p = Session.get_string sess "/slow-retry" in
+      let p = Session.request sess `GET "/slow-retry" in
       let* () = sleeping in
       let* () = Lwt_unix.sleep 0.02 in
       Lwt.cancel p;

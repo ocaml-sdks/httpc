@@ -11,15 +11,7 @@ let message = function
   | Unix.Unix_error (e, f, _) -> f ^ ": " ^ Unix.error_message e
   | e -> Printexc.to_string e
 
-let catch f h =
-  Deferred.bind (Async_kernel.Monitor.try_with ~extract_exn:true f) ~f:(function
-    | Ok v -> Deferred.return v
-    | Error e -> h e)
-
-let protect f ~finally =
-  Async_kernel.Monitor.try_with ~extract_exn:true f >>= fun res ->
-  finally ();
-  match res with Ok v -> Deferred.return v | Error e -> raise e
+open Navette_async_interrupt
 
 let rec plain_read fd ~is_closed buf ~off ~len =
   if is_closed () then Deferred.return 0
@@ -160,30 +152,31 @@ module Runner = struct
   let fail = raise
   let catch = catch
 
-  (* Nothing is cancelled with Async. *)
+  (* Nothing is cancelled with Async: a wait that an interrupt stops never
+     ends, and no handler sees it. *)
   let catch_all = catch
   let protect = protect
-
-  let wait register =
-    Deferred.create (fun result ->
-        ignore (register (Ivar.fill_if_empty result) : unit -> unit))
-
+  let wait = wait
   let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
   let yield = Async_kernel.Async_kernel_scheduler.yield
 
   type scope = unit
 
-  let spawn () f = Deferred.don't_wait_for (f ())
+  (* As httpc's: out of the interrupts of the handler that starts them. *)
+  let spawn () f = outside (fun () -> Deferred.don't_wait_for (f ()))
 
   let timer () d f =
     if not (d < 1e9) then ignore
     else
       let event =
-        Async_kernel.Clock_ns.Event.run_after
-          (Core.Time_ns.Span.of_sec (Float.max 0. d))
-          f ()
+        outside (fun () ->
+            Async_kernel.Clock_ns.Event.run_after
+              (Core.Time_ns.Span.of_sec (Float.max 0. d))
+              f ())
       in
       fun () -> Async_kernel.Clock_ns.Event.abort_if_possible event ()
+
+  let with_timeout () d f = with_timeout ~timer:(timer ()) d f
 
   type socket = { fd : Fd.t; mutable closed : bool }
 
@@ -249,6 +242,8 @@ type request = S.request = {
   body : Body.t;
   protocol : Httpd.Server.protocol;
   https : bool;
+  peer : Unix.sockaddr option;
+  context : Httpd.Server.Context.t;
 }
 
 type response = S.response = {
@@ -258,12 +253,14 @@ type response = S.response = {
   trailers : unit -> (string * string) list io;
 }
 
+let request = S.request
 let response = S.response
 let stream = S.stream
 let upgrade = S.upgrade
 
 type handler = S.handler
 
+let default_on_error = S.default_on_error
 let compress_response = S.compress_response
 let compress = S.compress
 
@@ -271,7 +268,7 @@ module Io = S.Io
 
 type t = {
   server : S.t;
-  on_error : exn -> unit;
+  on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable draining : bool;
@@ -279,6 +276,9 @@ type t = {
 }
 
 let connections t = S.connections t.server
+
+let report t e =
+  try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
 
 let stop_listeners t =
   let stops = t.stops in
@@ -330,7 +330,7 @@ let seed_rng =
     in
     loop ()
 
-let create ?tls ?config ?(on_error = ignore) handler =
+let create ?tls ?config ?(on_error = default_on_error) handler =
   if tls <> None then seed_rng ();
   let server = S.create ?tls ?config ~on_error () handler in
   {
@@ -342,7 +342,7 @@ let create ?tls ?config ?(on_error = ignore) handler =
     closed = false;
   }
 
-let serve t fd = S.serve t.server (Runner.of_fd fd)
+let serve ?peer t fd = S.serve ?peer t.server (Runner.of_fd fd)
 
 let listen t sock =
   if t.closed || t.draining then Deferred.return ()
@@ -362,12 +362,12 @@ let listen t sock =
                the loop, called from there, would keep its monitor, and
                memory, for each connection. *)
             accept () >>= function
-            | `Accepted fd ->
+            | `Accepted (fd, peer) ->
                 if stopped () then (
                   close_fd fd;
                   Deferred.return ())
                 else (
-                  Deferred.don't_wait_for (serve t fd);
+                  Deferred.don't_wait_for (serve ~peer t fd);
                   loop ())
             | `Again -> loop ()
             | `Later ->
@@ -379,8 +379,10 @@ let listen t sock =
             (fun () ->
               Socket.accept_interruptible sock ~interrupt >>= function
               | `Socket_closed | `Interrupted -> Deferred.return `Stop
-              | `Ok (client, _) ->
-                  Deferred.return (`Accepted (Socket.fd client)))
+              | `Ok (client, address) ->
+                  Deferred.return
+                    (`Accepted
+                       (Socket.fd client, Socket.Address.to_sockaddr address)))
             (function
               | Unix.Unix_error
                   ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
@@ -394,10 +396,10 @@ let listen t sock =
                   (* The system's or the network's, not the socket's, so it
                      may pass: no descriptor or memory left, or an error of
                      the new connection, which accept gives on Linux. *)
-                  (try t.on_error e with _ -> ());
+                  report t e;
                   Deferred.return `Later
               | e ->
-                  (if not (stopped ()) then try t.on_error e with _ -> ());
+                  if not (stopped ()) then report t e;
                   Deferred.return `Stop)
         in
         loop ())

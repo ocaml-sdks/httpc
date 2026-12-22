@@ -11,10 +11,7 @@ module C = Httpc.Client
 module H = Httpun
 
 let fetch ?timeout client url =
-  let* r =
-    Httpc_lwt_ssl.send client ?timeout
-      { meth = `GET; url; headers = []; body = Empty }
-  in
+  let* r = Httpc_lwt_ssl.send client ?attempt_timeout:timeout `GET url in
   match r with
   | Error { reason = `Connect m; _ } ->
       (* OpenSSL's messages change between versions: the start only. *)
@@ -123,9 +120,7 @@ let main ca_file =
   in
   let checked url ctx =
     let c = Httpc_lwt_ssl.create ~config ~context:ctx () in
-    let* r =
-      Httpc_lwt_ssl.send c { meth = `GET; url; headers = []; body = Empty }
-    in
+    let* r = Httpc_lwt_ssl.send c `GET url in
     let* r =
       match r with
       | Error { reason = `Connect m; _ } ->
@@ -211,9 +206,7 @@ let main ca_file =
     { C.chain = [ Certs.other_client_cert ]; key = Certs.other_client_key }
   in
   let show_sent client url =
-    let* r =
-      Httpc_lwt_ssl.send client { meth = `GET; url; headers = []; body = Empty }
-    in
+    let* r = Httpc_lwt_ssl.send client `GET url in
     match r with
     | Error ({ reason = `Connect m; _ } as e) ->
         (* OpenSSL's messages change between versions: the start, and
@@ -290,14 +283,8 @@ let main ca_file =
   let c_big = Httpc_lwt_ssl.create ~config ~context () in
   let check_big label l =
     let* r =
-      Httpc_lwt_ssl.with_response c_big
-        {
-          meth = `POST;
-          url = url l "127.0.0.1" "/echo";
-          headers = [];
-          body = String big;
-        }
-        (fun resp ->
+      Httpc_lwt_ssl.with_response c_big ~body:(String big) `POST
+        (url l "127.0.0.1" "/echo") (fun resp ->
           let buf = Buffer.create 150_000 in
           let* res =
             Httpc_lwt_ssl.Body.iter_slices resp.body
@@ -423,14 +410,8 @@ let test_last_record context =
   in
   let client = Httpc_lwt_ssl.create ~context () in
   let* r =
-    Httpc_lwt_ssl.with_response client
-      {
-        meth = `GET;
-        url = Printf.sprintf "https://127.0.0.1:%d/" port;
-        headers = [];
-        body = Empty;
-      }
-      (fun resp ->
+    Httpc_lwt_ssl.with_response client `GET
+      (Printf.sprintf "https://127.0.0.1:%d/" port) (fun resp ->
         Atomic.set ready true;
         (* Blocks the thread that reads. *)
         wait sent;

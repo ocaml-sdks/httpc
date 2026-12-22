@@ -96,6 +96,8 @@ type request = S.request = {
   body : Body.t;
   protocol : Httpd.Server.protocol;
   https : bool;
+  peer : Unix.sockaddr option;
+  context : Httpd.Server.Context.t;
 }
 
 type response = S.response = {
@@ -105,12 +107,14 @@ type response = S.response = {
   trailers : unit -> (string * string) list io;
 }
 
+let request = S.request
 let response = S.response
 let stream = S.stream
 let upgrade = S.upgrade
 
 type handler = S.handler
 
+let default_on_error = S.default_on_error
 let compress_response = S.compress_response
 let compress = S.compress
 
@@ -122,7 +126,7 @@ type t = {
   clock : float Eio.Time.clock_ty Eio.Resource.t;
   config : Httpd.Server.config;
   ssl : Ssl.context option;
-  on_error : exn -> unit;
+  on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable handshaking : int;
@@ -131,6 +135,9 @@ type t = {
 }
 
 let connections t = S.connections t.server + t.handshaking
+
+let report t e =
+  try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
 
 let stop_listeners t =
   let stops = t.stops in
@@ -161,7 +168,7 @@ let register_stop t stop =
   fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
 
 let create ?context ?tls ?(config = Httpd.Server.default_config)
-    ?(on_error = ignore) ~sw ~clock handler =
+    ?(on_error = default_on_error) ~sw ~clock handler =
   if context <> None && tls <> None then
     invalid_arg "Httpd_eio_ssl.create: give either ~context or ~tls, not both";
   if tls <> None then Httpd_eio.seed_rng ();
@@ -245,7 +252,7 @@ let secured =
 
 let shutdown_flow flow = try Eio.Flow.shutdown flow `All with _ -> ()
 
-let serve_openssl t ctx socket =
+let serve_openssl ?peer t ctx socket =
   let stream =
     (socket :> Eio_unix.Net.stream_socket_ty Eio.Net.stream_socket)
   in
@@ -320,14 +327,15 @@ let serve_openssl t ctx socket =
                 Httpd_eio.Runner.of_flow ~clock:t.clock ~tcp
                   (secured (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl)
               in
-              S.serve_tls ~started t.server ~protocol sock))
+              S.serve_tls ~started ?peer t.server ~protocol sock))
 
-let serve t socket =
+let serve ?peer t socket =
   if t.closed || t.draining then shutdown_flow socket
   else
     match t.ssl with
-    | Some ctx -> serve_openssl t ctx socket
-    | None -> S.serve t.server (Httpd_eio.Runner.of_flow ~clock:t.clock socket)
+    | Some ctx -> serve_openssl ?peer t ctx socket
+    | None ->
+        S.serve ?peer t.server (Httpd_eio.Runner.of_flow ~clock:t.clock socket)
 
 let listen t listening_socket =
   let listening_socket =
@@ -356,8 +364,11 @@ let listen t listening_socket =
                       if !stopped || t.closed || t.draining then raise Exit
                       else
                         Eio.Net.accept_fork ~sw:t.sw listening_socket
-                          ~on_error:(fun e -> try t.on_error e with _ -> ())
-                          (fun flow _addr -> serve t flow)))
+                          ~on_error:(fun e -> report t e)
+                          (fun flow addr ->
+                            serve
+                              ~peer:(Eio_unix.Net.sockaddr_to_unix addr)
+                              t flow)))
             with
             | () -> loop ()
             | exception Exit when !stopped -> ()
@@ -386,11 +397,10 @@ let listen t listening_socket =
                 (* The system's or the network's, not the socket's, so it may
                    pass: no descriptor or memory left, or an error of the new
                    connection, which accept gives on Linux. *)
-                (try t.on_error e with _ -> ());
+                report t e;
                 Eio.Time.sleep t.clock 0.05;
                 loop ()
-            | exception e -> (
-                if not (!stopped || t.closed || t.draining) then
-                  try t.on_error e with _ -> ())
+            | exception e ->
+                if not (!stopped || t.closed || t.draining) then report t e
         in
         loop ())

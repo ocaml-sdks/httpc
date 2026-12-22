@@ -69,6 +69,11 @@ module Runner = struct
           cancelled := true;
           Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context)
 
+  let with_timeout (scope : scope) d f =
+    match Eio.Time.with_timeout scope.clock d (fun () -> Ok (f ())) with
+    | Ok v -> `Ok v
+    | Error `Timeout -> `Timeout
+
   type socket = {
     clock : float Eio.Time.clock_ty Eio.Resource.t;
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
@@ -292,6 +297,8 @@ type request = S.request = {
   body : Body.t;
   protocol : Httpd.Server.protocol;
   https : bool;
+  peer : Unix.sockaddr option;
+  context : Httpd.Server.Context.t;
 }
 
 type response = S.response = {
@@ -301,12 +308,14 @@ type response = S.response = {
   trailers : unit -> (string * string) list io;
 }
 
+let request = S.request
 let response = S.response
 let stream = S.stream
 let upgrade = S.upgrade
 
 type handler = S.handler
 
+let default_on_error = S.default_on_error
 let compress_response = S.compress_response
 let compress = S.compress
 
@@ -316,7 +325,7 @@ type t = {
   server : S.t;
   sw : Eio.Switch.t;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
-  on_error : exn -> unit;
+  on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable draining : bool;
@@ -324,6 +333,9 @@ type t = {
 }
 
 let connections t = S.connections t.server
+
+let report t e =
+  try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
 
 let stop_listeners t =
   let stops = t.stops in
@@ -364,7 +376,7 @@ let seed_rng =
             | exception _ -> Mirage_crypto_rng_unix.use_default ());
             seeded := true))
 
-let create ?tls ?config ?(on_error = ignore) ~sw ~clock handler =
+let create ?tls ?config ?(on_error = default_on_error) ~sw ~clock handler =
   if tls <> None then seed_rng ();
   let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
   let server = S.create ?tls ?config ~on_error { Runner.sw; clock } handler in
@@ -379,7 +391,8 @@ let create ?tls ?config ?(on_error = ignore) ~sw ~clock handler =
     closed = false;
   }
 
-let serve t flow = S.serve t.server (Runner.of_flow ~clock:t.clock flow)
+let serve ?peer t flow =
+  S.serve ?peer t.server (Runner.of_flow ~clock:t.clock flow)
 
 let listen t listening_socket =
   if t.closed || t.draining then ()
@@ -404,8 +417,11 @@ let listen t listening_socket =
                       if !stopped || t.closed || t.draining then raise Exit
                       else
                         Eio.Net.accept_fork ~sw:t.sw listening_socket
-                          ~on_error:(fun e -> try t.on_error e with _ -> ())
-                          (fun flow _addr -> serve t flow)))
+                          ~on_error:(fun e -> report t e)
+                          (fun flow addr ->
+                            serve
+                              ~peer:(Eio_unix.Net.sockaddr_to_unix addr)
+                              t flow)))
             with
             | () -> loop ()
             | exception Exit when !stopped -> ()
@@ -434,11 +450,10 @@ let listen t listening_socket =
                 (* The system's or the network's, not the socket's, so it may
                    pass: no descriptor or memory left, or an error of the new
                    connection, which accept gives on Linux. *)
-                (try t.on_error e with _ -> ());
+                report t e;
                 Eio.Time.sleep t.clock 0.05;
                 loop ()
-            | exception e -> (
-                if not (!stopped || t.closed || t.draining) then
-                  try t.on_error e with _ -> ())
+            | exception e ->
+                if not (!stopped || t.closed || t.draining) then report t e
         in
         loop ())

@@ -6,6 +6,23 @@ type protocol_error =
 let default_max_message = 16 * 1024 * 1024
 let default_close_timeout = 5.
 
+type config = {
+  max_message : int;
+  auto_pong : bool;
+  close_timeout : float;
+  ping_interval : float option;
+  ping_timeout : float option;
+}
+
+let default_config =
+  {
+    max_message = default_max_message;
+    auto_pong = true;
+    close_timeout = default_close_timeout;
+    ping_interval = None;
+    ping_timeout = None;
+  }
+
 module Close_code = Frame.Close_code
 module Hs = Handshake
 
@@ -69,6 +86,13 @@ let check_close_timeout d =
   if not (d > 0. && (d < 1e9 || d = infinity)) then
     invalid_arg
       "Navette_ws: close_timeout must be positive, and infinity or below 1e9"
+
+let check_config c =
+  if c.max_message < 0 then
+    invalid_arg "Navette_ws: max_message must be non-negative";
+  check_close_timeout c.close_timeout;
+  Option.iter (check_duration "ping_interval") c.ping_interval;
+  Option.iter (check_duration "ping_timeout") c.ping_timeout
 
 module Conn (T : TRANSPORT) = struct
   let ( let* ) = T.bind
@@ -251,15 +275,13 @@ module Conn (T : TRANSPORT) = struct
                       shut t)
                     else arm_ping t interval))
 
-  let create ~mode ?protocol ?(headers = [])
-      ?(max_message = default_max_message) ?(auto_pong = true) ?on_pong
-      ?(rng = default_rng) ?(close_timeout = default_close_timeout)
-      ?ping_interval ?ping_timeout u =
-    if max_message < 0 then
-      invalid_arg "Navette_ws: max_message must be non-negative";
-    check_close_timeout close_timeout;
-    Option.iter (check_duration "ping_interval") ping_interval;
-    Option.iter (check_duration "ping_timeout") ping_timeout;
+  let create ~mode ?protocol ?(headers = []) ?(config = default_config) ?on_pong
+      ?(rng = default_rng) u =
+    check_config config;
+    let ({ max_message; auto_pong; close_timeout; ping_interval; ping_timeout }
+          : config) =
+      config
+    in
     let ping_timeout =
       match (ping_timeout, ping_interval) with
       | Some d, _ | None, Some d -> d
@@ -681,22 +703,14 @@ module Client = struct
         | `Timeout | `Closed ) as e ->
           Core.base_error_to_string e
 
-    let of_upgraded ?protocol ?max_message ?auto_pong ?on_pong ?rng
-        ?close_timeout ?ping_interval ?ping_timeout u =
+    let of_upgraded ?protocol ?config ?on_pong ?rng u =
       Core.create ~mode:`Client ?protocol ~headers:(C.Upgraded.headers u)
-        ?max_message ?auto_pong ?on_pong ?rng ?close_timeout ?ping_interval
-        ?ping_timeout u
+        ?config ?on_pong ?rng u
 
-    let connect client ?timeout ?head_deadline ?response_timeout ?read_timeout
-        ?(headers = []) ?(protocols = []) ?(max_message = default_max_message)
-        ?(auto_pong = true) ?on_pong ?(rng = default_rng) ?close_timeout
-        ?ping_interval ?ping_timeout url =
-      if max_message < 0 then
-        invalid_arg
-          "Navette_ws.Client.connect: max_message must be non-negative";
-      Option.iter check_close_timeout close_timeout;
-      Option.iter (check_duration "ping_interval") ping_interval;
-      Option.iter (check_duration "ping_timeout") ping_timeout;
+    let connect client ?attempt_timeout ?headers_timeout ?response_timeout
+        ?read_timeout ?(headers = []) ?(protocols = [])
+        ?(config = default_config) ?on_pong ?(rng = default_rng) url =
+      check_config config;
       Hs.validate_client_protocols protocols;
       let key = Hs.generate_key ~rng in
       let expected_accept = Hs.accept_key key in
@@ -710,12 +724,9 @@ module Client = struct
             Navette_kit.Headers.set h "Sec-WebSocket-Protocol"
               (String.concat ", " ps)
       in
-      let req : C.request =
-        { meth = `GET; url; headers = req_headers; body = C.Empty }
-      in
       let* r =
-        C.upgrade client ?timeout ?head_deadline ?response_timeout ?read_timeout
-          ~protocol:"websocket" req
+        C.upgrade client ?attempt_timeout ?headers_timeout ?response_timeout
+          ?read_timeout ~headers:req_headers ~protocol:"websocket" `GET url
       in
       match r with
       | Error e -> C.Io.return (Error (`Http e))
@@ -731,8 +742,7 @@ module Client = struct
           | Ok protocol ->
               let ws =
                 Core.create ~mode:`Client ?protocol
-                  ~headers:(C.Upgraded.headers u) ~max_message ~auto_pong
-                  ?on_pong ~rng ?close_timeout ?ping_interval ?ping_timeout u
+                  ~headers:(C.Upgraded.headers u) ~config ?on_pong ~rng u
               in
               C.Io.return (Ok (`Connected ws)))
 
@@ -813,20 +823,12 @@ module Server = struct
 
     let error_to_string = Core.base_error_to_string
 
-    let of_upgraded ?protocol ?headers ?max_message ?auto_pong ?on_pong
-        ?close_timeout ?ping_interval ?ping_timeout u =
-      Core.create ~mode:`Server ?protocol ?headers ?max_message ?auto_pong
-        ?on_pong ?close_timeout ?ping_interval ?ping_timeout u
+    let of_upgraded ?protocol ?headers ?config ?on_pong u =
+      Core.create ~mode:`Server ?protocol ?headers ?config ?on_pong u
 
     let upgrade ?(headers = []) ?(origins = `Same_host) ?select_protocol
-        ?(max_message = default_max_message) ?(auto_pong = true) ?on_pong
-        ?close_timeout ?ping_interval ?ping_timeout (req : S.request) handler =
-      if max_message < 0 then
-        invalid_arg
-          "Navette_ws.Server.upgrade: max_message must be non-negative";
-      Option.iter check_close_timeout close_timeout;
-      Option.iter (check_duration "ping_interval") ping_interval;
-      Option.iter (check_duration "ping_timeout") ping_timeout;
+        ?(config = default_config) ?on_pong (req : S.request) handler =
+      check_config config;
       match
         Hs.check_server_request ~origins ~protocol:req.protocol ~meth:req.meth
           ~headers:req.headers
@@ -864,8 +866,7 @@ module Server = struct
           S.upgrade ~headers:resp_headers ~protocol:"websocket" (fun u ->
               let ws =
                 Core.create ~mode:`Server ?protocol:selected
-                  ~headers:req.headers ~max_message ~auto_pong ?on_pong
-                  ?close_timeout ?ping_interval ?ping_timeout u
+                  ~headers:req.headers ~config ?on_pong u
               in
               (* A handler that ends without closing closes with 1000, or
                  with 1011 if it raised, and the exception goes on to the

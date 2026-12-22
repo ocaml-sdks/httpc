@@ -60,7 +60,7 @@ let handler ~clock ~on_slow ~on_hold ~release_hold ~on_big
   | target -> Httpd_eio.response 200 (String (tag ^ " " ^ target))
 
 let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_eio.Empty) client url =
-  match Httpc_eio.send client { meth; url; headers; body } with
+  match Httpc_eio.send client ~headers ~body meth url with
   | Error e -> print "err: %s" (C.error_to_string e)
   | Ok resp -> (
       match Httpc_eio.Body.to_string resp.body with
@@ -71,7 +71,9 @@ let with_server ~net ~clock ?tls ?config ?(on_slow = ignore) ?(on_hold = ignore)
     ?(release_hold = ignore) ?(on_big = ignore) f =
   Eio.Switch.run @@ fun sw ->
   let server =
-    Httpd_eio.create ?tls ?config ~sw ~clock
+    Httpd_eio.create ?tls ?config
+      ~on_error:(fun _ _ _ -> ())
+      ~sw ~clock
       (handler ~clock ~on_slow ~on_hold ~release_hold ~on_big)
   in
   let sock =
@@ -156,15 +158,7 @@ let () =
               }
             ~sw ~net ~clock ()
         in
-        (match
-           Httpc_eio.send c
-             {
-               meth = `GET;
-               url = "https://example.test/";
-               headers = [];
-               body = Empty;
-             }
-         with
+        (match Httpc_eio.send c `GET "https://example.test/" with
         | Ok resp -> print "%s: %d" label resp.status
         | Error e -> print "%s: %s" label (Mask.port port (C.error_to_string e)));
         Httpc_eio.close c
@@ -353,10 +347,7 @@ let () =
           Eio.Promise.resolve set_p1 ());
       Eio.Promise.await held;
       print "while held: conns=%d" (Httpd_eio.connections server);
-      (match
-         Httpc_eio.send c2
-           { meth = `GET; url = url "/excess"; headers = []; body = Empty }
-       with
+      (match Httpc_eio.send c2 `GET (url "/excess") with
       | Error _ -> print "excess rejected"
       | Ok _ -> print "excess unexpectedly succeeded");
       Eio.Promise.resolve set_rel ();
@@ -388,13 +379,8 @@ let () =
           loop ()
         in
         (match
-           Httpc_eio.upgrade c ~protocol:"websocket"
-             {
-               meth = `GET;
-               url = Printf.sprintf "%s://127.0.0.1:%d/ws" scheme port;
-               headers = [];
-               body = Empty;
-             }
+           Httpc_eio.upgrade c ~protocol:"websocket" `GET
+             (Printf.sprintf "%s://127.0.0.1:%d/ws" scheme port)
          with
         | Ok (`Upgraded u) ->
             let accept =
@@ -487,7 +473,7 @@ let () =
   print "== a handler waits for a fibre that was cancelled";
   let failures = ref 0 in
   on_loopback
-    ~on_error:(fun _ -> incr failures)
+    ~on_error:(fun _ _ _ -> incr failures)
     (fun req ->
       if req.target = "/ok" then Httpd_eio.response 200 (String "ok")
       else
@@ -514,7 +500,7 @@ let () =
   let udp = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_DGRAM 0 in
   let errors = ref 0 and port = ref 0 in
   on_loopback
-    ~on_error:(fun _ -> incr errors)
+    ~on_error:(fun _ _ _ -> incr errors)
     (fun _ -> Httpd_eio.response 200 (String "accepted at last"))
     (fun ~sw -> (import ~sw udp, fun () -> !port))
     (fun get ->
@@ -576,14 +562,9 @@ let () =
         ~sw ~net ~clock ()
     in
     (match
-       Httpc_eio.with_response c
-         {
-           meth = `POST;
-           url = Printf.sprintf "http://127.0.0.1:%d/echo" port;
-           headers = [];
-           body = String big;
-         }
-         (fun resp -> (resp.status, Httpc_eio.Body.to_string resp.body))
+       Httpc_eio.with_response c ~body:(String big) `POST
+         (Printf.sprintf "http://127.0.0.1:%d/echo" port) (fun resp ->
+           (resp.status, Httpc_eio.Body.to_string resp.body))
      with
     | Ok (st, Ok s) ->
         print "%s: %d len=%d match=%b" label st (String.length s) (s = big)

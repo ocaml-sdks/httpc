@@ -64,7 +64,7 @@ let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_lwt.request) =
   | target -> Lwt.return (Httpd_lwt.response 200 (String (tag ^ " " ^ target)))
 
 let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_lwt.Empty) client url =
-  let* r = Httpc_lwt.send client { meth; url; headers; body } in
+  let* r = Httpc_lwt.send client ~headers ~body meth url in
   match r with
   | Error e ->
       print "err: %s" (C.error_to_string e);
@@ -83,6 +83,7 @@ let with_server ?tls ?config ?(on_slow = ignore) ?(on_hold = ignore)
     ?(release_hold = fun () -> Lwt.return ()) ?(on_big = ignore) f =
   let server =
     Httpd_lwt.create ?tls ?config
+      ~on_error:(fun _ _ _ -> ())
       (handler ~on_slow ~on_hold ~release_hold ~on_big)
   in
   let sock = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
@@ -178,15 +179,7 @@ let main () =
                 }
               ()
           in
-          let* r =
-            Httpc_lwt.send c
-              {
-                meth = `GET;
-                url = "https://example.test/";
-                headers = [];
-                body = Empty;
-              }
-          in
+          let* r = Httpc_lwt.send c `GET "https://example.test/" in
           (match r with
           | Ok resp -> print "%s: %d" label resp.status
           | Error e ->
@@ -450,10 +443,7 @@ let main () =
         let p1 = fetch c1 (url "/hold") in
         let* () = held in
         print "while held: conns=%d" (Httpd_lwt.connections server);
-        let* r2 =
-          Httpc_lwt.send c2
-            { meth = `GET; url = url "/excess"; headers = []; body = Empty }
-        in
+        let* r2 = Httpc_lwt.send c2 `GET (url "/excess") in
         (match r2 with
         | Error _ -> print "excess rejected"
         | Ok _ -> print "excess unexpectedly succeeded");
@@ -487,13 +477,8 @@ let main () =
           loop ()
         in
         let* r =
-          Httpc_lwt.upgrade c ~protocol:"websocket"
-            {
-              meth = `GET;
-              url = Printf.sprintf "%s://127.0.0.1:%d/ws" scheme port;
-              headers = [];
-              body = Empty;
-            }
+          Httpc_lwt.upgrade c ~protocol:"websocket" `GET
+            (Printf.sprintf "%s://127.0.0.1:%d/ws" scheme port)
         in
         let* () =
           match r with
@@ -613,14 +598,8 @@ let main () =
   let run_echo label protocols =
     let c = Httpc_lwt.create ~config:{ C.default_config with protocols } () in
     let* r =
-      Httpc_lwt.with_response c
-        {
-          meth = `POST;
-          url = Printf.sprintf "http://127.0.0.1:%d/echo" port;
-          headers = [];
-          body = String big;
-        }
-        (fun resp ->
+      Httpc_lwt.with_response c ~body:(String big) `POST
+        (Printf.sprintf "http://127.0.0.1:%d/echo" port) (fun resp ->
           let* b = Httpc_lwt.Body.to_string resp.body in
           Lwt.return (resp.status, b))
     in
@@ -691,7 +670,7 @@ let test_accept_errors () =
   let errors = ref 0 in
   let server =
     Httpd_lwt.create
-      ~on_error:(fun _ -> incr errors)
+      ~on_error:(fun _ _ _ -> incr errors)
       (fun _ -> Lwt.return (Httpd_lwt.response 200 (String "accepted at last")))
   in
   let udp = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_DGRAM 0 in
@@ -724,7 +703,7 @@ let test_cancelled () =
   let errors = ref 0 in
   let server =
     Httpd_lwt.create
-      ~on_error:(fun _ -> incr errors)
+      ~on_error:(fun _ _ _ -> incr errors)
       (fun req ->
         match req.target with
         | "/handler" -> cancelled ()
@@ -740,21 +719,16 @@ let test_cancelled () =
   let url path = Printf.sprintf "http://127.0.0.1:%d%s" p path in
   let* () = fetch c (url "/handler") in
   let* r =
-    Httpc_lwt.with_response c
-      { meth = `GET; url = url "/body"; headers = []; body = Empty }
-      (fun resp -> Httpc_lwt.Body.to_string resp.body)
+    Httpc_lwt.with_response c `GET (url "/body") (fun resp ->
+        Httpc_lwt.Body.to_string resp.body)
   in
   print "the response failed: %b"
     (match r with Ok (Ok _) -> false | Ok (Error _) | Error _ -> true);
   print "errors: %d" !errors;
   let* r =
     Httpc_lwt.send c
-      {
-        meth = `POST;
-        url = url "/upload";
-        headers = [];
-        body = Stream { length = None; next = cancelled };
-      }
+      ~body:(Stream { length = None; next = cancelled; release = ignore })
+      `POST (url "/upload")
   in
   (match r with
   | Error { reason = `Body _; _ } -> print "the request's body failed"

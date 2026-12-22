@@ -509,10 +509,10 @@ let system_tls () =
   | Ok a -> Httpc.Client.Ocaml_tls a
   | Error (`Msg m) -> failwith ("Httpc_eio: the system's CA certificates: " ^ m)
 
-let create ?tls ?certificate ?config ~sw ~net ~clock () =
+let create ?tls ?certificate ?config ?on_error ~sw ~net ~clock () =
   seed_rng ();
   let tls = match tls with Some t -> t | None -> system_tls () in
-  create ~tls ?certificate ?config
+  create ~tls ?certificate ?config ?on_error
     {
       Runner.sw;
       net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;

@@ -82,9 +82,56 @@ let find_sub ~needle haystack pos =
     in
     go pos
 
-let encode ~boundary parts =
+let check_boundary what boundary =
   if not (valid_boundary boundary) then
-    invalid_arg "Navette_kit.Multipart.encode: invalid boundary";
+    invalid_arg ("Navette_kit.Multipart." ^ what ^ ": invalid boundary")
+
+let add_part_header what buf ~boundary ?filename ?content_type name =
+  Buffer.add_string buf "--";
+  Buffer.add_string buf boundary;
+  Buffer.add_string buf "\r\nContent-Disposition: form-data; name=\"";
+  Buffer.add_string buf (escape_param name);
+  Buffer.add_char buf '"';
+  (match filename with
+  | Some fn ->
+      Buffer.add_string buf "; filename=\"";
+      Buffer.add_string buf (escape_param fn);
+      Buffer.add_char buf '"'
+  | None -> ());
+  Buffer.add_string buf "\r\n";
+  (match content_type with
+  | Some ct ->
+      if not (Headers.is_value ct) then
+        invalid_arg ("Navette_kit.Multipart." ^ what ^ ": invalid content-type");
+      Buffer.add_string buf "Content-Type: ";
+      Buffer.add_string buf ct;
+      Buffer.add_string buf "\r\n"
+  | None -> ());
+  Buffer.add_string buf "\r\n"
+
+let part_header ~boundary ?filename ?content_type name =
+  check_boundary "part_header" boundary;
+  let buf = Buffer.create 256 in
+  add_part_header "part_header" buf ~boundary ?filename ?content_type name;
+  Buffer.contents buf
+
+let part_end = "\r\n"
+
+let closing ~boundary =
+  check_boundary "closing" boundary;
+  "--" ^ boundary ^ "--\r\n"
+
+let content_type ~boundary =
+  check_boundary "content_type" boundary;
+  Media_type.to_string
+    {
+      Media_type.typ = "multipart";
+      subtype = "form-data";
+      params = [ ("boundary", boundary) ];
+    }
+
+let encode ~boundary parts =
+  check_boundary "encode" boundary;
   let delim = "--" ^ boundary in
   let buf = Buffer.create 256 in
   List.iter
@@ -92,40 +139,13 @@ let encode ~boundary parts =
       if find_sub ~needle:delim p.data 0 <> None then
         invalid_arg
           "Navette_kit.Multipart.encode: part data contains multipart boundary";
-      Buffer.add_string buf delim;
-      Buffer.add_string buf "\r\nContent-Disposition: form-data; name=\"";
-      Buffer.add_string buf (escape_param p.name);
-      Buffer.add_char buf '"';
-      (match p.filename with
-      | Some fn ->
-          Buffer.add_string buf "; filename=\"";
-          Buffer.add_string buf (escape_param fn);
-          Buffer.add_char buf '"'
-      | None -> ());
-      Buffer.add_string buf "\r\n";
-      (match p.content_type with
-      | Some ct ->
-          if not (Headers.is_value ct) then
-            invalid_arg "Navette_kit.Multipart.encode: invalid content-type";
-          Buffer.add_string buf "Content-Type: ";
-          Buffer.add_string buf ct;
-          Buffer.add_string buf "\r\n"
-      | None -> ());
-      Buffer.add_string buf "\r\n";
+      add_part_header "encode" buf ~boundary ?filename:p.filename
+        ?content_type:p.content_type p.name;
       Buffer.add_string buf p.data;
-      Buffer.add_string buf "\r\n")
+      Buffer.add_string buf part_end)
     parts;
-  Buffer.add_string buf delim;
-  Buffer.add_string buf "--\r\n";
-  let ct =
-    Media_type.to_string
-      {
-        Media_type.typ = "multipart";
-        subtype = "form-data";
-        params = [ ("boundary", boundary) ];
-      }
-  in
-  (ct, Buffer.contents buf)
+  Buffer.add_string buf (closing ~boundary);
+  (content_type ~boundary, Buffer.contents buf)
 
 let boundary_of_content_type ct =
   match Media_type.parse ct with

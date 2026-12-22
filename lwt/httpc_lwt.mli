@@ -7,24 +7,18 @@
 
       let main () =
         let client = Httpc_lwt.create () in
-        let* result =
-          Httpc_lwt.with_response client
-            { meth = `GET; url = "https://example.com/"; headers = [];
-              body = Empty }
-            (fun resp -> Httpc_lwt.Body.to_string resp.body)
-        in
+        let* result = Httpc_lwt.request client `GET "https://example.com/" in
         match result with
-        | Ok (Ok body) -> Lwt_io.print body
-        | Ok (Error e) | Error e ->
-            Lwt_io.eprintl (Httpc.Client.error_to_string e)
+        | Ok { status = 200; body; _ } -> Lwt_io.print body
+        | Ok { status; _ } -> Lwt_io.eprintlf "HTTP status %d" status
+        | Error e -> Lwt_io.eprintl (Httpc_lwt.error_to_string e)
 
       let () = Lwt_main.run (main ())
     ]}
 
-    The result has two layers. {!with_response} returns [Error] if the
-    request fails, and otherwise [Ok] with what the function returned.
-    Here the function returns {!Body.to_string}'s result, which is
-    [Error] if the body fails to arrive. Hence [Ok (Ok body)].
+    {!val-request} returns the whole response. The result is [Error] if the
+    request fails, or if the body does not arrive in full. To read a body
+    piece by piece, use {!with_response}.
 
     {1 Sending a body}
 
@@ -32,11 +26,9 @@
 
     {[
       let post client json =
-        Httpc_lwt.with_response client
-          { meth = `POST; url = "https://example.com/items";
-            headers = [ ("Content-Type", "application/json") ];
-            body = String json }
-          (fun resp -> Httpc_lwt.Body.to_string resp.body)
+        Httpc_lwt.request client `POST "https://example.com/items"
+          ~headers:[ ("Content-Type", "application/json") ]
+          ~body:(String json)
     ]}
 
     A large body can be sent as it is read, here from a file. With its
@@ -51,11 +43,12 @@
           let+ chunk = Lwt_io.read ~count:65536 file in
           if chunk = "" then None else Some chunk
         in
-        Httpc_lwt.with_response client
-          { meth = `PUT; url = "https://example.com/files/data";
-            headers = []; body = Stream { length = Some length; next } }
-          (fun resp -> Lwt.return resp.status)
+        Httpc_lwt.request client `PUT "https://example.com/files/data"
+          ~body:(Httpc_lwt.stream ~length next)
     ]}
+
+    If what the stream reads from must be closed when the client is done
+    with it, give a [release] function to {!stream}.
 
     {1 Cancellation}
 
@@ -119,6 +112,7 @@ val create :
   ?tls:Httpc.Client.tls ->
   ?certificate:Httpc.Client.certificate ->
   ?config:Httpc.Client.config ->
+  ?on_error:(exn -> unit) ->
   unit ->
   t
 (** [create ()] makes a client.
@@ -129,6 +123,8 @@ val create :
     - [certificate] is the client certificate, for the servers that ask for
       one.
     - [config] defaults to {!Httpc.Client.default_config}.
+    - [on_error] is called when the [release] function of a request's stream
+      raises an exception. By default, these exceptions are ignored.
 
     It also makes the program ignore [SIGPIPE] ({!ignore_sigpipe}). *)
 

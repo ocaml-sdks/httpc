@@ -24,6 +24,35 @@ val encode : boundary:string -> part list -> string * string
     as [%22], [%0D] and [%0A], and every other byte as it is, backslashes
     included. *)
 
+(** {1 Piece by piece}
+
+    To send a body without holding it all in memory, write for each part its
+    {!part_header}, its data and {!part_end}, then {!closing} once. Nothing
+    checks that the data does not contain the boundary: use a long random one.
+    [httpc-session] does this for streamed parts. *)
+
+val content_type : boundary:string -> string
+(** The [Content-Type] of the body, as {!encode} returns it. Raises
+    [Invalid_argument] if [boundary] is not valid, as do the functions below. *)
+
+val part_header :
+  boundary:string ->
+  ?filename:string ->
+  ?content_type:string ->
+  string ->
+  string
+(** [part_header ~boundary name] is what comes before the data of the part
+    [name]: the boundary, the part's headers and an empty line. Raises
+    [Invalid_argument] if [content_type] is not a valid header value. *)
+
+val part_end : string
+(** What comes after the data of each part: a line break. *)
+
+val closing : boundary:string -> string
+(** The end of the body, after the last part. *)
+
+(** {1 Reading} *)
+
 val boundary_of_content_type : string -> string option
 (** Extracts the [boundary] parameter from a [multipart/*] [Content-Type]
     header value. Returns [None] if the media type is not [multipart/*] or

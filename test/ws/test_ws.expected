@@ -114,6 +114,6 @@ done
   a Close to answer, cancelled: connections 0
   an error to report, cancelled: connections 0
 == the limits of the opening
-  timeout: connected after 1s
-  head_deadline: timeout (the request was not sent) after 0.5s
-  a longer head_deadline: connected after 1s
+  attempt_timeout: connected after 1s
+  headers_timeout: timeout while connecting (the request was not sent) after 0.5s
+  a longer headers_timeout: connected after 1s

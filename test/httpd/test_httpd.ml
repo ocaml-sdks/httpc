@@ -48,7 +48,9 @@ let test name ?(tls = C.No_tls) ?(protocols = C.default_config.protocols)
   let client =
     Client.create ~tls ~config:{ C.default_config with protocols } ()
   in
-  let server = S.create ?tls:server_tls ~config () handler in
+  (* What handlers raise on purpose. *)
+  let on_error _ _ _ = () in
+  let server = S.create ?tls:server_tls ~config ~on_error () handler in
   serve server;
   (match Vrun.run (fun () -> f client server) with
   | () -> ()
@@ -64,7 +66,9 @@ let kind (e : C.error) =
   | `Invalid_request _ -> "invalid request"
   | `Url _ -> "url"
   | `Connect _ -> "connect"
-  | `Timeout -> "timeout"
+  | `Client_closed -> "client closed"
+  | `Aborted -> "aborted"
+  | `Timeout _ -> "timeout"
   | `Closed_before_response -> "closed before the response"
   | `Malformed_response _ -> "malformed response"
   | `Failed _ -> "failed"
@@ -73,12 +77,26 @@ let kind (e : C.error) =
   | `Decompression _ -> "decompression"
   | `Too_large _ -> "too large"
 
+(* A request, for the functions that send one in several ways. *)
+module Req = struct
+  type t = {
+    meth : C.meth;
+    url : string;
+    headers : (string * string) list;
+    body : Client.body;
+  }
+
+  let send client ?attempt_timeout ?read_timeout r =
+    Client.send client ?attempt_timeout ?read_timeout ~headers:r.headers
+      ~body:r.body r.meth r.url
+end
+
 let request ?(meth = `GET) ?(headers = []) ?(body = Client.Empty) url =
-  { Client.meth; url; headers; body }
+  { Req.meth; url; headers; body }
 
 (* Sends [r], prints the response, its body and its trailers. *)
 let fetch ?(label = "") client r =
-  let* res = Client.send client r in
+  let* res = Req.send client r in
   match res with
   | Error e ->
       print "%s%s" label (kind e);
@@ -174,7 +192,7 @@ let () =
   in
   let send client =
     let* res =
-      Client.send client
+      Req.send client
         (request ~meth:`PUT
            ~body:
              (Client.Stream
@@ -189,6 +207,7 @@ let () =
                          let s = String.sub big !sent n in
                          sent := !sent + n;
                          return (Some s));
+                  release = ignore;
                 })
            "http://example.test/mirror")
     in
@@ -295,7 +314,7 @@ let () =
   in
   let leave client =
     asked := 0;
-    let* res = Client.send client (request "http://example.test/") in
+    let* res = Req.send client (request "http://example.test/") in
     match res with
     | Error e ->
         print "%s" (kind e);
@@ -428,7 +447,7 @@ let () =
       let ps =
         List.init 50 (fun _ ->
             let* res =
-              Client.send client
+              Req.send client
                 (request ~meth:`POST
                    ~body:(Client.String (String.make 65535 'n'))
                    "http://example.test/unread")
@@ -482,6 +501,7 @@ let () =
             else (
               pulled := !pulled + 10_000;
               return (Some (String.make 10_000 'b'))));
+        release = ignore;
       }
   in
   let slow (r : S.request) =
@@ -515,7 +535,7 @@ let () =
               return (Some (String.make 10_000 'r')))))
   in
   let slow client =
-    let* res = Client.send client (request "http://example.test/") in
+    let* res = Req.send client (request "http://example.test/") in
     match res with
     | Error e ->
         print "%s" (kind e);
@@ -544,7 +564,7 @@ let () =
   in
   let leave client =
     let p =
-      Client.send client
+      Req.send client
         (request ~meth:`POST
            ~body:
              (Client.Stream
@@ -554,6 +574,7 @@ let () =
                     (fun () ->
                       let* () = tick () in
                       return (Some "more"));
+                  release = ignore;
                 })
            "http://example.test/")
     in
@@ -856,6 +877,7 @@ let () =
                     decr left;
                     let* () = tick () in
                     return (Some (String.make 16384 'u'))));
+              release = ignore;
             }
         in
         fetch ~label client (request ~meth:`POST ~body "http://example.test/")
@@ -891,6 +913,7 @@ let () =
                   sent := true;
                   pulled_at := Some (Vrun.now ());
                   return (Some "hello")));
+            release = ignore;
           }
       in
       let* () =
@@ -926,6 +949,7 @@ let () =
                 (fun () ->
                   pulled := true;
                   return (Some (String.make 100 'x')));
+              release = ignore;
             }
         in
         let* () =
@@ -1337,6 +1361,7 @@ let () =
                 Vrun.wait (fun k ->
                     Vrun.after 5. (fun () -> k None);
                     ignore));
+            release = ignore;
           }
       in
       let p1 =
@@ -1666,7 +1691,7 @@ let () =
           ()
       in
       let p_slow =
-        let* r = Client.send c2 (request "http://example.test/slow") in
+        let* r = Req.send c2 (request "http://example.test/slow") in
         match r with
         | Error e ->
             print "slow: error %s" (C.error_to_string e);
@@ -1724,7 +1749,7 @@ let () =
           ()
       in
       let p_big =
-        let* r = Client.send c (request "http://example.test/slow") in
+        let* r = Req.send c (request "http://example.test/slow") in
         match r with
         | Error e ->
             print "h2 slow: error %s" (C.error_to_string e);
@@ -1866,8 +1891,8 @@ let () =
       else return (S.response 401 (String "denied")))
     (fun client server ->
       let* r =
-        Client.upgrade client ~protocol:"websocket"
-          (request "ws://example.test/chat")
+        Client.upgrade client ~protocol:"websocket" `GET
+          "ws://example.test/chat"
       in
       let* () =
         match r with
@@ -1901,8 +1926,8 @@ let () =
       in
       (* Declined upgrade returns an ordinary response *)
       let* r2 =
-        Client.upgrade client ~protocol:"websocket"
-          (request "ws://example.test/denied")
+        Client.upgrade client ~protocol:"websocket" `GET
+          "ws://example.test/denied"
       in
       match r2 with
       | Ok (`Response resp) ->
@@ -1922,8 +1947,8 @@ let () =
       return (echo_upgrade ~first:"tls!" "websocket"))
     (fun client _ ->
       let* r =
-        Client.upgrade client ~protocol:"websocket"
-          (request "wss://example.test/chat")
+        Client.upgrade client ~protocol:"websocket" `GET
+          "wss://example.test/chat"
       in
       match r with
       | Ok (`Upgraded u) ->
@@ -1997,8 +2022,8 @@ let () =
     (fun _ -> return (echo_upgrade "websocket"))
     (fun client _ ->
       let* r =
-        Client.upgrade client ~protocol:"websocket"
-          (request "ws://example.test/chat")
+        Client.upgrade client ~protocol:"websocket" `GET
+          "ws://example.test/chat"
       in
       match r with
       | Ok (`Upgraded u) ->
@@ -2045,8 +2070,7 @@ let () =
              return ())))
     (fun client _ ->
       let* r =
-        Client.upgrade client ~protocol:"test"
-          (request "ws://example.test/chat")
+        Client.upgrade client ~protocol:"test" `GET "ws://example.test/chat"
       in
       match r with
       | Ok (`Upgraded u) ->
@@ -2086,8 +2110,7 @@ let () =
              return ())))
     (fun client _ ->
       let* r =
-        Client.upgrade client ~protocol:"test"
-          (request "ws://example.test/chat")
+        Client.upgrade client ~protocol:"test" `GET "ws://example.test/chat"
       in
       match r with
       | Ok (`Upgraded u) ->
@@ -2118,7 +2141,7 @@ let () =
   | exception Invalid_argument _ -> print "proto \"TLS/1.0\": rejected");
   let server =
     S.create
-      ~on_error:(fun e -> errors := Printexc.to_string e :: !errors)
+      ~on_error:(fun _ e _ -> errors := Printexc.to_string e :: !errors)
       ()
       (fun r ->
         match r.target with
@@ -2205,7 +2228,7 @@ let () =
       in
       (* 6. Exception inside upgrade callback calls on_error and closes *)
       let* r_raise =
-        Client.upgrade c_h1 ~protocol:"test" (request "ws://example.test/raise")
+        Client.upgrade c_h1 ~protocol:"test" `GET "ws://example.test/raise"
       in
       let* () =
         match r_raise with
@@ -2240,8 +2263,7 @@ let () =
              return ())))
     (fun client server ->
       let* r =
-        Client.upgrade client ~protocol:"test"
-          (request "ws://example.test/chat")
+        Client.upgrade client ~protocol:"test" `GET "ws://example.test/chat"
       in
       match r with
       | Ok (`Upgraded u) ->
@@ -2414,6 +2436,7 @@ let () =
                     in
                     return (Some "two")
                 | _ -> return None);
+            release = ignore;
           }
       in
       let* () =
@@ -2427,7 +2450,7 @@ let () =
     ~protocols:[ `Http1 ]
     (fun _ -> return (S.response 200 (String (String.make 200_000 'x'))))
     (fun client server ->
-      let* res = Client.send client (request "http://example.test/big") in
+      let* res = Req.send client (request "http://example.test/big") in
       match res with
       | Error e ->
           print "unexpected error: %s" (kind e);
@@ -2784,8 +2807,7 @@ let () =
   test "large String (>15 KiB) over HTTP/1.1: GET, HEAD, and mid-body abort"
     ~protocols:[ `Http1 ] large_handler (fun client _ ->
       let* r1 =
-        Client.with_response client (request "http://example.test/big")
-          (fun resp ->
+        Client.with_response client `GET "http://example.test/big" (fun resp ->
             let* b = Client.Body.to_string resp.body in
             return (resp.status, b))
       in
@@ -2795,13 +2817,7 @@ let () =
             (s = big_payload 0)
       | _ -> print "GET /big: failed");
       let* r2 =
-        Client.with_response client
-          {
-            Client.meth = `HEAD;
-            url = "http://example.test/big";
-            headers = [];
-            body = Empty;
-          } (fun resp ->
+        Client.with_response client `HEAD "http://example.test/big" (fun resp ->
             let cl =
               Option.value ~default:"-"
                 (Navette_kit.Headers.get resp.headers "content-length")
@@ -2814,7 +2830,7 @@ let () =
           print "HEAD /big: %d content-length=%s body_len=%d" st cl
             (String.length s)
       | _ -> print "HEAD /big: failed");
-      let* r3 = Client.send client (request "http://example.test/big") in
+      let* r3 = Req.send client (request "http://example.test/big") in
       let* () =
         match r3 with
         | Ok resp ->
@@ -2837,9 +2853,8 @@ let () =
       let ps =
         List.init 4 (fun k ->
             let* r =
-              Client.with_response client
-                (request (Printf.sprintf "http://example.test/big/%d" k))
-                (fun resp ->
+              Client.with_response client `GET
+                (Printf.sprintf "http://example.test/big/%d" k) (fun resp ->
                   let* b = Client.Body.to_string resp.body in
                   return b)
             in
@@ -2865,9 +2880,8 @@ let () =
       let ps2 =
         List.init 4 (fun i ->
             let* r =
-              Client.with_response client
-                (request
-                   (Printf.sprintf "http://example.test/order/%d" (i + 1)))
+              Client.with_response client `GET
+                (Printf.sprintf "http://example.test/order/%d" (i + 1))
                 (fun resp -> Client.Body.to_string resp.body)
             in
             (match r with
@@ -2944,12 +2958,9 @@ let () =
       fetch
         ~label:(Printf.sprintf "max=%d len=%d: " max (String.length payload))
         client
-        {
-          Client.meth = `POST;
-          url = Printf.sprintf "http://example.test/%d" max;
-          headers = [];
-          body = (if payload = "" then Empty else String payload);
-        }
+        (request ~meth:`POST
+           ~body:(if payload = "" then Client.Empty else String payload)
+           (Printf.sprintf "http://example.test/%d" max))
     in
     let* () = one 0 "" in
     let* () = one 0 "x" in
@@ -3108,8 +3119,8 @@ let () =
     in
     let inspect label ?(decompress = false) ?(headers = []) path =
       let* res =
-        Client.send client ~decompress
-          (request ~headers ("http://example.test" ^ path))
+        Client.send client ~decompress ~headers `GET
+          ("http://example.test" ^ path)
       in
       match res with
       | Error e ->
@@ -3277,8 +3288,7 @@ let () =
   let check_limits client tag =
     let post label path body =
       let* r =
-        Client.with_response client
-          { meth = `POST; url = "http://srv.test" ^ path; headers = []; body }
+        Client.with_response client ~body `POST ("http://srv.test" ^ path)
           (fun resp ->
             let* b = Client.Body.to_string resp.body in
             return (resp.status, Result.value b ~default:"ERR"))
@@ -3303,6 +3313,7 @@ let () =
               | x :: xs ->
                   rem := xs;
                   return (Some x));
+          release = ignore;
         }
     in
     let* () = post "exact10" "/lim10" (Client.String "0123456789") in
@@ -3327,3 +3338,220 @@ let () =
     (fun client _ -> check_limits client "h1");
   test "Body.set_limit (HTTP/2)" ~protocols:[ `Http2_cleartext ] limit_handler
     (fun client _ -> check_limits client "h2")
+
+let () =
+  let handler (r : S.request) =
+    let* r =
+      Vrun.catch
+        (fun () ->
+          let* n =
+            S.Body.fold r.body ~init:0 (fun n s ->
+                if String.contains s '!' then Vrun.fail (Failure "refused")
+                else return (n + String.length s))
+          in
+          return (Result.map string_of_int n))
+        (fun e -> return (Ok (Printexc.to_string e)))
+    in
+    match r with
+    | Ok s -> return (S.response 200 (String s))
+    | Error _ -> return (S.response 400 Empty)
+  in
+  List.iter
+    (fun p ->
+      test
+        ("Body.fold on the server, " ^ protocol p)
+        ~protocols:
+          [ (match p with `Http1 -> `Http1 | `Http2 -> `Http2_cleartext) ]
+        handler
+        (fun client _ ->
+          let post body =
+            let* r =
+              Client.request client ~body:(String body) `POST
+                "http://example.test/"
+            in
+            (match r with
+            | Ok r -> print "%d %s" r.status r.body
+            | Error e -> print "%s" (kind e));
+            return ()
+          in
+          let* () = post (String.make 100_000 'x') in
+          post "no!"))
+    [ `Http1; `Http2 ]
+
+(* Handlers and middleware without a server. *)
+let () =
+  print "== requests made by the program";
+  Vrun.reset ();
+  let show = function
+    | Ok s -> Printf.sprintf "%S" s
+    | Error e -> Httpd.Server.error_to_string e
+  in
+  let user : string Httpd.Server.Context.key = Httpd.Server.Context.key () in
+  let count : int Httpd.Server.Context.key = Httpd.Server.Context.key () in
+  let handler (r : S.request) =
+    let* b = S.Body.to_string ~max:10 r.body in
+    return
+      (S.response 200
+         (String
+            (Printf.sprintf "%s %s, %s, user %s, count %s, peer %b"
+               (Navette_kit.Method.to_string r.meth)
+               r.target (show b)
+               (Option.value
+                  (Httpd.Server.Context.find user r.context)
+                  ~default:"none")
+               (match Httpd.Server.Context.find count r.context with
+               | Some n -> string_of_int n
+               | None -> "none")
+               (r.peer <> None))))
+  in
+  Vrun.run (fun () ->
+      let call r =
+        let* (resp : S.response) = handler r in
+        (match resp.body with
+        | String s -> print "%d %s" resp.status s
+        | _ -> print "another body");
+        return ()
+      in
+      let* () = call (S.request `GET "/a") in
+      let context =
+        let open Httpd.Server.Context in
+        empty |> add user "old" |> add count 3 |> add user "alice"
+      in
+      let* () =
+        call
+          (S.request ~body:(S.Body.of_string "hello") ~context
+             ~peer:(Unix.ADDR_UNIX "") `POST "/b")
+      in
+      let* () =
+        call (S.request ~body:(S.Body.of_string "more than ten") `POST "/c")
+      in
+      let pieces ?(last = Ok None) l =
+        let left = ref l in
+        S.Body.of_stream
+          ~abort:(fun () -> print "  abort called")
+          ~trailers:(fun () -> [ ("x-sum", "1") ])
+          (fun () ->
+            match !left with
+            | [] -> return last
+            | s :: rest ->
+                left := rest;
+                return (Ok (Some s)))
+      in
+      let trailers b = List.length (S.Body.trailers b) in
+      let b = pieces [ "ab"; ""; "cd" ] in
+      let before = trailers b in
+      let* s = S.Body.next_slice b in
+      (match s with
+      | Ok (Some { buf; off; len }) ->
+          print "a slice: %s" (Bigstringaf.substring buf ~off ~len)
+      | _ -> print "no slice");
+      let* rest = S.Body.to_string b in
+      print "the rest: %s, trailers: %d then %d" (show rest) before (trailers b);
+      S.Body.abort b;
+      let* again = S.Body.to_string b in
+      print "after the end: %s" (show again);
+      let b = pieces [ "ab"; "cd" ] in
+      S.Body.set_limit b 3;
+      let* r = S.Body.fold b ~init:"" (fun acc s -> return (acc ^ s)) in
+      print "past the limit: %s" (show r);
+      let b = pieces [ "ab"; "cd" ] in
+      let* _ = S.Body.next b in
+      S.Body.abort b;
+      S.Body.abort b;
+      let* r = S.Body.to_string b in
+      print "aborted: %s, trailers: %d" (show r) (trailers b);
+      let b = pieces ~last:(Error (`Ended "gone")) [ "ab" ] in
+      let* r = S.Body.to_string b in
+      print "failed: %s" (show r);
+      S.Body.abort S.Body.empty;
+      let* r = S.Body.to_string S.Body.empty in
+      print "empty: %s" (show r);
+      return ())
+
+let echo_body (r : S.request) =
+  let* b = S.Body.to_string r.body in
+  match b with
+  | Ok s -> return (S.response 200 (String s))
+  | Error e -> return (S.response 400 (String (Httpd.Server.error_to_string e)))
+
+(* A middleware that replaces the request's body. *)
+let () =
+  let upper handler (r : S.request) =
+    let body =
+      S.Body.of_stream
+        ~abort:(fun () -> S.Body.abort r.body)
+        ~trailers:(fun () -> S.Body.trailers r.body)
+        (fun () ->
+          let* piece = S.Body.next r.body in
+          return (Result.map (Option.map String.uppercase_ascii) piece))
+    in
+    handler { r with S.body }
+  in
+  List.iter
+    (fun p ->
+      test
+        ("a request's body replaced, " ^ protocol p)
+        ~protocols:
+          [ (match p with `Http1 -> `Http1 | `Http2 -> `Http2_cleartext) ]
+        (upper (fun r ->
+             if r.target = "/abort" then (
+               S.Body.abort r.body;
+               return (S.response 200 Empty))
+             else echo_body r))
+        (fun client _ ->
+          let* () =
+            fetch client
+              (request ~meth:`POST ~body:(String "hello") "http://example.test/")
+          in
+          fetch client
+            (request ~meth:`POST ~body:(String "hello")
+               "http://example.test/abort")))
+    [ `Http1; `Http2 ]
+
+(* What [on_error] gets, and what the default one writes. *)
+let () =
+  let failing (r : S.request) =
+    match r.target with
+    | "/stream?secret=1" ->
+        return (S.response 200 (S.stream (fun () -> failwith "stream")))
+    | "/release" ->
+        return
+          (S.response 200
+             (S.stream
+                ~release:(fun () -> failwith "release")
+                (fun () -> return None)))
+    | _ -> failwith "handler"
+  in
+  let run on_error =
+    Vrun.reset ();
+    let client = Client.create ~tls:C.No_tls ~config:C.default_config () in
+    serve (S.create ?on_error () failing);
+    Vrun.run (fun () ->
+        let* () = fetch client (request "http://example.test/a?token=1") in
+        let* () =
+          fetch client (request "http://example.test/stream?secret=1")
+        in
+        fetch client (request "http://example.test/release"));
+    Client.close client;
+    Vrun.settle ()
+  in
+  Printexc.record_backtrace true;
+  print "== on_error";
+  run
+    (Some
+       (fun req e bt ->
+         print "  %s: %s, a backtrace: %b"
+           (match req with Some r -> r.S.target | None -> "no request")
+           (Printexc.to_string e)
+           (Printexc.raw_backtrace_length bt > 0)));
+  Printexc.record_backtrace false;
+  print "== on_error by default";
+  let saved = Unix.dup Unix.stderr in
+  flush stderr;
+  Unix.dup2 Unix.stdout Unix.stderr;
+  Fun.protect
+    ~finally:(fun () ->
+      flush stderr;
+      Unix.dup2 saved Unix.stderr;
+      Unix.close saved)
+    (fun () -> run None)

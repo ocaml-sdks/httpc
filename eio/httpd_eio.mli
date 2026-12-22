@@ -74,7 +74,7 @@ include Httpd.Server.S with type 'a io = 'a and type t := t
 val create :
   ?tls:Tls.Config.server ->
   ?config:Httpd.Server.config ->
-  ?on_error:(exn -> unit) ->
+  ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
   sw:Eio.Switch.t ->
   clock:_ Eio.Time.clock ->
   handler ->
@@ -85,13 +85,17 @@ val create :
     - [tls] secures connections with ocaml-tls. When given, {!create} seeds
       ocaml-tls's random number generator ({!seed_rng}).
     - [config] defaults to {!Httpd.Server.default_config}.
-    - [on_error], if given, is called when [handler], a response stream, or
+    - [on_error] is called when [handler], a response stream, or
       a connection fiber raises, or when {!listen} fails to accept a
-      connection. *)
+      connection. It gets the request, if
+      there is one, and a backtrace, which may be empty (see
+      {!Httpd.Server.Make.create}). By default, {!default_on_error} writes the
+      exception to the standard error. *)
 
-val serve : t -> _ Eio.Flow.two_way -> unit
+val serve : ?peer:Unix.sockaddr -> t -> _ Eio.Flow.two_way -> unit
 (** Serves a single connection on an already-accepted flow until it closes,
-    then shuts it down. Does not fail. *)
+    then shuts it down. Does not fail.
+    [peer] is the client's address, for the handler: {!listen} gives it. *)
 
 val listen : t -> _ Eio.Net.listening_socket -> unit
 (** Accepts connections from a listening socket (such as one from

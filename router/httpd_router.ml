@@ -62,6 +62,7 @@ module Make (S : Httpd.Server.S) = struct
       | Some v -> Auth.parse_basic v
       | None -> None
 
+    let find key t = Httpd.Server.Context.find key t.raw.context
     let body_string ?(max = 1024 * 1024) t = S.Body.to_string ~max t.raw.body
 
     let body_form ?(max = 1024 * 1024) t =
@@ -302,7 +303,11 @@ module Make (S : Httpd.Server.S) = struct
         let* () = on_refused req in
         return (Resp.text ~status:403 "HTTPS required")
 
-    let basic_auth ?is_secure ~realm ~check =
+    (* The request, with what [check] said of its user. *)
+    let identified key user (req : S.request) =
+      { req with context = Httpd.Server.Context.add key user req.context }
+
+    let basic_auth_as ?is_secure ~realm ~check key =
       let protect = require_https ?is_secure () in
       let chall =
         Auth.challenge_to_string
@@ -321,11 +326,13 @@ module Make (S : Httpd.Server.S) = struct
             | Some v -> (
                 match Auth.parse_basic v with
                 | None -> unauthorized ()
-                | Some (user, password) ->
-                    let* ok = check ~user ~password in
-                    if ok then handler req else unauthorized ()))
+                | Some (user, password) -> (
+                    let* who = check ~user ~password in
+                    match who with
+                    | Some who -> handler (identified key who req)
+                    | None -> unauthorized ())))
 
-    let bearer_auth ?is_secure ?realm ~check =
+    let bearer_auth_as ?is_secure ?realm ~check key =
       let protect = require_https ?is_secure () in
       let params = match realm with Some r -> [ ("realm", r) ] | None -> [] in
       let chall = Auth.challenge_to_string { scheme = "bearer"; params } in
@@ -342,9 +349,24 @@ module Make (S : Httpd.Server.S) = struct
             | Some v -> (
                 match Auth.parse_bearer v with
                 | None -> unauthorized ()
-                | Some token ->
-                    let* ok = check token in
-                    if ok then handler req else unauthorized ()))
+                | Some token -> (
+                    let* who = check token in
+                    match who with
+                    | Some who -> handler (identified key who req)
+                    | None -> unauthorized ())))
+
+    let accepted ok = if ok then Some () else None
+
+    let basic_auth ?is_secure ~realm ~check =
+      basic_auth_as ?is_secure ~realm
+        ~check:(fun ~user ~password ->
+          S.Io.map accepted (check ~user ~password))
+        (Httpd.Server.Context.key ())
+
+    let bearer_auth ?is_secure ?realm ~check =
+      bearer_auth_as ?is_secure ?realm
+        ~check:(fun token -> S.Io.map accepted (check token))
+        (Httpd.Server.Context.key ())
 
     let recover on_exn handler req =
       S.Io.catch

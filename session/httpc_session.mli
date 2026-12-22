@@ -4,6 +4,12 @@
 
     {[
       module Session = Httpc_session.Make (Httpc_eio)
+
+      let user client name =
+        let session =
+          Session.create ~base_url:"https://api.example.com/" client
+        in
+        Session.request session `GET ("users/" ^ name)
     ]}
 
     A session uses a client ({!Httpc.Client.S}), and adds:
@@ -22,7 +28,7 @@
     [uri] package, convert its URLs with [Uri.to_string]. They must not contain
     a user name or a password. *)
 
-(** A cache of responses, for {!Make.get_string}.
+(** A cache of responses, for {!Make.val-request}.
 
     For each request, the session asks the server whether the stored response is
     still current, with [If-None-Match] or [If-Modified-Since]
@@ -44,6 +50,32 @@ module Cache : sig
       [Invalid_argument] if either is negative. *)
 end
 
+type retry = {
+  max_retries : int;  (** The most retries for a request. [0] turns them off. *)
+  initial_delay : float;
+      (** Seconds before the first retry. Each one after that waits twice as
+          long, up to [max_delay]. *)
+  max_delay : float;
+      (** The longest wait, in seconds. If the server asks for a longer one, the
+          session does not retry, and returns the [429] or the [503]. *)
+  jitter : (float -> float) option;
+      (** A function that changes each delay, so that many clients do not retry
+          at the same moment. [None] keeps 75% to 100% of the delay, at random
+          (see {!Navette_kit.Retry.backoff}). *)
+}
+(** When a session sends a request again. It retries a request that was not
+    sent. It also retries after a [429] or a [503], if the request is
+    idempotent, that is, safe to send twice. It never sends a stream again. *)
+
+val default_retry : retry
+(** The default: 2 retries, after 0.5 s and 1 s. Change it with
+    [{ default_retry with max_retries = 4 }]. Later versions may add fields.
+
+    - [max_retries = 2]
+    - [initial_delay = 0.5]
+    - [max_delay = 30.]
+    - [jitter = None] *)
+
 module Make (C : Httpc.Client.S) : sig
   type t
   (** A session: a client and its settings. *)
@@ -51,11 +83,17 @@ module Make (C : Httpc.Client.S) : sig
   type auth =
     [ `Basic of string * string
     | `Bearer of string
+    | `Bearer_provider of unit -> string C.io
     | `Headers of (string * string) list ]
   (** The session's credentials:
 
       - [`Basic (user, password)] and [`Bearer token] set the [Authorization]
         header;
+      - [`Bearer_provider f] is like [`Bearer], for a token that expires. The
+        session calls [f] before each attempt that gets the credentials, retries
+        included, and not if the request has its own [Authorization] header. So
+        [f] should keep its token until it expires. The time that [f] takes
+        counts in the request's limits;
       - [`Headers hs] sets other headers that contain credentials, such as
         [x-api-key].
 
@@ -96,11 +134,8 @@ module Make (C : Httpc.Client.S) : sig
     ?auth:auth ->
     ?cookies:Navette_kit.Cookie.Jar.jar ->
     ?redirects:Navette_kit.Redirect.policy ->
-    ?retries:int ->
-    ?retry_base:float ->
-    ?retry_cap:float ->
-    ?max_elapsed:float ->
-    ?jitter:(float -> float) ->
+    ?retry:retry ->
+    ?headers_timeout:float ->
     ?now:(unit -> float) ->
     ?boundary:(unit -> string) ->
     ?on_response:(status:int -> headers:(string * string) list -> unit) ->
@@ -131,7 +166,7 @@ module Make (C : Httpc.Client.S) : sig
         they match. By default, cookies are ignored.
       - [boundary]: a function that returns the boundary of multipart bodies.
         By default, it is random.
-      - [cache]: a cache for {!get_string}. None by default.
+      - [cache]: a cache for {!val-request}. None by default.
 
       {b Redirects and retries}
 
@@ -140,21 +175,12 @@ module Make (C : Httpc.Client.S) : sig
         [{ Navette_kit.Redirect.default with max = 0 }]. If a redirect would
         send the request's body to another origin, the request fails with
         [`Redirect_refused], unless [cross_origin_body] is set in the policy.
-      - [retries]: the most retries for a request, [2] by default. The session
-        retries a request that was not sent. It also retries after a [429] or a
-        [503], if the request is idempotent, that is, safe to send twice.
-      - [retry_base] and [retry_cap]: the first retry waits [retry_base]
-        seconds ([0.5] by default). Each one after that waits twice as long, up
-        to [retry_cap] seconds ([30.] by default). If the server asks for a
-        longer wait than [retry_cap], the session does not retry, and returns
-        the [429] or the [503].
-      - [max_elapsed]: the most time, in seconds, that a request may take until
-        the headers of its final response arrive, with all its attempts and the
-        waits between them. The time to read the body does not count. No limit
-        by default.
-      - [jitter]: a function that changes each delay, so that many clients do
-        not retry at the same moment. By default, it keeps 75% to 100% of the
-        delay, at random (see {!Navette_kit.Retry.backoff}).
+      - [retry]: when to send a request again, {!default_retry} by default.
+      - [headers_timeout]: the most time, in seconds, that a request may take
+        until the headers of its final response arrive, with all its attempts
+        and the waits between them. The time to read the body does not count. No
+        limit by default. A request can give a shorter one, but not a longer
+        one.
       - [now]: the current time in seconds since 1970, for cookies and for the
         dates in [Retry-After]. [Unix.gettimeofday] by default.
 
@@ -165,20 +191,19 @@ module Make (C : Httpc.Client.S) : sig
       - [on_retry]: called before the wait for a retry, with the number of the
         attempt that failed, starting from 1, and the delay in seconds.
       - [prepare]: called last before each attempt, to change the request, for
-        instance to sign it or to add a fresh token. It is also called after a
+        instance to sign it. For a token that expires, [`Bearer_provider] is
+        simpler. [prepare] is also called after a
         redirect to another origin, so check [trusted] before you add a
         credential. With a cache, changing the resource can cause a second
-        call to [prepare] before sending the request (see {!get_string}). *)
+        call to [prepare] before sending the request (see {!val-request}). *)
 
   val with_ :
     ?base_url:string option ->
     ?headers:(string * string) list ->
     ?auth:auth option ->
     ?redirects:Navette_kit.Redirect.policy ->
-    ?retries:int ->
-    ?retry_base:float ->
-    ?retry_cap:float ->
-    ?max_elapsed:float option ->
+    ?retry:retry ->
+    ?headers_timeout:float option ->
     ?on_response:(status:int -> headers:(string * string) list -> unit) ->
     ?on_retry:(attempt:int -> delay:float -> unit) ->
     ?prepare:(request -> request C.io) ->
@@ -189,13 +214,32 @@ module Make (C : Httpc.Client.S) : sig
       [session], but with other settings. The settings that you do not give are
       those of [session].
 
-      - [base_url], [auth], [max_elapsed] and [cache] take an option, so that
-        you can remove them. For example, [~auth:None] suits URLs that are
+      - [base_url], [auth], [headers_timeout] and [cache] take an option, so
+        that you can remove them. For example, [~auth:None] suits URLs that are
         already signed.
       - [headers] are added to those of [session], and replace those of the same
         name.
       - [on_response] and [on_retry] are called after those of [session], and do
         not replace them. *)
+
+  type part_data =
+    | Data of string
+    | Data_stream of {
+        length : int64 option;
+        next : unit -> string option C.io;
+        release : unit -> unit;
+      }
+        (** Data given piece by piece, with the [next] and [release] of
+            {!Httpc.Client.S.type-body}. [release] is called once, after the
+            part's last piece, or when the request ends before that. *)
+
+  type stream_part = {
+    name : string;
+    filename : string option;
+    content_type : string option;
+    data : part_data;
+  }
+  (** A part of a {!Multipart_stream}. *)
 
   type body =
     | Empty
@@ -203,18 +247,45 @@ module Make (C : Httpc.Client.S) : sig
     | Form of (string * string) list
     | Json of string  (** A string that already contains JSON. *)
     | Multipart of Navette_kit.Multipart.part list
+    | Multipart_stream of stream_part list
+        (** A multipart body that is not held in memory, for large files. If
+            every [Data_stream] has a [length], the body is sent with its
+            length, and otherwise in chunks. A part that is not as long as it
+            says fails the request.
+
+            It is a stream, so the session never sends it again, for a retry or
+            a redirect. Nothing checks that the data does not contain the
+            boundary, which is random unless [create] was given one. *)
     | Stream of {
         content_type : string;
         length : int64 option;
         next : unit -> string option C.io;
+        release : unit -> unit;
       }
+        (** A body sent piece by piece. Use {!stream} to build one. [next] and
+            [release] are those of {!Httpc.Client.S.type-body}: [release] is
+            called exactly once, even if the request is never sent. If [prepare]
+            wraps [next], [release] is still called. *)
 
-  type response = {
+  val stream :
+    content_type:string ->
+    ?length:int64 ->
+    ?release:(unit -> unit) ->
+    (unit -> string option C.io) ->
+    body
+  (** [stream ~content_type ?length ?release next] is
+      [Stream { content_type; length; next; release }]. By default, the length
+      is unknown and [release] does nothing. *)
+
+  type 'body response_of = {
     status : int;
     headers : (string * string) list;
-    body : C.Body.t;
+    body : 'body;
     url : string;  (** The URL of this response, after any redirects. *)
   }
+
+  type response = C.Body.t response_of
+  (** A response whose body arrives as it is read. *)
 
   type error =
     [ `Http of Httpc.Client.error
@@ -233,61 +304,30 @@ module Make (C : Httpc.Client.S) : sig
     ?query:(string * string) list ->
     ?headers:(string * string) list ->
     ?body:body ->
-    ?timeout:float ->
-    ?deadline:float ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?total_timeout:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
-    Httpc.Client.meth ->
-    string ->
-    (response -> 'a C.io) ->
-    ('a, error) result C.io
-  (** [request t meth url f] sends a request, follows redirects, retries if
-      needed, and gives the final response to [f]. When [f] returns, the session
-      frees the connection, even if [f] did not read the whole body.
-
-      [query] is added after the query that [url] may already have. [timeout]
-      limits the time, in seconds, until the headers of the final response
-      arrive. It covers [prepare], waiting for a connection, opening it,
-      retries and redirects. [deadline] limits the total time, including
-      the reading of the body. [idempotent] says whether
-      the request is safe to send twice. By default, it depends on the method
-      ({!Navette_kit.Method.is_idempotent}). Set it to [true] for a [POST] with
-      an [Idempotency-Key] header, for instance. *)
-
-  val send :
-    t ->
-    ?query:(string * string) list ->
-    ?headers:(string * string) list ->
-    ?body:body ->
-    ?timeout:float ->
-    ?deadline:float ->
-    ?idempotent:bool ->
-    ?decompress:bool ->
-    Httpc.Client.meth ->
-    string ->
-    (response, error) result C.io
-  (** [send t meth url] is like {!val-request}, but returns the final response,
-      so that you can read its body later. You must read the body to its end, or
-      call {!C.Body.abort}, to free the connection. *)
-
-  val get_string :
-    t ->
-    ?query:(string * string) list ->
-    ?headers:(string * string) list ->
     ?max:int ->
-    ?timeout:float ->
+    Httpc.Client.meth ->
     string ->
-    (int * string, error) result C.io
-  (** [get_string t url] sends a [GET] and returns the status and the body. Any
-      status gives [Ok], even a [404] or a [500]. With [max], a body longer than
-      [max] bytes is an error.
+    (string response_of, error) result C.io
+  (** [request t meth url] sends a request, follows redirects, retries if
+      needed, and returns the final response with its whole body, as a string.
+      Any status gives [Ok], even a [404] or a [500]. With [max], a body longer
+      than [max] bytes is an error; without it, there is no limit. The other
+      optional arguments are those of {!with_response}.
 
       {b With a cache}
 
-      If the {!Cache} has a response to the same URL, with the same headers,
-      credentials and cookies, the session asks the server whether it is still
-      current. If so, [get_string] returns the stored status and body, and
-      updates the stored headers. [on_response] still sees the [304].
+      The cache serves [GET] requests without a body. If the {!Cache} has a
+      response to the same URL, with the same headers, credentials and cookies,
+      the session asks the server whether it is still current. If so,
+      [request] returns the stored response, with its headers updated.
+      [on_response] still sees the [304].
 
       The session stores a response if all of these are true:
 
@@ -298,12 +338,12 @@ module Make (C : Httpc.Client.S) : sig
       - the cookies did not change since the call, as when a response that is
         retried sets one.
 
-      With a [prepare] function, the response must have an [ETag]. The session
-      cannot tell which user a request is for when [prepare] adds the
-      credentials, so two users can share a stored response. With an [ETag],
-      the server compares versions, and notices the difference. With only a
-      date, it could answer that nothing has changed, and one user would get
-      the response of another.
+      With a [prepare] function or a [`Bearer_provider], the response must have
+      an [ETag]. The session cannot tell which user a request is for when these
+      functions give the credentials, so two users can share a stored response.
+      With an [ETag], the server compares versions, and notices the difference.
+      With only a date, it could answer that nothing has changed, and one user
+      would get the response of another.
 
       The session bypasses the cache if the request has its own [If-None-Match]
       or [If-Modified-Since] header, or if [prepare] changes the method, URL,
@@ -311,25 +351,66 @@ module Make (C : Httpc.Client.S) : sig
       URL or [Host] of a request with a cache validator, the session calls
       it again without that validator so it can sign the new request. *)
 
-  val post_json :
+  val with_response :
     t ->
     ?query:(string * string) list ->
     ?headers:(string * string) list ->
-    ?max:int ->
-    ?timeout:float ->
+    ?body:body ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?total_timeout:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    Httpc.Client.meth ->
     string ->
-    string ->
-    (int * string, error) result C.io
-  (** [post_json t url json] sends [json], a string that already contains JSON,
-      in a [POST]. It returns the status and the body, like {!get_string}. *)
+    (response -> 'a C.io) ->
+    ('a, error) result C.io
+  (** [with_response t meth url f] is like {!val-request}, but gives the final
+      response to [f], which can read its body piece by piece. When [f] returns,
+      the session frees the connection, even if [f] did not read the whole body.
+      It does not use the cache.
 
-  val header : response -> string -> string option
+      [query] is added after the query that [url] may already have.
+      [headers_timeout] limits the time, in seconds, until the headers of the
+      final response arrive. It covers [prepare], waiting for a connection,
+      opening it, retries and redirects. [total_timeout] limits the total time,
+      including the reading of the body. [attempt_timeout], [response_timeout]
+      and [read_timeout] limit each attempt, as in
+      {!Httpc.Client.S.with_response}. For a response that may stay quiet for
+      long, such as server-sent events, pass a larger [read_timeout] than the
+      client's, or [infinity]. [idempotent] says whether the request
+      is safe to send twice. By default, it depends on the method
+      ({!Navette_kit.Method.is_idempotent}). Set it to [true] for a [POST] with
+      an [Idempotency-Key] header, for instance. *)
+
+  val send :
+    t ->
+    ?query:(string * string) list ->
+    ?headers:(string * string) list ->
+    ?body:body ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?total_timeout:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    Httpc.Client.meth ->
+    string ->
+    (response, error) result C.io
+  (** [send t meth url] is like {!with_response}, but returns the final
+      response, so that you can read its body later. You must read the body to
+      its end, or call {!C.Body.abort}, to free the connection. *)
+
+  val header : _ response_of -> string -> string option
   (** The value of the first header of this name, in any case. *)
 
-  val content_type : response -> Navette_kit.Media_type.t option
+  val content_type : _ response_of -> Navette_kit.Media_type.t option
   (** The [Content-Type] of the response, if it has a valid one. *)
 
-  val links : response -> Navette_kit.Link.t list
+  val links : _ response_of -> Navette_kit.Link.t list
   (** The links in the [Link] headers of the response (RFC 8288), which many
       APIs use to give the next page. *)
 end

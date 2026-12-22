@@ -437,6 +437,9 @@ let sleep d =
       Vrun.after d k;
       ignore)
 
+(* How many times each stream was released. *)
+let released : (int, int) Hashtbl.t = Hashtbl.create 16
+
 (* The body of a POST. A stream checks how it is pulled; [over] says whether
    the request has ended. *)
 let post_body rng ~id ~over =
@@ -466,7 +469,13 @@ let post_body rng ~id ~over =
         | None -> "");
       let i = ref 0 and ended = ref false and pulling = ref false in
       let after_end = ref 0 and after_break = ref 0 in
+      Hashtbl.replace released id 0;
+      let release () =
+        Hashtbl.replace released id (Hashtbl.find released id + 1)
+      in
       let next () =
+        if Hashtbl.find released id > 0 then
+          violation "request %d: its stream pulled after its release" id;
         if !ended then
           violation "request %d: its stream pulled after its end" id;
         if !pulling then
@@ -505,6 +514,7 @@ let post_body rng ~id ~over =
             (if Random.State.bool rng then Some (Int64.of_int (pieces * size))
              else None);
           next;
+          release;
         }
 
 (* Reads the response's body in one of the ways of the interface, and checks
@@ -613,13 +623,10 @@ let request rng client ~id ~https =
   in
   let over = ref false in
   let start = Vrun.now () in
-  let req =
-    {
-      Client.meth;
-      url = (if https then "https" else "http") ^ "://example.test/";
-      headers = [ ("x-id", string_of_int id) ];
-      body = (if meth = `POST then post_body rng ~id ~over else Empty);
-    }
+  let url = (if https then "https" else "http") ^ "://example.test/" in
+  let headers = [ ("x-id", string_of_int id) ] in
+  let body : Client.body =
+    if meth = `POST then post_body rng ~id ~over else Empty
   in
   let on_response (resp : Client.response) =
     trace "request %d (%s): %d" id (C.meth_to_string meth) resp.status;
@@ -647,11 +654,15 @@ let request rng client ~id ~https =
      is the caller's to do. *)
   let p =
     if what = `Leave || Random.State.bool rng then
-      Client.with_response client ~timeout ?deadline req (fun r ->
+      Client.with_response client ~attempt_timeout:timeout
+        ?total_timeout:deadline ~headers ~body meth url (fun r ->
           head_timed ();
           on_response r)
     else
-      let q = Client.send client ~timeout ?deadline req in
+      let q =
+        Client.send client ~attempt_timeout:timeout ?total_timeout:deadline
+          ~headers ~body meth url
+      in
       let* r = q in
       match r with
       | Ok resp ->
@@ -675,6 +686,9 @@ let request rng client ~id ~https =
         | e -> Vrun.fail e)
   in
   over := true;
+  (match Hashtbl.find_opt released id with
+  | Some 0 -> violation "request %d: over, and its stream not released" id
+  | _ -> ());
   (match r with
   | None | Some (Ok ()) -> ()
   | Some (Error e) ->
@@ -690,15 +704,7 @@ let request rng client ~id ~https =
 (* A connection that switches protocols, whose writes may fail while the
    server's messages come: all of them are read, then the end. *)
 let upgrade rng client ~id =
-  let* r =
-    Client.upgrade client ~protocol:"x"
-      {
-        meth = `GET;
-        url = "http://ws.test/";
-        headers = [];
-        body = Client.Empty;
-      }
-  in
+  let* r = Client.upgrade client ~protocol:"x" `GET "http://ws.test/" in
   match r with
   | Error e ->
       trace "request %d (upgrade): %s" id (C.error_to_string e);
@@ -753,6 +759,7 @@ let run_seed seed =
   Hashtbl.reset conn_of;
   Hashtbl.reset request_body;
   Hashtbl.reset response_size;
+  Hashtbl.reset released;
   conns := [];
   Vrun.reset ();
   let rng = Random.State.make [| seed |] in
@@ -896,6 +903,11 @@ let run_seed seed =
       if times id > 1 then
         violation "request %d: a POST processed %d times" id (times id))
     posts;
+  Hashtbl.iter
+    (fun id times ->
+      if times <> 1 then
+        violation "request %d: its stream released %d times" id times)
+    released;
   List.rev !violations
 
 let run_seeds first last =

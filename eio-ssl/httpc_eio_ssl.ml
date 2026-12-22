@@ -221,10 +221,10 @@ let make_context ~tls ~certificate ctx =
       Lazy.from_val (context ~certificate ())
   | None, _, _ -> lazy (context ())
 
-let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?context:ctx
-    ~sw ~net ~clock () =
+let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?on_error
+    ?context:ctx ~sw ~net ~clock () =
   (match tls with Ocaml_tls _ -> Httpc_eio.seed_rng () | _ -> ());
-  create ~tls ?certificate ?config
+  create ~tls ?certificate ?config ?on_error
     {
       Runner.sw;
       net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;

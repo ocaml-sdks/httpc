@@ -8,16 +8,10 @@
 
       let main () =
         let client = Httpc_lwt_ssl.create () in
-        let* result =
-          Httpc_lwt_ssl.with_response client
-            { meth = `GET; url = "https://example.com/"; headers = [];
-              body = Empty }
-            (fun resp -> Httpc_lwt_ssl.Body.to_string resp.body)
-        in
-        match result with
-        | Ok (Ok body) -> Lwt_io.print body
-        | Ok (Error e) | Error e ->
-            Lwt_io.eprintl (Httpc.Client.error_to_string e)
+        let* result = Httpc_lwt_ssl.request client `GET "https://example.com/"
+        in match result with | Ok { status = 200; body; _ } -> Lwt_io.print body
+        | Ok { status; _ } -> Lwt_io.eprintlf "HTTP status %d" status | Error e
+        -> Lwt_io.eprintl (Httpc_lwt_ssl.error_to_string e)
 
       let () = Lwt_main.run (main ())
     ]}
@@ -83,6 +77,7 @@ val create :
   ?tls:Httpc.Client.tls ->
   ?certificate:Httpc.Client.certificate ->
   ?config:Httpc.Client.config ->
+  ?on_error:(exn -> unit) ->
   ?context:Ssl.context ->
   unit ->
   t
@@ -97,6 +92,8 @@ val create :
       it at once, so that [create] raises [Failure] if OpenSSL does not
       accept the certificate.
     - [config] defaults to {!Httpc.Client.default_config}.
+    - [on_error] is called when the [release] function of a request's stream
+      raises an exception. By default, these exceptions are ignored.
 
     A context that you give is used as it is, with its own client
     certificate, if any. Giving both [context] and [certificate] with

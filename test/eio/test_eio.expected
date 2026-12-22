@@ -25,7 +25,7 @@ cancelled
 200 you asked for /after
 connections opened: 1, accepted: 1 (the cancelled one closed)
 == a timeout
-timeout (on a reused connection)
+timeout while waiting for the response (on a reused connection)
 == idle connections close
 200 you asked for /idle
 open: 1
@@ -42,7 +42,7 @@ connections opened: 1, accepted: 1
 connections opened: 1, accepted: 1
 == HTTP/2: a timeout, then no answer to the PING
 200 HTTP/2, you asked for /before
-timeout (on a reused connection)
+timeout while waiting for the response (on a reused connection)
 200 HTTP/2, you asked for /after
 connections opened: 2, open: 1
 == https through a proxy's tunnel, HTTP/1.1 and HTTP/2
@@ -124,3 +124,8 @@ a result: done, at once: true
 a failure: no, at once: true
 a timeout: timeout, at once: true
 the end of a switch: ended, at once: true
+== release closes a file
+a timeout: closed: true, errors: 0
+a cancellation: closed: true, errors: 0
+an early response: closed: true, errors: 0
+no connection: closed: true, errors: 0

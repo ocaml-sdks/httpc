@@ -214,7 +214,7 @@ type protocol = [ `Http1 | `Http2 ]
 
 (** Whether a proxy in front of the server runs TLS with the clients, and
     forwards their requests, usually unencrypted. It is the [tls_proxy] field of
-    {!config}, and decides the [https] field of {!S.request}. *)
+    {!config}, and decides the [https] field of {!S.type-request}. *)
 type tls_proxy =
   | No_tls_proxy
       (** There is none: [https] says whether the connection is over TLS. This
@@ -360,6 +360,37 @@ type encoder = {
 (** A compression format to add to gzip and deflate, for {!S.compress} and
     {!S.compress_response}. [navette-zstd] provides one for Zstandard. *)
 
+(** {1 Data attached to a request} *)
+
+(** Values that a middleware leaves in a request for the handler, such as the
+    user that it identified. Each value has a key, made once for the program:
+
+    {[
+      let user : user Httpd.Server.Context.key = Httpd.Server.Context.key ()
+
+      (* In the middleware: *)
+      handler { req with context = Httpd.Server.Context.add user u req.context }
+
+      (* In the handler: *)
+      match Httpd.Server.Context.find user req.context with ...
+    ]} *)
+module Context : sig
+  type t
+
+  type 'a key
+  (** A key for values of type ['a]. Only the code that has the key can read or
+      replace its value. *)
+
+  val key : unit -> 'a key
+  (** A new key, different from all the others. *)
+
+  val empty : t
+  val find : 'a key -> t -> 'a option
+
+  val add : 'a key -> 'a -> t -> t
+  (** Adds a value, in place of the one that the key had, if any. *)
+end
+
 (** {1 The server} *)
 
 (** What every driver gives. *)
@@ -376,6 +407,39 @@ module type S = sig
     type slice = { buf : Bigstringaf.t; off : int; len : int }
     (** [len] bytes of [buf], from [off]. *)
 
+    (** {2 Making a body}
+
+        For a middleware that replaces a request's body, for instance to
+        decompress it, and for the tests of a handler. *)
+
+    val empty : t
+    val of_string : string -> t
+
+    val of_stream :
+      ?abort:(unit -> unit) ->
+      ?trailers:(unit -> (string * string) list) ->
+      (unit -> (string option, error) result io) ->
+      t
+    (** [of_stream next] is a body whose pieces come from [next], until it gives
+        [None] or an error.
+
+        {!val-abort} calls [abort], unless the body has ended, and later reads
+        fail. {!val-trailers} calls [trailers], once the body has been read to
+        its end. By default, they do nothing and give [[]]: a middleware that
+        reads from the request's own body passes that body's functions.
+
+        {[
+          let body =
+            S.Body.of_stream
+              ~abort:(fun () -> S.Body.abort req.body)
+              ~trailers:(fun () -> S.Body.trailers req.body)
+              (fun () -> ... S.Body.next req.body ...)
+          in
+          handler { req with body }
+        ]} *)
+
+    (** {2 Reading a body} *)
+
     val next : t -> (string option, error) result io
     (** The next piece of the body, or [None] at its end. The connection
         waits while no piece is asked for. *)
@@ -388,6 +452,15 @@ module type S = sig
     (** Ends the request and its response at once. Over HTTP/1.1, this closes
         the connection. Over HTTP/2, it resets the stream, after an empty [500]
         response if none has started yet. *)
+
+    val fold : t -> init:'a -> ('a -> string -> 'a io) -> ('a, error) result io
+    (** [fold b ~init f] reads the rest of the body, and calls [f] on each
+        piece, with the result of the previous call, or [init] for the first.
+        It waits for [f] before it reads the next piece. If [f] raises an
+        exception, [fold] raises it too, and the handler can still answer. *)
+
+    val iter : t -> (string -> unit io) -> (unit, error) result io
+    (** [iter b f] is like {!fold}, without a result to pass on. *)
 
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
@@ -440,13 +513,12 @@ module type S = sig
 
     val with_timeout :
       t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
-    (** [with_timeout u d f] returns the result of [f ()] if it comes within [d]
-        seconds, and [`Timeout] otherwise. After a timeout, [f ()] is not
-        interrupted: it continues in the background, and its result is ignored.
-        So do not use this function for a read, which would still take the next
-        bytes that arrive. Passing [infinity] waits without a timer, and [0.]
-        returns [`Timeout] at once. Raises [Invalid_argument] if [d] is [nan],
-        negative, or finite and [>= 1e9]. *)
+    (** [with_timeout u d f] runs [f ()] for at most [d] seconds, then cancels
+        it and returns [`Timeout]. The bytes that a cancelled read was waiting
+        for go to the next read. With Async, which cannot cancel, only the waits
+        of [f ()] on the server stop. Passing [infinity] waits without a timer,
+        and [0.] returns [`Timeout] at once. Raises [Invalid_argument] if [d] is
+        [nan], negative, or finite and [>= 1e9]. *)
 
     val timer : t -> float -> (unit -> unit) -> unit -> unit
     (** [timer u d f] calls [f ()] in [d] seconds, unless the function it
@@ -515,7 +587,35 @@ module type S = sig
         (** Whether the client sent the request over TLS: whether the connection
             is, or what the proxy says, if the configuration has a
             {!Httpd.Server.type-tls_proxy}. *)
+    peer : Unix.sockaddr option;
+        (** The address at the other end of the connection: the client's, or
+            that of the proxy in front of the server. [None] if the driver was
+            not given it. *)
+    context : Context.t;
+        (** What the middleware attached to the request. The server gives an
+            empty one. *)
   }
+
+  val request :
+    ?headers:(string * string) list ->
+    ?body:Body.t ->
+    ?protocol:protocol ->
+    ?https:bool ->
+    ?peer:Unix.sockaddr ->
+    ?context:Context.t ->
+    Navette_kit.Method.t ->
+    string ->
+    request
+  (** [request meth target] is a request that does not come from a client, to
+      test a handler without a server:
+
+      {[
+        let response = handler (S.request `GET "/users?page=2")
+      ]}
+
+      By default, it has no headers, no body, no address and an empty context,
+      and comes over HTTP/1.1, without TLS. Prefer this function to a record: a
+      later version may add fields. *)
 
   type response = {
     status : int;
@@ -605,6 +705,11 @@ module type S = sig
   (** [compress handler] is [handler], with its responses compressed by
       {!compress_response}. *)
 
+  val default_on_error : request option -> exn -> Printexc.raw_backtrace -> unit
+  (** What [create] does with an exception by default: it writes it to the
+      standard error, with the request's method and path, and the backtrace if
+      there is one. It leaves out the query, which may hold secrets. *)
+
   val connections : t -> int
   (** The connections being served. *)
 
@@ -656,7 +761,7 @@ module Make (R : RUNNER) : sig
   val create :
     ?tls:Tls.Config.server ->
     ?config:config ->
-    ?on_error:(exn -> unit) ->
+    ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
     R.scope ->
     handler ->
     t
@@ -666,7 +771,11 @@ module Make (R : RUNNER) : sig
         [alpn_protocols]. The server does not offer the protocols that are not
         in [config.protocols].
       - [on_error] is called when a handler or the stream of a response raises
-        an exception.
+        an exception, with the request, if the exception concerns one. The
+        backtrace may be empty: OCaml records them only if asked, with
+        [OCAMLRUNPARAM=b] for instance, and with Lwt and Async, one is known
+        only for an exception that the function raises before it first waits. By
+        default, {!S.default_on_error}.
 
       Raises [Invalid_argument] if:
 
@@ -677,15 +786,20 @@ module Make (R : RUNNER) : sig
       - [max_connections] is smaller than 1;
       - a timeout is [nan], zero or negative. *)
 
-  val serve : t -> R.socket -> unit R.io
+  val serve : ?peer:Unix.sockaddr -> t -> R.socket -> unit R.io
   (** Serves a connection that the driver accepted, until it closes, then closes
-      the socket. It never fails. *)
+      the socket. It never fails. [peer] is the address given to the handler. *)
 
   val serve_tls :
-    ?started:float -> t -> protocol:protocol -> R.socket -> unit R.io
+    ?started:float ->
+    ?peer:Unix.sockaddr ->
+    t ->
+    protocol:protocol ->
+    R.socket ->
+    unit R.io
   (** Like {!serve}, for a driver with its own TLS, such as OpenSSL. The driver
       has already done the handshake, which chose [protocol]. The socket reads
-      and writes decrypted bytes, and {!S.request}'s [https] is [true].
+      and writes decrypted bytes, and {!S.type-request}'s [https] is [true].
 
       [started] is the time when the handshake started, given by [R.now]. The
       handshake and the headers of the first request then share

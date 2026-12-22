@@ -288,7 +288,7 @@ module Eio_bench = struct
     let f (c : X.t) () =
       let meth, url, headers, body = request url in
       let body = match body with Some s -> X.String s | None -> X.Empty in
-      match X.send c { meth; url; headers; body } with
+      match X.send c ~headers ~body meth url with
       | Error e -> Error e
       | Ok r ->
           let rec drain k =
@@ -394,7 +394,7 @@ module Lwt_bench = struct
     let f (c : X.t) () =
       let meth, url, headers, body = request url in
       let body = match body with Some s -> X.String s | None -> X.Empty in
-      let* r = X.send c { meth; url; headers; body } in
+      let* r = X.send c ~headers ~body meth url in
       match r with
       | Error e -> Lwt.return (Error e)
       | Ok r ->

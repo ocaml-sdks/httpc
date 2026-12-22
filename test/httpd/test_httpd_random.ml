@@ -1200,7 +1200,7 @@ let run_seed seed =
   let flood = chance 0.03 in
   let server =
     S.create ~config:cfg
-      ~on_error:(fun e -> trace "on_error: %s" (Printexc.to_string e))
+      ~on_error:(fun _ e _ -> trace "on_error: %s" (Printexc.to_string e))
       ()
       (fun r ->
         if List.assoc_opt "x-id" r.headers = Some "0" then (

@@ -70,6 +70,35 @@ let error_to_string = function
   | `Ended m -> m
   | `Too_large -> "the request's body is too large"
 
+(* Values of any types, each under a key of its type. *)
+module Context = struct
+  type _ id = ..
+
+  module type KEY = sig
+    type a
+    type _ id += Id : a id
+  end
+
+  type 'a key = (module KEY with type a = 'a)
+  type binding = Binding : 'a key * 'a -> binding
+  type t = binding list
+
+  let key (type v) () : v key =
+    (module struct
+      type a = v
+      type _ id += Id : a id
+    end)
+
+  let value (type a) ((module K) : a key) (Binding ((module L), v)) : a option =
+    match L.Id with K.Id -> Some v | _ -> None
+
+  let empty = []
+  let find k t = List.find_map (value k) t
+
+  let add k v t =
+    Binding (k, v) :: List.filter (fun b -> Option.is_none (value k b)) t
+end
+
 type ticket_entry = {
   id : string;
   psk : Tls.Core.psk13;
@@ -220,9 +249,20 @@ module type S = sig
     type t
     type slice = { buf : Bigstringaf.t; off : int; len : int }
 
+    val empty : t
+    val of_string : string -> t
+
+    val of_stream :
+      ?abort:(unit -> unit) ->
+      ?trailers:(unit -> (string * string) list) ->
+      (unit -> (string option, error) result io) ->
+      t
+
     val next : t -> (string option, error) result io
     val next_slice : t -> (slice option, error) result io
     val abort : t -> unit
+    val fold : t -> init:'a -> ('a -> string -> 'a io) -> ('a, error) result io
+    val iter : t -> (string -> unit io) -> (unit, error) result io
     val to_string : ?max:int -> t -> (string, error) result io
     val set_limit : t -> int -> unit
     val trailers : t -> (string * string) list
@@ -260,7 +300,20 @@ module type S = sig
     body : Body.t;
     protocol : protocol;
     https : bool;
+    peer : Unix.sockaddr option;
+    context : Context.t;
   }
+
+  val request :
+    ?headers:(string * string) list ->
+    ?body:Body.t ->
+    ?protocol:protocol ->
+    ?https:bool ->
+    ?peer:Unix.sockaddr ->
+    ?context:Context.t ->
+    Navette_kit.Method.t ->
+    string ->
+    request
 
   type response = {
     status : int;
@@ -301,6 +354,7 @@ module type S = sig
   val compress :
     ?level:int -> ?min_size:int -> ?encoders:encoder list -> handler -> handler
 
+  val default_on_error : request option -> exn -> Printexc.raw_backtrace -> unit
   val connections : t -> int
   val drain : ?timeout:float -> t -> unit io
   val close : t -> unit
@@ -335,8 +389,16 @@ module Make (R : RUNNER) = struct
   module Body = struct
     type slice = { buf : Bigstringaf.t; off : int; len : int }
 
+    type source =
+      | Wire of Connection.request
+      | Pieces of {
+          next_piece : unit -> (string option, error) result io;
+          on_abort : unit -> unit;
+          at_end : unit -> (string * string) list;
+        }
+
     type t = {
-      r : Connection.request;
+      source : source;
       start_timer : (unit -> unit) -> unit -> unit;
       read_timeout : float;
       mutable eof : bool;
@@ -349,7 +411,46 @@ module Make (R : RUNNER) = struct
       mutable read : int;
     }
 
-    let abort b = Connection.abort b.r
+    let of_pieces ?final ~abort ~trailers next_piece =
+      {
+        source = Pieces { next_piece; on_abort = abort; at_end = trailers };
+        start_timer = (fun _ -> ignore);
+        read_timeout = infinity;
+        eof = false;
+        reading = false;
+        stash = None;
+        final;
+        waiter = None;
+        cancel_timer = ignore;
+        limit = None;
+        read = 0;
+      }
+
+    let of_stream ?(abort = ignore) ?(trailers = fun () -> []) next =
+      of_pieces ~abort ~trailers next
+
+    (* It has ended already, so nothing changes it: it can be shared. *)
+    let empty =
+      of_pieces ~final:(Ok None) ~abort:ignore
+        ~trailers:(fun () -> [])
+        (fun () -> return (Ok None))
+
+    let of_string s =
+      if s = "" then empty
+      else
+        let left = ref (Some s) in
+        of_stream (fun () ->
+            let piece = !left in
+            left := None;
+            return (Ok piece))
+
+    let abort b =
+      match b.source with
+      | Wire r -> Connection.abort r
+      | Pieces { on_abort; _ } ->
+          if b.final = None then (
+            b.final <- Some (Error (`Ended "aborted"));
+            on_abort ())
 
     let set_limit b max =
       if max < 0 then
@@ -357,16 +458,35 @@ module Make (R : RUNNER) = struct
       b.limit <-
         Some (match b.limit with None -> max | Some cur -> Int.min cur max)
 
-    let check_slice b s =
+    let check b len v =
       match b.limit with
-      | Some m when b.read > m || s.len > m - b.read ->
+      | Some m when b.read > m || len > m - b.read ->
           b.final <- Some (Error `Too_large);
           Error `Too_large
       | _ ->
-          b.read <- b.read + s.len;
-          Ok (Some s)
+          b.read <- b.read + len;
+          Ok (Some v)
 
-    let next_slice b =
+    let check_slice b s = check b s.len s
+
+    (* The next piece of a body that does not come from a connection. *)
+    let next_piece b next =
+      match b.final with
+      | Some (Error e) -> return (Error e)
+      | Some (Ok _) -> return (Ok None)
+      | None -> (
+          let* piece = next () in
+          match (b.final, piece) with
+          | Some (Error e), _ -> return (Error e) (* aborted meanwhile *)
+          | _, Ok (Some s) -> return (check b (String.length s) s)
+          | _, Ok None ->
+              b.final <- Some (Ok None);
+              return (Ok None)
+          | _, Error e ->
+              b.final <- Some (Error e);
+              return (Error e))
+
+    let wire_slice b r =
       match (b.stash, b.final) with
       | Some s, _ ->
           b.stash <- None;
@@ -404,7 +524,7 @@ module Make (R : RUNNER) = struct
                   in
                   if not b.reading then (
                     b.reading <- true;
-                    Connection.read_body b.r
+                    Connection.read_body r
                       ~on_chunk:(fun buf ~off ~len ->
                         b.reading <- false;
                         give (Ok (Some { buf; off; len })))
@@ -412,7 +532,7 @@ module Make (R : RUNNER) = struct
                         b.reading <- false;
                         b.eof <- true;
                         let v =
-                          match Connection.ended b.r with
+                          match Connection.ended r with
                           | None -> Ok None
                           | Some m -> Error (`Ended m)
                         in
@@ -427,13 +547,13 @@ module Make (R : RUNNER) = struct
                       if !active then
                         if
                           b.waiter <> None
-                          && Connection.free_window b.r ~idle:b.read_timeout
+                          && Connection.free_window r ~idle:b.read_timeout
                         then b.cancel_timer <- b.start_timer on_timeout
                         else (
                           active := false;
                           b.cancel_timer <- ignore;
                           if b.waiter <> None then
-                            Connection.abort ~reason:"read timeout" b.r)
+                            Connection.abort ~reason:"read timeout" r)
                     in
                     b.cancel_timer <- b.start_timer on_timeout);
                   fun () ->
@@ -441,13 +561,39 @@ module Make (R : RUNNER) = struct
                     clear_timer ();
                     b.waiter <- None))
 
+    let next_slice b =
+      match b.source with
+      | Wire r -> wire_slice b r
+      | Pieces { next_piece = next; _ } ->
+          let* s = next_piece b next in
+          return
+            (Result.map
+               (Option.map (fun s ->
+                    let len = String.length s in
+                    { buf = Bigstringaf.of_string s ~off:0 ~len; off = 0; len }))
+               s)
+
     let next b =
-      let* s = next_slice b in
-      return
-        (Result.map
-           (Option.map (fun { buf; off; len } ->
-                Bigstringaf.substring buf ~off ~len))
-           s)
+      match b.source with
+      | Pieces { next_piece = next; _ } -> next_piece b next
+      | Wire r ->
+          let* s = wire_slice b r in
+          return
+            (Result.map
+               (Option.map (fun { buf; off; len } ->
+                    Bigstringaf.substring buf ~off ~len))
+               s)
+
+    let rec fold b ~init f =
+      let* piece = next b in
+      match piece with
+      | Ok (Some s) ->
+          let* init = f init s in
+          fold b ~init f
+      | Ok None -> return (Ok init)
+      | Error e -> return (Error e)
+
+    let iter b f = fold b ~init:() (fun () s -> f s)
 
     let grow_bytes dst pos needed =
       let cap = Bytes.length dst in
@@ -499,7 +645,11 @@ module Make (R : RUNNER) = struct
           in
           loop ()
 
-    let trailers b = Connection.trailers b.r
+    let trailers b =
+      match (b.source, b.final) with
+      | Wire r, _ -> Connection.trailers r
+      | Pieces { at_end; _ }, Some (Ok None) -> at_end ()
+      | Pieces _, _ -> []
   end
 
   module Upgraded = struct
@@ -586,8 +736,6 @@ module Make (R : RUNNER) = struct
     let spawn u f =
       R.spawn u.scope (fun () -> R.catch_all f (fun _ -> return ()))
 
-    (* The runner has no [with_timeout]: [f ()] goes on in the background,
-       and its result is dropped. *)
     let with_timeout u d f =
       if Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9) then
         invalid_arg
@@ -596,34 +744,7 @@ module Make (R : RUNNER) = struct
       else if d = 0. then return `Timeout
       else if not (Float.is_finite d) then
         R.bind (f ()) (fun v -> return (`Ok v))
-      else
-        let* r =
-          R.wait (fun k ->
-              let fired = ref false in
-              let once v =
-                if not !fired then (
-                  fired := true;
-                  k v)
-              in
-              let cancel = R.timer u.scope d (fun () -> once `Timeout) in
-              R.spawn u.scope (fun () ->
-                  R.catch_all
-                    (fun () ->
-                      let* v = f () in
-                      cancel ();
-                      once (`Ok v);
-                      return ())
-                    (fun e ->
-                      cancel ();
-                      once (`Failed e);
-                      return ()));
-              fun () ->
-                fired := true;
-                cancel ())
-        in
-        match r with
-        | (`Ok _ | `Timeout) as r -> return r
-        | `Failed e -> R.fail e
+      else R.with_timeout u.scope d f
   end
 
   type body =
@@ -643,6 +764,8 @@ module Make (R : RUNNER) = struct
     body : Body.t;
     protocol : protocol;
     https : bool;
+    peer : Unix.sockaddr option;
+    context : Context.t;
   }
 
   type response = {
@@ -651,6 +774,10 @@ module Make (R : RUNNER) = struct
     body : body;
     trailers : unit -> (string * string) list io;
   }
+
+  let request ?(headers = []) ?(body = Body.empty) ?(protocol = `Http1)
+      ?(https = false) ?peer ?(context = Context.empty) meth target =
+    { meth; target; headers; body; protocol; https; peer; context }
 
   let no_trailers () = return []
 
@@ -796,6 +923,38 @@ module Make (R : RUNNER) = struct
       let* resp = handler req in
       return (compress_response ~level ~min_size ~encoders req resp)
 
+  let no_backtrace = Printexc.get_callstack 0
+
+  (* Keeps the backtrace of what [f] raises itself. With Lwt and Async, what
+     comes later in a promise has none. *)
+  let with_backtrace bt f =
+    try f ()
+    with e ->
+      let b = Printexc.get_raw_backtrace () in
+      if !bt == no_backtrace then bt := b;
+      Printexc.raise_with_backtrace e b
+
+  (* The query is left out: it may hold secrets. *)
+  let default_on_error (req : request option) e bt =
+    let where =
+      match req with
+      | None -> ""
+      | Some req ->
+          let path =
+            match String.index_opt req.target '?' with
+            | Some i -> String.sub req.target 0 i
+            | None -> req.target
+          in
+          Printf.sprintf " %s %s:"
+            (String.escaped (Navette_kit.Method.to_string req.meth))
+            (String.escaped path)
+    in
+    let trace = Printexc.raw_backtrace_to_string bt in
+    prerr_string
+      (Printf.sprintf "httpd:%s exception %s\n%s" where (Printexc.to_string e)
+         trace);
+    flush stderr
+
   type conn_entry = {
     c : Connection.t;
     drain : unit -> unit;
@@ -805,7 +964,7 @@ module Make (R : RUNNER) = struct
 
   type t = {
     handler : handler;
-    on_error : exn -> unit;
+    on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
     tls : Tls.Config.server option;
     config : config;
     scope : R.scope;
@@ -815,8 +974,8 @@ module Make (R : RUNNER) = struct
     mutable closed : bool;
   }
 
-  let create ?tls ?(config = default_config) ?(on_error = ignore) scope handler
-      =
+  let create ?tls ?(config = default_config) ?(on_error = default_on_error)
+      scope handler =
     if config.protocols = [] then invalid_arg "Httpd.Server.create: no protocol";
     let max_i32 =
       if Sys.int_size > 32 then Int32.to_int Int32.max_int else max_int
@@ -996,13 +1155,16 @@ module Make (R : RUNNER) = struct
     mutable stopped : bool;
   }
 
-  let pieces t next =
+  let report t ?req ?(bt = no_backtrace) e =
+    try t.on_error req e bt with _ -> ()
+
+  let pieces t ~bt next =
     let p = { got = None; on_got = None; asked = None; stopped = false } in
     let rec produce () =
       let* v =
         R.catch_all
           (fun () ->
-            let* piece = next () in
+            let* piece = with_backtrace bt next in
             return (Ok piece))
           (fun e -> return (Error e))
       in
@@ -1087,7 +1249,7 @@ module Make (R : RUNNER) = struct
               return (Some v)
           | _ -> return None)
 
-  let send t r ~head (resp : response) =
+  let send t r ~bt ~head (resp : response) =
     let status = resp.status in
     let suppress = head || is_bodiless status in
     let has_trailers =
@@ -1137,7 +1299,7 @@ module Make (R : RUNNER) = struct
     | Upgrade _ -> invalid_arg "Httpd.Server: unexpected Upgrade in send"
     | Stream { next; length; _ } ->
         Connection.respond r ~status ~headers;
-        let p = pieces t next in
+        let p = pieces t ~bt next in
         let written = ref 0L in
         (* The stream is asked for its next piece only if the request goes
            on. *)
@@ -1200,16 +1362,17 @@ module Make (R : RUNNER) = struct
           ~finally:(fun () -> stop_pieces p)
 
   (* The [release] of a response's stream, to call once, whatever happens. *)
-  let release_once t = function
+  let release_once t ~req = function
     | Stream { release; _ } ->
         let called = ref false in
         fun () ->
           if not !called then (
             called := true;
-            try release () with e -> ( try t.on_error e with _ -> ()))
+            try release ()
+            with e -> report t ~req ~bt:(Printexc.get_raw_backtrace ()) e)
     | Empty | String _ | Upgrade _ -> ignore
 
-  let handle t ~start_read_timer r =
+  let handle t ~peer ~start_read_timer r =
     match Connection.expect r with
     | `Unsupported ->
         Connection.respond_string r ~status:417
@@ -1219,7 +1382,7 @@ module Make (R : RUNNER) = struct
     | `None | `Continue -> (
         let body =
           {
-            Body.r;
+            Body.source = Wire r;
             start_timer = start_read_timer;
             read_timeout = t.config.read_timeout;
             eof = false;
@@ -1244,12 +1407,16 @@ module Make (R : RUNNER) = struct
             https =
               request_https t.config.tls_proxy ~https:(Connection.https r)
                 headers;
+            peer;
+            context = Context.empty;
           }
         in
+        let bt = ref no_backtrace in
+        let report e = report t ~req:request ~bt:!bt e in
         let* result =
           R.catch_all
             (fun () ->
-              let* resp = t.handler request in
+              let* resp = with_backtrace bt (fun () -> t.handler request) in
               return (Ok resp))
             (fun e -> return (Error e))
         in
@@ -1261,7 +1428,7 @@ module Make (R : RUNNER) = struct
           | Ok { status; body; _ }
             when status >= 100 && status < 200
                  && match body with Upgrade _ -> false | _ -> true ->
-              release_once t body ();
+              release_once t ~req:request body ();
               Error
                 (Invalid_argument
                    (Printf.sprintf
@@ -1270,7 +1437,7 @@ module Make (R : RUNNER) = struct
         in
         match result with
         | Error e ->
-            (try t.on_error e with _ -> ());
+            report e;
             (* The handler failed before its response. *)
             (try
                Connection.respond_string r ~status:500
@@ -1296,7 +1463,7 @@ module Make (R : RUNNER) = struct
                         | None -> ready := Some ok);
                     true
                   with e ->
-                    (try t.on_error e with _ -> ());
+                    report e;
                     (try
                        Connection.respond_string r ~status:500
                          ~headers:[ ("content-length", "0") ]
@@ -1335,13 +1502,14 @@ module Make (R : RUNNER) = struct
                     R.catch_all
                       (fun () ->
                         R.protect
-                          (fun () -> f u)
+                          (fun () -> with_backtrace bt (fun () -> f u))
                           ~finally:(fun () -> Upgraded.close u))
                       (fun e ->
-                        (try t.on_error e with _ -> ());
+                        report e;
                         return ()))
             | Empty | String _ | Stream _ ->
-                R.protect ~finally:(release_once t resp.body) (fun () ->
+                R.protect ~finally:(release_once t ~req:request resp.body)
+                  (fun () ->
                     let head = meth = `HEAD in
                     let suppress = head || is_bodiless resp.status in
                     let sync_send =
@@ -1364,14 +1532,15 @@ module Make (R : RUNNER) = struct
                          Connection.respond_string r ~status:resp.status
                            ~headers body
                        with e ->
-                         (try t.on_error e with _ -> ());
+                         report e;
                          Connection.abort r);
                       return ())
                     else
                       R.catch_all
-                        (fun () -> send t r ~head resp)
+                        (fun () ->
+                          with_backtrace bt (fun () -> send t r ~bt ~head resp))
                         (fun e ->
-                          (try t.on_error e with _ -> ());
+                          report e;
                           (* The body failed: the client cannot take it for
                              whole. *)
                           Connection.abort r;
@@ -1586,7 +1755,7 @@ module Make (R : RUNNER) = struct
   let linger_idle = function Some `Http2 -> 1. | _ -> 5.
   let linger_total = 30.
 
-  let serve_connection ?external_tls ?(started = R.now ()) t socket =
+  let serve_connection ?external_tls ?(started = R.now ()) ?peer t socket =
     if t.closed || t.draining || List.length t.conns >= t.config.max_connections
     then (
       R.close socket;
@@ -1647,7 +1816,8 @@ module Make (R : RUNNER) = struct
         !update_conn_timer_ref ~activity:false ();
         R.spawn t.scope (fun () ->
             R.protect
-              (fun () -> handle t ~start_read_timer:!start_read_timer_ref r)
+              (fun () ->
+                handle t ~peer ~start_read_timer:!start_read_timer_ref r)
               ~finally:(fun () ->
                 in_flight := !in_flight - 1;
                 start_waiting ();
@@ -1881,7 +2051,7 @@ module Make (R : RUNNER) = struct
                   writer_ended := true;
                   Option.iter (fun k -> k ()) !writer_done))
             (fun e ->
-              (try t.on_error e with _ -> ());
+              report t e;
               return ()));
       R.catch
         (fun () ->
@@ -1919,15 +2089,15 @@ module Make (R : RUNNER) = struct
               t.conns <- List.filter (fun e' -> e' != entry) t.conns;
               wake_drain t))
         (fun e ->
-          (try t.on_error e with _ -> ());
+          report t e;
           return ())
 
-  let serve t socket = serve_connection t socket
+  let serve ?peer t socket = serve_connection ?peer t socket
 
-  let serve_tls ?started t ~protocol socket =
+  let serve_tls ?started ?peer t ~protocol socket =
     if t.tls <> None then
       invalid_arg "Httpd.Server.serve_tls: server already has ocaml-tls";
     if not (List.mem protocol t.config.protocols) then
       invalid_arg "Httpd.Server.serve_tls: protocol not allowed";
-    serve_connection ~external_tls:protocol ?started t socket
+    serve_connection ~external_tls:protocol ?started ?peer t socket
 end

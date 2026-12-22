@@ -108,15 +108,13 @@ let () =
       (fun (resp : Httpc_eio.response) ->
         Httpc_eio.Body.abort resp.body;
         resp.status)
-      (Httpc_eio.send ~timeout:20. ocaml_tls
-         { meth = `GET; url; headers = []; body = Empty })
+      (Httpc_eio.send ~attempt_timeout:20. ocaml_tls `GET url)
   and get_openssl url =
     Result.map
       (fun (resp : Httpc_eio_ssl.response) ->
         Httpc_eio_ssl.Body.abort resp.body;
         resp.status)
-      (Httpc_eio_ssl.send ~timeout:20. openssl
-         { meth = `GET; url; headers = []; body = Empty })
+      (Httpc_eio_ssl.send ~attempt_timeout:20. openssl `GET url)
   in
   let rec retry n get url =
     match get url with

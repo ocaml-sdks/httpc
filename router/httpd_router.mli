@@ -41,6 +41,9 @@ module Make (S : Httpd.Server.S) : sig
     val bearer_token : t -> string option
     val basic_auth : t -> (string * string) option
 
+    val find : 'a Httpd.Server.Context.key -> t -> 'a option
+    (** What a middleware attached to the request with this key. *)
+
     val body_string : ?max:int -> t -> (string, Httpd.Server.error) result S.io
     (** The whole body. It fails if the body is larger than [max] bytes (1 MiB
         by default). *)
@@ -245,6 +248,31 @@ module Make (S : Httpd.Server.S) : sig
         {!Navette_kit.Auth.constant_time_equal}. Raises [Invalid_argument] if
         [realm] is not a valid header value. Requests that did not come over TLS
         are refused, as with {!basic_auth}. *)
+
+    val basic_auth_as :
+      ?is_secure:(S.request -> bool) ->
+      realm:string ->
+      check:(user:string -> password:string -> 'a option S.io) ->
+      'a Httpd.Server.Context.key ->
+      t
+    (** Like {!basic_auth}, and tells the handler who the user is. [check]
+        returns what it knows of the user, or [None] to refuse the request. The
+        handler finds it with the key: see {!Req.find}. *)
+
+    val bearer_auth_as :
+      ?is_secure:(S.request -> bool) ->
+      ?realm:string ->
+      check:(string -> 'a option S.io) ->
+      'a Httpd.Server.Context.key ->
+      t
+    (** Like {!bearer_auth}, and tells the handler who the user is, as
+        {!basic_auth_as} does:
+
+        {[
+          let user : user Httpd.Server.Context.key = Httpd.Server.Context.key ()
+          let auth = Middleware.bearer_auth_as ~check:find_user_by_token user
+          let whoami req = (* [Some u], behind [auth] *) Req.find user req
+        ]} *)
 
     val recover : (S.request -> exn -> S.response S.io) -> t
     (** [recover f] calls [f] when the handler raises an exception, and sends

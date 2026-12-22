@@ -33,22 +33,23 @@ let () =
     Httpc_eio.create ~sw ~net:(Eio.Stdenv.net env)
       ~clock:(Eio.Stdenv.clock env) ()
   in
-  match
-    Httpc_eio.with_response client
-      { meth = `GET; url = "https://example.com/"; headers = [];
-        body = Empty }
-      (fun resp -> Httpc_eio.Body.to_string resp.body)
-  with
-  | Ok (Ok body) -> print_string body
-  | Ok (Error e) | Error e -> prerr_endline (Httpc.Client.error_to_string e)
+  match Httpc_eio.request client `GET "https://example.com/" with
+  | Ok { status = 200; body; _ } -> print_string body
+  | Ok { status; _ } -> Printf.eprintf "HTTP status %d\n" status
+  | Error e -> prerr_endline (Httpc_eio.error_to_string e)
 ]}
 
-[with_response] sends a request and gives the response to a function,
-which reads the body. There are two results, one inside the other. The
-outer one is an error if the request failed, and the inner one if the
-body did not arrive in full. When the function returns, [with_response]
-frees the connection, even if the body was not read to its end. To read
-the body after that point, use [send] instead.
+Three functions send a request:
+
+- [request] returns the whole response, with its body as a string. The
+  result is an error if the request failed, or if the body did not
+  arrive in full. A [404] is not an error, but a response with that
+  status;
+- [with_response] gives the response to a function, which can read the
+  body piece by piece. When the function returns, [with_response] frees
+  the connection, even if the body was not read to its end;
+- [send] returns the response before its body is read. You must then read
+  the body to its end, or abort it, to free the connection.
 
 This program answers every request on port 8080. It uses the libraries
 [navette-eio.httpd] and [eio_main]:

@@ -12,10 +12,7 @@ module C = Httpc.Client
 module H = Httpun
 
 let fetch ?timeout client url =
-  match
-    Httpc_eio_ssl.send client ?timeout
-      { meth = `GET; url; headers = []; body = Empty }
-  with
+  match Httpc_eio_ssl.send client ?attempt_timeout:timeout `GET url with
   | Error { reason = `Connect m; _ } ->
       (* OpenSSL's messages change between versions: the start only. *)
       let m = String.sub m 0 (min 4 (String.length m)) in
@@ -101,14 +98,8 @@ let test_descriptor context (env : Eio_unix.Stdenv.base) =
   let moved = ref 0 in
   for i = 0 to 23 do
     ignore
-      (Httpc_eio_ssl.with_response client
-         {
-           meth = `GET;
-           url = Printf.sprintf "https://127.0.0.1:%d/" port;
-           headers = [];
-           body = Empty;
-         }
-         (fun resp ->
+      (Httpc_eio_ssl.with_response client `GET
+         (Printf.sprintf "https://127.0.0.1:%d/" port) (fun resp ->
            ignore (Httpc_eio_ssl.Body.next resp.body);
            ignore
              (Eio.Time.with_timeout clock 0.005 (fun () ->
@@ -312,9 +303,7 @@ let () =
   let checked url ctx =
     let c = Httpc_eio_ssl.create ~config ~context:ctx ~sw ~net ~clock () in
     let r =
-      match
-        Httpc_eio_ssl.send c { meth = `GET; url; headers = []; body = Empty }
-      with
+      match Httpc_eio_ssl.send c `GET url with
       | Error { reason = `Connect m; _ } ->
           let start = "TLS: the server's certificate: " in
           if String.starts_with ~prefix:start m then start ^ "..."
@@ -420,15 +409,7 @@ let () =
   in
   print "%s"
     (fetch over_tls (Printf.sprintf "http://127.0.0.1:%d/plain" plain.port));
-  (match
-     Httpc_eio_ssl.send over_tls
-       {
-         meth = `GET;
-         url = url l1 "127.0.0.1" "/a";
-         headers = [];
-         body = Empty;
-       }
-   with
+  (match Httpc_eio_ssl.send over_tls `GET (url l1 "127.0.0.1" "/a") with
   | Error e -> print "%s" (no_ports (C.error_to_string e))
   | Ok resp -> print "%d" resp.status);
   List.iter
@@ -511,9 +492,7 @@ let () =
     { C.chain = [ Certs.other_client_cert ]; key = Certs.other_client_key }
   in
   let show client url =
-    match
-      Httpc_eio_ssl.send client { meth = `GET; url; headers = []; body = Empty }
-    with
+    match Httpc_eio_ssl.send client `GET url with
     | Error ({ reason = `Connect m; _ } as e) ->
         (* OpenSSL's messages change between versions: the start, and
            whether they name the alert. *)
@@ -717,11 +696,7 @@ let () =
         Httpc_eio_ssl.create ~tls:(Ocaml_tls authenticator) ?certificate ~config
           ~sw ~net ~clock ()
       in
-      let get c =
-        result
-          (Httpc_eio_ssl.send c
-             { meth = `GET; url = u; headers = []; body = Empty })
-      in
+      let get c = result (Httpc_eio_ssl.send c `GET u) in
       print "%s: OpenSSL: %s; ocaml-tls: %s" label (get openssl) (get ocaml_tls);
       Httpc_eio_ssl.close openssl;
       Httpc_eio_ssl.close ocaml_tls
@@ -772,15 +747,13 @@ let () =
       (fun (resp : Httpc_eio.response) ->
         Httpc_eio.Body.abort resp.body;
         resp.status)
-      (Httpc_eio.send ocaml_tls
-         { meth = `GET; url; headers = []; body = Empty })
+      (Httpc_eio.send ocaml_tls `GET url)
   and with_openssl url =
     Result.map
       (fun (resp : Httpc_eio_ssl.response) ->
         Httpc_eio_ssl.Body.abort resp.body;
         resp.status)
-      (Httpc_eio_ssl.send client
-         { meth = `GET; url; headers = []; body = Empty })
+      (Httpc_eio_ssl.send client `GET url)
   in
   List.iter
     (fun (c : Refusals.case) ->

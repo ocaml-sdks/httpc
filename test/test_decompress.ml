@@ -198,10 +198,7 @@ let url ~h2 = if h2 then "https://example.test/" else "http://example.test/"
    chunk), and gives what came. *)
 let fetch ?decompress ?(meth = `GET) ?(headers = []) ?max ?(chunks = false) ~h2
     client =
-  let* r =
-    Client.send client ?decompress
-      { meth; url = url ~h2; headers; body = Client.Empty }
-  in
+  let* r = Client.send client ?decompress ~headers meth (url ~h2) in
   match r with
   | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
   | Ok resp -> (
@@ -436,15 +433,7 @@ let () =
     (fun (name, headers, data) ->
       test ~h2:true name (fun client ->
           serve_pairs headers (pieces data);
-          let* r =
-            Client.send client
-              {
-                meth = `GET;
-                url = url ~h2:true;
-                headers = [];
-                body = Client.Empty;
-              }
-          in
+          let* r = Client.send client `GET (url ~h2:true) in
           match r with
           | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ]
           | Ok resp ->
@@ -565,10 +554,7 @@ let () =
     (fun h2 ->
       test ~h2 "a prefix, the compressed body all come" (fun client ->
           serve ~h2 (fun () -> answer [ gzip (text 100_000) ]);
-          let* r =
-            Client.send client
-              { meth = `GET; url = url ~h2; headers = []; body = Client.Empty }
-          in
+          let* r = Client.send client `GET (url ~h2) in
           match r with
           | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ]
           | Ok resp -> (
@@ -579,12 +565,15 @@ let () =
                     ignore)
               in
               let* p = Client.Body.to_string_prefix ~max:10 resp.body in
+              let* after = Client.Body.next resp.body in
               match p with
               | Ok (s, truncated) ->
                   Vrun.return
                     [
                       Printf.sprintf "%S truncated %b, aborted %b" s truncated
-                        (Client.Body.is_aborted resp.body);
+                        (match after with
+                        | Error { reason = `Aborted; _ } -> true
+                        | _ -> false);
                     ]
               | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ])))
     [ false; true ];

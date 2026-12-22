@@ -8,10 +8,7 @@ module H = Httpun
 open Listener
 
 let fetch ?timeout ?(label = "") client url =
-  match
-    Httpc_eio.send client ?timeout
-      { meth = `GET; url; headers = []; body = Empty }
-  with
+  match Httpc_eio.send client ?attempt_timeout:timeout `GET url with
   | Error e -> print "%s%s" label (C.error_to_string e)
   | Ok resp -> (
       match Httpc_eio.Body.to_string resp.body with
@@ -112,10 +109,7 @@ let () =
       ~config:{ config with max_connections = 1; queue_timeout = 3. }
       ~sw ~net ~clock ()
   in
-  (match
-     Httpc_eio.send one
-       { meth = `GET; url = url "/first"; headers = []; body = Empty }
-   with
+  (match Httpc_eio.send one `GET (url "/first") with
   | Error e -> print "first: %s" (C.error_to_string e)
   | Ok first ->
       Eio.Time.sleep clock 0.05;
@@ -206,13 +200,8 @@ let () =
       Eio.Fiber.List.map
         (fun p ->
           match
-            Httpc_eio.send secure2
-              {
-                meth = `GET;
-                url = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p;
-                headers = [];
-                body = Empty;
-              }
+            Httpc_eio.send secure2 `GET
+              (Printf.sprintf "https://127.0.0.1:%d%s" l2.port p)
           with
           | Error e -> C.error_to_string e
           | Ok resp -> (
@@ -283,13 +272,8 @@ let () =
       ~sw ~net ~clock ()
   in
   (match
-     Httpc_eio.send denied
-       {
-         meth = `GET;
-         url = Printf.sprintf "https://127.0.0.1:%d/d" ls.port;
-         headers = [];
-         body = Empty;
-       }
+     Httpc_eio.send denied `GET
+       (Printf.sprintf "https://127.0.0.1:%d/d" ls.port)
    with
   | Error e ->
       print "%s"
@@ -299,9 +283,7 @@ let () =
   Httpc_eio.close denied;
   let no_ports s = Str.global_replace (Str.regexp ":[0-9]+") ":<port>" s in
   let fetch_no_ports client url =
-    match
-      Httpc_eio.send client { meth = `GET; url; headers = []; body = Empty }
-    with
+    match Httpc_eio.send client `GET url with
     | Error e -> print "%s" (no_ports (C.error_to_string e))
     | Ok resp -> print "%d" resp.status
   in
@@ -395,9 +377,7 @@ let () =
     Some { C.chain = [ Certs.other_client_cert ]; key = Certs.other_client_key }
   in
   let show client url =
-    match
-      Httpc_eio.send client { meth = `GET; url; headers = []; body = Empty }
-    with
+    match Httpc_eio.send client `GET url with
     | Error e ->
         let m = C.error_to_string e in
         print "%s (sent: %b)"
@@ -489,15 +469,11 @@ let () =
           in
           echo ());
       Eio.Fiber.await_cancel ());
+  let client = Httpc_eio.create ~config ~sw ~net ~clock () in
   let pooled = Httpc_eio.connections client in
   (match
-     Httpc_eio.upgrade client ~protocol:"test"
-       {
-         meth = `GET;
-         url = Printf.sprintf "ws://127.0.0.1:%d/chat" port;
-         headers = [];
-         body = Empty;
-       }
+     Httpc_eio.upgrade client ~protocol:"test" `GET
+       (Printf.sprintf "ws://127.0.0.1:%d/chat" port)
    with
   | Error e -> print "upgrade: %s" (C.error_to_string e)
   | Ok (`Response resp) -> print "no switch: %d" resp.status
@@ -606,4 +582,65 @@ let () =
               `Stop_daemon);
           Eio.Time.sleep clock 0.05);
       "ended");
+  (* [release] may run in a timer or in the connection's fibre: it can close
+     an Eio resource there. *)
+  print "== release closes a file";
+  let listen reply =
+    let socket =
+      Eio.Net.listen ~sw ~backlog:8 ~reuse_addr:true net
+        (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+    in
+    Eio.Fiber.fork_daemon ~sw (fun () ->
+        while true do
+          Eio.Net.accept_fork ~sw socket ~on_error:ignore (fun flow _ ->
+              ignore (Eio.Flow.single_read flow (Cstruct.create 4096) : int);
+              Eio.Flow.copy_string reply flow;
+              Eio.Fiber.await_cancel ())
+        done;
+        `Stop_daemon);
+    match Eio.Net.listening_addr socket with
+    | `Tcp (_, port) -> port
+    | `Unix _ -> assert false
+  in
+  let mute = listen ""
+  and early = listen "HTTP/1.1 413 No\r\nContent-Length: 0\r\n\r\n" in
+  let released label ?headers_timeout ?cancel port =
+    let errors = ref 0 and closed = ref false in
+    let client =
+      Httpc_eio.create ~config
+        ~on_error:(fun _ -> incr errors)
+        ~sw ~net ~clock ()
+    in
+    let file =
+      Eio.Path.open_in ~sw Eio.Path.(Eio.Stdenv.fs env / Sys.executable_name)
+    in
+    let release () =
+      Eio.Resource.close file;
+      closed := true
+    in
+    let first = ref true in
+    let next () =
+      if !first then (
+        first := false;
+        Some "piece")
+      else Eio.Fiber.await_cancel ()
+    in
+    let send () =
+      ignore
+        (Httpc_eio.request client ?headers_timeout
+           ~body:(Httpc_eio.stream ~release next)
+           `POST
+           (Printf.sprintf "http://127.0.0.1:%d/" port)
+          : _ result)
+    in
+    (match cancel with
+    | None -> send ()
+    | Some d -> Eio.Fiber.first send (fun () -> Eio.Time.sleep clock d));
+    print "%s: closed: %b, errors: %d" label !closed !errors;
+    Httpc_eio.close client
+  in
+  released "a timeout" ~headers_timeout:0.1 mute;
+  released "a cancellation" ~cancel:0.1 mute;
+  released "an early response" early;
+  released "no connection" 1;
   exit 0

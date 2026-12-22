@@ -71,7 +71,7 @@ include
 val create :
   ?tls:Tls.Config.server ->
   ?config:Httpd.Server.config ->
-  ?on_error:(exn -> unit) ->
+  ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
   handler ->
   t
 (** [create handler] makes a server that runs [handler] for each request.
@@ -79,12 +79,17 @@ val create :
     - [tls] secures connections with ocaml-tls. When given, {!create} seeds
       ocaml-tls's random number generator ({!seed_rng}).
     - [config] defaults to {!Httpd.Server.default_config}.
-    - [on_error], if given, is called when [handler] or a response stream
-      raises, or when {!listen} fails to accept a connection. *)
+    - [on_error] is called when [handler] or a response stream
+      raises, or when {!listen} fails to accept a connection. It gets the
+      request, if there is one, and a backtrace, which may be empty (see
+      {!Httpd.Server.Make.create}). By default, {!default_on_error} writes the
+      exception to the standard error. *)
 
-val serve : t -> Async_unix.Fd.t -> unit Async_kernel.Deferred.t
+val serve :
+  ?peer:Unix.sockaddr -> t -> Async_unix.Fd.t -> unit Async_kernel.Deferred.t
 (** Serves a single connection on an already-accepted file descriptor until
-    it closes, then closes it. Does not fail. *)
+    it closes, then closes it. Does not fail.
+    [peer] is the client's address, for the handler: {!listen} gives it. *)
 
 val listen :
   t ->

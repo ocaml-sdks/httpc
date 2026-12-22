@@ -10,21 +10,15 @@
           Httpc_eio.create ~sw ~net:(Eio.Stdenv.net env)
             ~clock:(Eio.Stdenv.clock env) ()
         in
-        match
-          Httpc_eio.with_response client
-            { meth = `GET; url = "https://example.com/"; headers = [];
-              body = Empty }
-            (fun resp -> Httpc_eio.Body.to_string resp.body)
-        with
-        | Ok (Ok body) -> print_string body
-        | Ok (Error e) | Error e ->
-            prerr_endline (Httpc.Client.error_to_string e)
+        match Httpc_eio.request client `GET "https://example.com/" with
+        | Ok { status = 200; body; _ } -> print_string body
+        | Ok { status; _ } -> Printf.eprintf "HTTP status %d\n" status
+        | Error e -> prerr_endline (Httpc_eio.error_to_string e)
     ]}
 
-    The result has two layers. {!with_response} returns [Error] if the
-    request fails, and otherwise [Ok] with what the function returned.
-    Here the function returns {!Body.to_string}'s result, which is
-    [Error] if the body fails to arrive. Hence [Ok (Ok body)].
+    {!val-request} returns the whole response. The result is [Error] if the
+    request fails, or if the body does not arrive in full. To read a body
+    piece by piece, use {!with_response}.
 
     {1 Sending a body}
 
@@ -32,11 +26,9 @@
 
     {[
       let post client json =
-        Httpc_eio.with_response client
-          { meth = `POST; url = "https://example.com/items";
-            headers = [ ("Content-Type", "application/json") ];
-            body = String json }
-          (fun resp -> Httpc_eio.Body.to_string resp.body)
+        Httpc_eio.request client `POST "https://example.com/items"
+          ~headers:[ ("Content-Type", "application/json") ]
+          ~body:(String json)
     ]}
 
     A large body can be sent as it is read, here from a file. With its
@@ -53,11 +45,12 @@
           | n -> Some (Cstruct.to_string buf ~len:n)
           | exception End_of_file -> None
         in
-        Httpc_eio.with_response client
-          { meth = `PUT; url = "https://example.com/files/data";
-            headers = []; body = Stream { length = Some length; next } }
-          (fun resp -> resp.status)
+        Httpc_eio.request client `PUT "https://example.com/files/data"
+          ~body:(Httpc_eio.stream ~length next)
     ]}
+
+    If what the stream reads from must be closed when the client is done
+    with it, give a [release] function to {!stream}.
 
     {1 Switches and cancellation}
 
@@ -127,6 +120,7 @@ val create :
   ?tls:Httpc.Client.tls ->
   ?certificate:Httpc.Client.certificate ->
   ?config:Httpc.Client.config ->
+  ?on_error:(exn -> unit) ->
   sw:Eio.Switch.t ->
   net:_ Eio.Net.t ->
   clock:_ Eio.Time.clock ->
@@ -140,6 +134,8 @@ val create :
     - [certificate] is the client certificate, for the servers that ask for
       one.
     - [config] defaults to {!Httpc.Client.default_config}.
+    - [on_error] is called when the [release] function of a request's stream
+      raises an exception. By default, these exceptions are ignored.
 
     The client opens its sockets through [net], but resolves names with
     the system's [getaddrinfo], in a separate thread, asking for IPv6 and

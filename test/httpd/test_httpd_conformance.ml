@@ -202,7 +202,7 @@ let run_once c mode =
   let server =
     S.create
       ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
-      ~on_error:(fun e -> errors := Printexc.to_string e :: !errors)
+      ~on_error:(fun _ e _ -> errors := Printexc.to_string e :: !errors)
       ()
       (make_handler calls c.handler)
   in

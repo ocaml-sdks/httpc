@@ -299,6 +299,7 @@ let send run client i (r : req) =
                     chunks := rest;
                     Vrun.return (Some c)
                 | [] -> Vrun.return None);
+            release = ignore;
           }
   in
   let label =
@@ -307,8 +308,8 @@ let send run client i (r : req) =
       (target r.url)
   in
   let* res =
-    Client.send client ~timeout:5. ?idempotent:r.idempotent
-      { meth = r.meth; url = r.url; headers = r.headers; body }
+    Client.send client ~attempt_timeout:5. ?idempotent:r.idempotent
+      ~headers:r.headers ~body r.meth r.url
   in
   match res with
   | Error e ->

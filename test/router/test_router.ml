@@ -7,6 +7,13 @@ module App = Httpd_router.Make (S)
 
 let return = Vrun.return
 let ( let* ) = Vrun.bind
+
+(* The status and the body, for the tests that need no more. *)
+let get_string s ?query ?headers ?max ?headers_timeout url =
+  let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
+  return
+    (Result.map (fun (r : string Session.response_of) -> (r.status, r.body)) r)
+
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 
 let serve_single server =
@@ -211,7 +218,7 @@ let () =
       in
       let show_get label ?headers ?decompress path =
         let* r =
-          Session.request sess ?headers ?decompress `GET path (fun resp ->
+          Session.with_response sess ?headers ?decompress `GET path (fun resp ->
               let* b = Client.Body.to_string resp.body in
               return (resp.status, resp.headers, b))
         in
@@ -261,7 +268,7 @@ let () =
 
       (* HEAD fallback to GET *)
       let* r_head =
-        Session.request sess `HEAD "/" (fun resp ->
+        Session.with_response sess `HEAD "/" (fun resp ->
             let* b = Client.Body.to_string resp.body in
             return
               ( resp.status,
@@ -276,7 +283,7 @@ let () =
 
       (* Automatic OPTIONS and 405 Method Not Allowed *)
       let* r_opt =
-        Session.request sess `OPTIONS "/users/1" (fun resp ->
+        Session.with_response sess `OPTIONS "/users/1" (fun resp ->
             return
               ( resp.status,
                 Option.value (Headers.get resp.headers "allow") ~default:"-" ))
@@ -285,7 +292,7 @@ let () =
       | Ok (st, allow) -> print "options: %d allow=%s" st allow
       | _ -> print "options err");
       let* r_405 =
-        Session.request sess `DELETE "/users/1" (fun resp ->
+        Session.with_response sess `DELETE "/users/1" (fun resp ->
             return
               ( resp.status,
                 Option.value (Headers.get resp.headers "allow") ~default:"-" ))
@@ -301,7 +308,7 @@ let () =
 
       (* Form & Multipart parsing *)
       let* r_form =
-        Session.request sess
+        Session.with_response sess
           ~body:(Form [ ("k", "hello world"); ("n", "1") ])
           `POST "/form"
           (fun resp ->
@@ -312,7 +319,7 @@ let () =
       | Ok (st, Ok b) -> print "form: %d %s" st b
       | _ -> print "form err");
       let* r_mp =
-        Session.request sess
+        Session.with_response sess
           ~body:
             (Multipart
                [
@@ -340,7 +347,7 @@ let () =
 
       (* max_body_size 413 *)
       let* r_big =
-        Session.request sess
+        Session.with_response sess
           ~body:
             (String { content_type = "text/plain"; data = String.make 300 'x' })
           `POST "/users/1"
@@ -363,7 +370,7 @@ let () =
 
       (* Scoped bearer_auth & basic_auth *)
       let* r_b1 =
-        Session.request sess `GET "/admin/stats" (fun resp ->
+        Session.with_response sess `GET "/admin/stats" (fun resp ->
             return
               ( resp.status,
                 Option.value
@@ -379,7 +386,7 @@ let () =
           "/admin/stats"
       in
       let* r_ba1 =
-        Session.request sess `GET "/basic/me" (fun resp ->
+        Session.with_response sess `GET "/basic/me" (fun resp ->
             return
               ( resp.status,
                 Option.value
@@ -397,7 +404,7 @@ let () =
 
       (* CORS preflight (allowed & disallowed) + actual request *)
       let* r_cors1 =
-        Session.request sess
+        Session.with_response sess
           ~headers:
             [
               ("Origin", "https://app.example.test");
@@ -424,7 +431,7 @@ let () =
             ma
       | _ -> print "cors-preflight-ok err");
       let* r_cors2 =
-        Session.request sess
+        Session.with_response sess
           ~headers:
             [
               ("Origin", "https://evil.example.test");
@@ -453,10 +460,12 @@ let () =
         (Option.value (Headers.get hs_tr "set-cookie") ~default:"-");
       (* Scoped auth must NOT be bypassed by OPTIONS or 405 *)
       let* r_admin_opt =
-        Session.request sess `OPTIONS "/admin/stats" (fun r -> return r.status)
+        Session.with_response sess `OPTIONS "/admin/stats" (fun r ->
+            return r.status)
       in
       let* r_admin_405 =
-        Session.request sess `POST "/admin/stats" (fun r -> return r.status)
+        Session.with_response sess `POST "/admin/stats" (fun r ->
+            return r.status)
       in
       print "scoped auth OPTIONS=%d POST=%d"
         (Result.value r_admin_opt ~default:0)
@@ -481,7 +490,7 @@ let () =
       (* Chunked body without Content-Length still capped by max_body_size 256 *)
       let sent = ref false in
       let* r_chunked_big =
-        Session.request sess
+        Session.with_response sess
           ~body:
             (Stream
                {
@@ -493,6 +502,7 @@ let () =
                      else (
                        sent := true;
                        return (Some (String.make 300 'y'))));
+                 release = ignore;
                })
           `POST "/stream-check"
           (fun resp ->
@@ -504,17 +514,19 @@ let () =
       | _ -> print "chunked max-body err");
       (* Wildcard rejects invalid % escape and %00 *)
       let* r_bad_pct =
-        Session.request sess `GET "/files/a/%ZZ" (fun r -> return r.status)
+        Session.with_response sess `GET "/files/a/%ZZ" (fun r ->
+            return r.status)
       in
       let* r_nul_pct =
-        Session.request sess `GET "/files/a/%00" (fun r -> return r.status)
+        Session.with_response sess `GET "/files/a/%00" (fun r ->
+            return r.status)
       in
       print "wildcard bad_pct=%d nul=%d"
         (Result.value r_bad_pct ~default:0)
         (Result.value r_nul_pct ~default:0);
       (* Nested scope middleware order: handler -> inner -> outer *)
       let* r_nest =
-        Session.request sess `GET "/v1/sub/ord" (fun resp ->
+        Session.with_response sess `GET "/v1/sub/ord" (fun resp ->
             return (resp.status, Headers.get_all resp.headers "x-trace"))
       in
       (match r_nest with
@@ -528,7 +540,7 @@ let () =
           h2_client
       in
       let* r_h2_inm =
-        Session.request h2_sess
+        Session.with_response h2_sess
           ~headers:
             [ ("If-None-Match", "\"miss\""); ("If-None-Match", "\"u1\"") ]
           `GET "/users/1"
@@ -615,13 +627,8 @@ let () =
                return resp));
         let client = make_client () in
         let* r =
-          Client.with_response client
-            {
-              meth;
-              url = "http://app.example.test/";
-              headers = [];
-              body = Empty;
-            } (fun resp ->
+          Client.with_response client meth "http://app.example.test/"
+            (fun resp ->
               let* b = Client.Body.to_string resp.body in
               return (resp.status, Result.value b ~default:"ERR", resp.headers))
         in
@@ -702,12 +709,8 @@ let () =
       let client = make_client () in
       let* r =
         Client.with_response client
-          {
-            meth = `GET;
-            url = "http://app.example.test/";
-            headers = [ ("if-none-match", "\"v1\"") ];
-            body = Empty;
-          }
+          ~headers:[ ("if-none-match", "\"v1\"") ]
+          `GET "http://app.example.test/"
           (fun resp -> return resp.status)
       in
       (match r with
@@ -767,13 +770,7 @@ let () =
       let client = make_client () in
       let call target =
         let* r =
-          Client.with_response client
-            {
-              meth = `GET;
-              url = "http://app.example.test" ^ target;
-              headers = [];
-              body = Empty;
-            }
+          Client.with_response client `GET ("http://app.example.test" ^ target)
             (fun resp ->
               return
                 ( resp.status,
@@ -874,14 +871,8 @@ let () =
       let client = make_client () in
       let call (target, headers) =
         let* r =
-          Client.with_response client
-            {
-              meth = `GET;
-              url = "http://app.example.test" ^ target;
-              headers;
-              body = Empty;
-            }
-            (fun resp ->
+          Client.with_response client ~headers `GET
+            ("http://app.example.test" ^ target) (fun resp ->
               let* body = Client.Body.to_string resp.body in
               return (resp.status, Result.value body ~default:"(error)"))
         in
@@ -951,14 +942,10 @@ let () =
         let call values =
           let* r =
             Client.with_response client
-              {
-                meth = `GET;
-                url = "http://app.example.test/api/x";
-                headers =
-                  ("authorization", "Bearer good")
-                  :: List.map (fun v -> ("X-Forwarded-Proto", v)) values;
-                body = Empty;
-              }
+              ~headers:
+                (("authorization", "Bearer good")
+                :: List.map (fun v -> ("X-Forwarded-Proto", v)) values)
+              `GET "http://app.example.test/api/x"
               (fun resp ->
                 let* body = Client.Body.to_string resp.body in
                 return (resp.status, Result.value body ~default:"(error)"))
@@ -1033,12 +1020,14 @@ let () =
         return (S.response 200 (S.stream ~release next)))
   in
   serve_single
-    (S.create ~on_error:(fun e -> print "  %s" (Printexc.to_string e)) () app);
+    (S.create
+       ~on_error:(fun _ e _ -> print "  %s" (Printexc.to_string e))
+       () app);
   Vrun.run (fun () ->
       let client = make_client () in
       let s = Session.create ~base_url:"http://app.test/" client in
       let call path =
-        let* r = Session.get_string s path in
+        let* r = get_string s path in
         print "%s: %d, next: %d, released: %d" path
           (fst (Result.get_ok r))
           !asked !released;

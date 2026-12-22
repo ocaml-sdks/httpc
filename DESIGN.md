@@ -321,10 +321,16 @@ its limit:
 A language model may think for longer before it answers, and a stream of
 events may stay quiet for longer, so a request may give its own limits,
 as well as a limit from connection acquisition to the response headers
-(`timeout`). From the start of the call, `head_deadline` covers the wait
-through the headers and `deadline` also covers reading the body. A
-session passes the time left in its budget as `head_deadline` on each
-attempt, so queueing and connecting count towards that budget.
+(`attempt_timeout`). From the start of the call, `headers_timeout` covers
+the wait through the headers and `total_timeout` also covers reading the
+body. It is not called a deadline, which is usually a date: one given in
+place of a duration would be no limit, so 1e9 seconds or more is refused.
+A session passes the time left in its budget as `headers_timeout` on each
+attempt, so queueing and connecting count towards that budget. No argument
+is called just `timeout`: it would not say what it covers, and the client
+and the session once gave that name to different limits. The error says
+what the request was doing when its time ran out (`` `Timeout phase ``),
+not which limit passed: a `total_timeout` can pass in any phase.
 openapi-gen's runners time requests themselves and turn off
 `response_timeout` and `read_timeout`. An error says what happened and
 whether the request left:
@@ -381,12 +387,31 @@ connection when the function returns, raises or is cancelled. What has
 already arrived of the body, up to 64 KiB, is dropped without waiting:
 a body that ends there, such as that of a 204 or a HEAD, keeps its
 connection, and any other is aborted, which closes an HTTP/1.1
-connection or resets an HTTP/2 stream. `send` returns the response
+connection or resets an HTTP/2 stream. A body given up before its reader
+got the end, so or with `abort`, fails later reads with `` `Aborted ``:
+an end there would pass for that of a whole body.
+`send` returns the response
 itself, and leaves its body to the caller. Requests that race, with
 `Lwt.pick` or `Eio.Fiber.first`, need `with_response`: a response that
 arrives as its request is cancelled may still be returned, and the race
 drops it, with a body that nobody will read. `test/lwt` reproduces that
-with two HTTP/2 responses that come in the same read.
+with two HTTP/2 responses that come in the same read. `request` reads the
+whole body into a string, for the programs that need no more.
+
+**Releasing an upload.** A request's stream may hold a file or a cursor.
+The client calls its `release` function exactly once, as httpd does for a
+response's: after the last piece, or as soon as the request ends without
+it, whether it failed, was cancelled, was never sent, or got its response
+first. A call to `next` may still be waiting then, and `release` can make
+it return. An exception that `release` raises does not fail the request,
+which may have succeeded: it goes to the client's `on_error`.
+`test/test_random.ml` checks that each stream is released once,
+no later than its request's end.
+
+**Closing the client.** After `close`, a new request fails with
+`` `Client_closed ``, which `is_retryable_unsent` does not count, although
+the request was not sent: a retry would fail again. The requests made
+before `close` go on, those in the queue included.
 
 **What is sent.** A request goes out as the caller gives it, so that it
 can be signed beforehand, as AWS's SigV4 signs the path, the query and
@@ -912,11 +937,11 @@ runs a function with an interrupt, a deferred, in its execution context,
 and the runner's waits started there, those of `with_response`, `send`
 and a body's reads among them, register with it. Once the interrupt is
 determined, the wait in progress is undone, as a cancelled one is with
-Lwt, and the result is `` `Interrupted ``. Background tasks and timers
-run outside that context, since they serve other requests too. Async's
-sockets are IPv4 only (`Socket.Type.tcp`), so the runner makes its own,
-over `Fd`, for both families; Async resolves names with `getaddrinfo` in
-a thread.
+Lwt, and the result is `` `Interrupted ``. httpd's runner has the same
+waits (`navette-async.interrupt`), for `with_timeout`. Background tasks and
+timers run outside that context, since they serve other requests too. Async's
+sockets are IPv4 only (`Socket.Type.tcp`), so the runner makes its own, over
+`Fd`, for both families; Async resolves names with `getaddrinfo` in a thread.
 
 A caller's function, such as a handler or a body's `next`, may fail with
 a cancellation that is not its task's: it waited for a promise, or a
@@ -1068,6 +1093,18 @@ would read what comes, and the window would never open again.
 
 The clients of the random test respect the connection's window, which
 the test makes as small as 64 KiB.
+
+An exception of a handler, or of a response's stream, goes to the
+server's `on_error` with the request. By default it is written to the
+standard error, since the client's 500 says nothing of it, with the path
+but not the query, which may hold secrets. A client that leaves is not an
+error there: a hostile one could fill the log.
+
+A request carries a `Context`, values under typed keys, so that a
+middleware can tell the handler what it found, such as the user. A header
+in its place could be the client's own. The program can also make
+requests (`S.request`) and their bodies (`Body.of_stream`), to test a
+handler without a server, or for a middleware that decodes a body.
 
 Each runtime's package holds the server's driver next to the client's:
 `navette-eio.httpd` (`Httpd_eio`), `navette-lwt.httpd` and
@@ -1247,13 +1284,11 @@ module Session = Httpc_session.Make (Httpc_eio)
 A program writes that line once. The drivers do not depend on the
 session, and stay small. Its choices:
 
-- **Connections are always freed.** `request` takes the function that
-reads the response, as `with_response` does, so that every body is
-released: those of the redirects, which the session drops, and the last,
-whatever happens. `send` returns the response instead, as httpc's `send`
-does.
-- **A status is not an error.** A 404 is a response; `get_string` gives
-  the status with the body.
+- **Connections are always freed.** `request`, `with_response` and `send`
+  are those of httpc: the whole response, a function that reads it, or
+  the response itself. The first two release every body: those of the
+  redirects, which the session drops, and the last, whatever happens.
+- **A status is not an error.** A 404 is a response like another.
 - **Relative URLs** join `base_url`, with `Url.resolve`, and `query`
   goes after the URL's own with `Query.append`. An absolute URL goes as
   it is, but without the session's credentials if it leads to another
@@ -1266,13 +1301,17 @@ does.
   that was not sent, or that an HTTP/2 server refused, whatever its
   method, and a 429 or 503 for an idempotent one, after the wait that
   `Retry-After` asks for, or a backoff, as long as the wait fits the
-  request's deadline. A stream is never sent twice.
+  request's time. A stream is never sent twice.
 - **Cookies**, with a jar: stored from each response, redirects
   included, and sent with each request.
 - **Bodies**: a string with its content type, a form, JSON encoded by
-  the caller, a multipart body, or a stream.
+  the caller, a multipart body, or a stream. A multipart body with large
+  parts can be a stream too, `Multipart_stream`: its parts are sent one
+  after the other, and each is released as soon as it ends. It has a
+  length if they all do. A part that is not as long as it says fails the
+  request, rather than send a body whose parts are cut elsewhere.
 - **A cache, if asked for**, and only to revalidate. A 2xx with an
-  `ETag` or a `Last-Modified` is stored; the next `get_string` of the
+  `ETag` or a `Last-Modified` is stored; the next `request` for the
   same URL sends `If-None-Match` or `If-Modified-Since`, and a 304 gives
   the stored response, with the kit's `Conditional` for the rules. The
   server is always asked, so the cache never gives a stale response:
@@ -1283,21 +1322,21 @@ does.
   data. The key holds the URL and a digest of the request's headers,
   credentials and the jar's cookies included, so that two users never
   share an entry. What a `prepare` hook adds cannot be in the key, since
-  a signature changes at each attempt; with a hook, only a response with
-  an `ETag` is kept. An `ETag` names one representation, and a server
-  compares it; `If-Modified-Since` only asks whether something changed
-  since a date, and another user's version, as old, would pass. A
-  response that came after a redirect, or after a retry once a response has
-  changed the cookies, is not kept, as it may be another user's than the
-  key's; one that says `Vary: *` is not either. The validators go only
-  with the request that the key describes: followed through a redirect,
-  they could bring a 304 for another page. A hook that changes the method,
-  URL or Host also bypasses the cache. If a validator was supplied, the
-  session runs the hook again without it, keeping signatures valid. Only
-  `get_string` uses the cache: a cached response has no connection
-  behind its body, which `request` and `send` give as a `C.Body.t`. The
-  store is an immutable map in an `Atomic`, as the cookie jar is, and
-  sessions may share it across domains.
+  a signature changes at each attempt, nor can the token of a
+  `` `Bearer_provider ``, which is only asked for later; with either, only
+  a response with an `ETag` is kept. An `ETag` names one representation, and a
+  server compares it; `If-Modified-Since` only asks whether something changed
+  since a date, and another user's version, as old, would pass. A response that
+  came after a redirect, or after a retry once a response has changed the
+  cookies, is not kept, as it may be another user's than the key's; one that
+  says `Vary: *` is not either. The validators go only with the request that the
+  key describes: followed through a redirect, they could bring a 304 for another
+  page. A hook that changes the method, URL or Host also bypasses the cache. If
+  a validator was supplied, the session runs the hook again without it, keeping
+  signatures valid. Only `request` uses the cache: a cached response has no
+  connection behind its body, which `with_response` and `send` give as a
+  `C.Body.t`. The store is an immutable map in an `Atomic`, as the cookie jar
+  is, and sessions may share it across domains.
 
 ### Signed requests
 
@@ -1339,6 +1378,11 @@ headers, credentials and cookies merged, and the body encoded, with its
 sees every header that goes out but `Accept-Encoding`. A stream reaches
 the hook as a stream, which a signer may wrap, as AWS's `aws-chunked`
 framing does.
+
+A token that expires needs less than a signer: `` `Bearer_provider `` is a
+function that returns it. The session decides where the token goes, by the
+rule of its other credentials, so the function cannot send it to another
+origin, as a `prepare` hook that forgets to check `trusted` would.
 
 An SDK with a loop of its own, openapi-gen's runner or a Smithy runtime,
 signs the same way in its loop, without the session.

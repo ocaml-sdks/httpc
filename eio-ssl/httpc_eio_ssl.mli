@@ -11,15 +11,10 @@
           Httpc_eio_ssl.create ~sw ~net:(Eio.Stdenv.net env)
             ~clock:(Eio.Stdenv.clock env) ()
         in
-        match
-          Httpc_eio_ssl.with_response client
-            { meth = `GET; url = "https://example.com/"; headers = [];
-              body = Empty }
-            (fun resp -> Httpc_eio_ssl.Body.to_string resp.body)
-        with
-        | Ok (Ok body) -> print_string body
-        | Ok (Error e) | Error e ->
-            prerr_endline (Httpc.Client.error_to_string e)
+        match Httpc_eio_ssl.request client `GET "https://example.com/" with
+        | Ok { status = 200; body; _ } -> print_string body
+        | Ok { status; _ } -> Printf.eprintf "HTTP status %d\n" status
+        | Error e -> prerr_endline (Httpc_eio_ssl.error_to_string e)
     ]}
 
     Everything else works as with {!Httpc_eio}.
@@ -87,6 +82,7 @@ val create :
   ?tls:Httpc.Client.tls ->
   ?certificate:Httpc.Client.certificate ->
   ?config:Httpc.Client.config ->
+  ?on_error:(exn -> unit) ->
   ?context:Ssl.context ->
   sw:Eio.Switch.t ->
   net:[> `Generic | `Unix ] Eio.Net.ty Eio.Resource.t ->
@@ -104,6 +100,8 @@ val create :
       it at once, so that [create] raises [Failure] if OpenSSL does not
       accept the certificate.
     - [config] defaults to {!Httpc.Client.default_config}.
+    - [on_error] is called when the [release] function of a request's stream
+      raises an exception. By default, these exceptions are ignored.
 
     A context that you give is used as it is, with its own client
     certificate, if any. Giving both [context] and [certificate] with

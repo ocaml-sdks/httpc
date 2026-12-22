@@ -505,3 +505,45 @@ client connections: 1, server connections: 1
   h2 after-read: 200 first=6 second_too_large=true
   h2 neg: 200 neg_rejected=true
 client connections: 1, server connections: 1
+== Body.fold on the server, HTTP/1.1
+200 100000
+200 Failure("refused")
+client connections: 1, server connections: 1
+== Body.fold on the server, HTTP/2
+200 100000
+200 Failure("refused")
+client connections: 1, server connections: 1
+== requests made by the program
+200 GET /a, "", user none, count none, peer false
+200 POST /b, "hello", user alice, count 3, peer true
+200 POST /c, the request's body is too large, user none, count none, peer false
+a slice: ab
+the rest: "cd", trailers: 0 then 1
+after the end: ""
+past the limit: the request's body is too large
+  abort called
+aborted: aborted, trailers: 0
+failed: gone
+empty: ""
+== a request's body replaced, HTTP/1.1
+200 HELLO
+closed before the response
+client connections: 0, server connections: 0
+== a request's body replaced, HTTP/2
+200 HELLO
+500 
+client connections: 1, server connections: 1
+== on_error
+  /a?token=1: Failure("handler"), a backtrace: true
+500 
+  /stream?secret=1: Failure("stream"), a backtrace: true
+body: malformed response
+  /release: Failure("release"), a backtrace: true
+200 
+== on_error by default
+httpd: GET /a: exception Failure("handler")
+500 
+httpd: GET /stream: exception Failure("stream")
+body: malformed response
+httpd: GET /release: exception Failure("release")
+200 

@@ -229,6 +229,8 @@ let find_decoder decoders coding =
   | None -> (
       match coding with "gzip" | "x-gzip" -> Some gunzip_decoder | _ -> None)
 
+type phase = [ `Prepare | `Queue | `Connect | `Response | `Body ]
+
 type error = {
   sent : bool;
   reused : bool;
@@ -236,7 +238,9 @@ type error = {
     [ `Url of string
     | `Invalid_request of string
     | `Connect of string
-    | `Timeout
+    | `Client_closed
+    | `Aborted
+    | `Timeout of phase
     | `Closed_before_response
     | `Malformed_response of string
     | `Failed of string
@@ -281,7 +285,15 @@ let error_to_string e =
     | `Url m -> m
     | `Invalid_request m -> "invalid request: " ^ m
     | `Connect m -> "cannot connect: " ^ m
-    | `Timeout -> "timeout"
+    | `Client_closed -> "the client is closed"
+    | `Aborted -> "aborted by the program"
+    | `Timeout phase -> (
+        match phase with
+        | `Prepare -> "timeout while preparing the request"
+        | `Queue -> "timeout while waiting for a connection"
+        | `Connect -> "timeout while connecting"
+        | `Response -> "timeout while waiting for the response"
+        | `Body -> "timeout while reading the response's body")
     | `Closed_before_response -> "the connection closed before the response"
     | `Malformed_response m -> "malformed response: " ^ m
     | `Failed m -> m
@@ -299,8 +311,8 @@ let is_retryable_unsent e =
   (not e.sent)
   &&
   match e.reason with
-  | `Url _ | `Invalid_request _ -> false
-  | `Connect _ | `Timeout | `Closed_before_response | `Malformed_response _
+  | `Url _ | `Invalid_request _ | `Client_closed | `Aborted -> false
+  | `Connect _ | `Timeout _ | `Closed_before_response | `Malformed_response _
   | `Failed _ | `Refused | `Body _ | `Decompression _ | `Too_large _ ->
       true
 
@@ -311,14 +323,17 @@ module type S = sig
   type body =
     | Empty
     | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
+    | Stream of {
+        length : int64 option;
+        next : unit -> string option io;
+        release : unit -> unit;
+      }
 
-  type request = {
-    meth : meth;
-    url : string;
-    headers : (string * string) list;
-    body : body;
-  }
+  val stream :
+    ?length:int64 ->
+    ?release:(unit -> unit) ->
+    (unit -> string option io) ->
+    body
 
   module Body : sig
     type t
@@ -329,43 +344,68 @@ module type S = sig
 
     val next_slice : t -> (slice option, error) result io
     val iter_slices : t -> (slice -> unit) -> (unit, error) result io
+    val fold : t -> init:'a -> ('a -> string -> 'a io) -> ('a, error) result io
+    val iter : t -> (string -> unit io) -> (unit, error) result io
     val abort : t -> unit
-    val is_aborted : t -> bool
     val set_idle_timeout : t -> float -> unit
     val to_string : ?max:int -> t -> (string, error) result io
     val to_string_prefix : max:int -> t -> (string * bool, error) result io
     val trailers : t -> (string * string) list
   end
 
-  type response = {
+  type 'body response_of = {
     status : int;
     headers : (string * string) list;
-    body : Body.t;
+    body : 'body;
   }
+
+  type response = Body.t response_of
+
+  val request :
+    t ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?total_timeout:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    ?headers:(string * string) list ->
+    ?body:body ->
+    ?max:int ->
+    meth ->
+    string ->
+    (string response_of, error) result io
 
   val with_response :
     t ->
-    ?timeout:float ->
-    ?head_deadline:float ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
-    ?deadline:float ->
+    ?total_timeout:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
-    request ->
+    ?headers:(string * string) list ->
+    ?body:body ->
+    meth ->
+    string ->
     (response -> 'a io) ->
     ('a, error) result io
 
   val send :
     t ->
-    ?timeout:float ->
-    ?head_deadline:float ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
-    ?deadline:float ->
+    ?total_timeout:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
-    request ->
+    ?headers:(string * string) list ->
+    ?body:body ->
+    meth ->
+    string ->
     (response, error) result io
 
   module Upgraded : sig
@@ -386,20 +426,25 @@ module type S = sig
 
   val upgrade :
     t ->
-    ?timeout:float ->
-    ?head_deadline:float ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
+    ?headers:(string * string) list ->
     protocol:string ->
-    request ->
+    meth ->
+    string ->
     ([ `Upgraded of Upgraded.t | `Response of response ], error) result io
 
   val connections : t -> int
   val opened : t -> int
   val stats : t -> stats
   val close : t -> unit
+  val error_to_string : error -> string
+  val is_retryable_unsent : error -> bool
 
   module Io : sig
+    val report : t -> exn -> unit
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
     val map : ('a -> 'b) -> 'a io -> 'b io
@@ -586,9 +631,13 @@ module Make (R : RUNNER) = struct
     deadlines : (float, deadlines) Hashtbl.t; (* by duration *)
     mutable stats : stats;
     mutable closing : bool;
+    on_error : exn -> unit;
   }
 
-  let create ~tls ?certificate ?(config = default_config) scope =
+  let report t e = try t.on_error e with _ -> ()
+
+  let create ~tls ?certificate ?(config = default_config) ?(on_error = ignore)
+      scope =
     if config.protocols = [] then
       invalid_arg "Httpc.Client.create: no protocol in config.protocols";
     if config.max_connections <= 0 then
@@ -615,6 +664,7 @@ module Make (R : RUNNER) = struct
       deadlines = Hashtbl.create 4;
       stats = no_stats;
       closing = false;
+      on_error;
     }
 
   let allows t p = List.mem p t.config.protocols
@@ -984,7 +1034,8 @@ module Make (R : RUNNER) = struct
             w.queue_left <- 0.;
             let give = w.give in
             w.give <- ignore;
-            give (Error { sent = false; reused = false; reason = `Timeout }))
+            give
+              (Error { sent = false; reused = false; reason = `Timeout `Queue }))
           late;
         compact_waiters h;
         dispatch t h))
@@ -2016,7 +2067,25 @@ module Make (R : RUNNER) = struct
   type body =
     | Empty
     | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
+    | Stream of {
+        length : int64 option;
+        next : unit -> string option io;
+        release : unit -> unit;
+      }
+
+  let stream ?length ?(release = ignore) next = Stream { length; next; release }
+
+  (* The [release] of a request's stream, to call once, whatever happens. It
+     may be called from a timer or a connection's callback: nothing may
+     raise there. *)
+  let release_once t = function
+    | Stream { release; _ } ->
+        let called = ref false in
+        fun () ->
+          if not !called then (
+            called := true;
+            try release () with e -> report t e)
+    | Empty | String _ -> ignore
 
   type request = {
     meth : meth;
@@ -2040,7 +2109,7 @@ module Make (R : RUNNER) = struct
         | `Failed m -> `Failed m
         | `Refused -> `Refused
         | `Handshake_refused m -> `Connect m
-        | `Aborted -> `Failed "aborted");
+        | `Aborted -> `Aborted);
     }
 
   module Body = struct
@@ -2058,6 +2127,10 @@ module Make (R : RUNNER) = struct
       mutable idle_timeout : float;
       mutable cancel_idle : unit -> unit;
       mutable on_body_timeout : (error -> unit) option;
+      release_upload : unit -> unit;
+          (* the response ended: nothing takes the rest of the request's
+             body. To call once [ended] or [error] is set, since the
+             caller's function may wake the task that sends that body *)
       timer : float -> (unit -> unit) -> unit -> unit;
       stalled : unit -> unit;
           (* at a read's timeout, before the body is aborted (see
@@ -2094,12 +2167,19 @@ module Make (R : RUNNER) = struct
         (* Over HTTP/1.1, the connection closes with the request. *)
         if Connection.protocol b.conn.c <> Some `Http2 then b.conn.shut <- true;
         Connection.abort ~keep_slice b.r;
-        maybe_close_socket b.conn)
+        maybe_close_socket b.conn;
+        b.release_upload ())
 
     (* The caller is done with the slice it held when the body ended. *)
     let let_go b =
       Connection.release_slice b.r;
       if b.aborted || b.error <> None then close_decoder b
+
+    (* The caller did not get the end: later reads say so, rather than give
+       what looks like one. *)
+    let give_up b =
+      if b.error = None && not b.complete then
+        b.error <- Some { sent = true; reused = b.reused; reason = `Aborted }
 
     let abort b =
       stop ~keep_slice:false b;
@@ -2107,17 +2187,16 @@ module Make (R : RUNNER) = struct
          bytes have gone to the caller: the rest is dropped too. *)
       if b.decoder <> None && b.error = None && not b.complete then
         b.aborted <- true;
-      let_go b
+      let_go b;
+      give_up b
 
     let failed b e =
       let_go b;
       return (Error e)
 
-    let is_aborted b = b.aborted
-
     let trigger_timeout b =
       if (not b.ended) && b.error = None then (
-        let e = { sent = true; reused = b.reused; reason = `Timeout } in
+        let e = { sent = true; reused = b.reused; reason = `Timeout `Body } in
         b.error <- Some e;
         stop ~keep_slice:true b;
         match b.on_body_timeout with
@@ -2167,7 +2246,9 @@ module Make (R : RUNNER) = struct
       | None ->
           if b.ended then return (Ok None)
           else if deadline_remaining b <= 0. then (
-            let e = { sent = true; reused = b.reused; reason = `Timeout } in
+            let e =
+              { sent = true; reused = b.reused; reason = `Timeout `Body }
+            in
             abort b;
             b.error <- Some e;
             return (Error e))
@@ -2193,6 +2274,7 @@ module Make (R : RUNNER) = struct
                         b.ended <- true;
                         cancel_body_timers b;
                         if b.decoder = None then b.complete <- true;
+                        b.release_upload ();
                         settle (Ok None));
                 (* The time without a byte, while the caller waits, or until
                    the overall transfer deadline. *)
@@ -2209,7 +2291,7 @@ module Make (R : RUNNER) = struct
                             {
                               sent = true;
                               reused = b.reused;
-                              reason = `Timeout;
+                              reason = `Timeout `Body;
                             }
                           in
                           if deadline_remaining b > 0. then b.stalled ();
@@ -2230,7 +2312,7 @@ module Make (R : RUNNER) = struct
       cancel_body_timers b;
       let_go b;
       let rec drop left =
-        if b.ended || b.error <> None then ()
+        if b.ended || b.error <> None then give_up b
         else
           let now = ref true and chunk = ref 0 and at_end = ref false in
           Connection.read_body_slice b.r
@@ -2239,7 +2321,9 @@ module Make (R : RUNNER) = struct
           now := false;
           if !at_end && b.error = None then (
             b.ended <- true;
-            close_decoder b)
+            close_decoder b;
+            give_up b;
+            b.release_upload ())
           else if !chunk > 0 && !chunk <= left then drop (left - !chunk)
           else abort b
       in
@@ -2284,7 +2368,7 @@ module Make (R : RUNNER) = struct
       match (b.decoder, b.error) with
       | _, Some e -> failed b e
       | None, None when b.ended -> return (Ok ())
-      | None, None when deadline_remaining b <= 0. -> fail b `Timeout
+      | None, None when deadline_remaining b <= 0. -> fail b (`Timeout `Body)
       | None, None -> (
           let* res =
             R.wait (fun k ->
@@ -2321,6 +2405,7 @@ module Make (R : RUNNER) = struct
                         b.ended <- true;
                         cancel_body_timers b;
                         b.complete <- true;
+                        b.release_upload ();
                         settle `Ok);
                 let rec arm_timer d =
                   if (not !settled) && Float.is_finite d then
@@ -2338,7 +2423,7 @@ module Make (R : RUNNER) = struct
                                 {
                                   sent = true;
                                   reused = b.reused;
-                                  reason = `Timeout;
+                                  reason = `Timeout `Body;
                                 }
                               in
                               if deadline_remaining b > 0. then b.stalled ();
@@ -2380,6 +2465,27 @@ module Make (R : RUNNER) = struct
             Ok (Some (Bigstringaf.substring buf ~off ~len))
         | (Ok None | Error _) as r -> r)
 
+    (* The body ends if [f] raises, as with [iter_slices]. *)
+    let fold b ~init f =
+      let returned = ref false in
+      let rec go acc =
+        let* piece = next b in
+        match piece with
+        | Ok (Some s) ->
+            let* acc = f acc s in
+            go acc
+        | Ok None -> return (Ok acc)
+        | Error e -> return (Error e)
+      in
+      R.protect
+        (fun () ->
+          let* r = go init in
+          returned := true;
+          return r)
+        ~finally:(fun () -> if not !returned then abort b)
+
+    let iter b f = fold b ~init:() (fun () s -> f s)
+
     let grow_bytes dst pos needed =
       let cap = Bytes.length dst in
       let want = pos + needed in
@@ -2405,7 +2511,7 @@ module Make (R : RUNNER) = struct
         match (b.decoder, b.error) with
         | _, Some e -> failed b e
         | None, None when b.ended -> return (Ok "")
-        | None, None when deadline_remaining b <= 0. -> fail b `Timeout
+        | None, None when deadline_remaining b <= 0. -> fail b (`Timeout `Body)
         | None, None ->
             let initial_cap =
               match Connection.expected_length b.r with
@@ -2467,6 +2573,7 @@ module Make (R : RUNNER) = struct
                         b.ended <- true;
                         cancel_body_timers b;
                         b.complete <- true;
+                        b.release_upload ();
                         settle (Ok (bytes_result !dst !pos)));
                 let rec arm_timer d =
                   if (not !settled) && Float.is_finite d then
@@ -2484,7 +2591,7 @@ module Make (R : RUNNER) = struct
                                 {
                                   sent = true;
                                   reused = b.reused;
-                                  reason = `Timeout;
+                                  reason = `Timeout `Body;
                                 }
                               in
                               if deadline_remaining b > 0. then b.stalled ();
@@ -2562,11 +2669,13 @@ module Make (R : RUNNER) = struct
       if b.complete && b.error = None then Connection.trailers b.r else []
   end
 
-  type response = {
+  type 'body response_of = {
     status : int;
     headers : (string * string) list;
-    body : Body.t;
+    body : 'body;
   }
+
+  type response = Body.t response_of
 
   let strip names headers =
     List.filter
@@ -2674,15 +2783,19 @@ module Make (R : RUNNER) = struct
      and a second attempt. Only the body's limit survives the headers. *)
   type request_deadlines = { head_at : float option; body_at : float option }
 
-  let deadlines ~head_deadline ~deadline =
+  let deadlines ~headers_timeout ~total_timeout =
     let check name = function
-      | Some d when Float.is_nan d || d < 0. ->
-          invalid_arg ("Httpc.Client: " ^ name ^ " must be non-negative")
+      (* A date in place of a duration would be no limit at all. *)
+      | Some d when Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9)
+        ->
+          invalid_arg
+            ("Httpc.Client: " ^ name
+           ^ " must be a duration in seconds, non-negative and < 1e9")
       | Some d when Float.is_finite d -> Some d
       | _ -> None
     in
-    let head = check "head_deadline" head_deadline in
-    let body = check "deadline" deadline in
+    let head = check "headers_timeout" headers_timeout in
+    let body = check "total_timeout" total_timeout in
     match (head, body) with
     | None, None -> { head_at = None; body_at = None }
     | _ ->
@@ -2696,11 +2809,11 @@ module Make (R : RUNNER) = struct
         in
         { head_at; body_at }
 
-  let perform t h conn ?timeout ~response_timeout ~read_timeout ~deadlines ~gzip
-      ~upgrade (u : Url.t) (req : request) =
+  let perform t h conn ?attempt_timeout ~response_timeout ~read_timeout
+      ~deadlines ~gzip ~upgrade ~release (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     let effective_head_timeout =
-      match (timeout, deadlines.head_at) with
+      match (attempt_timeout, deadlines.head_at) with
       | None, None -> None
       | Some d, None -> Some d
       | None, Some at -> Some (Float.max 0. (at -. R.now ()))
@@ -2709,7 +2822,7 @@ module Make (R : RUNNER) = struct
     match effective_head_timeout with
     | Some d when d <= 0. ->
         changed t h conn;
-        return (Error { sent = false; reused; reason = `Timeout })
+        return (Error { sent = false; reused; reason = `Timeout `Response })
     | _ -> (
         conn.served <- conn.served + 1;
         count t (fun s ->
@@ -2797,7 +2910,8 @@ module Make (R : RUNNER) = struct
                     (match !body_ref with
                     | Some (b : Body.t) when b.error = None -> b.error <- Some e
                     | _ -> ());
-                    settle (Error e))
+                    settle (Error e);
+                    release ())
               in
               busy t h conn;
               let b =
@@ -2815,6 +2929,7 @@ module Make (R : RUNNER) = struct
                   idle_timeout = infinity;
                   cancel_idle = ignore;
                   on_body_timeout = None;
+                  release_upload = release;
                   timer = deadline t;
                   stalled = (fun () -> check_alive t h conn);
                   decoder = None;
@@ -2837,7 +2952,7 @@ module Make (R : RUNNER) = struct
               let timed_out () =
                 let sent = Connection.sent r in
                 check_alive t h conn;
-                fail_with { sent; reused; reason = `Timeout }
+                fail_with { sent; reused; reason = `Timeout `Response }
               in
               (* [response_timeout]: no progress for that long before the
              response's head, where progress is a piece of the body written
@@ -2893,7 +3008,7 @@ module Make (R : RUNNER) = struct
                             pump (off + len))
                       in
                       R.spawn t.scope (fun () -> pump 0)
-                  | Stream { next; length } ->
+                  | Stream { next; length; release = _ } ->
                       let written = ref 0L in
                       let body_error m =
                         fail_with
@@ -2970,7 +3085,8 @@ module Make (R : RUNNER) = struct
                                   progress ();
                                   pump ())
                       in
-                      R.spawn t.scope pump
+                      R.spawn t.scope (fun () ->
+                          R.protect pump ~finally:release)
               in
               (* [Expect: 100-continue]: over HTTP/1.1, the body waits for the
              server's 100, for a second at most, as curl does. When its
@@ -2982,7 +3098,9 @@ module Make (R : RUNNER) = struct
                   if not !started then (
                     started := true;
                     !cancel_wait ();
-                    match v with `Continue -> send_body () | `Final -> ())
+                    match v with
+                    | `Continue -> send_body ()
+                    | `Final -> release ())
                 in
                 Connection.on_continue r start;
                 if not !started then
@@ -3106,9 +3224,58 @@ module Make (R : RUNNER) = struct
              ^ ": not a local host: refused in cleartext (http://) through a \
                 proxy")
 
-  let rec send_ ~upgrade t ?timeout ?head_deadline ?response_timeout
-      ?read_timeout ?deadline ?idempotent ?decompress (req : request) =
-    let deadlines = deadlines ~head_deadline ~deadline in
+  (* The phase of a request that waits for a place: whether a connection is
+     being opened for it, as in [queue_clocks]. *)
+  let waiting_phase h w : phase =
+    let opening =
+      List.length (List.filter (fun conn -> not conn.ready_once) h.conns)
+    in
+    let rec among left waiters =
+      left > 0
+      &&
+      match Seq.uncons waiters with
+      | None -> false
+      | Some (w', rest) ->
+          w' == w || among (if w'.done_ then left else left - 1) rest
+    in
+    let connecting =
+      match h.protocol with
+      | `Http1 -> among opening (Queue.to_seq h.waiters)
+      | `Http2 | `Unknown -> opening > 0
+    in
+    if connecting then `Connect else `Queue
+
+  let rec send_ ~upgrade t ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?total_timeout ?idempotent ?decompress (req : request) =
+    let release = release_once t req.body in
+    let deadlines =
+      try deadlines ~headers_timeout ~total_timeout
+      with e ->
+        release ();
+        raise e
+    in
+    let send () =
+      send_open ~upgrade t ?attempt_timeout ~deadlines ?response_timeout
+        ?read_timeout ?idempotent ?decompress ~release req
+    in
+    if t.closing then (
+      release ();
+      return (Error { sent = false; reused = false; reason = `Client_closed }))
+    else
+      match req.body with
+      | Empty | String _ -> send ()
+      | Stream _ ->
+          (* Once there is a response, its end releases the stream. *)
+          let responded = ref false in
+          R.protect
+            (fun () ->
+              let* r = send () in
+              responded := Result.is_ok r;
+              return r)
+            ~finally:(fun () -> if not !responded then release ())
+
+  and send_open ~upgrade t ?attempt_timeout ~deadlines ?response_timeout
+      ?read_timeout ?idempotent ?decompress ~release (req : request) =
     let idempotent =
       match idempotent with
       | Some i -> i
@@ -3129,15 +3296,16 @@ module Make (R : RUNNER) = struct
     (* What is left of the wait for a place, for both attempts. *)
     let queue_left = ref t.config.queue_timeout in
     let* r =
-      attempt t ?timeout ~response_timeout ~read_timeout ~deadlines ~gzip
-        ~upgrade ~queue_left ~idempotent ~unused_only:false req
+      attempt t ?attempt_timeout ~response_timeout ~read_timeout ~deadlines
+        ~gzip ~upgrade ~release ~queue_left ~idempotent ~unused_only:false req
     in
     match r with
     | Error e when send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
-          attempt t ?timeout ~response_timeout ~read_timeout ~deadlines ~gzip
-            ~upgrade ~queue_left ~idempotent ~unused_only:true req
+          attempt t ?attempt_timeout ~response_timeout ~read_timeout ~deadlines
+            ~gzip ~upgrade ~release ~queue_left ~idempotent ~unused_only:true
+            req
         in
         match r with
         | Error e' ->
@@ -3146,9 +3314,9 @@ module Make (R : RUNNER) = struct
         | Ok _ -> return r)
     | r -> return r
 
-  and attempt ?(check_down = true) t ?timeout ~response_timeout ~read_timeout
-      ~deadlines ~gzip ~upgrade ~queue_left ~idempotent ~unused_only
-      (req : request) =
+  and attempt ?(check_down = true) t ?attempt_timeout ~response_timeout
+      ~read_timeout ~deadlines ~gzip ~upgrade ~release ~queue_left ~idempotent
+      ~unused_only (req : request) =
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -3223,8 +3391,8 @@ module Make (R : RUNNER) = struct
                            reason = `Connect (msg ^ ", a moment ago");
                          })
                 | _ -> (
-                    let not_placed =
-                      { sent = false; reused = false; reason = `Timeout }
+                    let not_placed phase =
+                      { sent = false; reused = false; reason = `Timeout phase }
                     in
                     (* Until the request's own deadline: [queue_timeout] is
                        in [queue_clocks]. *)
@@ -3234,7 +3402,7 @@ module Make (R : RUNNER) = struct
                       | None -> infinity
                     in
                     let* acquired =
-                      if left < 0. then return (Error not_placed)
+                      if left < 0. then return (Error (not_placed `Queue))
                       else
                         R.wait (fun k ->
                             let cancel_timer = ref ignore in
@@ -3264,17 +3432,18 @@ module Make (R : RUNNER) = struct
                                 w.done_ <- true;
                                 w.give <- ignore;
                                 stop_timers ();
-                                k (Error not_placed);
+                                k (Error (not_placed `Queue));
                                 compact_waiters h;
                                 queue_clocks t h)
                               else if Float.is_finite left then
                                 cancel_timer :=
                                   R.timer t.scope left (fun () ->
                                       if not w.done_ then (
+                                        let phase = waiting_phase h w in
                                         w.done_ <- true;
                                         w.give <- ignore;
                                         stop_timers ();
-                                        k (Error not_placed);
+                                        k (Error (not_placed phase));
                                         compact_waiters h;
                                         dispatch t h));
                             fun () ->
@@ -3291,8 +3460,9 @@ module Make (R : RUNNER) = struct
                     | Ok conn ->
                         conn.reserved <- conn.reserved - 1;
                         if Connection.can_take conn.c then
-                          perform t h conn ?timeout ~response_timeout
-                            ~read_timeout ~deadlines ~gzip ~upgrade u req
+                          perform t h conn ?attempt_timeout ~response_timeout
+                            ~read_timeout ~deadlines ~gzip ~upgrade ~release u
+                            req
                         else (
                           (* It went away, filled up, or closed since it was
                              given. If it is still open (e.g. HTTP/2
@@ -3310,14 +3480,15 @@ module Make (R : RUNNER) = struct
                             || Connection.is_spent conn.c || conn.shut
                           in
                           if not unusable then
-                            attempt ~check_down:false t ?timeout
+                            attempt ~check_down:false t ?attempt_timeout
                               ~response_timeout ~read_timeout ~deadlines ~gzip
-                              ~upgrade ~queue_left ~idempotent ~unused_only req
+                              ~upgrade ~release ~queue_left ~idempotent
+                              ~unused_only req
                           else if conn.served > 0 && not unused_only then
-                            attempt ~check_down:false t ?timeout
+                            attempt ~check_down:false t ?attempt_timeout
                               ~response_timeout ~read_timeout ~deadlines ~gzip
-                              ~upgrade ~queue_left ~idempotent ~unused_only:true
-                              req
+                              ~upgrade ~release ~queue_left ~idempotent
+                              ~unused_only:true req
                           else
                             let reason =
                               if Connection.handshake_refused conn.c then
@@ -3341,13 +3512,19 @@ module Make (R : RUNNER) = struct
                                    reason;
                                  }))))))
 
-  let send t = send_ ~upgrade:None t
+  let send t ?attempt_timeout ?headers_timeout ?response_timeout ?read_timeout
+      ?total_timeout ?idempotent ?decompress ?(headers = []) ?(body = Empty)
+      meth url =
+    send_ ~upgrade:None t ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?total_timeout ?idempotent ?decompress
+      { meth; url; headers; body }
 
-  let with_response t ?timeout ?head_deadline ?response_timeout ?read_timeout
-      ?deadline ?idempotent ?decompress req f =
+  let with_response t ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body meth
+      url f =
     let* r =
-      send t ?timeout ?head_deadline ?response_timeout ?read_timeout ?deadline
-        ?idempotent ?decompress req
+      send t ?attempt_timeout ?headers_timeout ?response_timeout ?read_timeout
+        ?total_timeout ?idempotent ?decompress ?headers ?body meth url
     in
     match r with
     | Error e -> return (Error e)
@@ -3357,6 +3534,22 @@ module Make (R : RUNNER) = struct
             let* v = f resp in
             return (Ok v))
           ~finally:(fun () -> Body.release resp.body)
+
+  let request t ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body ?max
+      meth url =
+    let* r =
+      with_response t ?attempt_timeout ?headers_timeout ?response_timeout
+        ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body meth
+        url (fun (resp : response) ->
+          let* body = Body.to_string ?max resp.body in
+          return
+            (Result.map
+               (fun body ->
+                 { status = resp.status; headers = resp.headers; body })
+               body))
+    in
+    return (Result.join r)
 
   module Upgraded = struct
     type t = {
@@ -3482,42 +3675,44 @@ module Make (R : RUNNER) = struct
       "https://" ^ String.sub url 6 (String.length url - 6)
     else url
 
-  let upgrade t ?timeout ?head_deadline ?response_timeout ?read_timeout
-      ~protocol (req : request) =
-    let invalid m =
-      return
-        (Error { sent = false; reused = false; reason = `Invalid_request m })
-    in
+  let upgrade t ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?(headers = []) ~protocol meth url =
     if not (Syntax.is_token protocol) then
-      invalid (Printf.sprintf "a protocol %S" protocol)
+      return
+        (Error
+           {
+             sent = false;
+             reused = false;
+             reason = `Invalid_request (Printf.sprintf "a protocol %S" protocol);
+           })
     else
-      match req.body with
-      | String _ | Stream _ ->
-          invalid "a body, in a request that asks to switch protocols"
-      | Empty -> (
-          let* r =
-            send_ ~upgrade:(Some protocol) t ?timeout ?head_deadline
-              ?response_timeout ?read_timeout ~decompress:false
-              { req with url = http_url req.url }
-          in
-          match r with
-          | Ok { status = 101; headers; body } ->
-              return
-                (Ok
-                   (`Upgraded
-                      {
-                        Upgraded.headers;
-                        body;
-                        scope = t.scope;
-                        stash = None;
-                        final = None;
-                        reading = false;
-                        waiter = None;
-                      }))
-          | Ok resp -> return (Ok (`Response resp))
-          | Error e -> return (Error e))
+      let* r =
+        send_ ~upgrade:(Some protocol) t ?attempt_timeout ?headers_timeout
+          ?response_timeout ?read_timeout ~decompress:false
+          { meth; url = http_url url; headers; body = Empty }
+      in
+      match r with
+      | Ok { status = 101; headers; body } ->
+          return
+            (Ok
+               (`Upgraded
+                  {
+                    Upgraded.headers;
+                    body;
+                    scope = t.scope;
+                    stash = None;
+                    final = None;
+                    reading = false;
+                    waiter = None;
+                  }))
+      | Ok resp -> return (Ok (`Response resp))
+      | Error e -> return (Error e)
+
+  let error_to_string = error_to_string
+  let is_retryable_unsent = is_retryable_unsent
 
   module Io = struct
+    let report = report
     let return = R.return
     let bind = R.bind
     let map f m = R.bind m (fun x -> R.return (f x))

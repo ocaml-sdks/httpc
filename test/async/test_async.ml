@@ -9,10 +9,7 @@ module C = Httpc.Client
 module H = Httpun
 
 let fetch ?timeout ?(print = print "%s") client url =
-  let* r =
-    Httpc_async.send client ?timeout
-      { meth = `GET; url; headers = []; body = Empty }
-  in
+  let* r = Httpc_async.send client ?attempt_timeout:timeout `GET url in
   match r with
   | Error e ->
       print (C.error_to_string e);
@@ -146,10 +143,7 @@ let main () =
   print "== a body interrupted while it is read";
   let* () =
     counted ~note:" (the interrupted one closed)" l [ client ] (fun () ->
-        let* r =
-          Httpc_async.send client
-            { meth = `GET; url = url "/stream"; headers = []; body = Empty }
-        in
+        let* r = Httpc_async.send client `GET (url "/stream") in
         let* () =
           match r with
           | Error e ->
@@ -318,8 +312,7 @@ let main () =
   let* lbig2 = listen ~tls:(server_tls [ "h2" ]) ~h2:h2_big h1_big in
   let check_big label c url =
     let* r =
-      Httpc_async.with_response c
-        { meth = `POST; url; headers = []; body = String big } (fun resp ->
+      Httpc_async.with_response c ~body:(String big) `POST url (fun resp ->
           let buf = Buffer.create 150_000 in
           let* res =
             Httpc_async.Body.iter_slices resp.body (fun { buf = b; off; len } ->
@@ -353,9 +346,7 @@ let main () =
     { C.chain = [ Certs.other_client_cert ]; key = Certs.other_client_key }
   in
   let show_cert c url =
-    let* r =
-      Httpc_async.send c { meth = `GET; url; headers = []; body = Empty }
-    in
+    let* r = Httpc_async.send c `GET url in
     match r with
     | Error e ->
         print "err (sent=%b): %s" e.sent (C.error_to_string e);

@@ -10,7 +10,15 @@ let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
 let handler ~clock ~on_slow (req : Httpd_eio_ssl.request) =
-  let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
+  let local =
+    match req.peer with
+    | Some (Unix.ADDR_INET (a, _)) -> a = Unix.inet_addr_loopback
+    | _ -> false
+  in
+  let tag =
+    Printf.sprintf "%s https=%b peer=%b" (proto_str req.protocol) req.https
+      local
+  in
   match req.target with
   | "/slow" ->
       on_slow ();
@@ -49,7 +57,7 @@ let handler ~clock ~on_slow (req : Httpd_eio_ssl.request) =
 
 let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_eio_ssl.Empty) client
     url =
-  match Httpc_eio_ssl.send client { meth; url; headers; body } with
+  match Httpc_eio_ssl.send client ~headers ~body meth url with
   | Error { reason = `Connect _; _ } -> print "err: connect failed"
   | Error e -> print "err: %s" (C.error_to_string e)
   | Ok resp -> (
@@ -175,13 +183,8 @@ let () =
             `Stop_daemon);
         let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
         (match
-           Httpc_eio_ssl.send c
-             {
-               meth;
-               url = Printf.sprintf "https://127.0.0.1:%d%s" relay_port path;
-               headers = [];
-               body;
-             }
+           Httpc_eio_ssl.send c ~body meth
+             (Printf.sprintf "https://127.0.0.1:%d%s" relay_port path)
          with
         | Error e -> print "err: %s" (C.error_to_string e)
         | Ok resp -> (
@@ -304,15 +307,7 @@ let () =
               }
             ~sw ~net ~clock ()
         in
-        (match
-           Httpc_eio_ssl.send c
-             {
-               meth = `GET;
-               url = "https://example.test/";
-               headers = [];
-               body = Empty;
-             }
-         with
+        (match Httpc_eio_ssl.send c `GET "https://example.test/" with
         | Ok resp -> print "%s: %d" label resp.status
         | Error e -> print "%s: %s" label (Mask.port port (C.error_to_string e)));
         Httpc_eio_ssl.close c
@@ -399,13 +394,8 @@ let () =
           wait_conns ~clock server 1;
           print "while handshaking: conns=%d" (Httpd_eio_ssl.connections server);
           match
-            Httpc_eio_ssl.send c
-              {
-                meth = `GET;
-                url = Printf.sprintf "https://127.0.0.1:%d/excess" port;
-                headers = [];
-                body = Empty;
-              }
+            Httpc_eio_ssl.send c `GET
+              (Printf.sprintf "https://127.0.0.1:%d/excess" port)
           with
           | Error _ -> print "excess rejected"
           | Ok _ -> print "excess unexpectedly succeeded");
@@ -451,13 +441,8 @@ let () =
         loop ()
       in
       (match
-         Httpc_eio_ssl.upgrade c ~protocol:"websocket"
-           {
-             meth = `GET;
-             url = Printf.sprintf "wss://127.0.0.1:%d/ws" port;
-             headers = [];
-             body = Empty;
-           }
+         Httpc_eio_ssl.upgrade c ~protocol:"websocket" `GET
+           (Printf.sprintf "wss://127.0.0.1:%d/ws" port)
        with
       | Ok (`Upgraded u) ->
           let accept =
@@ -496,9 +481,7 @@ let () =
           ~sw ~net ~clock ()
       in
       let fetch_otls url =
-        match
-          Httpc_eio.send c { meth = `GET; url; headers = []; body = Empty }
-        with
+        match Httpc_eio.send c `GET url with
         | Error e -> print "err: %s" (C.error_to_string e)
         | Ok resp -> (
             match Httpc_eio.Body.to_string resp.body with
@@ -526,7 +509,7 @@ let () =
     let errors = ref 0 in
     let server =
       Httpd_eio_ssl.create
-        ~on_error:(fun _ -> incr errors)
+        ~on_error:(fun _ _ _ -> incr errors)
         ~sw ~clock
         (fun _ -> Httpd_eio_ssl.response 200 (String "accepted at last"))
     in
@@ -543,13 +526,7 @@ let () =
     Unix.close s;
     let c = Httpc_eio.create ~sw ~net ~clock () in
     (match
-       Httpc_eio.with_response c
-         {
-           meth = `GET;
-           url = Printf.sprintf "http://127.0.0.1:%d/" p;
-           headers = [];
-           body = Empty;
-         }
+       Httpc_eio.with_response c `GET (Printf.sprintf "http://127.0.0.1:%d/" p)
          (fun resp -> Httpc_eio.Body.to_string resp.body)
      with
     | Ok (Ok b) -> print "%s" b

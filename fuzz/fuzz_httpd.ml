@@ -99,7 +99,7 @@ let run ~protocols ~close_mid ~chunks =
   let finished = ref false in
   Vrun.run ~max_time:60. (fun () ->
       let server =
-        S.create ~config ~on_error:(fun _ -> incr errors) () handler
+        S.create ~config ~on_error:(fun _ _ _ -> incr errors) () handler
       in
       let up : Vrun.pipe =
         { data = Buffer.create 64; eof = false; gone = false }

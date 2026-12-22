@@ -7,6 +7,23 @@ module Session = Httpc_session.Make (Client)
 
 let return = Vrun.return
 let ( let* ) = Vrun.bind
+
+(* Whether the body was given up before its end. *)
+let is_aborted body =
+  let* r = Client.Body.next body in
+  return (match r with Error { reason = `Aborted; _ } -> true | _ -> false)
+
+(* The status and the body, for the tests that need no more. *)
+let get_string s ?query ?headers ?max ?headers_timeout url =
+  let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
+  return
+    (Result.map (fun (r : string Session.response_of) -> (r.status, r.body)) r)
+
+let post_json s ?headers_timeout url json =
+  let* r = Session.request s ?headers_timeout ~body:(Json json) `POST url in
+  return
+    (Result.map (fun (r : string Session.response_of) -> (r.status, r.body)) r)
+
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 
 let serve_by_host handlers =
@@ -64,13 +81,10 @@ let () =
       in
       let* r =
         Client.with_response client
-          {
-            meth = `PUT;
-            url = "http://sig.example.test:8080/a/./b//c%2Fd?z=1&a=2|3#ignored";
-            headers =
-              [ ("X-Dup", "first"); ("X-Case", "Val"); ("X-Dup", "second") ];
-            body = Stream { length = Some 4L; next };
-          }
+          ~headers:
+            [ ("X-Dup", "first"); ("X-Case", "Val"); ("X-Dup", "second") ]
+          ~body:(Stream { length = Some 4L; next; release = ignore })
+          `PUT "http://sig.example.test:8080/a/./b//c%2Fd?z=1&a=2|3#ignored"
           (fun resp -> Client.Body.to_string resp.body)
       in
       (match r with
@@ -102,12 +116,9 @@ let () =
       let client = make_client ~protocols:[ `Http2_cleartext ] () in
       let* r =
         Client.with_response client
-          {
-            meth = `POST;
-            url = "http://sig.example.test:8080/a/./b//c%2Fd?z=1&a=2|3#frag";
-            headers = [ ("X-Dup", "first"); ("X-Dup", "second") ];
-            body = String "body";
-          }
+          ~headers:[ ("X-Dup", "first"); ("X-Dup", "second") ]
+          ~body:(String "body") `POST
+          "http://sig.example.test:8080/a/./b//c%2Fd?z=1&a=2|3#frag"
           (fun resp -> Client.Body.to_string resp.body)
       in
       (match r with
@@ -159,16 +170,16 @@ let () =
           ~boundary:(fun () -> "TESTBOUND")
           ~now:Vrun.now client
       in
-      let* r1 = Session.get_string s ~query:[ ("q", "a b") ] "items" in
+      let* r1 = get_string s ~query:[ ("q", "a b") ] "items" in
       (match r1 with
       | Ok (st, b) -> print "get_string: %d %s" st b
       | Error e -> print "get_string err: %s" (Session.error_to_string e));
-      let* r2 = Session.post_json s "items" "{\"x\":1}" in
+      let* r2 = post_json s "items" "{\"x\":1}" in
       (match r2 with
       | Ok (st, b) -> print "post_json: %d %s" st b
       | Error e -> print "post_json err: %s" (Session.error_to_string e));
       let* r3 =
-        Session.request s
+        Session.with_response s
           ~body:(Form [ ("k", "v 1") ])
           `POST "form"
           (fun resp ->
@@ -188,7 +199,7 @@ let () =
       | Ok (st, ct, nl, Ok b) -> print "form: %d ct=%s next=%s %s" st ct nl b
       | _ -> print "form err");
       let* r4 =
-        Session.request s
+        Session.with_response s
           ~body:
             (Multipart
                [
@@ -294,7 +305,8 @@ let () =
           ~now:Vrun.now client
       in
       let* r1 =
-        Session.request s ~body:(Json "{}") `POST "/redir-303" (fun resp ->
+        Session.with_response s ~body:(Json "{}") `POST "/redir-303"
+          (fun resp ->
             let* b = Client.Body.to_string resp.body in
             return (resp.url, b))
       in
@@ -303,7 +315,7 @@ let () =
       | Error e -> print "303 err: %s" (Session.error_to_string e)
       | _ -> print "303 body err");
       let* r2 =
-        Session.request s ~body:(Json "{\"a\":1}") `POST "/redir-same"
+        Session.with_response s ~body:(Json "{\"a\":1}") `POST "/redir-same"
           (fun resp ->
             let* b = Client.Body.to_string resp.body in
             return (resp.url, b))
@@ -312,11 +324,11 @@ let () =
       | Ok (url, Ok b) -> print "307 same: url=%s %s" url b
       | Error e -> print "307 err: %s" (Session.error_to_string e)
       | _ -> print "307 body err");
-      let* r3 = Session.get_string s "/loop" in
+      let* r3 = get_string s "/loop" in
       (match r3 with
       | Error e -> print "loop: %s" (Session.error_to_string e)
       | Ok _ -> print "loop unexpected ok");
-      let* r4 = Session.get_string s "/bad-loc" in
+      let* r4 = get_string s "/bad-loc" in
       (match r4 with
       | Error e -> print "bad-loc: %s" (Session.error_to_string e)
       | Ok _ -> print "bad-loc unexpected ok");
@@ -328,8 +340,15 @@ let () =
           return (Some "streamed"))
       in
       let* r5 =
-        Session.request s
-          ~body:(Stream { content_type = "text/plain"; length = Some 8L; next })
+        Session.with_response s
+          ~body:
+            (Stream
+               {
+                 content_type = "text/plain";
+                 length = Some 8L;
+                 next;
+                 release = ignore;
+               })
           `POST "/redir-same"
           (fun resp -> return resp.status)
       in
@@ -373,8 +392,14 @@ let () =
   Vrun.run (fun () ->
       let client = make_client () in
       let s =
-        Session.create ~base_url:"http://flaky.example.test" ~retries:3
-          ~jitter:Fun.id ~now:Vrun.now
+        Session.create ~base_url:"http://flaky.example.test"
+          ~retry:
+            {
+              Httpc_session.default_retry with
+              max_retries = 3;
+              jitter = Some Fun.id;
+            }
+          ~now:Vrun.now
           ~prepare:(fun req ->
             incr prepare_calls;
             return
@@ -387,17 +412,17 @@ let () =
           client
       in
       let t0 = Vrun.now () in
-      let* r1 = Session.get_string s "/flaky-get" in
+      let* r1 = get_string s "/flaky-get" in
       let dt1 = Vrun.now () -. t0 in
       (match r1 with
       | Ok (st, b) -> print "flaky-get: %d %s (dt=%.1fs)" st b dt1
       | Error e -> print "flaky-get err: %s" (Session.error_to_string e));
-      let* r2 = Session.post_json s "/post-503" "{}" in
+      let* r2 = post_json s "/post-503" "{}" in
       (match r2 with
       | Ok (st, b) -> print "post-503 (not retried): %d %s" st b
       | Error e -> print "post-503 err: %s" (Session.error_to_string e));
       let t2 = Vrun.now () in
-      let* r3 = Session.get_string s ~timeout:5. "/long-ra" in
+      let* r3 = get_string s ~headers_timeout:5. "/long-ra" in
       let dt2 = Vrun.now () -. t2 in
       (match r3 with
       | Ok (st, b) -> print "long-ra (skipped): %d %s (dt=%.1fs)" st b dt2
@@ -422,11 +447,18 @@ let () =
   Vrun.run (fun () ->
       let client = make_client () in
       let s =
-        Session.create ~retries:3 ~retry_base:0.5 ~retry_cap:5. ~jitter:Fun.id
+        Session.create
+          ~retry:
+            {
+              Httpc_session.default_retry with
+              max_retries = 3;
+              max_delay = 5.;
+              jitter = Some Fun.id;
+            }
           ~now:Vrun.now client
       in
       let t0 = Vrun.now () in
-      let* r = Session.get_string s "http://recover.example.test/" in
+      let* r = get_string s "http://recover.example.test/" in
       let dt = Vrun.now () -. t0 in
       (match r with
       | Ok (st, b) ->
@@ -481,16 +513,23 @@ let () =
       let s_noredir =
         Session.create ~base_url:"http://edge.example.test"
           ~redirects:{ Redirect.default with max = 0 }
-          ~retries:2 ~retry_base:0.5 ~retry_cap:5. ~jitter:Fun.id ~now:Vrun.now
+          ~retry:
+            {
+              Httpc_session.default_retry with
+              max_retries = 2;
+              max_delay = 5.;
+              jitter = Some Fun.id;
+            }
+          ~now:Vrun.now
           ~headers:[ ("Content-Type", "application/json") ]
           client
       in
-      let* r_302 = Session.get_string s_noredir "/redir" in
+      let* r_302 = get_string s_noredir "/redir" in
       (match r_302 with
       | Ok (st, b) -> print "max=0 returns 302: %d %s" st b
       | Error e -> print "max=0 err: %s" (Session.error_to_string e));
       let t0 = Vrun.now () in
-      let* r_huge = Session.get_string s_noredir "/huge-ra" in
+      let* r_huge = get_string s_noredir "/huge-ra" in
       let dt = Vrun.now () -. t0 in
       (match r_huge with
       | Ok (st, b) ->
@@ -498,7 +537,7 @@ let () =
       | Error e -> print "huge Retry-After err: %s" (Session.error_to_string e));
       (* Form body Content-Type must override session default Content-Type *)
       let* r_form =
-        Session.request s_noredir
+        Session.with_response s_noredir
           ~body:(Form [ ("a", "1") ])
           `POST "/echo-ct"
           (fun resp ->
@@ -511,8 +550,15 @@ let () =
       (* Prepare sees Content-Length: 0 for `Other "PROPFIND" *)
       let saw_cl = ref "-" in
       let s_prep =
-        Session.create ~base_url:"http://edge.example.test" ~retries:2
-          ~retry_base:0.5 ~retry_cap:5. ~jitter:Fun.id ~now:Vrun.now
+        Session.create ~base_url:"http://edge.example.test"
+          ~retry:
+            {
+              Httpc_session.default_retry with
+              max_retries = 2;
+              max_delay = 5.;
+              jitter = Some Fun.id;
+            }
+          ~now:Vrun.now
           ~prepare:(fun req ->
             saw_cl :=
               Option.value
@@ -522,7 +568,7 @@ let () =
           client
       in
       let* _ =
-        Session.request s_prep
+        Session.with_response s_prep
           ~headers:[ ("Content-Length", "999") ]
           (`Other "PROPFIND") "/echo-ct"
           (fun _ -> return ())
@@ -531,19 +577,19 @@ let () =
       (* Permanent local Invalid_request is not retried *)
       let t1 = Vrun.now () in
       let* r_bad =
-        Session.get_string s_prep ~headers:[ ("X-Bad", "a\r\nb") ] "/echo-ct"
+        get_string s_prep ~headers:[ ("X-Bad", "a\r\nb") ] "/echo-ct"
       in
       let dt1 = Vrun.now () -. t1 in
       print "invalid_request not retried: err=%b dt=%.1fs"
         (Result.is_error r_bad) dt1;
       (* timeout=0 fails immediately without hitting server; NaN raises *)
       let before_hits = !hits in
-      let* r_t0 = Session.get_string s_prep ~timeout:0. "/echo-ct" in
+      let* r_t0 = get_string s_prep ~headers_timeout:0. "/echo-ct" in
       print "timeout=0 immediate: err=%b hits_delta=%d" (Result.is_error r_t0)
         (!hits - before_hits);
       let nan_rejected =
         try
-          ignore (Session.get_string s_prep ~timeout:Float.nan "/echo-ct");
+          ignore (get_string s_prep ~headers_timeout:Float.nan "/echo-ct");
           false
         with Invalid_argument _ -> true
       in
@@ -554,7 +600,7 @@ let () =
 
   (* 10. New Layer 1 & Layer 2 APIs: is_retryable_unsent, Body.to_string_prefix,
          Body.is_aborted, deadline, Session.with_, auth `Headers cross-origin
-         stripping, idempotent override + retry-after-ms, max_elapsed, hooks,
+         stripping, idempotent override + retry-after-ms, session_timeout, hooks,
          non-scoped Session.send + Sse. *)
   print "== new client & session APIs";
   Vrun.reset ();
@@ -618,7 +664,9 @@ let () =
       let e_conn =
         { C.sent = false; reused = false; reason = `Connect "refused" }
       in
-      let e_sent = { C.sent = true; reused = false; reason = `Timeout } in
+      let e_sent =
+        { C.sent = true; reused = false; reason = `Timeout `Response }
+      in
       print "retryable_unsent: url=%b conn=%b sent=%b"
         (C.is_retryable_unsent e_url)
         (C.is_retryable_unsent e_conn)
@@ -626,30 +674,22 @@ let () =
 
       (* Body.to_string_prefix + is_aborted *)
       let* r_pref =
-        Client.with_response client
-          {
-            meth = `GET;
-            url = "http://api.example.test/prefix";
-            headers = [];
-            body = Empty;
-          } (fun resp ->
+        Client.with_response client `GET "http://api.example.test/prefix"
+          (fun resp ->
             let* p = Client.Body.to_string_prefix ~max:10 resp.body in
-            return (p, Client.Body.is_aborted resp.body))
+            let* aborted = is_aborted resp.body in
+            return (p, aborted))
       in
       (match r_pref with
       | Ok (Ok (s, trunc), ab) ->
           print "prefix trunc: %S trunc=%b aborted=%b" s trunc ab
       | _ -> print "prefix trunc: err");
       let* r_full =
-        Client.with_response client
-          {
-            meth = `GET;
-            url = "http://api.example.test/prefix";
-            headers = [];
-            body = Empty;
-          } (fun resp ->
+        Client.with_response client `GET "http://api.example.test/prefix"
+          (fun resp ->
             let* p = Client.Body.to_string_prefix ~max:16 resp.body in
-            return (p, Client.Body.is_aborted resp.body))
+            let* aborted = is_aborted resp.body in
+            return (p, aborted))
       in
       (match r_full with
       | Ok (Ok (s, trunc), ab) ->
@@ -658,32 +698,28 @@ let () =
 
       (* Whole-transfer deadline expires during body streaming *)
       let* r_dl =
-        Client.with_response client ~deadline:0.5 ~read_timeout:10.
-          {
-            meth = `GET;
-            url = "http://api.example.test/slow-body";
-            headers = [];
-            body = Empty;
-          } (fun resp -> Client.Body.to_string resp.body)
+        Client.with_response client ~total_timeout:0.5 ~read_timeout:10. `GET
+          "http://api.example.test/slow-body" (fun resp ->
+            Client.Body.to_string resp.body)
       in
       print "deadline during body: %s"
         (match r_dl with
-        | Ok (Error { reason = `Timeout; _ }) -> "timeout"
+        | Ok (Error { reason = `Timeout _; _ }) -> "timeout"
         | _ -> "other");
 
       let s = Session.create ~base_url:"http://api.example.test" client in
-      let* slow = Session.get_string s ~timeout:0.1 "/slow-body" in
+      let* slow = get_string s ~headers_timeout:0.1 "/slow-body" in
       print "body after session timeout: %s"
         (match slow with
         | Ok (_, b) -> b
         | Error e -> Session.error_to_string e);
       let* slow =
-        Session.request s ~timeout:0.1 ~deadline:0.5 `GET "/slow-body"
-          (fun resp -> Client.Body.to_string resp.body)
+        Session.with_response s ~headers_timeout:0.1 ~total_timeout:0.5 `GET
+          "/slow-body" (fun resp -> Client.Body.to_string resp.body)
       in
       print "body with separate deadline: %s"
         (match slow with
-        | Ok (Error { reason = `Timeout; _ }) -> "timeout"
+        | Ok (Error { reason = `Timeout _; _ }) -> "timeout"
         | _ -> "other");
 
       (* Session.with_, auth `Headers cross-origin stripping, hooks, retry-after-ms, idempotent:true *)
@@ -692,7 +728,14 @@ let () =
       let base_s =
         Session.create ~base_url:"http://api.example.test"
           ~auth:(`Headers [ ("X-Api-Key", "secret-key") ])
-          ~retries:2 ~retry_base:0.5 ~retry_cap:5. ~jitter:Fun.id ~now:Vrun.now
+          ~retry:
+            {
+              Httpc_session.default_retry with
+              max_retries = 2;
+              max_delay = 5.;
+              jitter = Some Fun.id;
+            }
+          ~now:Vrun.now
           ~on_response:(fun ~status ~headers:_ ->
             resp_statuses := status :: !resp_statuses)
           client
@@ -705,7 +748,7 @@ let () =
           base_s
       in
       let* r_post =
-        Session.request derived ~idempotent:true `POST "/post-retry-ms"
+        Session.with_response derived ~idempotent:true `POST "/post-retry-ms"
           (fun resp ->
             let* b = Client.Body.to_string resp.body in
             return (resp.status, b))
@@ -719,7 +762,7 @@ let () =
                   (List.rev !retry_log)))
       | _ -> print "post retry-after-ms: err");
       (* Custom auth `Headers stripped on cross-origin redirect *)
-      let* r_red = Session.get_string derived "/redir-custom" in
+      let* r_red = get_string derived "/redir-custom" in
       (match r_red with
       | Ok (st, b) ->
           print "custom auth cross-origin: %d %s leaked=%b derived_kept=%b" st b
@@ -728,7 +771,7 @@ let () =
       | Error e -> print "custom auth err: %s" (Session.error_to_string e));
       (* with_ ~auth:None clears auth for signed URLs *)
       let no_auth = Session.with_ ~auth:None derived in
-      let* _ = Session.get_string no_auth "/landing" in
+      let* _ = get_string no_auth "/landing" in
       print "with_ auth=None: has_key=%b"
         (Headers.mem !other_host_headers "x-api-key");
       print "on_response count: %d" (List.length !resp_statuses);
@@ -762,27 +805,22 @@ let () =
       let* () = io in
       (* Body.set_idle_timeout counts pauses between reads *)
       let* r_idle =
-        Client.send client
-          {
-            meth = `GET;
-            url = "http://api.example.test/slow-body";
-            headers = [];
-            body = Empty;
-          }
+        Client.send client `GET "http://api.example.test/slow-body"
       in
       let* () =
         match r_idle with
         | Ok resp ->
+            let open_before = Client.connections client in
             Client.Body.set_idle_timeout resp.body 0.5;
             let* c1 = Client.Body.next resp.body in
             (* Pause for 0.8s > 0.5s idle timeout without calling Body.next *)
             let* () = Client.Io.sleep client 0.8 in
-            let ab_before_next = Client.Body.is_aborted resp.body in
+            let closed = Client.connections client < open_before in
             let* c2 = Client.Body.next resp.body in
-            print "idle_timeout pause: c1=%b aborted_mid_pause=%b c2=%s"
-              (c1 = Ok (Some "chunk1-")) ab_before_next
+            print "idle_timeout pause: c1=%b closed_mid_pause=%b c2=%s"
+              (c1 = Ok (Some "chunk1-")) closed
               (match c2 with
-              | Error { reason = `Timeout; _ } -> "timeout"
+              | Error { reason = `Timeout _; _ } -> "timeout"
               | _ -> "other");
             return ()
         | Error _ ->
@@ -870,23 +908,23 @@ let () =
             let s =
               Session.create ~base_url:"http://api.test/" ~headers ~auth client
             in
-            let* r = Session.get_string s "/here" in
+            let* r = get_string s "/here" in
             show (name ^ ", base_url") r;
-            let* r = Session.get_string s "http://api.test:80/here" in
+            let* r = get_string s "http://api.test:80/here" in
             show (name ^ ", absolute, same origin") r;
             let* r =
-              Session.get_string s
+              get_string s
                 ~headers:[ ("X-Own-Key", "mine") ]
                 "http://other.test/there"
             in
             show (name ^ ", absolute, elsewhere") r;
             let* r =
-              Session.get_string
+              get_string
                 (Session.with_ ~base_url:None s)
                 "http://other.test/there"
             in
             show (name ^ ", no base_url") r;
-            let* r = Session.get_string (Session.with_ ~redirects s) "/away" in
+            let* r = get_string (Session.with_ ~redirects s) "/away" in
             show (name ^ ", redirect, own policy") r;
             each rest
       in
@@ -950,7 +988,7 @@ let () =
       in
       let get ?(s = s) ?headers label url =
         responses := [];
-        let* r = Session.get_string s ?headers url in
+        let* r = get_string s ?headers url in
         (match r with
         | Ok (st, b) ->
             print "%s: %d [%s] (server said %s)" label st b
@@ -1050,7 +1088,7 @@ let () =
       in
       let post ?(s = s) label path =
         let* r =
-          Session.request s ~body:form `POST path (fun resp ->
+          Session.with_response s ~body:form `POST path (fun resp ->
               let* b = Client.Body.to_string resp.body in
               return (resp.status, Result.value b ~default:"ERR"))
         in
@@ -1128,7 +1166,7 @@ let () =
         | Error e -> print "%s: %s" label (Session.error_to_string e)
       in
       let get s label url =
-        let* r = Session.get_string s url in
+        let* r = get_string s url in
         show label r;
         return ()
       in
@@ -1222,10 +1260,12 @@ let () =
       let cache = Httpc_session.Cache.create () in
       let session () =
         Session.create ~base_url:"http://app.test/"
-          ~cookies:(Cookie.Jar.create ()) ~cache ~retries:1 ~now:Vrun.now client
+          ~cookies:(Cookie.Jar.create ()) ~cache
+          ~retry:{ Httpc_session.default_retry with max_retries = 1 }
+          ~now:Vrun.now client
       in
       let get s label url =
-        let* r = Session.get_string s url in
+        let* r = get_string s url in
         (match r with
         | Ok (st, b) -> print "%s: %d [%s]" label st b
         | Error e -> print "%s: %s" label (Session.error_to_string e));
@@ -1296,7 +1336,7 @@ let () =
         Session.create ~base_url:"http://api.test/" ~prepare:hook client
       in
       let get s label url =
-        let* r = Session.get_string s url in
+        let* r = get_string s url in
         (match r with
         | Ok (st, _) -> print "%s: %d" label st
         | Error e -> print "%s: %s" label (Session.error_to_string e));
@@ -1319,8 +1359,8 @@ let () =
 let () =
   print "== session deadlines";
   let url = "http://api.test/save" in
-  let check label ~connect ~reply ?timeout ?max_elapsed ?(prepare_delay = 0.)
-      ?(queued = false) ~send () =
+  let check label ~connect ~reply ?timeout ?session_timeout
+      ?(prepare_delay = 0.) ?(queued = false) ~send () =
     Vrun.reset ();
     let hits = ref 0 in
     (Vrun.hosts :=
@@ -1357,13 +1397,18 @@ let () =
                 let* () = Client.Io.sleep client prepare_delay in
                 return req)
         in
-        let s = Session.create ?max_elapsed ?prepare client in
+        let s =
+          Session.create ?headers_timeout:session_timeout ?prepare client
+        in
         let first =
-          if queued then Session.get_string s url else return (Ok (200, ""))
+          if queued then get_string s url else return (Ok (200, ""))
         in
         let* r =
           if send then
-            let* r = Session.send s ?timeout ~body:(Json "{}") `POST url in
+            let* r =
+              Session.send s ?headers_timeout:timeout ~body:(Json "{}") `POST
+                url
+            in
             return
               (Result.map
                  (fun (resp : Session.response) ->
@@ -1371,13 +1416,13 @@ let () =
                    resp.status)
                  r)
           else
-            let* r = Session.post_json s ?timeout url "{}" in
+            let* r = post_json s ?headers_timeout:timeout url "{}" in
             return (Result.map fst r)
         in
         print "%s: %s after %gs" label
           (match r with
           | Ok n -> string_of_int n
-          | Error (`Http { reason = `Timeout; sent; _ }) ->
+          | Error (`Http { reason = `Timeout _; sent; _ }) ->
               Printf.sprintf "timeout sent=%b" sent
           | Error e -> Session.error_to_string e)
           (Vrun.now ());
@@ -1389,8 +1434,8 @@ let () =
     Vrun.settle ()
   in
   check "connect, timeout" ~connect:1. ~reply:0. ~timeout:0.1 ~send:false ();
-  check "connect, max_elapsed" ~connect:1. ~reply:0. ~max_elapsed:0.1 ~send:true
-    ();
+  check "connect, session_timeout" ~connect:1. ~reply:0. ~session_timeout:0.1
+    ~send:true ();
   check "queue" ~connect:0. ~reply:1. ~timeout:0.1 ~queued:true ~send:true ();
   check "connect then wait for headers" ~connect:0.2 ~reply:0.2 ~timeout:0.3
     ~send:false ();
@@ -1425,7 +1470,7 @@ let () =
           base
       in
       let get s =
-        let* r = Session.get_string s "/user/" in
+        let* r = get_string s "/user/" in
         print "  got %s"
           (match r with Ok (_, b) -> b | Error e -> Session.error_to_string e);
         return ()
@@ -1476,17 +1521,22 @@ let () =
             in
             return r
           in
-          let s = Session.create ~prepare ~retries:1 client in
+          let s =
+            Session.create ~prepare
+              ~retry:{ Httpc_session.default_retry with max_retries = 1 }
+              client
+          in
           let url = "http://api.test/pay" in
           let body = Session.Json "{}" in
           let* r =
             match how with
             | `Request ->
-                Session.request s ~body ?timeout ~idempotent:true `POST url
-                  (fun r -> return r.status)
+                Session.with_response s ~body ?headers_timeout:timeout
+                  ~idempotent:true `POST url (fun r -> return r.status)
             | `Send ->
                 let* r =
-                  Session.send s ~body ?timeout ~idempotent:true `POST url
+                  Session.send s ~body ?headers_timeout:timeout ~idempotent:true
+                    `POST url
                 in
                 return
                   (Result.map
@@ -1520,3 +1570,315 @@ let () =
     ~timeout:2. ();
   check "a 503, then no connection" ~status:503 ~headers:later
     ~refuse_second:true ()
+
+(* The whole response, its URL after redirects, and its headers from the
+   cache. *)
+let () =
+  print "== Session.request";
+  Vrun.reset ();
+  let app =
+    S.create () (fun req ->
+        return
+          (match req.target with
+          | "/old" -> S.response ~headers:[ ("location", "/new") ] 302 Empty
+          | "/tagged" when Headers.get req.headers "if-none-match" <> None ->
+              S.response ~headers:[ ("etag", "\"1\""); ("x-n", "2") ] 304 Empty
+          | "/tagged" ->
+              S.response
+                ~headers:[ ("etag", "\"1\""); ("x-n", "1") ]
+                200 (String "tagged")
+          | _ -> S.response 404 (String "missing")))
+  in
+  serve_by_host [ ("api.test", app) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let s =
+        Session.create ~base_url:"http://api.test/"
+          ~cache:(Httpc_session.Cache.create ())
+          client
+      in
+      let show path =
+        let* r = Session.request s `GET path in
+        (match r with
+        | Ok r ->
+            print "%s: %d %S from %s, x-n: %s" path r.status r.body r.url
+              (Option.value (Headers.get r.headers "x-n") ~default:"none")
+        | Error e -> print "%s: %s" path (Session.error_to_string e));
+        return ()
+      in
+      let* () = show "/old" in
+      let* () = show "/tagged" in
+      let* () = show "/tagged" in
+      Client.close client;
+      let* () = show "/tagged" in
+      return ());
+  Vrun.settle ()
+
+(* A token for each attempt, sent only where the credentials go. *)
+let () =
+  print "== a bearer token provider";
+  Vrun.reset ();
+  let calls = ref 0 and busy = ref 0 in
+  let auth (req : S.request) =
+    Option.value (Headers.get req.headers "authorization") ~default:"none"
+  in
+  let api =
+    S.create () (fun req ->
+        return
+          (match req.target with
+          | "/busy" when !busy > 0 ->
+              decr busy;
+              print "  503 to %s" (auth req);
+              S.response ~headers:[ ("retry-after", "1") ] 503 Empty
+          | "/away" ->
+              S.response
+                ~headers:[ ("location", "http://other.test/") ]
+                302 Empty
+          | "/dated" ->
+              if Headers.mem req.headers "if-modified-since" then
+                print "  the cache was used";
+              S.response
+                ~headers:[ ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT") ]
+                (if Headers.mem req.headers "if-modified-since" then 304
+                 else 200)
+                (if Headers.mem req.headers "if-modified-since" then Empty
+                 else String (auth req))
+          | _ -> S.response 200 (String (auth req))))
+  in
+  let other =
+    S.create () (fun req -> return (S.response 200 (String (auth req))))
+  in
+  serve_by_host [ ("api.test", api); ("other.test", other) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let token delay () =
+        incr calls;
+        let n = !calls in
+        let* () = Client.Io.sleep client delay in
+        return (Printf.sprintf "t%d" n)
+      in
+      let session delay =
+        Session.create ~base_url:"http://api.test/"
+          ~headers:[ ("Authorization", "default") ]
+          ~cache:(Httpc_session.Cache.create ())
+          ~auth:(`Bearer_provider (token delay))
+          client
+      in
+      let show ?headers ?headers_timeout s url =
+        calls := 0;
+        let* r = Session.request s ?headers ?headers_timeout `GET url in
+        print "%s: %s; calls: %d" url
+          (match r with Ok r -> r.body | Error e -> Session.error_to_string e)
+          !calls;
+        return ()
+      in
+      let s = session 0. in
+      let* () = show s "/" in
+      busy := 1;
+      let* () = show s "/busy" in
+      let* () = show s ~headers:[ ("authorization", "mine") ] "/" in
+      let* () = show s "/away" in
+      let* () = show s "http://other.test/direct" in
+      (* Without an [ETag], the cache cannot tell the users apart. *)
+      let* () = show s "/dated" in
+      let* () = show s "/dated" in
+      let* () = show (session 5.) ~headers_timeout:1. "/" in
+      Client.close client;
+      return ());
+  Vrun.settle ()
+
+(* [release] is called once, also when the client never has the stream. *)
+let () =
+  print "== the release of a session's stream";
+  Vrun.reset ();
+  let app =
+    S.create () (fun req ->
+        let* body = S.Body.to_string req.body in
+        return
+          (if req.target = "/moved" then
+             S.response ~headers:[ ("location", "/") ] 307 Empty
+           else
+             S.response 200
+               (String (match body with Ok s -> s | Error _ -> "?"))))
+  in
+  serve_by_host [ ("api.test", app) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let replace (r : Session.request) =
+        return { r with body = `String "replaced" }
+      and slow (r : Session.request) =
+        let* () = Client.Io.sleep client 5. in
+        return r
+      and failing _ = Vrun.fail (Failure "prepare") in
+      let run label ?prepare ?headers_timeout url =
+        let one how call =
+          let released = ref 0 and left = ref 1 in
+          let body =
+            Session.stream ~content_type:"text/plain"
+              ~release:(fun () -> incr released)
+              (fun () ->
+                decr left;
+                return (if !left < 0 then None else Some "streamed"))
+          in
+          let s = Session.create ?prepare client in
+          let* r =
+            Vrun.catch
+              (fun () ->
+                let* r = call s body in
+                return
+                  (match r with
+                  | Ok s -> s
+                  | Error e -> Session.error_to_string e))
+              (fun e -> return (Printexc.to_string e))
+          in
+          print "%s, %s: %s; released: %d" label how r !released;
+          return ()
+        in
+        let* () =
+          one "request" (fun s body ->
+              let* r = Session.request s ~body ?headers_timeout `POST url in
+              return
+                (Result.map (fun (r : string Session.response_of) -> r.body) r))
+        in
+        one "send" (fun s body ->
+            let* r = Session.send s ~body ?headers_timeout `POST url in
+            match r with
+            | Error e -> return (Error e)
+            | Ok r ->
+                let* b = Client.Body.to_string r.body in
+                return (Result.map_error (fun e -> `Http e) b))
+      in
+      let url = "http://api.test/" in
+      let* () = run "sent" url in
+      let* () = run "no such URL" "nowhere" in
+      let* () = run "redirected" "http://api.test/moved" in
+      let* () = run "replaced" ~prepare:replace url in
+      let* () = run "prepare fails" ~prepare:failing url in
+      let* () = run "prepare is slow" ~prepare:slow ~headers_timeout:1. url in
+      let* () = run "refused" "http://nobody.test/" in
+      Client.close client;
+      return ());
+  Vrun.settle ()
+
+(* A multipart body sent piece by piece is the one that [Multipart] encodes,
+   and each part is released once, when it ends. *)
+let () =
+  print "== a streamed multipart body";
+  Vrun.reset ();
+  let app =
+    S.create () (fun req ->
+        let* body = S.Body.to_string req.body in
+        let header name =
+          Option.value (Headers.get req.headers name) ~default:"none"
+        in
+        return
+          (S.response 200
+             (String
+                (match body with
+                | Error _ -> "no body"
+                | Ok body ->
+                    let parts =
+                      match Multipart.parse ~boundary:"XX" body with
+                      | Error m -> m
+                      | Ok parts ->
+                          String.concat "; "
+                            (List.map
+                               (fun (p : Multipart.part) ->
+                                 Printf.sprintf "%s %s %s %S" p.name
+                                   (Option.value p.filename ~default:"-")
+                                   (Option.value p.content_type ~default:"-")
+                                   p.data)
+                               parts)
+                    in
+                    let same =
+                      match Multipart.parse ~boundary:"XX" body with
+                      | Ok parts ->
+                          snd (Multipart.encode ~boundary:"XX" parts) = body
+                      | Error _ -> false
+                    in
+                    Printf.sprintf "%s, length %s (%b), as encode: %b: %s"
+                      (header "content-type") (header "content-length")
+                      (header "content-length"
+                      = string_of_int (String.length body))
+                      same parts))))
+  in
+  serve_by_host [ ("api.test", app) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let s = Session.create ~boundary:(fun () -> "XX") client in
+      let run label ?(content_type = "text/plain") ?(url = "http://api.test/")
+          ~length pieces =
+        let log = ref [] in
+        let part name : Session.stream_part =
+          let left = ref pieces in
+          let next () =
+            match !left with
+            | [] -> return None
+            | p :: rest ->
+                left := rest;
+                log := (name ^ ":" ^ p) :: !log;
+                return (Some p)
+          in
+          {
+            name;
+            filename = Some (name ^ ".txt");
+            content_type = Some content_type;
+            data =
+              Data_stream
+                {
+                  length;
+                  next;
+                  release = (fun () -> log := (name ^ " released") :: !log);
+                };
+          }
+        in
+        let* r =
+          Vrun.catch
+            (fun () ->
+              let* r =
+                Session.request s
+                  ~body:
+                    (Multipart_stream
+                       [
+                         part "a";
+                         {
+                           name = "note";
+                           filename = None;
+                           content_type = None;
+                           data = Data "hi";
+                         };
+                         part "b";
+                       ])
+                  `POST url
+              in
+              return
+                (match r with
+                | Ok r -> r.body
+                | Error e -> Session.error_to_string e))
+            (fun e -> return (Printexc.to_string e))
+        in
+        print "%s: %s" label r;
+        print "  %s" (String.concat ", " (List.rev !log));
+        return ()
+      in
+      let* () = run "lengths known" ~length:(Some 5L) [ "one"; "tw" ] in
+      let* () = run "no length" ~length:None [ "one"; ""; "two" ] in
+      let* () = run "empty" ~length:(Some 0L) [] in
+      let* () = run "too long" ~length:(Some 2L) [ "one" ] in
+      let* () = run "too short" ~length:(Some 9L) [ "one" ] in
+      let* () =
+        run "refused" ~url:"http://nobody.test/" ~length:None [ "one" ]
+      in
+      let* () = run "not valid" ~content_type:"a\nb" ~length:None [ "one" ] in
+      (* The helpers also take a whole response. *)
+      let* r = Session.request s `GET "http://api.test/" in
+      (match r with
+      | Ok r ->
+          print "helpers: %s, %b, %d links"
+            (Option.value (Session.header r "Content-Length") ~default:"none")
+            (Session.content_type r = None)
+            (List.length (Session.links r))
+      | Error e -> print "%s" (Session.error_to_string e));
+      Client.close client;
+      return ());
+  Vrun.settle ()

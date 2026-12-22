@@ -11,7 +11,15 @@ let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
 let handler ~on_slow (req : Httpd_lwt_ssl.request) =
-  let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
+  let local =
+    match req.peer with
+    | Some (Unix.ADDR_INET (a, _)) -> a = Unix.inet_addr_loopback
+    | _ -> false
+  in
+  let tag =
+    Printf.sprintf "%s https=%b peer=%b" (proto_str req.protocol) req.https
+      local
+  in
   match req.target with
   | "/slow" ->
       on_slow ();
@@ -56,7 +64,7 @@ let handler ~on_slow (req : Httpd_lwt_ssl.request) =
 
 let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_lwt_ssl.Empty) client
     url =
-  let* r = Httpc_lwt_ssl.send client { meth; url; headers; body } in
+  let* r = Httpc_lwt_ssl.send client ~headers ~body meth url in
   match r with
   | Error { reason = `Connect _; _ } ->
       print "err: connect failed";
@@ -181,15 +189,7 @@ let main ca_file cert_file key_file =
                 }
               ()
           in
-          let* r =
-            Httpc_lwt_ssl.send c
-              {
-                meth = `GET;
-                url = "https://example.test/";
-                headers = [];
-                body = Empty;
-              }
-          in
+          let* r = Httpc_lwt_ssl.send c `GET "https://example.test/" in
           (match r with
           | Ok resp -> print "%s: %d" label resp.status
           | Error e ->
@@ -296,13 +296,8 @@ let main ca_file cert_file key_file =
         let* () = wait_conns server 1 100 in
         print "while handshaking: conns=%d" (Httpd_lwt_ssl.connections server);
         let* r =
-          Httpc_lwt_ssl.send c
-            {
-              meth = `GET;
-              url = Printf.sprintf "https://127.0.0.1:%d/excess" port;
-              headers = [];
-              body = Empty;
-            }
+          Httpc_lwt_ssl.send c `GET
+            (Printf.sprintf "https://127.0.0.1:%d/excess" port)
         in
         (match r with
         | Error _ -> print "excess rejected"
@@ -353,13 +348,8 @@ let main ca_file cert_file key_file =
           loop ()
         in
         let* r =
-          Httpc_lwt_ssl.upgrade c ~protocol:"websocket"
-            {
-              meth = `GET;
-              url = Printf.sprintf "wss://127.0.0.1:%d/ws" port;
-              headers = [];
-              body = Empty;
-            }
+          Httpc_lwt_ssl.upgrade c ~protocol:"websocket" `GET
+            (Printf.sprintf "wss://127.0.0.1:%d/ws" port)
         in
         let* () =
           match r with
@@ -408,9 +398,7 @@ let main ca_file cert_file key_file =
           ()
       in
       let fetch_otls url =
-        let* r =
-          Httpc_lwt.send c { meth = `GET; url; headers = []; body = Empty }
-        in
+        let* r = Httpc_lwt.send c `GET url in
         match r with
         | Error e ->
             print "err: %s" (C.error_to_string e);
@@ -489,7 +477,7 @@ let test_accept_errors () =
   let errors = ref 0 in
   let server =
     Httpd_lwt_ssl.create
-      ~on_error:(fun _ -> incr errors)
+      ~on_error:(fun _ _ _ -> incr errors)
       (fun _ ->
         Lwt.return (Httpd_lwt_ssl.response 200 (String "accepted at last")))
   in
@@ -502,15 +490,7 @@ let test_accept_errors () =
   Unix.dup2 ~cloexec:true s udp;
   Unix.close s;
   let c = Httpc_lwt.create () in
-  let* r =
-    Httpc_lwt.send c
-      {
-        meth = `GET;
-        url = Printf.sprintf "http://127.0.0.1:%d/" p;
-        headers = [];
-        body = Empty;
-      }
-  in
+  let* r = Httpc_lwt.send c `GET (Printf.sprintf "http://127.0.0.1:%d/" p) in
   let* () =
     match r with
     | Error e ->

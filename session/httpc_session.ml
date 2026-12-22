@@ -68,6 +68,16 @@ module Cache = struct
            (String.concat "\n" (List.map (fun (k, v) -> k ^ ": " ^ v) hs)))
 end
 
+type retry = {
+  max_retries : int;
+  initial_delay : float;
+  max_delay : float;
+  jitter : (float -> float) option;
+}
+
+let default_retry =
+  { max_retries = 2; initial_delay = 0.5; max_delay = 30.; jitter = None }
+
 module Make (C : Httpc.Client.S) = struct
   let return = C.Io.return
   let ( let* ) = C.Io.bind
@@ -75,6 +85,7 @@ module Make (C : Httpc.Client.S) = struct
   type auth =
     [ `Basic of string * string
     | `Bearer of string
+    | `Bearer_provider of unit -> string C.io
     | `Headers of (string * string) list ]
 
   type prepared_body =
@@ -97,11 +108,8 @@ module Make (C : Httpc.Client.S) = struct
     auth : auth option;
     cookies : Cookie.Jar.jar option;
     redirects : Redirect.policy;
-    retries : int;
-    retry_base : float;
-    retry_cap : float;
-    max_elapsed : float option;
-    jitter : (float -> float) option;
+    retry : retry;
+    headers_timeout : float option;
     now : unit -> float;
     boundary : unit -> string;
     custom_boundary : bool;
@@ -135,32 +143,36 @@ module Make (C : Httpc.Client.S) = struct
                 (Printf.sprintf
                    "Httpc_session: invalid auth header value for %S" k))
           hs
-    | Some (`Basic _ | `Bearer _) | None -> ()
+    | Some (`Basic _ | `Bearer _ | `Bearer_provider _) | None -> ()
 
-  let validate_params ~redirects ~retries ~retry_base ~retry_cap ~max_elapsed
-      ~auth =
+  let validate_params ~redirects ~retry ~headers_timeout ~auth =
     if redirects.Redirect.max < 0 then
       invalid_arg "Httpc_session: redirects.max must be non-negative";
-    if retries < 0 then
-      invalid_arg "Httpc_session: retries must be non-negative";
-    if (not (Float.is_finite retry_base)) || retry_base < 0. then
-      invalid_arg "Httpc_session: retry_base must be finite and non-negative";
-    if (not (Float.is_finite retry_cap)) || retry_cap < 0. || retry_cap >= 1e9
+    if retry.max_retries < 0 then
+      invalid_arg "Httpc_session: retry.max_retries must be non-negative";
+    if (not (Float.is_finite retry.initial_delay)) || retry.initial_delay < 0.
     then
       invalid_arg
-        "Httpc_session: retry_cap must be finite, non-negative, and < 1e9";
-    (match max_elapsed with
+        "Httpc_session: retry.initial_delay must be finite and non-negative";
+    if
+      (not (Float.is_finite retry.max_delay))
+      || retry.max_delay < 0. || retry.max_delay >= 1e9
+    then
+      invalid_arg
+        "Httpc_session: retry.max_delay must be finite, non-negative, and <\n\
+        \        1e9";
+    (match headers_timeout with
     | Some d when (not (Float.is_finite d)) || d < 0. ->
-        invalid_arg "Httpc_session: max_elapsed must be finite and non-negative"
+        invalid_arg
+          "Httpc_session: headers_timeout must be finite and non-negative"
     | _ -> ());
     validate_auth auth
 
   let create ?base_url ?(headers = []) ?auth ?cookies
-      ?(redirects = Redirect.default) ?(retries = 2) ?(retry_base = 0.5)
-      ?(retry_cap = 30.) ?max_elapsed ?jitter ?(now = Unix.gettimeofday)
-      ?boundary ?on_response ?on_retry ?prepare ?cache client =
-    validate_params ~redirects ~retries ~retry_base ~retry_cap ~max_elapsed
-      ~auth;
+      ?(redirects = Redirect.default) ?(retry = default_retry) ?headers_timeout
+      ?(now = Unix.gettimeofday) ?boundary ?on_response ?on_retry ?prepare
+      ?cache client =
+    validate_params ~redirects ~retry ~headers_timeout ~auth;
     let custom_boundary, boundary =
       match boundary with
       | Some b -> (true, b)
@@ -173,11 +185,8 @@ module Make (C : Httpc.Client.S) = struct
       auth;
       cookies;
       redirects;
-      retries;
-      retry_base;
-      retry_cap;
-      max_elapsed;
-      jitter;
+      retry;
+      headers_timeout;
       now;
       boundary;
       custom_boundary;
@@ -192,8 +201,8 @@ module Make (C : Httpc.Client.S) = struct
     | None, x | x, None -> x
     | Some f, Some g -> Some (combine f g)
 
-  let with_ ?base_url ?headers ?auth ?redirects ?retries ?retry_base ?retry_cap
-      ?max_elapsed ?on_response ?on_retry ?prepare ?cache t =
+  let with_ ?base_url ?headers ?auth ?redirects ?retry ?headers_timeout
+      ?on_response ?on_retry ?prepare ?cache t =
     let base_url = Option.value base_url ~default:t.base_url in
     let headers =
       match headers with
@@ -202,12 +211,11 @@ module Make (C : Httpc.Client.S) = struct
     in
     let auth = Option.value auth ~default:t.auth in
     let redirects = Option.value redirects ~default:t.redirects in
-    let retries = Option.value retries ~default:t.retries in
-    let retry_base = Option.value retry_base ~default:t.retry_base in
-    let retry_cap = Option.value retry_cap ~default:t.retry_cap in
-    let max_elapsed = Option.value max_elapsed ~default:t.max_elapsed in
-    validate_params ~redirects ~retries ~retry_base ~retry_cap ~max_elapsed
-      ~auth;
+    let retry = Option.value retry ~default:t.retry in
+    let headers_timeout =
+      Option.value headers_timeout ~default:t.headers_timeout
+    in
+    validate_params ~redirects ~retry ~headers_timeout ~auth;
     let on_response =
       chain_opt
         (fun f g ~status ~headers ->
@@ -230,15 +238,28 @@ module Make (C : Httpc.Client.S) = struct
       headers;
       auth;
       redirects;
-      retries;
-      retry_base;
-      retry_cap;
-      max_elapsed;
+      retry;
+      headers_timeout;
       on_response;
       on_retry;
       prepare;
       cache;
     }
+
+  type part_data =
+    | Data of string
+    | Data_stream of {
+        length : int64 option;
+        next : unit -> string option C.io;
+        release : unit -> unit;
+      }
+
+  type stream_part = {
+    name : string;
+    filename : string option;
+    content_type : string option;
+    data : part_data;
+  }
 
   type body =
     | Empty
@@ -246,18 +267,25 @@ module Make (C : Httpc.Client.S) = struct
     | Form of (string * string) list
     | Json of string
     | Multipart of Multipart.part list
+    | Multipart_stream of stream_part list
     | Stream of {
         content_type : string;
         length : int64 option;
         next : unit -> string option C.io;
+        release : unit -> unit;
       }
 
-  type response = {
+  let stream ~content_type ?length ?(release = ignore) next =
+    Stream { content_type; length; next; release }
+
+  type 'body response_of = {
     status : int;
     headers : (string * string) list;
-    body : C.Body.t;
+    body : 'body;
     url : string;
   }
+
+  type response = C.Body.t response_of
 
   type error =
     [ `Http of Httpc.Client.error
@@ -280,6 +308,97 @@ module Make (C : Httpc.Client.S) = struct
     in
     try_draw 16
 
+  (* [release], to call once. What it raises goes to the client's
+     [on_error]. *)
+  let once t release =
+    let called = ref false in
+    fun () ->
+      if not !called then (
+        called := true;
+        try release () with e -> C.Io.report t.client e)
+
+  (* The parts, one after the other. Each is released after its last piece,
+     and those left when the client is done with the whole. *)
+  let multipart_stream t parts =
+    let parts =
+      List.map
+        (fun part ->
+          match part.data with
+          | Data _ -> (part, ignore)
+          | Data_stream { release; _ } -> (part, once t release))
+        parts
+    in
+    let release () = List.iter (fun (_, release) -> release ()) parts in
+    let build () =
+      let boundary = t.boundary () in
+      let content_type = Multipart.content_type ~boundary in
+      let segments =
+        List.concat_map
+          (fun ((part : stream_part), release) ->
+            let header =
+              Multipart.part_header ~boundary ?filename:part.filename
+                ?content_type:part.content_type part.name
+            in
+            [
+              `Text header;
+              (match part.data with
+              | Data s -> `Text s
+              | Data_stream { length; next; _ } ->
+                  Option.iter
+                    (fun n ->
+                      if n < 0L then
+                        invalid_arg "Httpc_session: a negative part length")
+                    length;
+                  `Data (part.name, length, next, release));
+              `Text Multipart.part_end;
+            ])
+          parts
+        @ [ `Text (Multipart.closing ~boundary) ]
+      in
+      let length =
+        List.fold_left
+          (fun total segment ->
+            match (total, segment) with
+            | Some total, `Text s ->
+                Some (Int64.add total (Int64.of_int (String.length s)))
+            | Some total, `Data (_, Some n, _, _) -> Some (Int64.add total n)
+            | None, _ | _, `Data (_, None, _, _) -> None)
+          (Some 0L) segments
+      in
+      let left = ref segments and written = ref 0L in
+      let wrong_length name what =
+        C.Io.fail
+          (Failure
+             (Printf.sprintf "the part %S is %s than its length" name what))
+      in
+      let rec next () =
+        match !left with
+        | [] -> return None
+        | `Text s :: rest ->
+            left := rest;
+            return (Some s)
+        | `Data (name, length, next_piece, release) :: rest -> (
+            let* piece = next_piece () in
+            match (piece, length) with
+            | Some s, _ -> (
+                written := Int64.add !written (Int64.of_int (String.length s));
+                match length with
+                | Some n when !written > n -> wrong_length name "longer"
+                | _ -> return piece)
+            | None, Some n when !written < n -> wrong_length name "shorter"
+            | None, _ ->
+                release ();
+                written := 0L;
+                left := rest;
+                next ())
+      in
+      Stream { content_type; length; next; release }
+    in
+    try build ()
+    with e ->
+      release ();
+      raise e
+
   let encode_body t = function
     | Empty -> (`Empty, None)
     | String { content_type; data } -> (`String data, Some content_type)
@@ -288,15 +407,44 @@ module Make (C : Httpc.Client.S) = struct
     | Multipart parts ->
         let ct, data = encode_multipart t parts in
         (`String data, Some ct)
-    | Stream { content_type; length; next } ->
+    | Multipart_stream _ -> assert false (* a [Stream]: see [releasing] *)
+    | Stream { content_type; length; next; release = _ } ->
         (`Stream (length, next), Some content_type)
 
   let is_stream = function `Stream _ -> true | `Empty | `String _ -> false
 
-  let to_client_body : prepared_body -> C.body = function
-    | `Empty -> C.Empty
-    | `String s -> C.String s
-    | `Stream (length, next) -> C.Stream { length; next }
+  (* [release] is that of the call's own body, if it is a stream. The client
+     calls it, unless [prepare] put another body in its place. *)
+  let to_client_body ~release : prepared_body -> C.body = function
+    | `Empty ->
+        release ();
+        C.Empty
+    | `String s ->
+        release ();
+        C.String s
+    | `Stream (length, next) -> C.Stream { length; next; release }
+
+  (* Runs a call, and calls its body's [release] once if the client does not:
+     when the call fails before the client has the request, for instance. With
+     a response, the client calls it when the response ends. *)
+  let releasing t body f =
+    let body =
+      match body with
+      | Multipart_stream parts -> multipart_stream t parts
+      | body -> body
+    in
+    match body with
+    | Empty | String _ | Form _ | Json _ | Multipart _ | Multipart_stream _ ->
+        f ~release:ignore body
+    | Stream { release; _ } ->
+        let release = once t release in
+        let responded = ref false in
+        C.Io.protect
+          (fun () ->
+            let* r = f ~release body in
+            responded := Result.is_ok r;
+            return r)
+          ~finally:(fun () -> if not !responded then release ())
 
   (* Mirrors Httpc.Client.no_content_expected so [prepare] sees the exact
      Content-Length header httpc will put on the wire. *)
@@ -330,7 +478,7 @@ module Make (C : Httpc.Client.S) = struct
 
   let auth_header_names = function
     | Some (`Headers hs) -> List.map (fun (k, _) -> String.lowercase_ascii k) hs
-    | Some (`Basic _ | `Bearer _) -> [ "authorization" ]
+    | Some (`Basic _ | `Bearer _ | `Bearer_provider _) -> [ "authorization" ]
     | None -> []
 
   (* Whatever the redirect policy's [credentials], which may be a list of the
@@ -362,29 +510,34 @@ module Make (C : Httpc.Client.S) = struct
   let trusted t url =
     match t.base_url with None -> true | Some base -> Url.same_origin base url
 
-  let setup_call t ~query ~headers ~body ~timeout ~deadline ~target =
-    (match timeout with
-    | Some d when (not (Float.is_finite d)) || d < 0. ->
-        invalid_arg "Httpc_session: timeout must be finite and non-negative"
-    | _ -> ());
-    (match deadline with
-    | Some d when (not (Float.is_finite d)) || d < 0. ->
-        invalid_arg "Httpc_session: deadline must be finite and non-negative"
-    | _ -> ());
+  let setup_call t ~query ~headers ~body ~headers_timeout ~total_timeout ~target
+      =
+    let check name = function
+      (* The negation: [nan] fails too. *)
+      | Some d when not (d >= 0. && d < 1e9) ->
+          invalid_arg
+            ("Httpc_session: " ^ name
+           ^ " must be a duration in seconds, non-negative and < 1e9")
+      | _ -> ()
+    in
+    check "headers_timeout" headers_timeout;
+    check "total_timeout" total_timeout;
     let start_mono = C.Io.now () in
     let min_opt a b =
       match (a, b) with
       | None, x | x, None -> x
       | Some x, Some y -> Some (Float.min x y)
     in
-    let effective_budget = min_opt (min_opt timeout deadline) t.max_elapsed in
+    let effective_budget =
+      min_opt (min_opt headers_timeout total_timeout) t.headers_timeout
+    in
     let remaining_budget () =
       match effective_budget with
       | None -> None
       | Some d -> Some (Float.max 0. (d -. (C.Io.now () -. start_mono)))
     in
-    let remaining_deadline () =
-      match deadline with
+    let remaining_total () =
+      match total_timeout with
       | None -> None
       | Some d -> Some (Float.max 0. (d -. (C.Io.now () -. start_mono)))
     in
@@ -427,9 +580,15 @@ module Make (C : Httpc.Client.S) = struct
                   ~defaults:[ ("Authorization", Auth.bearer tok) ]
                   h
             | Some (`Headers hs) -> Headers.with_defaults ~defaults:hs h
+            | Some (`Bearer_provider _) -> h (* at each attempt *)
           in
           let defaults =
-            if trusted then t.headers
+            if trusted then
+              match t.auth with
+              | Some (`Bearer_provider _) ->
+                  (* As the other credentials, the token replaces them. *)
+                  Headers.remove t.headers "authorization"
+              | _ -> t.headers
             else
               List.filter
                 (fun (k, _) -> not (Redirect.is_credential t.redirects k))
@@ -441,7 +600,7 @@ module Make (C : Httpc.Client.S) = struct
           ( initial_url,
             initial_headers,
             initial_body,
-            remaining_deadline,
+            remaining_total,
             remaining_budget )
 
   let notify_response t (resp : C.response) =
@@ -502,17 +661,19 @@ module Make (C : Httpc.Client.S) = struct
     | Ok None ->
         let is_retryable_status =
           (resp.status = 429 || resp.status = 503)
-          && attempt < t.retries && idempotent
+          && attempt < t.retry.max_retries
+          && idempotent
           && not (is_stream orig_body)
         in
         if is_retryable_status then
           let ra = Retry.retry_after_headers ~now:(t.now ()) resp.headers in
           let wait =
-            Retry.delay ?jitter:t.jitter ?retry_after:ra ~initial:t.retry_base
-              ~max_delay:t.retry_cap (attempt + 1)
+            Retry.delay ?jitter:t.retry.jitter ?retry_after:ra
+              ~initial:t.retry.initial_delay ~max_delay:t.retry.max_delay
+              (attempt + 1)
           in
           let within_budget =
-            Float.is_finite wait && wait <= t.retry_cap
+            Float.is_finite wait && wait <= t.retry.max_delay
             &&
             match remaining_budget () with
             | None -> true
@@ -525,17 +686,17 @@ module Make (C : Httpc.Client.S) = struct
       (e : Httpc.Client.error) =
     let retryable =
       (Httpc.Client.is_retryable_unsent e || e.reason = `Refused)
-      && attempt < t.retries
+      && attempt < t.retry.max_retries
       && not (is_stream orig_body)
     in
     if not retryable then None
     else
       let wait =
-        Retry.backoff ?jitter:t.jitter ~initial:t.retry_base
-          ~max_delay:t.retry_cap (attempt + 1)
+        Retry.backoff ?jitter:t.retry.jitter ~initial:t.retry.initial_delay
+          ~max_delay:t.retry.max_delay (attempt + 1)
       in
       let within_budget =
-        Float.is_finite wait && wait <= t.retry_cap
+        Float.is_finite wait && wait <= t.retry.max_delay
         &&
         match remaining_budget () with
         | None -> true
@@ -556,6 +717,11 @@ module Make (C : Httpc.Client.S) = struct
     Option.bind t.cookies (fun jar ->
         Cookie.Jar.header jar ~now:(t.now ()) ~url)
 
+  (* Where the session sends its own credentials: the origin of [base_url], and
+     not past a redirect to another origin. *)
+  let credentials_go t ~initial_url ~via ~url =
+    trusted t initial_url && via <> Crossed && Url.same_origin initial_url url
+
   let before_prepare t ~initial_url ~via ~meth ~url ~headers ~cookie ~body =
     let hdrs_with_cookies =
       match cookie with
@@ -568,11 +734,7 @@ module Make (C : Httpc.Client.S) = struct
       url;
       headers = finalize_headers_for_prepare ~meth ~url ~body hdrs_with_cookies;
       body;
-      (* Where the session sends its own credentials: the origin of
-         [base_url], and not past a redirect to another origin. *)
-      trusted =
-        trusted t initial_url && via <> Crossed
-        && Url.same_origin initial_url url;
+      trusted = credentials_go t ~initial_url ~via ~url;
     }
 
   (* [sent]: whether an earlier attempt was. The server may have processed that
@@ -581,7 +743,8 @@ module Make (C : Httpc.Client.S) = struct
     Error (`Http { e with sent = sent || e.sent })
 
   let timeout_error ~sent =
-    Error (`Http { Httpc.Client.sent; reused = false; reason = `Timeout })
+    Error
+      (`Http { Httpc.Client.sent; reused = false; reason = `Timeout `Prepare })
 
   (* What a stored response needs: the jar's cookies that its key holds, and
      its validators. They go with the request only as long as it is the one
@@ -600,48 +763,124 @@ module Make (C : Httpc.Client.S) = struct
       | Some c when via = Call && c.for_cookie = cookie -> (true, c.validators)
       | _ -> (false, [])
     in
-    let request headers =
-      before_prepare t ~initial_url ~via ~meth ~url ~headers ~cookie ~body
-    in
-    let pre =
-      request (if validators = [] then headers else headers @ validators)
-    in
-    let prepare hook =
-      let* (r : request) = hook pre in
-      let unchanged name =
-        Headers.get_all r.headers name = Headers.get_all pre.headers name
+    let run ~headers hook =
+      let request headers =
+        before_prepare t ~initial_url ~via ~meth ~url ~headers ~cookie ~body
       in
-      if not described then return (r, false)
-      else if r.url <> pre.url || r.meth <> pre.meth || not (unchanged "host")
-      then
-        (* A validator belongs to just one resource. If the hook changed
-           it, start again without the validator, so a signature still
-           covers exactly the headers we send. *)
-        if validators = [] then return (r, false)
-        else
-          let* r = hook (request headers) in
-          return (r, false)
-      else return (r, unchanged "if-none-match" && unchanged "if-modified-since")
+      let pre =
+        request (if validators = [] then headers else headers @ validators)
+      in
+      match hook with
+      | None -> return (pre, described)
+      | Some hook ->
+          let* (r : request) = hook pre in
+          let unchanged name =
+            Headers.get_all r.headers name = Headers.get_all pre.headers name
+          in
+          if not described then return (r, false)
+          else if
+            r.url <> pre.url || r.meth <> pre.meth || not (unchanged "host")
+          then
+            (* A validator belongs to just one resource. If the hook changed
+               it, start again without the validator, so a signature still
+               covers exactly the headers we send. *)
+            if validators = [] then return (r, false)
+            else
+              let* r = hook (request headers) in
+              return (r, false)
+          else
+            return
+              (r, unchanged "if-none-match" && unchanged "if-modified-since")
     in
-    match (remaining_budget (), t.prepare) with
-    | _, None -> return (`Ok (pre, described))
+    (* The token, where the session sends its credentials, unless the call has
+       an [Authorization] of its own. *)
+    let provider =
+      match t.auth with
+      | Some (`Bearer_provider token)
+        when credentials_go t ~initial_url ~via ~url
+             && not (Headers.mem headers "authorization") ->
+          Some token
+      | _ -> None
+    in
+    let prepare () =
+      match provider with
+      | None -> run ~headers t.prepare
+      | Some token ->
+          let* token = token () in
+          run
+            ~headers:(Headers.set headers "Authorization" (Auth.bearer token))
+            t.prepare
+    in
+    match remaining_budget () with
     (* Io.with_timeout accepts finite durations below 1e9 seconds. *)
-    | Some d, Some hook when d < 1e9 ->
-        C.Io.with_timeout t.client d (fun () -> prepare hook)
-    | _, Some hook ->
-        let* v = prepare hook in
+    | Some d
+      when d < 1e9 && (Option.is_some provider || Option.is_some t.prepare) ->
+        C.Io.with_timeout t.client d prepare
+    | _ ->
+        let* v = prepare () in
         return (`Ok v)
 
-  (* [f] is told whether the response is to the request that [conditional]
+  (* What an attempt leads to. *)
+  type 'a outcome =
+    [ `Done of ('a, error) result
+    | `Redirect of prepared_body Redirect.request * prepared_body
+    | `Retry of float ]
+
+  (* How an attempt is sent, and who frees its response. *)
+  type 'a exchange =
+    headers_timeout:float option ->
+    total_timeout:float option ->
+    idempotent:bool ->
+    headers:(string * string) list ->
+    body:C.body ->
+    Method.t ->
+    string ->
+    (C.response -> 'a outcome C.io) ->
+    ('a outcome, Httpc.Client.error) result C.io
+
+  (* The response is freed once it is handled. *)
+  let scoped t ?attempt_timeout ?response_timeout ?read_timeout ?decompress () :
+      _ exchange =
+   fun ~headers_timeout ~total_timeout ~idempotent ~headers ~body meth url
+       handle ->
+    C.with_response t.client ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?total_timeout ~idempotent ?decompress ~headers ~body meth
+      url handle
+
+  (* The final response goes to the caller, who frees it. The others are
+     aborted. *)
+  let handed_over t ?attempt_timeout ?response_timeout ?read_timeout ?decompress
+      () : _ exchange =
+   fun ~headers_timeout ~total_timeout ~idempotent ~headers ~body meth url
+       handle ->
+    let* r =
+      C.send t.client ?attempt_timeout ?headers_timeout ?response_timeout
+        ?read_timeout ?total_timeout ~idempotent ?decompress ~headers ~body meth
+        url
+    in
+    match r with
+    | Error e -> return (Error e)
+    | Ok resp ->
+        let kept = ref false in
+        C.Io.protect
+          (fun () ->
+            let* outcome = handle resp in
+            (match outcome with `Done (Ok _) -> kept := true | _ -> ());
+            return (Ok outcome))
+          ~finally:(fun () -> if not !kept then C.Body.abort resp.body)
+
+  (* The attempts of a call: its redirects and its retries. [f] gets the final
+     response, and is told whether it answers the request that [conditional]
      describes. *)
-  let request_conditional t ?idempotent ?decompress ?conditional meth setup f =
+  let run t ?idempotent ?conditional ~release ~(exchange : _ exchange) meth
+      setup f =
     match setup with
     | Error _ as e -> return e
     | Ok
         ( initial_url,
           initial_headers,
           initial_body,
-          remaining_deadline,
+          remaining_total,
           remaining_budget ) ->
         let rec step ~sent ~via ~redirects_left ~attempt ~meth ~url ~headers
             ~body =
@@ -655,34 +894,25 @@ module Make (C : Httpc.Client.S) = struct
               match (result, remaining_budget ()) with
               | `Timeout, _ -> return (timeout_error ~sent)
               | _, Some d when d <= 0. -> return (timeout_error ~sent)
-              | `Ok (prepared, described), head_deadline -> (
+              | `Ok (prepared, described), headers_timeout -> (
                   let eff_idem =
                     match idempotent with
                     | Some b -> b
                     | None -> Method.is_idempotent prepared.meth
                   in
-                  let attempt_deadline = remaining_deadline () in
-                  let c_req : C.request =
-                    {
-                      meth = prepared.meth;
-                      url = prepared.url;
-                      headers = prepared.headers;
-                      body = to_client_body prepared.body;
-                    }
-                  in
+                  let total_timeout = remaining_total () in
                   let* outcome =
-                    C.with_response t.client ?head_deadline
-                      ?deadline:attempt_deadline ~idempotent:eff_idem
-                      ?decompress c_req (fun (resp : C.response) ->
+                    exchange ~headers_timeout ~total_timeout
+                      ~idempotent:eff_idem ~headers:prepared.headers
+                      ~body:(to_client_body ~release prepared.body)
+                      prepared.meth prepared.url (fun (resp : C.response) ->
                         match
                           classify_response t ~redirects_left ~attempt
                             ~idempotent:eff_idem ~remaining_budget ~prepared
                             ~orig_headers:headers ~orig_body:body resp
                         with
                         | `Stop err -> return (`Done err)
-                        | `Redirect (next_req, next_body) ->
-                            return (`Redirect (next_req, next_body))
-                        | `Retry wait -> return (`Retry wait)
+                        | (`Redirect _ | `Retry _) as again -> return again
                         | `Deliver ->
                             let* v =
                               f ~described
@@ -723,130 +953,67 @@ module Make (C : Httpc.Client.S) = struct
         step ~sent:false ~via:Call ~redirects_left:t.redirects.max ~attempt:0
           ~meth ~url:initial_url ~headers:initial_headers ~body:initial_body
 
-  let request t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
-      ?idempotent ?decompress meth target f =
-    let setup = setup_call t ~query ~headers ~body ~timeout ~deadline ~target in
-    request_conditional t ?idempotent ?decompress meth setup
-      (fun ~described:_ resp -> f resp)
+  let with_response t ?(query = []) ?(headers = []) ?(body = Empty)
+      ?attempt_timeout ?headers_timeout ?response_timeout ?read_timeout
+      ?total_timeout ?idempotent ?decompress meth target f =
+    releasing t body @@ fun ~release body ->
+    let setup =
+      setup_call t ~query ~headers ~body ~headers_timeout ~total_timeout ~target
+    in
+    run t ?idempotent ~release
+      ~exchange:
+        (scoped t ?attempt_timeout ?response_timeout ?read_timeout ?decompress
+           ()) meth setup (fun ~described:_ resp -> f resp)
 
-  let send t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
+  let send t ?(query = []) ?(headers = []) ?(body = Empty) ?attempt_timeout
+      ?headers_timeout ?response_timeout ?read_timeout ?total_timeout
       ?idempotent ?decompress meth target =
-    match setup_call t ~query ~headers ~body ~timeout ~deadline ~target with
-    | Error _ as e -> return e
-    | Ok
-        ( initial_url,
-          initial_headers,
-          initial_body,
-          remaining_deadline,
-          remaining_budget ) ->
-        let rec step ~sent ~via ~redirects_left ~attempt ~meth ~url ~headers
-            ~body =
-          match remaining_budget () with
-          | Some d when d <= 0. -> return (timeout_error ~sent)
-          | _ -> (
-              let* result =
-                prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~body
-                  ~conditional:None ~remaining_budget
-              in
-              match (result, remaining_budget ()) with
-              | `Timeout, _ -> return (timeout_error ~sent)
-              | _, Some d when d <= 0. -> return (timeout_error ~sent)
-              | `Ok (prepared, _), head_deadline -> (
-                  let eff_idem =
-                    match idempotent with
-                    | Some b -> b
-                    | None -> Method.is_idempotent prepared.meth
-                  in
-                  let attempt_deadline = remaining_deadline () in
-                  let c_req : C.request =
-                    {
-                      meth = prepared.meth;
-                      url = prepared.url;
-                      headers = prepared.headers;
-                      body = to_client_body prepared.body;
-                    }
-                  in
-                  let* res =
-                    C.send t.client ?head_deadline ?deadline:attempt_deadline
-                      ~idempotent:eff_idem ?decompress c_req
-                  in
-                  match res with
-                  | Ok (resp : C.response) -> (
-                      let decision =
-                        try
-                          classify_response t ~redirects_left ~attempt
-                            ~idempotent:eff_idem ~remaining_budget ~prepared
-                            ~orig_headers:headers ~orig_body:body resp
-                        with exn ->
-                          C.Body.abort resp.body;
-                          raise exn
-                      in
-                      match decision with
-                      | `Stop err ->
-                          C.Body.abort resp.body;
-                          return err
-                      | `Redirect (next_req, next_body) ->
-                          C.Body.abort resp.body;
-                          step ~sent:true
-                            ~via:
-                              (via_redirect via ~initial_url ~url:next_req.url)
-                            ~redirects_left:(redirects_left - 1) ~attempt:0
-                            ~meth:next_req.meth ~url:next_req.url
-                            ~headers:next_req.headers ~body:next_body
-                      | `Retry wait ->
-                          C.Body.abort resp.body;
-                          notify_retry t ~attempt:(attempt + 1) ~delay:wait;
-                          let* () = C.Io.sleep t.client wait in
-                          step ~sent:true ~via ~redirects_left
-                            ~attempt:(attempt + 1) ~meth ~url ~headers ~body
-                      | `Deliver ->
-                          return
-                            (Ok
-                               {
-                                 status = resp.status;
-                                 headers = resp.headers;
-                                 body = resp.body;
-                                 url = prepared.url;
-                               }))
-                  | Error e -> (
-                      match
-                        can_retry_error t ~attempt ~orig_body:body
-                          ~remaining_budget e
-                      with
-                      | None -> return (http_error ~sent e)
-                      | Some wait ->
-                          notify_retry t ~attempt:(attempt + 1) ~delay:wait;
-                          let* () = C.Io.sleep t.client wait in
-                          step ~sent:(sent || e.sent) ~via ~redirects_left
-                            ~attempt:(attempt + 1) ~meth ~url ~headers ~body)))
-        in
-        step ~sent:false ~via:Call ~redirects_left:t.redirects.max ~attempt:0
-          ~meth ~url:initial_url ~headers:initial_headers ~body:initial_body
+    releasing t body @@ fun ~release body ->
+    let setup =
+      setup_call t ~query ~headers ~body ~headers_timeout ~total_timeout ~target
+    in
+    run t ?idempotent ~release
+      ~exchange:
+        (handed_over t ?attempt_timeout ?response_timeout ?read_timeout
+           ?decompress ()) meth setup (fun ~described:_ resp -> return resp)
 
-  let string_result res =
+  let buffered ?max (resp : response) =
+    let* body = C.Body.to_string ?max resp.body in
+    return (Result.map (fun body -> { resp with body }) body)
+
+  let buffered_result res =
     match res with
     | Error _ as e -> return e
-    | Ok (status, Ok s) -> return (Ok (status, s))
-    | Ok (_, Error e) -> return (Error (`Http e))
+    | Ok (Ok (resp : string response_of)) -> return (Ok resp)
+    | Ok (Error e) -> return (Error (`Http e))
 
   (* Reuse the same setup so the cache lookup and any preparation count
      towards the call's original time budget. *)
-  let get_string t ?(query = []) ?(headers = []) ?max ?timeout url =
+  let request t ?(query = []) ?(headers = []) ?(body = Empty) ?attempt_timeout
+      ?headers_timeout ?response_timeout ?read_timeout ?total_timeout
+      ?idempotent ?decompress ?max meth target =
+    releasing t body @@ fun ~release body ->
     let setup =
-      setup_call t ~query ~headers ~body:Empty ~timeout ~deadline:None
-        ~target:url
+      setup_call t ~query ~headers ~body ~headers_timeout ~total_timeout ~target
     in
     match setup with
     | Error _ as e -> return e
     | Ok (url', headers', _, _, _) -> (
-        match if Conditional.revalidates headers' then None else t.cache with
+        let cache =
+          match (meth, body) with
+          | `GET, Empty when not (Conditional.revalidates headers') -> t.cache
+          | _ -> None
+        in
+        match cache with
         | None ->
             let* res =
-              request_conditional t `GET setup (fun ~described:_ resp ->
-                  let* body = C.Body.to_string ?max resp.body in
-                  return (resp.status, body))
+              run t ?idempotent ~release
+                ~exchange:
+                  (scoped t ?attempt_timeout ?response_timeout ?read_timeout
+                     ?decompress ()) meth setup (fun ~described:_ resp ->
+                  buffered ?max resp)
             in
-            string_result res
+            buffered_result res
         | Some cache ->
             (* The jar's cookies tell users apart as credentials do. *)
             let for_cookie = jar_cookie t ~url:url' in
@@ -854,14 +1021,16 @@ module Make (C : Httpc.Client.S) = struct
               match for_cookie with Some c -> [ ("cookie", c) ] | None -> []
             in
             let key = Cache.key ~url:url' (headers' @ cookie) in
-            (* A [prepare] hook may add credentials that the key cannot
-               hold, as a signer's change at each attempt: then only an
-               [ETag], which names a representation, says that a 304 is
-               about the same one, where [If-Modified-Since] would take
-               another user's version as unchanged. Another session, without
-               a hook, may have stored the entry. *)
+            (* A [prepare] hook or a token provider may add credentials that the
+               key cannot hold, as a signer's change at each attempt: then only
+               an [ETag], which names a representation, says that a 304 is about
+               the same one, where [If-Modified-Since] would take another user's
+               version as unchanged. Another session, without a hook, may have
+               stored the entry. *)
             let names_version headers =
-              Option.is_none t.prepare
+              (match (t.prepare, t.auth) with
+                | Some _, _ | _, Some (`Bearer_provider _) -> false
+                | None, _ -> true)
               || Option.is_some (Headers.get headers "etag")
             in
             (* A response worth keeping: not one that varies on anything
@@ -892,8 +1061,10 @@ module Make (C : Httpc.Client.S) = struct
               | None -> []
             in
             let* res =
-              request_conditional t ~conditional:{ for_cookie; validators } `GET
-                setup (fun ~described resp ->
+              run t ?idempotent ~conditional:{ for_cookie; validators } ~release
+                ~exchange:
+                  (scoped t ?attempt_timeout ?response_timeout ?read_timeout
+                     ?decompress ()) meth setup (fun ~described resp ->
                   match entry with
                   | Some e when resp.status = 304 && described ->
                       let e =
@@ -904,11 +1075,18 @@ module Make (C : Httpc.Client.S) = struct
                         }
                       in
                       Cache.add cache key e;
-                      return (e.status, Ok e.body)
+                      return
+                        (Ok
+                           {
+                             status = e.status;
+                             headers = e.headers;
+                             body = e.body;
+                             url = resp.url;
+                           })
                   | _ ->
-                      let* body = C.Body.to_string ?max resp.body in
-                      (match body with
-                      | Ok body when described && keep resp ->
+                      let* res = buffered ?max resp in
+                      (match res with
+                      | Ok { body; _ } when described && keep resp ->
                           Cache.add cache key
                             {
                               status = resp.status;
@@ -916,26 +1094,17 @@ module Make (C : Httpc.Client.S) = struct
                               body;
                             }
                       | _ -> ());
-                      return (resp.status, body))
+                      return res)
             in
-            string_result res)
+            buffered_result res)
 
-  let post_json t ?query ?headers ?max ?timeout url json =
-    let* res =
-      request t ?query ?headers ~body:(Json json) ?timeout `POST url
-        (fun resp ->
-          let* body = C.Body.to_string ?max resp.body in
-          return (resp.status, body))
-    in
-    string_result res
+  let header (resp : _ response_of) name = Headers.get resp.headers name
 
-  let header resp name = Headers.get resp.headers name
-
-  let content_type resp =
+  let content_type (resp : _ response_of) =
     match Headers.get resp.headers "content-type" with
     | Some v -> Media_type.parse v
     | None -> None
 
-  let links resp =
+  let links (resp : _ response_of) =
     List.concat_map Link.parse (Headers.get_all resp.headers "link")
 end

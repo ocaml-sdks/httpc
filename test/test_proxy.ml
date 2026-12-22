@@ -653,9 +653,7 @@ let brief m =
   | exception Not_found -> m
 
 let fetch ?(headers = []) ?(label = "") client url =
-  let* r =
-    Client.send client { meth = `GET; url; headers; body = Client.Empty }
-  in
+  let* r = Client.send client ~headers `GET url in
   match r with
   | Error e ->
       let m = brief (C.error_to_string e) in
@@ -919,13 +917,7 @@ let () =
   test "https: the user's own CONNECT is still refused" (fun client ->
       forward_proxy ();
       let* r =
-        Client.send client
-          {
-            meth = `Other "CONNECT";
-            url = "http://example.test:443/";
-            headers = [];
-            body = Empty;
-          }
+        Client.send client (`Other "CONNECT") "http://example.test:443/"
       in
       (match r with
       | Error e -> print "  %s" (C.error_to_string e)
@@ -936,13 +928,7 @@ let () =
    switch. *)
 let upgrade_ws client =
   let* r =
-    Client.upgrade client ~protocol:"websocket"
-      {
-        meth = `GET;
-        url = "ws://example.test/chat";
-        headers = [];
-        body = Client.Empty;
-      }
+    Client.upgrade client ~protocol:"websocket" `GET "ws://example.test/chat"
   in
   match r with
   | Ok (`Upgraded u) ->
@@ -1225,15 +1211,7 @@ let () =
   test "https:// proxy: bodies larger than a TLS record, both ways"
     ~proxy:https_proxy_url ~tls:ocaml_tls (fun client ->
       connect_proxy ~tls:(proxy_tls ()) (Open big_origin);
-      let* r =
-        Client.send client
-          {
-            meth = `GET;
-            url = "https://example.test/big";
-            headers = [];
-            body = Client.Empty;
-          }
-      in
+      let* r = Client.send client `GET "https://example.test/big" in
       let* () =
         match r with
         | Ok resp -> (
@@ -1252,12 +1230,8 @@ let () =
       in
       let* r =
         Client.send client
-          {
-            meth = `POST;
-            url = "https://example.test/up";
-            headers = [];
-            body = Client.String (String.make 250_000 'y');
-          }
+          ~body:(Client.String (String.make 250_000 'y'))
+          `POST "https://example.test/up"
       in
       match r with
       | Ok resp ->

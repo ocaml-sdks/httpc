@@ -16,19 +16,27 @@ extend them.
   closed.
 - Time limits for each step: waiting for a connection, connecting,
   waiting for the response, and reading the body. There are also limits
-  for a body that is not read (`Body.set_idle_timeout`) and for a whole
-  request (`?deadline`). Requests can be cancelled.
-- `with_response` gives the response to a function, and frees the
-  connection when the function returns, even if the body was not read.
-  `send` returns the response.
+  for a body that is not read (`Body.set_idle_timeout`), for the time
+  until the response's headers (`?headers_timeout`) and for a whole
+  request (`?total_timeout`). The error says what the request was doing when
+  its time ran out. Requests can be cancelled.
+- `request` returns the whole response. `with_response` gives the
+  response to a function, and frees the connection when the function
+  returns, even if the body was not read. `send` returns the response
+  before its body is read. A body read once it was given up fails with
+  `` `Aborted ``.
 - The bodies of requests and responses can be sent and read piece by
-  piece. Trailers are supported with HTTP/1.1 and HTTP/2.
+  piece. When the client no longer needs a streamed request body, it
+  calls its `release` function, whatever the reason. `Body.iter` and
+  `Body.fold` read a body piece by piece. Trailers are supported with
+  HTTP/1.1 and HTTP/2.
 - Decompression of gzip responses, on request, with a limit on the
   decompressed size.
 - Requests are sent as given, so that they can be signed. httpc only
   adds `Host`, the length of the body, and `Accept-Encoding: gzip`.
 - Errors say whether the request may have reached the server. `stats`
   counts what happened.
+- After `close`, new requests fail, and those in progress finish.
 - TLS with ocaml-tls or OpenSSL, and client certificates. RSA keys must
   have at least 2048 bits.
 - http URLs only work for this machine and for link-local addresses by
@@ -73,7 +81,13 @@ extend them.
   request together, and others for the next steps.
 - Requests whose method, target or host is not valid get a 400.
 - A handler that raises an exception gives a 500. If the stream of a
-  response fails, the response is cut short.
+  response fails, the response is cut short. `on_error` gets the
+  exception, the request and the backtrace, and writes them to the
+  standard error by default.
+- A request has the client's address (`peer`), and a `Context` where a
+  middleware leaves data for the handler.
+- `request` and `Body.of_stream` make requests and bodies, to test a
+  handler without a server, or to replace a request's body.
 - `drain` lets the requests in progress finish, and `close` stops at
   once.
 
@@ -96,15 +110,18 @@ Each package contains a client library and a server library:
 ### Client sessions: `httpc-session`
 
 - A base URL, default headers, and credentials (Basic, Bearer or other
-  headers). Credentials are only sent to the origin of the base URL.
+  headers). A function can provide a token that expires. Credentials are only
+  sent to the origin of the base URL.
 - Cookies.
 - Redirects. A redirect to another origin does not get the credentials,
   and is refused if it would send the request's body there, unless the
   policy allows it.
 - Retries of requests that were not sent, and after a 429 or a 503 for
   idempotent requests. They respect `Retry-After` and `retry-after-ms`,
-  and `max_elapsed` limits their total time.
-- JSON, form and multipart bodies.
+  and `headers_timeout` limits their total time. The `retry` record
+  sets their number and their delays.
+- JSON, form and multipart bodies. A multipart body can also be sent
+  piece by piece, for large files (`Multipart_stream`).
 - `prepare`, a function called before each attempt, for instance to sign
   the request. Its argument says whether the request may carry the
   session's credentials (`trusted`). The tests use it to sign requests
@@ -112,7 +129,7 @@ Each package contains a client library and a server library:
 - `on_response` and `on_retry`, two functions that let the program
   follow what happens.
 - `with_`, which makes a session from another one, with other settings.
-- An optional cache (`Cache`) for `get_string`. The session asks the
+- An optional cache (`Cache`) for `request`. The session asks the
   server whether a stored response is still current. Requests with
   different credentials or cookies do not share their responses.
 - Secrets in URLs are hidden in error messages.
@@ -122,12 +139,12 @@ Each package contains a client library and a server library:
 - Routes with parameters (`:param`), wildcards (`*wildcard`) and groups
   (`scope`). The router answers `HEAD` and `OPTIONS` requests, and sends
   `405 Method Not Allowed`.
+- `basic_auth_as` and `bearer_auth_as` tell the handler who the user is.
 - Functions that read requests (`Req`) and build responses (`Resp`).
 - Middleware for CORS, Basic and Bearer authentication, exceptions, body
   size limits, logging, `ETag` and `304 Not Modified`, and compression.
 - The Basic and Bearer middleware refuses the requests sent without TLS,
-  as RFC 10095 recommends.
-  `require_https` does the same for other credentials.
+  as RFC 10095 recommends. `require_https` does the same for other credentials.
 - Cookies are `Secure` and `HttpOnly` by default.
 
 ### WebSockets: `navette-ws`
@@ -136,8 +153,8 @@ Each package contains a client library and a server library:
 - The server checks which web pages may connect (`origins`). By default,
   only its own.
 - Choice of a subprotocol, limits on the size of messages, automatic
-  answers to pings, a time limit for closing (`close_timeout`), and
-  optional pings that detect a peer that has gone (`ping_interval`).
+  answers to pings, a time limit for closing (`config.close_timeout`), and
+  optional pings that detect a peer that has gone (`config.ping_interval`).
 
 ### Zstandard: `navette-zstd`
 

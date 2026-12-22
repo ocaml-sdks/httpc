@@ -19,7 +19,8 @@ let server_tls alpn =
 let with_server ~net ~clock ?tls ?on_slow_retry f =
   Eio.Switch.run @@ fun sw ->
   let server =
-    Httpd_eio.create ?tls ~sw ~clock (Suite.make_handler ?on_slow_retry ())
+    Httpd_eio.create ?tls ~sw ~clock
+      (Suite.make_handler ?on_slow_retry ~pause:(Eio.Time.sleep clock) ())
   in
   let sock =
     Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
@@ -52,13 +53,14 @@ let test_mid_retry_cancel ~net ~clock =
       let sess =
         Session.create
           ~base_url:(Printf.sprintf "http://127.0.0.1:%d" port)
-          ~retries:2 ~retry_cap:15. client
+          ~retry:{ Httpc_session.default_retry with max_delay = 15. }
+          client
       in
       let t0 = Unix.gettimeofday () in
       let outcome =
         Eio.Fiber.first
           (fun () ->
-            match Session.get_string sess "/slow-retry" with _ -> "finished")
+            match Session.request sess `GET "/slow-retry" with _ -> "finished")
           (fun () ->
             Eio.Promise.await sleeping;
             Eio.Time.sleep clock 0.02;

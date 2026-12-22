@@ -771,24 +771,23 @@ let start client ~https r =
     | Delete -> (`DELETE, Client.Empty)
     | Post_string n -> (`POST, Client.String (String.init n (upload_byte r.i)))
     | Post_stream n ->
-        (`POST, Client.Stream { length = Some (Int64.of_int n); next = next r })
-    | Put_stream -> (`PUT, Client.Stream { length = None; next = next r })
+        ( `POST,
+          Client.Stream
+            { length = Some (Int64.of_int n); next = next r; release = ignore }
+        )
+    | Put_stream ->
+        (`PUT, Client.Stream { length = None; next = next r; release = ignore })
   in
-  let request =
-    {
-      Client.meth;
-      url =
-        Printf.sprintf "%s://example.test/r%d"
-          (if https then "https" else "http")
-          r.i;
-      headers = [ ("te", "trailers") ];
-      body;
-    }
+  let url =
+    Printf.sprintf "%s://example.test/r%d"
+      (if https then "https" else "http")
+      r.i
   in
+  let headers = [ ("te", "trailers") ] in
   fiber r (fun () ->
       match r.mode with
       | Send -> (
-          let* res = Client.send client request in
+          let* res = Client.send client ~headers ~body meth url in
           match res with
           | Ok resp ->
               on_response r resp;
@@ -800,7 +799,7 @@ let start client ~https r =
               Vrun.return ())
       | Read_all | Read_one | Read_none | Iter_all | Iter_raise -> (
           let* res =
-            Client.with_response client request (fun resp ->
+            Client.with_response client ~headers ~body meth url (fun resp ->
                 on_response r resp;
                 match r.mode with
                 | Read_all -> read_rest r resp.body

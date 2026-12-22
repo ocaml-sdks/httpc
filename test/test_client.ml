@@ -35,8 +35,7 @@ let serve handler =
           Lazy.force server)
 
 let get ?timeout client url =
-  Client.send client ?timeout
-    { meth = `GET; url; headers = []; body = Client.Empty }
+  Client.send client ?attempt_timeout:timeout `GET url
 
 (* Sends a GET, reads its body, prints what happened. *)
 let fetch ?timeout ?(label = "") client url =
@@ -125,7 +124,7 @@ let () =
           ignore))
 
 let () =
-  test "after close, requests still go, each on a connection of its own"
+  test "after close, new requests fail, and are not worth sending again"
     (fun client ->
       serve (fun _ conn reqd ->
           respond reqd `OK (Printf.sprintf "conn %d" conn));
@@ -152,9 +151,7 @@ let () =
           respond reqd `OK "ok");
       let send ~label ?(meth = `GET) ?(url = "http://example.test/")
           ?(headers = []) () =
-        let* r =
-          Client.send client { meth; url; headers; body = Client.Empty }
-        in
+        let* r = Client.send client ~headers meth url in
         (match r with
         | Error e ->
             print "%s: %s (sent: %b)" label (C.error_to_string e) e.sent
@@ -240,12 +237,9 @@ let () =
           let before = List.length !seen in
           let* r =
             Client.send client
-              {
-                meth = `Other meth;
-                url = "http://example.test" ^ path;
-                headers = [ (name, value) ];
-                body = Client.Empty;
-              }
+              ~headers:[ (name, value) ]
+              (`Other meth)
+              ("http://example.test" ^ path)
           in
           let after = List.length !seen in
           let problem m =
@@ -323,8 +317,7 @@ let () =
 (* A POST, whose body is the label. *)
 let post ?idempotent ~label client url =
   let* r =
-    Client.send client ?idempotent
-      { meth = `POST; url; headers = []; body = Client.String label }
+    Client.send client ?idempotent ~body:(Client.String label) `POST url
   in
   match r with
   | Error e ->
@@ -577,12 +570,8 @@ let () =
       in
       let* r =
         Client.send client
-          {
-            meth = `POST;
-            url = "http://example.test/";
-            headers = [];
-            body = Client.Stream { length = None; next };
-          }
+          ~body:(Client.Stream { length = None; next; release = ignore })
+          `POST "http://example.test/"
       in
       match r with
       | Error e ->
@@ -613,13 +602,8 @@ let () =
           else respond reqd `OK (Printf.sprintf "sent again, conn %d" conn));
       let* () = fetch client "http://example.test/1" in
       let* r =
-        Client.send client
-          {
-            meth = `POST;
-            url = "http://example.test/2";
-            headers = [];
-            body = Client.String "{}";
-          }
+        Client.send client ~body:(Client.String "{}") `POST
+          "http://example.test/2"
       in
       (match r with
       | Error e -> print "%s" (C.error_to_string e)
@@ -642,12 +626,8 @@ let () =
         in
         let* r =
           Client.send client
-            {
-              meth;
-              url = "http://example.test/2";
-              headers = [];
-              body = (if meth = `GET then Empty else String "{}");
-            }
+            ~body:(if meth = `GET then Empty else String "{}")
+            meth "http://example.test/2"
         in
         match r with
         | Error e ->
@@ -671,12 +651,8 @@ let () =
       let next () = Vrun.fail (Failure "the file went away") in
       let* r =
         Client.send client
-          {
-            meth = `PUT;
-            url = "http://example.test/";
-            headers = [];
-            body = Client.Stream { length = Some 10L; next };
-          }
+          ~body:(Client.Stream { length = Some 10L; next; release = ignore })
+          `PUT "http://example.test/"
       in
       (match r with
       | Error e -> print "%s" (C.error_to_string e)
@@ -701,12 +677,9 @@ let () =
           in
           let* r =
             Client.send client
-              {
-                meth = `PUT;
-                url = "http://example.test/";
-                headers = [];
-                body = Client.Stream { length = Some 10L; next };
-              }
+              ~body:
+                (Client.Stream { length = Some 10L; next; release = ignore })
+              `PUT "http://example.test/"
           in
           (match r with
           | Error e -> print "%s" (C.error_to_string e)
@@ -727,12 +700,8 @@ let () =
       Vrun.stall_writes := true;
       let* r =
         Client.send client
-          {
-            meth = `PUT;
-            url = "http://example.test/";
-            headers = [];
-            body = Client.String (String.make 100_000 'a');
-          }
+          ~body:(Client.String (String.make 100_000 'a'))
+          `PUT "http://example.test/"
       in
       (match r with
       | Error e -> print "%s at %gs" (C.error_to_string e) (Vrun.now ())
@@ -761,13 +730,8 @@ let () =
           fetch ~label:"GET: " client "http://example.test/");
       let* () = tick () in
       let* r =
-        Client.send client
-          {
-            meth = `POST;
-            url = "http://example.test/";
-            headers = [];
-            body = Client.String "data";
-          }
+        Client.send client ~body:(Client.String "data") `POST
+          "http://example.test/"
       in
       match r with
       | Error e ->
@@ -809,12 +773,8 @@ let () =
       in
       let* r =
         Client.send client
-          {
-            meth = `POST;
-            url = "http://example.test/";
-            headers = [];
-            body = Client.Stream { length = None; next };
-          }
+          ~body:(Client.Stream { length = None; next; release = ignore })
+          `POST "http://example.test/"
       in
       match r with
       | Error e ->
@@ -1206,13 +1166,7 @@ let () =
     ~config:h2_only (fun client ->
       let* () = fetch_sent client "http://example.test/" in
       let* r =
-        Client.upgrade client ~protocol:"websocket"
-          {
-            meth = `GET;
-            url = "wss://example.test/";
-            headers = [];
-            body = Empty;
-          }
+        Client.upgrade client ~protocol:"websocket" `GET "wss://example.test/"
       in
       (match r with
       | Error e -> print "upgrade: %s" (C.error_to_string e)
@@ -1460,12 +1414,9 @@ let () =
       in
       let* r =
         Client.send client
-          {
-            meth = `PUT;
-            url = "http://example.test/up";
-            headers = [];
-            body = Client.Stream { length = Some 10_000L; next };
-          }
+          ~body:
+            (Client.Stream { length = Some 10_000L; next; release = ignore })
+          `PUT "http://example.test/up"
       in
       let* () =
         match r with
@@ -1540,12 +1491,8 @@ let () =
       in
       let* r =
         Client.send client
-          {
-            meth = `PUT;
-            url = "https://example.test/up";
-            headers = [];
-            body = Client.Stream { length = None; next };
-          }
+          ~body:(Client.Stream { length = None; next; release = ignore })
+          `PUT "https://example.test/up"
       in
       match r with
       | Error e ->
@@ -1576,13 +1523,14 @@ let upload ?(label = "") client url ~chunks ~size ~every =
   in
   let* r =
     Client.send client
-      {
-        meth = `PUT;
-        url;
-        headers = [];
-        body =
-          Client.Stream { length = Some (Int64.of_int (chunks * size)); next };
-      }
+      ~body:
+        (Client.Stream
+           {
+             length = Some (Int64.of_int (chunks * size));
+             next;
+             release = ignore;
+           })
+      `PUT url
   in
   match r with
   | Error e ->
@@ -1691,8 +1639,7 @@ let read_chunks label (resp : Client.response) =
   go ()
 
 let send_te client url =
-  Client.send client
-    { meth = `GET; url; headers = [ ("TE", "trailers") ]; body = Client.Empty }
+  Client.send client ~headers:[ ("TE", "trailers") ] `GET url
 
 let () =
   test "HTTP/2: TE: trailers reaches the server, and the trailers come back"
@@ -2056,14 +2003,7 @@ let () =
           | _ -> respond reqd `OK (Printf.sprintf "conn %d" conn));
       let one ?(meth = `GET) label path f =
         let* r =
-          Client.with_response client
-            {
-              meth;
-              url = "http://example.test" ^ path;
-              headers = [];
-              body = Empty;
-            }
-            f
+          Client.with_response client meth ("http://example.test" ^ path) f
         in
         (match r with
         | Ok s -> print "%s: %s, open: %d" label s (Client.connections client)
@@ -2141,14 +2081,7 @@ let () =
                  (fun _ -> assert false)));
       let one label path f =
         let* r =
-          Client.with_response client
-            {
-              meth = `GET;
-              url = "https://example.test" ^ path;
-              headers = [];
-              body = Empty;
-            }
-            f
+          Client.with_response client `GET ("https://example.test" ^ path) f
         in
         (match r with
         | Ok s -> print "%s: %s, open: %d" label s (Client.connections client)
@@ -2186,13 +2119,8 @@ let () =
           respond reqd `OK (Printf.sprintf "conn %d" conn));
       let post () =
         let* r =
-          Client.with_response client
-            {
-              meth = `POST;
-              url = "http://example.test/";
-              headers = [];
-              body = Empty;
-            } (fun resp -> Client.Body.to_string resp.body)
+          Client.with_response client `POST "http://example.test/" (fun resp ->
+              Client.Body.to_string resp.body)
         in
         (match r with
         | Ok (Ok b) -> print "%s" b
@@ -2213,13 +2141,8 @@ let () =
       serve (fun _ _ reqd -> respond reqd `OK "ok");
       let req ~timeout =
         let* r =
-          Client.with_response client ~timeout
-            {
-              meth = `GET;
-              url = "http://example.test/";
-              headers = [];
-              body = Empty;
-            } (fun resp -> Client.Body.to_string resp.body)
+          Client.with_response client ~attempt_timeout:timeout `GET
+            "http://example.test/" (fun resp -> Client.Body.to_string resp.body)
         in
         print "timeout %g: %s" timeout
           (match r with
@@ -2231,14 +2154,14 @@ let () =
       let* () = req ~timeout:nan in
       let* r =
         Client.send client
-          {
-            meth = `POST;
-            url = "http://example.test/";
-            headers = [];
-            body =
-              Client.Stream
-                { length = Some (-1L); next = (fun () -> Vrun.return None) };
-          }
+          ~body:
+            (Client.Stream
+               {
+                 length = Some (-1L);
+                 next = (fun () -> Vrun.return None);
+                 release = ignore;
+               })
+          `POST "http://example.test/"
       in
       print "negative stream: %s"
         (match r with Ok _ -> "ok?" | Error e -> C.error_to_string e);
@@ -2249,13 +2172,7 @@ let () =
     ~config:{ C.default_config with max_connections = 1 } (fun client ->
       serve (fun _ _ reqd -> respond reqd `OK "hello");
       let p =
-        Client.with_response client
-          {
-            meth = `GET;
-            url = "http://example.test/";
-            headers = [];
-            body = Empty;
-          } (fun _resp ->
+        Client.with_response client `GET "http://example.test/" (fun _resp ->
             Vrun.wait (fun k ->
                 let cancel = Vrun.timer () 10. k in
                 cancel))
@@ -2445,13 +2362,7 @@ let () =
                    | _ -> respond reqd `OK "ok")));
       let run_iter ?read_timeout path =
         let* r =
-          Client.send client ?read_timeout
-            {
-              meth = `GET;
-              url = "http://example.test" ^ path;
-              headers = [];
-              body = Empty;
-            }
+          Client.send client ?read_timeout `GET ("http://example.test" ^ path)
         in
         match r with
         | Error e ->
@@ -2544,12 +2455,8 @@ let () =
             H2.Body.Writer.close body);
       let* r =
         Client.send client
-          {
-            meth = `GET;
-            url = "http://example.test/tr";
-            headers = [ ("te", "trailers") ];
-            body = Empty;
-          }
+          ~headers:[ ("te", "trailers") ]
+          `GET "http://example.test/tr"
       in
       let* () =
         match r with
@@ -2568,15 +2475,7 @@ let () =
               (String.concat "," (List.map (fun (k, v) -> k ^ "=" ^ v) tr));
             Vrun.return ()
       in
-      let* r2 =
-        Client.send client
-          {
-            meth = `HEAD;
-            url = "http://example.test/head";
-            headers = [];
-            body = Empty;
-          }
-      in
+      let* r2 = Client.send client `HEAD "http://example.test/head" in
       match r2 with
       | Error e ->
           print "head error: %s" (C.error_to_string e);
@@ -2676,13 +2575,9 @@ let () =
             in
             respond2 reqd `OK (down_payload k));
       let* r_up =
-        Client.with_response client
-          {
-            meth = `POST;
-            url = "http://example.test/upload";
-            headers = [];
-            body = String upload_payload;
-          } (fun resp -> Client.Body.to_string resp.body)
+        Client.with_response client ~body:(String upload_payload) `POST
+          "http://example.test/upload" (fun resp ->
+            Client.Body.to_string resp.body)
       in
       (match r_up with
       | Ok (Ok s) -> print "upload: %s match=%b" s !upload_ok
@@ -2691,14 +2586,8 @@ let () =
       let ps =
         List.init 4 (fun k ->
             let* r =
-              Client.with_response client
-                {
-                  meth = `GET;
-                  url = Printf.sprintf "http://example.test/%d" k;
-                  headers = [];
-                  body = Empty;
-                }
-                (fun resp ->
+              Client.with_response client `GET
+                (Printf.sprintf "http://example.test/%d" k) (fun resp ->
                   let buf = Buffer.create 131_072 in
                   let* res =
                     Client.Body.iter_slices resp.body
@@ -2744,14 +2633,9 @@ let () =
           | _ -> () (* stall until timeout *));
       let run_req ?response_timeout label path =
         let* r =
-          Client.with_response client ?response_timeout
-            {
-              meth = `GET;
-              url = "http://example.test" ^ path;
-              headers = [];
-              body = Empty;
-            }
-            (fun resp -> Client.Body.to_string resp.body)
+          Client.with_response client ?response_timeout `GET
+            ("http://example.test" ^ path) (fun resp ->
+              Client.Body.to_string resp.body)
         in
         let msg =
           match r with
@@ -2783,13 +2667,8 @@ let () =
         else
           let* _ =
             Client.with_response client
-              ~deadline:(100. +. float_of_int i)
-              {
-                meth = `GET;
-                url = "http://example.test/";
-                headers = [];
-                body = Empty;
-              }
+              ~total_timeout:(100. +. float_of_int i)
+              `GET "http://example.test/"
               (fun resp -> Client.Body.to_string resp.body)
           in
           go (i + 1)
@@ -2875,13 +2754,27 @@ let wait_for d =
       Vrun.after d k;
       ignore)
 
+(* A request, for the functions that send one in several ways. *)
+module Req = struct
+  type t = {
+    meth : C.meth;
+    url : string;
+    headers : (string * string) list;
+    body : Client.body;
+  }
+
+  let send client ?attempt_timeout ?read_timeout r =
+    Client.send client ?attempt_timeout ?read_timeout ~headers:r.headers
+      ~body:r.body r.meth r.url
+end
+
 let post_ url body =
-  { Client.meth = `POST; url = "http://example.test" ^ url; headers = []; body }
+  { Req.meth = `POST; url = "http://example.test" ^ url; headers = []; body }
 
 (* Sends [req], reads its body, prints what happened, and what the error
    says of the request. *)
 let report ?timeout ?read_timeout label client req =
-  let* r = Client.send client ?timeout ?read_timeout req in
+  let* r = Req.send client ?attempt_timeout:timeout ?read_timeout req in
   match r with
   | Error e ->
       print "%s at %gs: %s, sent: %b, may go again: %b" label (Vrun.now ())
@@ -3016,7 +2909,7 @@ let () =
           Server.close s);
       let* () =
         report "/upload" client
-          (post_ "/upload" (Stream { length = None; next }))
+          (post_ "/upload" (Stream { length = None; next; release = ignore }))
       in
       print "pieces pulled: %d" !calls;
       Vrun.return ())
@@ -3029,7 +2922,11 @@ let () =
       report "/upload" client
         (post_ "/upload"
            (Stream
-              { length = None; next = (fun () -> Vrun.fail Vrun.Cancelled) })))
+              {
+                length = None;
+                next = (fun () -> Vrun.fail Vrun.Cancelled);
+                release = ignore;
+              })))
 
 (* On an HTTP/2 connection that takes one stream, to a server that goes
    silent, a POST waits behind a GET that ends in [how]: it waits for the
@@ -3052,7 +2949,7 @@ let () =
       ( "times out",
         fun client ->
           report ~timeout:1. "/a" client
-            { (post_ "/a" Empty) with Client.meth = `GET } );
+            { (post_ "/a" Empty) with Req.meth = `GET } );
       ( "is cancelled",
         fun client ->
           let p = get client "http://example.test/a" in
@@ -3097,8 +2994,8 @@ let () =
               Server.send s (Server.frame ~typ:0 ~flags:1 ~stream:3 "");
               Vrun.return ());
           let* r =
-            Client.send client ?deadline
-              { (post_ "/a" Empty) with Client.meth = `GET }
+            Client.send client ?total_timeout:deadline `GET
+              "http://example.test/a"
           in
           match r with
           | Error e ->
@@ -3186,7 +3083,7 @@ let () =
       in
       let* () =
         report "/upload" client
-          (post_ "/upload" (Stream { length = None; next }))
+          (post_ "/upload" (Stream { length = None; next; release = ignore }))
       in
       let* () = wait_for 0.1 in
       print "open: %d, its socket closed: %b"
@@ -3222,8 +3119,7 @@ let () =
                        "ok")
                  (fun _ -> assert false)));
       Vrun.spawn () (fun () ->
-          report "/long" client
-            { (post_ "/long" Empty) with Client.meth = `GET });
+          report "/long" client { (post_ "/long" Empty) with Req.meth = `GET });
       let* () = wait_for 0.5 in
       let first = the_socket () in
       Vrun.break first;
@@ -3360,7 +3256,7 @@ let () =
         | call :: rest -> (
             let* r = call in
             match r with
-            | Error { C.reason = `Timeout; sent = false; _ } ->
+            | Error { C.reason = `Timeout _; sent = false; _ } ->
                 count (n + 1) rest
             | _ -> failwith "expected an unsent timeout")
       in
@@ -3373,17 +3269,14 @@ let () =
 (* A head deadline runs across the client's own retry. The reused socket
    fails at 1s, and its replacement would answer another second later. *)
 let () =
-  test "head_deadline across attempts" (fun client ->
+  test "headers_timeout across attempts" (fun client ->
       let url = "http://example.test/" in
-      let req : Client.request =
-        { meth = `GET; url; headers = []; body = Empty }
-      in
       List.iter
-        (fun head_deadline ->
-          match Client.send client ~head_deadline req with
+        (fun headers_timeout ->
+          match Client.send client ~headers_timeout `GET url with
           | exception Invalid_argument _ -> ()
-          | _ -> failwith "invalid head_deadline accepted")
-        [ -1.; Float.nan ];
+          | _ -> failwith "invalid headers_timeout accepted")
+        [ -1.; Float.nan; 1.8e9 ];
       serve (fun _ conn reqd ->
           if conn = 1 then respond reqd `OK "warm"
           else Vrun.after 1. (fun () -> respond reqd `OK "again"));
@@ -3391,7 +3284,9 @@ let () =
       let s = the_socket () in
       Vrun.break s;
       Vrun.after 1. (fun () -> Vrun.resets := [ s.server ]);
-      let* r = Client.send client ~head_deadline:1.5 ~deadline:3. req in
+      let* r =
+        Client.send client ~headers_timeout:1.5 ~total_timeout:3. `GET url
+      in
       print "after %gs: %s" (Vrun.now ())
         (match r with Ok _ -> "answered" | Error e -> C.error_to_string e);
       Client.close client;
@@ -3436,7 +3331,7 @@ let () =
                   (fun () ->
                     let* r = get client url in
                     (match r with
-                    | Error { reason = `Timeout; sent = false; _ } -> (
+                    | Error { reason = `Timeout _; sent = false; _ } -> (
                         let at =
                           Printf.sprintf "%s at %gs" label (Vrun.now ())
                         in
@@ -3471,3 +3366,265 @@ let () =
       Client.close client;
       Vrun.return ());
   Vrun.settle ()
+
+let () =
+  test "request: the whole response, and a limit on its body" (fun client ->
+      serve (fun _ _ reqd ->
+          match (H.Reqd.request reqd).target with
+          | "/missing" -> respond reqd `Not_found "nothing here"
+          | _ -> respond ~headers:[ ("X-Kind", "test") ] reqd `OK "hello");
+      let show ?max ?body meth path =
+        let* r =
+          Client.request client ?max ?body meth ("http://example.test" ^ path)
+        in
+        (match r with
+        | Ok { status; headers; body } ->
+            print "%d, X-Kind: %s, %S" status
+              (Option.value (List.assoc_opt "X-Kind" headers) ~default:"none")
+              body
+        | Error e -> print "%s" (C.error_to_string e));
+        Vrun.return ()
+      in
+      let* () = show `GET "/" in
+      let* () = show `POST ~body:(String "x") "/" in
+      let* () = show `GET "/missing" in
+      show `GET ~max:4 "/")
+
+(* Each way a stream can end: [release] is called once, and by the time that
+   the request is over. A stream that [stuck] waits until its release. *)
+let () =
+  print "== the release of a request's stream";
+  let config = { C.default_config with max_connections = 1 } in
+  let run label ?(stuck = false) ?(fails = false) ?headers_timeout ?cancel_after
+      ?(url = "http://example.test/") ?(before = fun _ -> ()) host =
+    Vrun.reset ();
+    Vrun.hosts := host;
+    let errors = ref 0 in
+    let on_error _ =
+      incr errors;
+      failwith "ignored"
+    in
+    let client = Client.create ~tls:C.No_tls ~config ~on_error () in
+    let released = ref 0 and left = ref 2 and wake = ref ignore in
+    let next () =
+      if !left > 0 then (
+        decr left;
+        Vrun.return (Some "piece"))
+      else if stuck then
+        Vrun.wait (fun k ->
+            (wake := fun () -> k None);
+            ignore)
+      else if fails then Vrun.fail (Failure "no more")
+      else Vrun.return None
+    in
+    let release () =
+      incr released;
+      !wake ();
+      failwith "reported"
+    in
+    Vrun.run (fun () ->
+        before client;
+        let p =
+          Client.request client ?headers_timeout
+            ~body:(Client.stream ~release next)
+            `POST url
+        in
+        Option.iter
+          (fun d -> Vrun.after d (fun () -> Vrun.cancel p))
+          cancel_after;
+        let* r =
+          Vrun.catch
+            (fun () ->
+              let* r = p in
+              Vrun.return
+                (match r with
+                | Ok r -> string_of_int r.status
+                | Error e -> C.error_to_string e))
+            (fun e -> Vrun.return (Printexc.to_string e))
+        in
+        print "%s: %s; released: %d" label r !released;
+        Client.close client;
+        Vrun.return ());
+    Vrun.settle ~d:60. ();
+    if !released <> 1 then print "  released %d times in the end" !released;
+    if !errors <> 1 then print "  %d errors reported" !errors
+  in
+  let answers ?(after = 0.) () _ =
+    Vrun.Serve
+      (fun () ->
+        Server.create (fun reqd ->
+            Vrun.after after (fun () -> respond reqd `OK "ok")))
+  in
+  run "sent" (answers ~after:1. ());
+  run "next fails" ~fails:true (answers ~after:1. ());
+  run "answered before its end" ~stuck:true (answers ());
+  run "no answer" ~stuck:true ~headers_timeout:1. (answers ~after:9. ());
+  run "cancelled" ~stuck:true ~cancel_after:1. (answers ~after:9. ());
+  run "no connection" (fun _ -> Vrun.Refuse);
+  run "connecting" ~headers_timeout:1. (fun _ -> Vrun.Hang);
+  run "not a URL" ~url:"nowhere" (answers ());
+  run "client closed" ~before:Client.close (answers ());
+  let busy client =
+    ignore (get client "http://example.test/first" : _ Vrun.io)
+  in
+  run "in the queue" ~before:busy ~headers_timeout:1. (answers ~after:9. ());
+  run "cancelled in the queue" ~before:busy ~cancel_after:1.
+    (answers ~after:9. ())
+
+let () =
+  test "close lets the requests that wait for a connection finish"
+    ~config:{ C.default_config with max_connections = 1 } (fun client ->
+      serve (fun _ conn reqd ->
+          Vrun.after 1. (fun () ->
+              respond reqd `OK (Printf.sprintf "conn %d" conn)));
+      let one label = fetch ~label client "http://example.test/" in
+      let first = one "first: " in
+      let second = one "second: " in
+      Client.close client;
+      let* r = get client "http://example.test/" in
+      (match r with
+      | Error ({ reason = `Client_closed; sent; _ } as e) ->
+          print "third: closed, sent: %b, may go again: %b" sent
+            (C.is_retryable_unsent e)
+      | _ -> print "third: expected Client_closed");
+      let* () = first in
+      second)
+
+let () =
+  test "Body.fold and Body.iter" (fun client ->
+      serve (fun _ _ reqd ->
+          let w =
+            H.Reqd.respond_with_streaming ~flush_headers_immediately:true reqd
+              (H.Response.create
+                 ~headers:
+                   (H.Headers.of_list [ ("transfer-encoding", "chunked") ])
+                 `OK)
+          in
+          List.iteri
+            (fun i s ->
+              Vrun.after
+                (float (i + 1))
+                (fun () -> H.Body.Writer.write_string w s))
+            [ "one"; "two"; "three" ];
+          Vrun.after 4. (fun () -> H.Body.Writer.close w));
+      let pause d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      let read ?read_timeout label f =
+        let* r =
+          Vrun.catch
+            (fun () ->
+              let* r =
+                Client.with_response client ?read_timeout `GET
+                  "http://example.test/" (fun resp ->
+                    Vrun.catch
+                      (fun () -> f resp.body)
+                      (fun e ->
+                        let* next = Client.Body.next resp.body in
+                        print "%s: then: %s" label
+                          (match next with
+                          | Ok _ -> "a piece or the end"
+                          | Error e -> C.error_to_string e);
+                        Vrun.fail e))
+              in
+              Vrun.return
+                (match Result.join r with
+                | Ok s -> s
+                | Error e -> C.error_to_string e))
+            (fun e -> Vrun.return (Printexc.to_string e))
+        in
+        print "%s: %s (at %gs)" label r (Vrun.now ());
+        Vrun.return ()
+      in
+      let* () =
+        read "fold" (fun b ->
+            Client.Body.fold b ~init:"" (fun acc s ->
+                let* () = pause 2. in
+                Vrun.return (acc ^ "[" ^ s ^ "]")))
+      in
+      let* () =
+        read "iter" (fun b ->
+            let* r =
+              Client.Body.iter b (fun s ->
+                  print "  %s" s;
+                  Vrun.return ())
+            in
+            Vrun.return (Result.map (fun () -> "done") r))
+      in
+      let* () =
+        read "a timeout" ~read_timeout:0.5 (fun b ->
+            Client.Body.fold b ~init:"" (fun acc s -> Vrun.return (acc ^ s)))
+      in
+      read "f fails" (fun b ->
+          Client.Body.fold b ~init:"" (fun _ _ -> Vrun.fail (Failure "no"))))
+
+(* A body that its reader gave up says so: it does not look like an empty
+   one. *)
+let () =
+  List.iter
+    (fun (name, config) ->
+      test (name ^ ": a body read too late") ?config (fun client ->
+          (if config = None then
+             serve (fun _ _ reqd ->
+                 respond reqd `OK
+                   (if (H.Reqd.request reqd).meth = `HEAD then ""
+                    else "0123456789"))
+           else
+             Vrun.hosts :=
+               fun _ ->
+                 Vrun.Serve
+                   (fun () ->
+                     Server.create
+                       ~h2:(fun reqd ->
+                         respond2 reqd `OK
+                           (if (H2.Reqd.request reqd).meth = `HEAD then ""
+                            else "0123456789"))
+                       (fun _ -> assert false)));
+          let late label ?(meth = `GET) f =
+            let* r =
+              Client.with_response client meth "http://example.test/"
+                (fun resp ->
+                  (* Its body has come. *)
+                  let* () = wait_for 0.5 in
+                  let* () = f resp.body in
+                  Vrun.return resp.body)
+            in
+            match r with
+            | Error e ->
+                print "%s: %s" label (C.error_to_string e);
+                Vrun.return ()
+            | Ok body ->
+                let show r =
+                  match r with Ok s -> s | Error e -> C.error_to_string e
+                in
+                let* s = Client.Body.to_string body in
+                let* n = Client.Body.next body in
+                let* i = Client.Body.iter_slices body ignore in
+                let* p = Client.Body.to_string_prefix ~max:4 body in
+                print "%s: %s; %s; %s; %s" label
+                  (show (Result.map (Printf.sprintf "%S") s))
+                  (show
+                     (Result.map (function None -> "the end" | Some s -> s) n))
+                  (show (Result.map (fun () -> "the end") i))
+                  (show (Result.map (fun (s, _) -> Printf.sprintf "%S" s) p));
+                Vrun.return ()
+          in
+          let nothing _ = Vrun.return () in
+          let* () = late "unread" nothing in
+          let* () = late "HEAD" ~meth:`HEAD nothing in
+          let* () =
+            late "a piece read" (fun b ->
+                let* _ = Client.Body.next b in
+                Vrun.return ())
+          in
+          let* () =
+            late "all read" (fun b ->
+                let* _ = Client.Body.to_string b in
+                Vrun.return ())
+          in
+          late "aborted" (fun b ->
+              Client.Body.abort b;
+              Vrun.return ())))
+    [ ("HTTP/1.1", None); ("HTTP/2", Some h2_only) ]

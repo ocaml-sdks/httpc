@@ -86,6 +86,18 @@ module Runner = struct
       Lwt.on_success p f;
       fun () -> Lwt.cancel p
 
+  let with_timeout () d f =
+    let timer = Lwt_unix.sleep d in
+    let work = Lwt.apply f () in
+    Lwt.finalize
+      (fun () ->
+        Lwt.pick
+          [ Lwt.map (fun v -> `Ok v) work; Lwt.map (fun () -> `Timeout) timer ])
+      (fun () ->
+        Lwt.cancel timer;
+        Lwt.cancel work;
+        Lwt.return ())
+
   type socket = {
     fd : Lwt_unix.file_descr;
     flow : flow;
@@ -228,6 +240,8 @@ type request = S.request = {
   body : Body.t;
   protocol : Httpd.Server.protocol;
   https : bool;
+  peer : Unix.sockaddr option;
+  context : Httpd.Server.Context.t;
 }
 
 type response = S.response = {
@@ -237,12 +251,14 @@ type response = S.response = {
   trailers : unit -> (string * string) list io;
 }
 
+let request = S.request
 let response = S.response
 let stream = S.stream
 let upgrade = S.upgrade
 
 type handler = S.handler
 
+let default_on_error = S.default_on_error
 let compress_response = S.compress_response
 let compress = S.compress
 
@@ -250,7 +266,7 @@ module Io = S.Io
 
 type t = {
   server : S.t;
-  on_error : exn -> unit;
+  on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable draining : bool;
@@ -258,6 +274,9 @@ type t = {
 }
 
 let connections t = S.connections t.server
+
+let report t e =
+  try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
 
 let stop_listeners t =
   let stops = t.stops in
@@ -315,7 +334,7 @@ let seed_rng =
       | _ -> ()
       | exception _ -> Mirage_crypto_rng_unix.use_default ())
 
-let create ?tls ?config ?(on_error = ignore) handler =
+let create ?tls ?config ?(on_error = default_on_error) handler =
   ignore_sigpipe ();
   if tls <> None then seed_rng ();
   let server = S.create ?tls ?config ~on_error () handler in
@@ -328,7 +347,7 @@ let create ?tls ?config ?(on_error = ignore) handler =
     closed = false;
   }
 
-let serve t fd = S.serve t.server (Runner.of_fd fd)
+let serve ?peer t fd = S.serve ?peer t.server (Runner.of_fd fd)
 
 let listen t sock =
   if t.closed || t.draining then Lwt.return ()
@@ -349,13 +368,13 @@ let listen t sock =
                of the loop, called from there, would keep its handler, and
                memory, for each connection. *)
             Lwt.bind (accept ()) (function
-              | `Accepted fd ->
+              | `Accepted (fd, peer) ->
                   cancel_accept := ignore;
                   if !stopped || t.closed || t.draining then (
                     close_fd fd;
                     Lwt.return ())
                   else (
-                    Lwt.async (fun () -> serve t fd);
+                    Lwt.async (fun () -> serve ~peer t fd);
                     loop ())
               | `Again -> loop ()
               | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop
@@ -365,7 +384,7 @@ let listen t sock =
             (fun () ->
               let p = Lwt_unix.accept ~cloexec:true sock in
               (cancel_accept := fun () -> Lwt.cancel p);
-              Lwt.map (fun (fd, _) -> `Accepted fd) p)
+              Lwt.map (fun accepted -> `Accepted accepted) p)
             (function
               | Lwt.Canceled when !stopped -> Lwt.return `Stop
               | Lwt.Canceled as e -> Lwt.fail e
@@ -382,11 +401,10 @@ let listen t sock =
                   (* The system's or the network's, not the socket's, so it
                      may pass: no descriptor or memory left, or an error of
                      the new connection, which accept gives on Linux. *)
-                  (try t.on_error e with _ -> ());
+                  report t e;
                   Lwt.return `Later
               | e ->
-                  (if not (!stopped || t.closed || t.draining) then
-                     try t.on_error e with _ -> ());
+                  if not (!stopped || t.closed || t.draining) then report t e;
                   Lwt.return `Stop)
         in
         loop ())

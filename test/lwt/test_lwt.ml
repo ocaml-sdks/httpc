@@ -9,10 +9,7 @@ module C = Httpc.Client
 module H = Httpun
 
 let fetch ?timeout ?(label = "") client url =
-  let* r =
-    Httpc_lwt.send client ?timeout
-      { meth = `GET; url; headers = []; body = Empty }
-  in
+  let* r = Httpc_lwt.send client ?attempt_timeout:timeout `GET url in
   match r with
   | Error e ->
       print "%s%s" label (C.error_to_string e);
@@ -144,10 +141,7 @@ let main () =
         let* () =
           Lwt_list.iter_p
             (fun p ->
-              let* r =
-                Httpc_lwt.send secure2
-                  { meth = `GET; url = u2 p; headers = []; body = Empty }
-              in
+              let* r = Httpc_lwt.send secure2 `GET (u2 p) in
               let* line =
                 match r with
                 | Error e -> Lwt.return (C.error_to_string e)
@@ -185,13 +179,8 @@ let main () =
     Lwt_list.iter_s
       (fun i ->
         let one p =
-          Httpc_lwt.with_response picky
-            {
-              meth = `GET;
-              url = Printf.sprintf "https://127.0.0.1:%d/%s%d" l3.port p i;
-              headers = [];
-              body = Empty;
-            }
+          Httpc_lwt.with_response picky `GET
+            (Printf.sprintf "https://127.0.0.1:%d/%s%d" l3.port p i)
             (fun resp -> Httpc_lwt.Body.to_string resp.body)
         in
         let* _ = Lwt.pick [ one "a"; one "b" ] in
@@ -272,8 +261,7 @@ let main () =
   let* lbig2 = listen ~tls:(server_tls [ "h2" ]) ~h2:h2_big h1_big in
   let check_big label c url =
     let* r =
-      Httpc_lwt.with_response c
-        { meth = `POST; url; headers = []; body = String big } (fun resp ->
+      Httpc_lwt.with_response c ~body:(String big) `POST url (fun resp ->
           let buf = Buffer.create 150_000 in
           let* res =
             Httpc_lwt.Body.iter_slices resp.body (fun { buf = b; off; len } ->

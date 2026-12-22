@@ -61,6 +61,12 @@ module type S = sig
   val timer : scope -> float -> (unit -> unit) -> unit -> unit
   (** [timer s d f] calls [f] in [d] seconds. The result cancels it. *)
 
+  val with_timeout :
+    scope -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+  (** [with_timeout s d f] runs [f ()] for at most [d] seconds, a finite and
+      positive number, then cancels it and returns [`Timeout]. With Async,
+      which cannot cancel, it stops the {!val-wait}s of [f ()]. *)
+
   type socket
 
   val read : socket -> Bigstringaf.t -> off:int -> len:int -> int io

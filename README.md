@@ -40,20 +40,17 @@ let () =
     Httpc_eio.create ~sw ~net:(Eio.Stdenv.net env)
       ~clock:(Eio.Stdenv.clock env) ()
   in
-  match
-    Httpc_eio.with_response client
-      { meth = `GET; url = "https://example.com/"; headers = [];
-        body = Empty }
-      (fun resp -> Httpc_eio.Body.to_string resp.body)
-  with
-  | Ok (Ok body) -> print_string body
-  | Ok (Error e) | Error e -> prerr_endline (Httpc.Client.error_to_string e)
+  match Httpc_eio.request client `GET "https://example.com/" with
+  | Ok { status = 200; body; _ } -> print_string body
+  | Ok { status; _ } -> Printf.eprintf "HTTP status %d\n" status
+  | Error e -> prerr_endline (Httpc_eio.error_to_string e)
 ```
 
-There are two results, one inside the other. The outer one is an error
-if the request failed, and the inner one if the body did not arrive in
-full. When the function returns, `with_response` frees the connection,
-even if the body was not read to its end.
+`request` returns the whole response. The result is an error if the
+request failed, or if the body did not arrive in full. A `404` is not an
+error, but a response with that status. To read a large body piece by
+piece, use `with_response`, which gives the response to a function and
+frees the connection when the function returns.
 
 This program answers every request on port 8080. It uses the libraries
 `navette-eio.httpd` and `eio_main`:
@@ -133,11 +130,12 @@ between HTTP/1.1 and HTTP/2 when the connection opens. A client can also
 be limited to HTTP/2, with or without TLS, as gRPC requires.
 
 Each step of a request has its own timeout: waiting for a connection,
-connecting, waiting for the response, and reading the body. Requests can
-be cancelled. The bodies of requests and responses can be sent and read
-piece by piece. httpc can decompress gzip responses, with a limit on the
-decompressed size. An error says whether the request may have reached
-the server, so that you know whether it is safe to send it again.
+connecting, waiting for the response, and reading the body. The error
+says which step ran out of time. A request can also have a limit for all
+its steps. Requests can be cancelled. The bodies of requests and responses can
+be sent and read piece by piece. httpc can decompress gzip responses, with a
+limit on the decompressed size. An error says whether the request may have
+reached the server, so that you know whether it is safe to send it again.
 
 httpc does not change the path, the query, or the order and case of the
 headers. It adds only `Host`, the body's length, and `Accept-Encoding:
@@ -171,14 +169,15 @@ the same API:
 
 - a base URL and default headers;
 - credentials, sent only to that API's origin (its scheme, host and
-  port);
+  port). A function of yours can provide a token that expires;
 - cookies;
 - redirects. A redirect to another origin does not get the credentials,
   and is refused if it would send the request's body there;
 - retries, for requests that never reached the server or are safe to send
   twice. The session waits as long as the server asks in `Retry-After`,
   up to a limit;
-- JSON, form and multipart bodies;
+- JSON, form and multipart bodies. A multipart body can be sent without
+  holding it in memory;
 - a function called before each attempt, to sign the request;
 - an optional cache. The session asks the server whether a stored
   response is still current, and downloads it again only if it changed.
@@ -193,6 +192,9 @@ for instance.
 
 httpd also supports:
 
+- the client's address, and data that a middleware attaches to a request
+  for the handler, such as the user;
+- requests made by the program, to test a handler without a server;
 - `Expect: 100-continue`;
 - switching a connection to another protocol, such as WebSocket;
 - trailers, the headers sent after a body, over HTTP/1.1 and HTTP/2;
@@ -206,6 +208,9 @@ once for a connection, the memory used by request bodies that no handler
 has read yet, and the time that each step may take. It answers malformed
 requests with a 400. It disconnects HTTP/2 clients that send too many
 control frames or cancel too many requests.
+
+An exception in a handler gives the client a 500, and is written to the
+standard error, unless you give an `on_error` function.
 
 To stop a server, `drain` lets the requests in progress finish, and
 `close` stops at once.

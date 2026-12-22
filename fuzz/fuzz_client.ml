@@ -274,10 +274,7 @@ let check input =
       let url = Printf.sprintf "%s://example.test/r%d" scheme i in
       let p =
         if do_upgrade i then (
-          let* r =
-            Client.upgrade client ~protocol:"websocket"
-              { meth = `GET; url; headers = []; body = Client.Empty }
-          in
+          let* r = Client.upgrade client ~protocol:"websocket" `GET url in
           match r with
           | Error e ->
               say "%d: upgrade %s" i (C.error_to_string e);
@@ -299,7 +296,7 @@ let check input =
                   Client.Upgraded.close u;
                   Vrun.fail e))
         else
-          let* r = Client.send client { meth; url; headers; body } in
+          let* r = Client.send client ~headers ~body meth url in
           match r with
           | Error e ->
               say "%d: %s" i (C.error_to_string e);

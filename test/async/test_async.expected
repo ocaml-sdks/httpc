@@ -22,7 +22,7 @@ connections opened: 1, accepted: 1
 == a body interrupted while it is read
 200 first
 interrupted
-body: aborted (on a reused connection)
+body: aborted by the program (on a reused connection)
 200 you asked for /after
 connections opened: 1, accepted: 1 (the interrupted one closed)
 == an interrupt already determined
@@ -31,7 +31,7 @@ interrupted
 200 you asked for /quick
 not interrupted
 == a timeout
-timeout (on a reused connection)
+timeout while waiting for the response (on a reused connection)
 == idle connections close
 200 you asked for /idle
 open: 1
@@ -57,7 +57,7 @@ interrupted
 connections opened: 1, accepted: 1
 == HTTP/2: a timeout, then no answer to the PING
 200 HTTP/2, you asked for /before
-timeout (on a reused connection)
+timeout while waiting for the response (on a reused connection)
 200 HTTP/2, you asked for /after
 connections opened: 2, open: 1
 == large (>128 KiB) upload & iter_slices (HTTP/1.1 and HTTP/2)

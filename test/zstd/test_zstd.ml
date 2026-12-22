@@ -11,6 +11,13 @@ module App = Httpd_router.Make (S)
 
 let return = Vrun.return
 let ( let* ) = Vrun.bind
+
+(* The status and the body, for the tests that need no more. *)
+let get_string s ?query ?headers ?max ?headers_timeout url =
+  let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
+  return
+    (Result.map (fun (r : string Session.response_of) -> (r.status, r.body)) r)
+
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 
 let decode_chunked ?window_log_max ?(buffer_size = 16384) ~chunk_size compressed
@@ -356,11 +363,11 @@ let () =
         in
         let s_zstd = Session.create ~base_url:"http://z.test" zstd_client in
         (* 1. Auto zstd decompression on String + Stream *)
-        let* r1 = Session.get_string s_zstd "/str" in
+        let* r1 = get_string s_zstd "/str" in
         (match r1 with
         | Ok (st, b) -> print "auto-zstd str: %d ok=%b" st (b = big)
         | Error e -> print "auto-zstd str err: %s" (Session.error_to_string e));
-        let* r2 = Session.get_string s_zstd "/stream" in
+        let* r2 = get_string s_zstd "/stream" in
         (match r2 with
         | Ok (st, b) ->
             let expected =
@@ -373,12 +380,8 @@ let () =
         (* 2. Raw inspect verifies server picked Content-Encoding: zstd, Vary, weak ETag *)
         let* r_raw =
           Client.with_response raw_client
-            {
-              meth = `GET;
-              url = "http://z.test/str";
-              headers = [ ("Accept-Encoding", "zstd, gzip") ];
-              body = Empty;
-            }
+            ~headers:[ ("Accept-Encoding", "zstd, gzip") ]
+            `GET "http://z.test/str"
             (fun resp ->
               let* b = Client.Body.to_string resp.body in
               return (resp.status, resp.headers, Result.value b ~default:""))
@@ -397,13 +400,7 @@ let () =
 
         (* 3. Client with only gzip still negotiates gzip cleanly *)
         let* r_gz =
-          Client.with_response gzip_client
-            {
-              meth = `GET;
-              url = "http://z.test/str";
-              headers = [];
-              body = Empty;
-            } (fun resp ->
+          Client.with_response gzip_client `GET "http://z.test/str" (fun resp ->
               let* b = Client.Body.to_string resp.body in
               return (resp.status, Result.value b ~default:""))
         in
@@ -412,7 +409,7 @@ let () =
         | Error e -> print "gzip err: %s" (C.error_to_string e));
 
         (* 4. max_decompressed enforces cap on zstd decompression bomb *)
-        let* r_bomb = Session.get_string s_zstd "/bomb" in
+        let* r_bomb = get_string s_zstd "/bomb" in
         (match r_bomb with
         | Error (`Http { reason = `Too_large n; _ }) ->
             print "bomb capped: Too_large %d" n

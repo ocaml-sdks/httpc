@@ -134,7 +134,9 @@ let run_timeouts ~net ~clock =
     Eio.Promise.resolve set_flood_close (Unix.gettimeofday () -. t0)
   in
   let handler (req : Httpd_eio.request) =
-    Ws_server.upgrade ~close_timeout:0.2 req (fun ws ->
+    Ws_server.upgrade
+      ~config:{ Navette_ws.default_config with close_timeout = 0.2 } req
+      (fun ws ->
         match req.target with
         | "/end" -> ignore (Ws_server.send_text ws "bye")
         | "/flood" -> flood ws
@@ -157,7 +159,9 @@ let run_timeouts ~net ~clock =
   let client = Httpc_eio.create ~sw ~net ~clock ~tls:C.No_tls () in
   let connect ?ping_interval path =
     match
-      Ws_client.connect client ~close_timeout:0.2 ?ping_interval
+      Ws_client.connect client
+        ~config:
+          { Navette_ws.default_config with close_timeout = 0.2; ping_interval }
         (Printf.sprintf "ws://127.0.0.1:%d%s" port path)
     with
     | Ok (`Connected ws) -> ws

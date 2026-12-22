@@ -679,7 +679,9 @@ let run input =
         | Error `Too_large -> return (S.response 413 Empty)
         | Error (`Ended _) -> return (S.response 400 Empty))
   in
-  let server = S.create ~config ~on_error:(fun _ -> incr errors) () handler in
+  let server =
+    S.create ~config ~on_error:(fun _ _ _ -> incr errors) () handler
+  in
   let open_conn () =
     if List.length !conns < 3 then (
       incr next_cid;

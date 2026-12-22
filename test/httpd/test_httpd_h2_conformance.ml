@@ -252,7 +252,7 @@ let run_once c mode =
   let config = { c.config with protocols = [ `Http2 ] } in
   let server =
     S.create ~config
-      ~on_error:(fun e -> errors := Printexc.to_string e :: !errors)
+      ~on_error:(fun _ e _ -> errors := Printexc.to_string e :: !errors)
       ()
       (make_handler calls c.handler)
   in

@@ -97,8 +97,8 @@ Implemented across all three layers:
   `default_headers`, `logger`, `conditional` ETag/304, `compress`), with
   `Vrun` and real-socket Eio/Lwt/Async integration tests.
 - **Not yet included (add if needed):** static file serving with range
-  requests (`206 Partial Content`), streaming multipart body encoding for
-  very large uploads, and `SameSite` enforcement in `Cookie.Jar`.
+  requests (`206 Partial Content`), and `SameSite` enforcement in
+  `Cookie.Jar`.
 
 ## Performance
 

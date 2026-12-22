@@ -2,17 +2,17 @@
 no cert rejected
 both context and tls rejected
 == OpenSSL HTTPS HTTP/2 (in-memory certificate)
-200 http2 https=true /ssl2
-200 http2 https=true openssl
+200 http2 https=true peer=true /ssl2
+200 http2 https=true peer=true openssl
 listen stopped
 == OpenSSL HTTPS HTTP/1.1 (PEM files)
-200 http1 https=true /ssl1
+200 http1 https=true peer=true /ssl1
 listen stopped
 == records in many segments
 200, the same bytes back: true
 listen stopped
 == a handshake in many segments
-200, http1 https=true /small
+200, http1 https=true peer=true /small
 listen stopped
 == a write that gives up twice
 client: 16384 bytes written, asked for 16384, 16384, 16384
@@ -20,9 +20,9 @@ server: 16384 bytes written, asked for 16384, 16384, 16384
 == a large write to a slow reader
 all the bytes came: true, to the end: true
 == behind a proxy that runs TLS: tls_proxy
-200 http1 https=true /proxied
-200 http1 https=false /proxied
-200 http1 https=false /proxied
+200 http1 https=true peer=true /proxied
+200 http1 https=false peer=true /proxied
+200 http1 https=false peer=true /proxied
 listen stopped
 == the password of a proxy: cleartext_proxy_password
 the proxy got: CONNECT example.test:443, Basic dXNlcjpwYXNz
@@ -36,10 +36,10 @@ listen stopped
 err: the connection closed before the response
 listen stopped
 == ocaml-tls fallback
-200 http2 https=true /otls
+200 http2 https=true peer=true /otls
 listen stopped
 == cleartext fallback
-200 http1 https=false /plain
+200 http1 https=false peer=true /plain
 listen stopped
 == OpenSSL handshake header_timeout
 openssl handshake timeout: empty=true conns=0
@@ -47,19 +47,19 @@ listen stopped
 == OpenSSL max_connections includes handshaking
 while handshaking: conns=1
 excess rejected
-200 http2 https=true /after
+200 http2 https=true peer=true /after
 listen stopped
 == OpenSSL graceful drain cancels handshake and finishes HTTP/2
-200 http2 https=true slow-ok
+200 http2 https=true peer=true slow-ok
 openssl drained: conns=0
 listen stopped
 == OpenSSL upgrade wss://
 accept=eio-ssl-ok first=hi reply=echo:hello conns=0
 listen stopped
 == OpenSSL TLS 1.3 session resumption
-200 http1 https=true close
-200 http1 https=true close
-200 http1 https=true close
+200 http1 https=true peer=true close
+200 http1 https=true peer=true close
+200 http1 https=true peer=true close
 cert checks: 1
 listen stopped
 == accept fails for a time

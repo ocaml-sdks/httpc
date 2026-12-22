@@ -5,7 +5,7 @@
 (library
  (name session_router_suite)
  (modules session_router_suite)
- (libraries httpc httpd httpc-session httpd-router navette-kit))
+ (libraries httpc httpd httpc-session httpd-router navette-kit unix))
 
 (executable
  (name test_router)

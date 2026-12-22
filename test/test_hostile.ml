@@ -198,7 +198,9 @@ let run_case ?(h2 = false) ?greet ?(requests = 1) ?(timeout = 5.)
   let url = (if https then "https" else "http") ^ "://example.test/" in
   let outcomes = ref [] in
   let one () =
-    let* r = Client.send client ~timeout { meth; url; headers; body } in
+    let* r =
+      Client.send client ~attempt_timeout:timeout ~headers ~body meth url
+    in
     match r with
     | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
     | Ok resp -> (
@@ -820,9 +822,7 @@ let unread ~h2 =
   let url = (if h2 then "https" else "http") ^ "://example.test/" in
   (match
      Vrun.run ~max_time:3600. (fun () ->
-         let* r =
-           Client.send client { meth = `GET; url; headers = []; body = Empty }
-         in
+         let* r = Client.send client `GET url in
          match r with
          | Error e ->
              print "  error: %s" (C.error_to_string e);
@@ -916,15 +916,7 @@ let stalled_beside ~pong =
           ^ data ~end_stream:false ~stream "part")
       else Vrun.after 8. (fun () -> Server.send s (ok2 ~stream)));
   let get () =
-    let* r =
-      Client.send client
-        {
-          meth = `GET;
-          url = "https://example.test/";
-          headers = [];
-          body = Empty;
-        }
-    in
+    let* r = Client.send client `GET "https://example.test/" in
     match r with
     | Error e -> Vrun.return ("error: " ^ C.error_to_string e)
     | Ok resp -> (
@@ -969,12 +961,9 @@ let expect name respond =
      Vrun.run ~max_time:3600. (fun () ->
          let* r =
            Client.send client
-             {
-               meth = `PUT;
-               url = "http://example.test/";
-               headers = [ ("Expect", "100-continue") ];
-               body = String (String.make 1000 'x');
-             }
+             ~headers:[ ("Expect", "100-continue") ]
+             ~body:(String (String.make 1000 'x'))
+             `PUT "http://example.test/"
          in
          let* o =
            match r with

@@ -7,24 +7,19 @@
 
       let main () =
         let client = Httpc_async.create () in
-        Httpc_async.with_response client
-          { meth = `GET; url = "https://example.com/"; headers = [];
-            body = Empty }
-          (fun resp -> Httpc_async.Body.to_string resp.body)
-        >>| function
-        | Ok (Ok body) -> print_string body
-        | Ok (Error e) | Error e ->
-            prerr_endline (Httpc.Client.error_to_string e)
+        Httpc_async.request client `GET "https://example.com/" >>| function
+        | Ok { status = 200; body; _ } -> print_string body
+        | Ok { status; _ } -> eprintf "HTTP status %d\n" status
+        | Error e -> prerr_endline (Httpc_async.error_to_string e)
 
       let () =
         Command.async ~summary:"Fetch a page" (Command.Param.return main)
         |> Command_unix.run
     ]}
 
-    The result has two layers. {!with_response} returns [Error] if the
-    request fails, and otherwise [Ok] with what the function returned.
-    Here the function returns {!Body.to_string}'s result, which is
-    [Error] if the body fails to arrive. Hence [Ok (Ok body)].
+    {!val-request} returns the whole response. The result is [Error] if the
+    request fails, or if the body does not arrive in full. To read a body
+    piece by piece, use {!with_response}.
 
     A body is sent as with the other drivers: see the examples of
     {{:../../navette-eio/Httpc_eio/index.html}[Httpc_eio]} and
@@ -101,6 +96,7 @@ val create :
   ?tls:Httpc.Client.tls ->
   ?certificate:Httpc.Client.certificate ->
   ?config:Httpc.Client.config ->
+  ?on_error:(exn -> unit) ->
   unit ->
   t
 (** [create ()] makes a client.
@@ -110,7 +106,9 @@ val create :
       [create] raises [Failure] if it cannot read them.
     - [certificate] is the client certificate, for the servers that ask for
       one.
-    - [config] defaults to {!Httpc.Client.default_config}. *)
+    - [config] defaults to {!Httpc.Client.default_config}.
+    - [on_error] is called when the [release] function of a request's stream
+      raises an exception. By default, these exceptions are ignored. *)
 
 include
   Httpc.Client.S with type 'a io = 'a Async_kernel.Deferred.t and type t := t

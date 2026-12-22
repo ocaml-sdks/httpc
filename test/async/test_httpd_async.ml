@@ -70,7 +70,7 @@ let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_async.request)
 
 let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_async.Empty) client url
     =
-  let* r = Httpc_async.send client { meth; url; headers; body } in
+  let* r = Httpc_async.send client ~headers ~body meth url in
   match r with
   | Error e ->
       print "err: %s" (C.error_to_string e);
@@ -89,6 +89,7 @@ let with_server ?tls ?config ?(on_slow = ignore) ?(on_hold = ignore)
     ?(release_hold = fun () -> return ()) ?(on_big = ignore) f =
   let server =
     Httpd_async.create ?tls ?config
+      ~on_error:(fun _ _ _ -> ())
       (handler ~on_slow ~on_hold ~release_hold ~on_big)
   in
   let sock =
@@ -181,15 +182,7 @@ let main () =
                 }
               ()
           in
-          let* r =
-            Httpc_async.send c
-              {
-                meth = `GET;
-                url = "https://example.test/";
-                headers = [];
-                body = Empty;
-              }
-          in
+          let* r = Httpc_async.send c `GET "https://example.test/" in
           (match r with
           | Ok resp -> print "%s: %d" label resp.status
           | Error e ->
@@ -447,10 +440,7 @@ let main () =
         let p1 = fetch c1 (url "/hold") in
         let* () = Async_kernel.Ivar.read held in
         print "while held: conns=%d" (Httpd_async.connections server);
-        let* r2 =
-          Httpc_async.send c2
-            { meth = `GET; url = url "/excess"; headers = []; body = Empty }
-        in
+        let* r2 = Httpc_async.send c2 `GET (url "/excess") in
         (match r2 with
         | Error _ -> print "excess rejected"
         | Ok _ -> print "excess unexpectedly succeeded");
@@ -486,13 +476,8 @@ let main () =
           loop ()
         in
         let* r =
-          Httpc_async.upgrade c ~protocol:"websocket"
-            {
-              meth = `GET;
-              url = Printf.sprintf "%s://127.0.0.1:%d/ws" scheme port;
-              headers = [];
-              body = Empty;
-            }
+          Httpc_async.upgrade c ~protocol:"websocket" `GET
+            (Printf.sprintf "%s://127.0.0.1:%d/ws" scheme port)
         in
         let* () =
           match r with
@@ -591,14 +576,8 @@ let main () =
   let run_echo label protocols =
     let c = Httpc_async.create ~config:{ C.default_config with protocols } () in
     let* r =
-      Httpc_async.with_response c
-        {
-          meth = `POST;
-          url = Printf.sprintf "http://127.0.0.1:%d/echo" port;
-          headers = [];
-          body = String big;
-        }
-        (fun resp ->
+      Httpc_async.with_response c ~body:(String big) `POST
+        (Printf.sprintf "http://127.0.0.1:%d/echo" port) (fun resp ->
           let* b = Httpc_async.Body.to_string resp.body in
           return (resp.status, b))
     in
@@ -678,7 +657,7 @@ let test_accept_errors () =
   let errors = ref 0 in
   let server =
     Httpd_async.create
-      ~on_error:(fun _ -> incr errors)
+      ~on_error:(fun _ _ _ -> incr errors)
       (fun _ -> return (Httpd_async.response 200 (String "accepted at last")))
   in
   let udp = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_DGRAM 0 in

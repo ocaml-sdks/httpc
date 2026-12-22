@@ -25,7 +25,7 @@
 
     {1:time Time limits}
 
-    Two things have a time limit:
+    Two things have a time limit, which {!type-config} sets:
 
     - {b Closing.} To close a WebSocket, each side sends a Close frame. Once one
       side has sent its own, the other has [close_timeout] seconds to answer
@@ -46,7 +46,8 @@
       httpd limits both.
 
     To limit these waits, use your driver's own timeout, such as
-    {!Httpc.Client.S.Io.with_timeout}, and call [abort] when it expires. *)
+    [Eio.Time.with_timeout] or [Lwt_unix.with_timeout], and call [abort] when it
+    expires. *)
 
 type message =
   | Text of string  (** Text, in valid UTF-8. *)
@@ -64,6 +65,33 @@ val default_max_message : int
 (** The largest message accepted by default: 16 MiB ([16 * 1024 * 1024]). Memory
     is only used for the bytes that have arrived, whatever length the other side
     announces. *)
+
+type config = {
+  max_message : int;
+      (** The size in bytes of the largest message accepted
+          ({!default_max_message}, 16 MiB, by default). *)
+  auto_pong : bool;  (** Whether [receive] answers pings ([true] by default). *)
+  close_timeout : float;
+      (** The limit for closing, in seconds ({!default_close_timeout} by
+          default). [infinity] sets no limit. *)
+  ping_interval : float option;
+      (** Sends pings, after this many seconds of silence, to detect a peer that
+          has gone. [None], the default, sends none. *)
+  ping_timeout : float option;
+      (** The seconds that the peer has to answer one of these pings. [None],
+          the default, means [ping_interval]. *)
+}
+(** The settings of a WebSocket, on either side. See {{!section-time}Time
+    limits} for the last three.
+
+    The functions that take a [config] raise [Invalid_argument] if [max_message]
+    is negative, or if a duration is not positive or is [1e9] or more. Only
+    [close_timeout] may be [infinity]. *)
+
+val default_config : config
+(** The defaults above. Change some of them with
+    [{ default_config with ping_interval = Some 30. }]. Later versions may add
+    fields. *)
 
 (** The standard codes that say why a WebSocket closes. *)
 module Close_code : sig
@@ -229,19 +257,15 @@ module Client : sig
 
     val connect :
       C.t ->
-      ?timeout:float ->
-      ?head_deadline:float ->
+      ?attempt_timeout:float ->
+      ?headers_timeout:float ->
       ?response_timeout:float ->
       ?read_timeout:float ->
       ?headers:(string * string) list ->
       ?protocols:string list ->
-      ?max_message:int ->
-      ?auto_pong:bool ->
+      ?config:config ->
       ?on_pong:(string -> unit) ->
       ?rng:(int -> string) ->
-      ?close_timeout:float ->
-      ?ping_interval:float ->
-      ?ping_timeout:float ->
       string ->
       ([ `Connected of t | `Rejected of C.response ], error) result C.io
     (** [connect client url] opens a WebSocket. The URL starts with [ws://] or
@@ -257,42 +281,27 @@ module Client : sig
 
         The optional arguments are:
 
-        - [timeout], [head_deadline], [response_timeout] and [read_timeout]:
-          limits for the opening, as in {!C.upgrade}. [head_deadline] is the one
-          that covers it all, from the call: the wait for a connection, its
-          opening and the handshake;
+        - [attempt_timeout], [headers_timeout], [response_timeout] and
+          [read_timeout]: limits for the opening, as in {!C.upgrade}.
+          [headers_timeout] is the one that covers it all, from the call: the
+          wait for a connection, its opening and the handshake;
         - [headers]: headers to add to the request;
         - [protocols]: the subprotocols that the client accepts, the preferred
           one first;
-        - [max_message]: the size in bytes of the largest message accepted
-          ({!default_max_message}, 16 MiB, by default);
-        - [auto_pong]: whether {!receive} answers pings ([true] by default);
+        - [config]: the settings, {!default_config} by default;
         - [on_pong]: a function called with the payload of each Pong received;
         - [rng]: a function that returns the given number of random bytes. By
           default, it is [Mirage_crypto_rng.generate], whose generator is seeded
-          from the system if needed;
-        - [close_timeout]: the limit for closing ({!default_close_timeout} by
-          default). [infinity] sets no limit;
-        - [ping_interval]: sends pings to detect a server that has gone. Off by
-          default;
-        - [ping_timeout]: the time that the server has to answer one of these
-          pings ([ping_interval] by default).
+          from the system if needed.
 
-        See {{!section-time}Time limits} for the last three.
-
-        Raises [Invalid_argument] if [max_message] is negative, if [protocols]
-        contains the same name twice or an invalid one, or if a duration is not
-        positive or is [1e9] or more. Only [close_timeout] may be [infinity]. *)
+        Raises [Invalid_argument] if [protocols] contains the same name twice or
+        an invalid one, or if [config] is not valid (see {!type-config}). *)
 
     val of_upgraded :
       ?protocol:string ->
-      ?max_message:int ->
-      ?auto_pong:bool ->
+      ?config:config ->
       ?on_pong:(string -> unit) ->
       ?rng:(int -> string) ->
-      ?close_timeout:float ->
-      ?ping_interval:float ->
-      ?ping_timeout:float ->
       C.Upgraded.t ->
       t
     (** A WebSocket over a connection that has already switched protocols, for
@@ -415,12 +424,8 @@ module Server : sig
       ?headers:(string * string) list ->
       ?origins:[ `Any | `Same_host | `List of string list ] ->
       ?select_protocol:(string list -> string option) ->
-      ?max_message:int ->
-      ?auto_pong:bool ->
+      ?config:config ->
       ?on_pong:(string -> unit) ->
-      ?close_timeout:float ->
-      ?ping_interval:float ->
-      ?ping_timeout:float ->
       S.request ->
       (t -> unit S.io) ->
       S.response
@@ -463,12 +468,8 @@ module Server : sig
     val of_upgraded :
       ?protocol:string ->
       ?headers:(string * string) list ->
-      ?max_message:int ->
-      ?auto_pong:bool ->
+      ?config:config ->
       ?on_pong:(string -> unit) ->
-      ?close_timeout:float ->
-      ?ping_interval:float ->
-      ?ping_timeout:float ->
       S.Upgraded.t ->
       t
     (** A WebSocket over a connection that has already switched protocols, for

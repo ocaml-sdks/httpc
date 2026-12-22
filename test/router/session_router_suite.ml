@@ -9,12 +9,22 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
 
   let c_ret = C.Io.return
   let ( let* ) = C.Io.bind
+
+  (* The status and the body, for the tests that need no more. *)
+  let get_string s ?query ?headers ?max ?headers_timeout url =
+    let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
+    c_ret
+      (Result.map
+         (fun (r : string Session.response_of) -> (r.status, r.body))
+         r)
+
   let s_ret = S.Io.return
   let ( let+ ) = S.Io.bind
   let print fmt = Printf.printf (fmt ^^ "\n%!")
   let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
+  let user : string Httpd.Server.Context.key = Httpd.Server.Context.key ()
 
-  let make_handler ?(on_slow_retry = ignore) () =
+  let make_handler ?(on_slow_retry = ignore) ~pause () =
     let flaky_hits = ref 0 in
     let routes =
       [
@@ -80,6 +90,65 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
             | Error `Too_large ->
                 s_ret (App.Resp.text ~status:413 "stream too large")
             | Error (`Ended _) -> s_ret (App.Resp.text ~status:400 "ended"));
+        App.get "/peer" (fun ctx ->
+            s_ret
+              (App.Resp.text
+                 (match (App.Req.raw ctx).peer with
+                 | Some (Unix.ADDR_INET (a, port)) ->
+                     Printf.sprintf "%s, a port: %b"
+                       (Unix.string_of_inet_addr a)
+                       (port > 0)
+                 | Some (Unix.ADDR_UNIX _) -> "a Unix socket"
+                 | None -> "unknown")));
+        App.get "/quiet" (fun _ ->
+            let left = ref 2 in
+            s_ret
+              (S.response 200
+                 (S.stream (fun () ->
+                      decr left;
+                      if !left = 1 then s_ret (Some "first, ")
+                      else if !left = 0 then
+                        let+ () = pause 0.3 in
+                        s_ret (Some "second")
+                      else s_ret None))));
+        App.get "/ws" (fun _ ->
+            s_ret
+              (S.upgrade ~protocol:"test" (fun u ->
+                   (* Two reads that time out, then the bytes. *)
+                   let read d =
+                     let+ r =
+                       S.Upgraded.with_timeout u d (fun () -> S.Upgraded.read u)
+                     in
+                     s_ret
+                       (match r with
+                       | `Timeout -> "timeout"
+                       | `Ok (Ok (Some s)) -> s
+                       | `Ok _ -> "ended")
+                   in
+                   let+ a = read 0.05 in
+                   let+ b = read 0.05 in
+                   let+ _ = S.Upgraded.write u "ready" in
+                   let+ c = read 5. in
+                   let+ _ =
+                     S.Upgraded.write u (String.concat ", " [ a; b; c ])
+                   in
+                   s_ret ())));
+        App.scope
+          ~middlewares:
+            [
+              App.Middleware.bearer_auth_as
+                ~is_secure:(fun _ -> true)
+                ~check:(fun tok ->
+                  s_ret (if tok = "alice's" then Some "alice" else None))
+                user;
+            ]
+          "/me/"
+          [
+            App.get "/name" (fun ctx ->
+                s_ret
+                  (App.Resp.text
+                     (Option.value (App.Req.find user ctx) ~default:"nobody")));
+          ];
         App.scope
           ~middlewares:
             [
@@ -109,16 +178,23 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
     print "== %s" label;
     let jar = Cookie.Jar.create () in
     let sess =
-      Session.create ~base_url ~cookies:jar ~retries:3 ~retry_base:0.02
-        ~retry_cap:0.5 ~jitter:Fun.id client
+      Session.create ~base_url ~cookies:jar
+        ~retry:
+          {
+            max_retries = 3;
+            initial_delay = 0.02;
+            max_delay = 0.5;
+            jitter = Some Fun.id;
+          }
+        client
     in
     (* 1. Path param + ETag 200 -> 304 preserving Set-Cookie *)
-    let* r1 = Session.get_string sess "/hello/alice" in
+    let* r1 = get_string sess "/hello/alice" in
     (match r1 with
     | Ok (st, b) -> print "hello: %d %s" st b
     | Error e -> print "hello err: %s" (Session.error_to_string e));
     let* r304 =
-      Session.request sess
+      Session.with_response sess
         ~headers:[ ("If-None-Match", "W/\"h1\"") ]
         `GET "/hello/alice"
         (fun resp ->
@@ -133,24 +209,25 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
     | Error e -> print "304 err: %s" (Session.error_to_string e));
 
     (* 2. Cookie jar across 302 redirect *)
-    let* r_login = Session.get_string sess "/login" in
+    let* r_login = get_string sess "/login" in
     (match r_login with
     | Ok (st, b) -> print "login->whoami: %d %s" st b
     | Error e -> print "login err: %s" (Session.error_to_string e));
 
     (* 3. Real Io.sleep retry on 503 (Retry-After: 0 then 0.02s backoff) *)
-    let* r_flaky = Session.get_string sess "/flaky" in
+    let* r_flaky = get_string sess "/flaky" in
     (match r_flaky with
     | Ok (st, b) -> print "flaky-retry: %d %s" st b
     | Error e -> print "flaky err: %s" (Session.error_to_string e));
 
     (* 4. Scoped bearer auth (trailing slash + OPTIONS not bypassed) *)
-    let* r_s401 = Session.get_string sess "/secret/data" in
+    let* r_s401 = get_string sess "/secret/data" in
     let* r_sopt =
-      Session.request sess `OPTIONS "/secret/data" (fun r -> c_ret r.status)
+      Session.with_response sess `OPTIONS "/secret/data" (fun r ->
+          c_ret r.status)
     in
     let* r_sok =
-      Session.get_string sess
+      get_string sess
         ~headers:[ ("Authorization", Auth.bearer "s3cr3t") ]
         "/secret/data"
     in
@@ -163,7 +240,7 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
 
     (* 5. Small multipart upload succeeds *)
     let* r_up =
-      Session.request sess
+      Session.with_response sess
         ~body:
           (Multipart
              [
@@ -181,7 +258,7 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
     (* 6. Streaming body > 256 bytes without Content-Length capped by Body.set_limit *)
     let sent = ref false in
     let* r_big =
-      Session.request sess
+      Session.with_response sess
         ~body:
           (Stream
              {
@@ -193,6 +270,7 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
                    else (
                      sent := true;
                      c_ret (Some (String.make 300 'x'))));
+               release = ignore;
              })
         `POST "/stream"
         (fun resp ->
@@ -205,7 +283,7 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
 
     (* 7. CORS allowed & denied preflight *)
     let* r_c1 =
-      Session.request sess
+      Session.with_response sess
         ~headers:
           [
             ("Origin", "https://ok.test");
@@ -220,7 +298,7 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
                 ~default:"-" ))
     in
     let* r_c2 =
-      Session.request sess
+      Session.with_response sess
         ~headers:
           [
             ("Origin", "https://bad.test");
@@ -234,5 +312,51 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
       | Ok (st, ao) -> Printf.sprintf "%d:%s" st ao
       | Error _ -> "ERR")
       (Result.value r_c2 ~default:0);
-    c_ret ()
+
+    (* 8. The client's address, and who the middleware found *)
+    let shown = function
+      | Ok (st, b) -> Printf.sprintf "%d %s" st b
+      | Error e -> Session.error_to_string e
+    in
+    let* r = get_string sess "/peer" in
+    print "peer: %s" (shown r);
+    let me tok =
+      get_string sess ~headers:[ ("Authorization", Auth.bearer tok) ] "/me/name"
+    in
+    let* r = me "alice's" in
+    print "me: %s" (shown r);
+    let* r = me "bob's" in
+    print "not me: %s" (shown r);
+
+    (* 9. The limits of a session's attempts *)
+    let quiet ?read_timeout () =
+      let* r = Session.request sess ?read_timeout `GET "/quiet" in
+      print "quiet: %s"
+        (match r with
+        | Ok r -> r.body
+        | Error (`Http { reason = `Timeout `Body; _ }) -> "timeout"
+        | Error e -> Session.error_to_string e);
+      c_ret ()
+    in
+    let* () = quiet ~read_timeout:0.05 () in
+    let* () = quiet ~read_timeout:infinity () in
+
+    (* 10. A server's read that times out leaves the bytes to the next *)
+    let* r = C.upgrade client ~protocol:"test" `GET (base_url ^ "/ws") in
+    match r with
+    | Error e ->
+        print "upgrade: %s" (C.error_to_string e);
+        c_ret ()
+    | Ok (`Response r) ->
+        print "upgrade: %d" r.status;
+        C.Body.abort r.body;
+        c_ret ()
+    | Ok (`Upgraded u) ->
+        let* _ = C.Upgraded.read u in
+        let* _ = C.Upgraded.write u "bytes" in
+        let* r = C.Upgraded.read u in
+        print "the server's reads: %s"
+          (match r with Ok (Some s) -> s | _ -> "nothing");
+        C.Upgraded.close u;
+        c_ret ()
 end

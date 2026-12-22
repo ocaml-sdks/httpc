@@ -539,9 +539,7 @@ let () =
           ()
       in
       let check_req label meth headers body =
-        let* r =
-          Client.send client { meth; url = "http://s.test/ws"; headers; body }
-        in
+        let* r = Client.send client ~headers ~body meth "http://s.test/ws" in
         match r with
         | Ok resp ->
             let* _ = Client.Body.to_string resp.body in
@@ -783,7 +781,11 @@ let () =
           ~config:{ C.default_config with cleartext = C.Cleartext_anywhere }
           ()
       in
-      let* r = Ws_client.connect client ~auto_pong:false "ws://np.test/ws" in
+      let* r =
+        Ws_client.connect client
+          ~config:{ Navette_ws.default_config with auto_pong = false }
+          "ws://np.test/ws"
+      in
       let* () =
         match r with
         | Ok (`Connected ws) ->
@@ -876,15 +878,9 @@ let () =
       in
       let* r =
         Client.send client
-          {
-            meth = `GET;
-            url = "http://h2.test/ws";
-            headers =
-              [
-                ("Sec-WebSocket-Version", "13"); ("Sec-WebSocket-Key", rfc_key);
-              ];
-            body = Empty;
-          }
+          ~headers:
+            [ ("Sec-WebSocket-Version", "13"); ("Sec-WebSocket-Key", rfc_key) ]
+          `GET "http://h2.test/ws"
       in
       let* () =
         match r with
@@ -928,7 +924,11 @@ let () =
             ~config:{ C.default_config with cleartext = C.Cleartext_anywhere }
             ()
         in
-        let* r = Ws_client.connect client ~max_message "ws://v.test/ws" in
+        let* r =
+          Ws_client.connect client
+            ~config:{ Navette_ws.default_config with max_message }
+            "ws://v.test/ws"
+        in
         let* () =
           match r with
           | Ok (`Connected ws) ->
@@ -1018,9 +1018,8 @@ let () =
             ()
         in
         let* _ =
-          Client.with_response client
-            { meth = `GET; url = "http://ws.test/"; headers = []; body = Empty }
-            (fun _ -> return ())
+          Client.with_response client `GET "http://ws.test/" (fun _ ->
+              return ())
         in
         Client.close client;
         return ());
@@ -1066,13 +1065,10 @@ let show_code ws =
   | None -> "none"
 
 (* Connects to [url], and gives the connection to [f]. *)
-let with_ws ?close_timeout ?ping_interval ?ping_timeout ?on_pong url f =
+let with_ws ?config ?on_pong url f =
   Vrun.run (fun () ->
       let client = new_client () in
-      let* r =
-        Ws_client.connect client ?close_timeout ?ping_interval ?ping_timeout
-          ?on_pong url
-      in
+      let* r = Ws_client.connect client ?config ?on_pong url in
       let* () =
         match r with
         | Ok (`Connected ws) -> f client ws
@@ -1096,7 +1092,7 @@ let () =
     let errors = ref [] in
     let srv =
       S.create
-        ~on_error:(fun e -> errors := Printexc.to_string e :: !errors)
+        ~on_error:(fun _ e _ -> errors := Printexc.to_string e :: !errors)
         ()
         (fun req -> return (Ws_server.upgrade req handler))
     in
@@ -1129,7 +1125,9 @@ let () =
   let srv =
     S.create () (fun req ->
         return
-          ( Ws_server.upgrade ~close_timeout:3. req (fun _ ->
+          ( Ws_server.upgrade
+              ~config:{ Navette_ws.default_config with close_timeout = 3. } req
+              (fun _ ->
                 started := Vrun.now ();
                 return ())
           |> fun resp ->
@@ -1196,7 +1194,8 @@ let () =
       return ());
   check_vrun_clean "close";
   mute ();
-  with_ws ~close_timeout:1. "ws://mute.test/ws" (fun client ws ->
+  with_ws ~config:{ Navette_ws.default_config with close_timeout = 1. }
+    "ws://mute.test/ws" (fun client ws ->
       let t0 = Vrun.now () in
       let closed = ref None in
       Vrun.spawn () (fun () ->
@@ -1293,7 +1292,8 @@ let () =
   in
   serve srv;
   let pongs = ref 0 in
-  with_ws ~ping_interval:10.
+  with_ws
+    ~config:{ Navette_ws.default_config with ping_interval = Some 10. }
     ~on_pong:(fun _ -> incr pongs)
     "ws://ka.test/ws"
     (fun client ws ->
@@ -1312,7 +1312,13 @@ let () =
   (* A peer that never answers, while a receive waits. *)
   Vrun.reset ();
   raw_scripted_server ~response:ok_101 ();
-  with_ws ~ping_interval:10. ~ping_timeout:5. "ws://ka.test/ws" (fun _ ws ->
+  with_ws
+    ~config:
+      {
+        Navette_ws.default_config with
+        ping_interval = Some 10.;
+        ping_timeout = Some 5.;
+      } "ws://ka.test/ws" (fun _ ws ->
       let t0 = Vrun.now () in
       let* r = Ws_client.receive ws in
       let* again = Ws_client.receive ws in
@@ -1339,7 +1345,8 @@ let () =
       in
       go 0)
     ();
-  with_ws ~ping_interval:10. "ws://ka.test/ws" (fun client ws ->
+  with_ws ~config:{ Navette_ws.default_config with ping_interval = Some 10. }
+    "ws://ka.test/ws" (fun client ws ->
       let* () = Client.Io.sleep client 100. in
       let* s = Ws_client.send_text ws "still there" in
       print "  nobody reads: pings %d, send: %s" !pings (show_unit s);
@@ -1352,7 +1359,9 @@ let () =
   let srv =
     S.create () (fun req ->
         return
-          (Ws_server.upgrade ~ping_interval:10. req (fun ws ->
+          (Ws_server.upgrade
+             ~config:{ Navette_ws.default_config with ping_interval = Some 10. }
+             req (fun ws ->
                let t0 = Vrun.now () in
                let* r = Ws_server.receive ws in
                result :=
@@ -1443,10 +1452,11 @@ let () =
   cancelled "a Close to answer" "\x88\x02\x03\xe8";
   cancelled "an error to report" "\x83\x00"
 
-(* [head_deadline] covers the connection's opening, as [timeout] does not. *)
+(* [headers_timeout] covers the connection's opening, as [attempt_timeout] does
+   not. *)
 let () =
   print "== the limits of the opening";
-  let connect label ?timeout ?head_deadline () =
+  let connect label ?attempt_timeout ?headers_timeout () =
     Vrun.reset ();
     raw_scripted_server ~response:ok_101 ();
     let hosts = !Vrun.hosts in
@@ -1458,7 +1468,8 @@ let () =
     Vrun.run (fun () ->
         let client = new_client () in
         let* r =
-          Ws_client.connect client ?timeout ?head_deadline "ws://slow.test/ws"
+          Ws_client.connect client ?attempt_timeout ?headers_timeout
+            "ws://slow.test/ws"
         in
         print "  %s: %s after %gs" label
           (match r with
@@ -1472,6 +1483,6 @@ let () =
         return ());
     check_vrun_clean label
   in
-  connect "timeout" ~timeout:0.5 ();
-  connect "head_deadline" ~head_deadline:0.5 ();
-  connect "a longer head_deadline" ~head_deadline:1.5 ()
+  connect "attempt_timeout" ~attempt_timeout:0.5 ();
+  connect "headers_timeout" ~headers_timeout:0.5 ();
+  connect "a longer headers_timeout" ~headers_timeout:1.5 ()

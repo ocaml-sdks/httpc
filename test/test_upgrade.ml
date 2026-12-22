@@ -94,8 +94,9 @@ let test name ?(tls = C.No_tls) ?certificate ?(config = C.default_config) f =
     (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets)
     (List.length !Vrun.timers) (Client.opened client)
 
-let request ?(headers = [ ("Sec-WebSocket-Version", "13") ]) url =
-  { Client.meth = `GET; url; headers; body = Client.Empty }
+let upgrade client ?read_timeout ?(meth = `GET)
+    ?(headers = [ ("Sec-WebSocket-Version", "13") ]) ~protocol url =
+  Client.upgrade client ?read_timeout ~headers ~protocol meth url
 
 let show_error what e =
   print "%s: %s" what (C.error_to_string e);
@@ -131,7 +132,7 @@ let exchange u data =
       | Error e -> show_error "read" e)
 
 let upgraded client ?headers url k =
-  let* r = Client.upgrade client ~protocol:"websocket" (request ?headers url) in
+  let* r = upgrade client ?headers ~protocol:"websocket" url in
   match r with
   | Error e -> show_error "upgrade" e
   | Ok (`Response resp) -> (
@@ -180,7 +181,7 @@ let () =
     (fun client ->
       switching ();
       upgraded client "ws://example.test/chat" (fun u ->
-          let* r = Client.send client (request "http://example.test/plain") in
+          let* r = Client.send client `GET "http://example.test/plain" in
           let* () =
             match r with
             | Ok resp ->
@@ -232,10 +233,7 @@ let () =
 
 let () =
   test "a protocol that is not a token" (fun client ->
-      let* r =
-        Client.upgrade client ~protocol:"web socket"
-          (request "ws://example.test/")
-      in
+      let* r = upgrade client ~protocol:"web socket" "ws://example.test/" in
       match r with Error e -> show_error "upgrade" e | Ok _ -> Vrun.return ())
 
 let server_tls =
@@ -334,8 +332,7 @@ let () =
         ~tls:(Ocaml_tls authenticator) ?certificate (fun client ->
           switching ~tls:(Certs.asking [ "h2"; "http/1.1" ]) ();
           let* r =
-            Client.upgrade client ~protocol:"websocket"
-              (request "wss://example.test/chat")
+            upgrade client ~protocol:"websocket" "wss://example.test/chat"
           in
           match r with
           | Error e ->

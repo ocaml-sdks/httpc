@@ -25,6 +25,7 @@ let stream ?length pieces : Client.body =
           | p :: tl ->
               rest := tl;
               Vrun.return (Some p));
+      release = ignore;
     }
 
 let cases :
@@ -152,9 +153,8 @@ let h1 () =
       let r =
         Vrun.run (fun () ->
             let* r =
-              Client.with_response client ~decompress
-                { meth; url; headers; body = body () }
-                (fun resp -> Vrun.return resp.status)
+              Client.with_response client ~decompress ~headers ~body:(body ())
+                meth url (fun resp -> Vrun.return resp.status)
             in
             Vrun.return
               (match r with
@@ -208,9 +208,8 @@ let h2 () =
       let r =
         Vrun.run (fun () ->
             let* r =
-              Client.with_response client ~decompress
-                { meth; url; headers; body = body () }
-                (fun resp -> Vrun.return resp.status)
+              Client.with_response client ~decompress ~headers ~body:(body ())
+                meth url (fun resp -> Vrun.return resp.status)
             in
             Vrun.return
               (match r with

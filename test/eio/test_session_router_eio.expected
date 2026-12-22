@@ -7,6 +7,12 @@ secret: get=401 opt=401 ok=200:classified
 multipart: 200 k=v
 stream-limit: 413 stream too large
 cors: ok=204:https://ok.test denied=403
+peer: 200 127.0.0.1, a port: true
+me: 200 alice
+not me: 401 Unauthorized
+quiet: timeout
+quiet: first, second
+the server's reads: timeout, timeout, bytes
 == eio https h2
 hello: 200 {"hello":"alice","proto":"http2"}
 304: 304 set-cookie=true body=""
@@ -16,6 +22,12 @@ secret: get=401 opt=401 ok=200:classified
 multipart: 200 k=v
 stream-limit: 413 stream too large
 cors: ok=204:https://ok.test denied=403
+peer: 200 127.0.0.1, a port: true
+me: 200 alice
+not me: 401 Unauthorized
+quiet: timeout
+quiet: first, second
+the server's reads: timeout, timeout, bytes
 == eio mid-retry cancel
 mid-retry: cancelled fast=true
 == eio recover re-raises cancel

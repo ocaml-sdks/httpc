@@ -317,7 +317,9 @@ let short_error (e : C.error) =
   | `Malformed_response _ -> "malformed response"
   | `Closed_before_response -> "closed before response"
   | `Refused -> "refused"
-  | `Timeout -> "timeout"
+  | `Client_closed -> "client closed"
+  | `Aborted -> "aborted"
+  | `Timeout _ -> "timeout"
   | `Connect _ -> "connect"
   | `Failed m -> "failed:" ^ m
   | `Too_large _ -> "too large"
@@ -352,10 +354,7 @@ let run_once c mode =
     Client.create ~config ~tls:(C.Ocaml_tls (fun ?ip:_ ~host:_ _ -> Ok None)) ()
   in
   let do_req label meth path =
-    let* res =
-      Client.send client
-        { meth; url = "http://example.test" ^ path; headers = []; body = Empty }
-    in
+    let* res = Client.send client meth ("http://example.test" ^ path) in
     match res with
     | Error e ->
         add run "  %s: error(%s sent=%b reused=%b)" label (short_error e) e.sent

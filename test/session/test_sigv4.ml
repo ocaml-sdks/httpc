@@ -17,6 +17,13 @@ module Session = Httpc_session.Make (Client)
 
 let return = Vrun.return
 let ( let* ) = Vrun.bind
+
+(* The status and the body, for the tests that need no more. *)
+let get_string s ?query ?headers ?max ?headers_timeout url =
+  let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
+  return
+    (Result.map (fun (r : string Session.response_of) -> (r.status, r.body)) r)
+
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 
 module Sigv4 = struct
@@ -307,7 +314,9 @@ let () =
             ()
         in
         let sess =
-          Session.create ~retries:2 ~jitter:Fun.id ~now:Vrun.now
+          Session.create
+            ~retry:{ Httpc_session.default_retry with jitter = Some Fun.id }
+            ~now:Vrun.now
             ~prepare:(fun req ->
               return
                 (Sigv4.sign_request ~access_key ~secret ~region ~service
@@ -316,7 +325,7 @@ let () =
         in
         (* Tricky path with ./, %2F, //, unsorted query, duplicate headers, explicit port *)
         let* r1 =
-          Session.get_string sess
+          get_string sess
             ~headers:[ ("X-Meta", "a"); ("X-Meta", "b") ]
             "http://s3.example.test:8080/bucket/./dir//file%2Fname?z=9&a=1"
         in
@@ -325,13 +334,13 @@ let () =
         | Error e -> print "tricky-path err: %s" (Session.error_to_string e));
 
         (* Redirect to another host: re-signed with new Host *)
-        let* r2 = Session.get_string sess "http://s3.example.test:8080/redir" in
+        let* r2 = get_string sess "http://s3.example.test:8080/redir" in
         (match r2 with
         | Ok (st, b) -> print "redirect-resign: %d %s" st b
         | Error e -> print "redirect-resign err: %s" (Session.error_to_string e));
 
         (* Retry after 503: re-signed with new timestamp *)
-        let* r3 = Session.get_string sess "http://s3.example.test:8080/retry" in
+        let* r3 = get_string sess "http://s3.example.test:8080/retry" in
         (match r3 with
         | Ok (st, b) -> print "retry-resign: %d %s" st b
         | Error e -> print "retry-resign err: %s" (Session.error_to_string e));
@@ -348,7 +357,7 @@ let () =
             return (Some framed))
         in
         let* r4 =
-          Session.request sess
+          Session.with_response sess
             ~headers:
               [
                 ("X-Amz-Content-Sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD");
@@ -360,6 +369,7 @@ let () =
                    content_type = "application/octet-stream";
                    length = Some (Int64.of_int (String.length framed));
                    next;
+                   release = ignore;
                  })
             `PUT "http://s3.example.test:8080/bucket/stream"
             (fun resp ->

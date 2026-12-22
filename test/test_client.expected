@@ -7,11 +7,11 @@ first: 200 conn 1 (at 1s)
 second: 200 conn 2 (at 1s)
 third: 200 conn 1 (at 2s)
 connections opened: 2, open: 2, requests: 3, reused: 1
-== after close, requests still go, each on a connection of its own
+== after close, new requests fail, and are not worth sending again
 200 conn 1 (at 0s)
-200 conn 2 (at 0s)
-200 conn 3 (at 0s)
-connections opened: 3, open: 0, requests: 3
+the client is closed (the request was not sent)
+the client is closed (the request was not sent)
+connections opened: 1, open: 0, requests: 1
 == an idle connection closes after idle_timeout
 200 ok (at 0s)
 open after the request: 1
@@ -84,7 +84,7 @@ at 5s
 200 conn 1 (at 15s)
 connections opened: 2, open: 1, connect failures: 1, requests: 1
 == a slow response: timeout
-timeout
+timeout while waiting for the response
 connections opened: 1, open: 0, requests: 1
 == the wait for a connection is not in the timeout
 slow: 200 slow (at 8s)
@@ -136,7 +136,7 @@ connections opened: 1, open: 0, requests: 1
 the request's body failed: longer than its length (10 bytes)
 connections opened: 1, open: 0, requests: 1
 == an upload to a server that reads nothing
-timeout at 1s
+timeout while waiting for the response at 1s
 sockets closed: true
 connections opened: 1, open: 0, requests: 1
 == a POST queued behind a long request takes its connection
@@ -262,22 +262,22 @@ connections opened: 0, open: 0
 == no protocol at all
 Invalid_argument: Httpc.Client.create: no protocol in config.protocols
 == HTTP/2: a timeout resets its stream, not the connection
-timeout
+timeout while waiting for the response
 200 conn 1 (at 1s)
 connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a timeout, then no answer to the PING: a new connection
-timed out: timeout (on a reused connection)
+timed out: timeout while waiting for the response (on a reused connection)
 at 1s
 in progress: no answer to a PING within 5 s
 next: 200 conn 2 (at 6s)
 connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, unanswered pings: 1
 == HTTP/2: no answer to the PING, a whole response not read yet stands
-timed out: timeout (on a reused connection)
+timed out: timeout while waiting for the response (on a reused connection)
 at 11s
 whole, read now: 200 whole
 connections opened: 1, open: 0, failures: 1, requests: 2, reused: 1, unanswered pings: 1
 == HTTP/2: a timeout, then GOAWAY instead of the PING's answer
-timed out: timeout (on a reused connection)
+timed out: timeout while waiting for the response (on a reused connection)
 next: 200 conn 2 (at 2s)
 first: 200 the first, answered (at 8s)
 connections opened: 2, open: 1, goaways: 1, requests: 3, reused: 1
@@ -337,17 +337,17 @@ connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, sent again:
 200 got 200000 bytes
 connections opened: 1, open: 1, requests: 1
 == no answer: the request fails after 60 s
-timeout
+timeout while waiting for the response
 at 60s
 connections opened: 1, open: 0, requests: 1
 == an upload of 3 minutes that goes on is not cut
 200 6000 bytes (at 180s)
 connections opened: 1, open: 1, requests: 1
 == HTTP/2: an upload that the server stops reading fails 60 s later
-timeout (at 62s)
+timeout while waiting for the response (at 62s)
 connections opened: 1, open: 1, requests: 1
 == a body that stops coming fails after 60 s
-body: timeout
+body: timeout while reading the response's body
 at 60s
 connections opened: 1, open: 0, requests: 1
 == HTTP/2: TE: trailers reaches the server, and the trailers come back
@@ -363,7 +363,7 @@ connections opened: 1, open: 1, requests: 1
 == HTTP/2: a body aborted before its trailers, the connection reused
 "first"
 aborted, trailers: none
-then: aborted
+then: aborted by the program
 200 conn 1 (at 2s)
 connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/1.1: trailers after a chunked body, the connection reused
@@ -489,7 +489,7 @@ connections opened: 1, open: 1, requests: 1
 /mixed: "helloworld"
 /gz: ok len=2000 match=true
 /gz-big: error the response's body is larger than 4096 bytes (on a reused connection)
-/stall: error timeout
+/stall: error timeout while reading the response's body
 /stall: cancelled
 connections opened: 3, open: 0, requests: 7, reused: 4
 == Body.iter_slices: HTTP/2 trailers and HEAD empty body
@@ -518,9 +518,9 @@ opened=1
 connections opened: 1, open: 1, requests: 5, reused: 4
 == lazy deadline timer reuse: shared and distinct timeouts, out-of-order
 r4(fast,1.0s): ok fast (t=0.1)
-r2(stall,0.2s): timeout (on a reused connection) (t=0.2)
+r2(stall,0.2s): timeout while waiting for the response (on a reused connection) (t=0.2)
 r3(mid,1.0s): ok mid (t=0.3)
-r1(stall,1.0s): timeout (t=1.0)
+r1(stall,1.0s): timeout while waiting for the response (t=1.0)
 connections opened: 1, open: 1, requests: 4, reused: 3
 == deadlines of their own leave no timer behind
 timers pending after 12 requests, each with its deadline: 3
@@ -544,7 +544,7 @@ connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, sent again:
 connection 1 opens at 0s
 the server processes /warm, on connection 1
 200 ok (at 0s)
-/b at 1.1s: timeout (on a reused connection), sent: true, may go again: false
+/b at 1.1s: timeout while waiting for the response (on a reused connection), sent: true, may go again: false
 the server processes /a, on connection 1
 the server processes /b, on connection 1
 /a at 1.1s: 200 ok
@@ -560,7 +560,7 @@ the server processes /b, on connection 2
 connections opened: 2, open: 1, failures: 1, requests: 4, reused: 2, sent again: 1
 == HTTP/1.1: a POST that times out behind the write of an answered one is not sent, and never goes
 /a at 0.1s: 200 early
-/b at 1.2s: timeout (the request was not sent) (on a reused connection), sent: false, may go again: true
+/b at 1.2s: timeout while waiting for the response (the request was not sent) (on a reused connection), sent: false, may go again: true
 the server gets POST /a HTTP/1.1
 connections opened: 1, open: 0, requests: 2, reused: 1
 == a stream is not pulled once the socket's writes fail, and the answer that comes is still read
@@ -574,7 +574,7 @@ connections opened: 1, open: 0, requests: 1
 connection 1 opens at 0s
 the server processes /warm, on connection 1
 200 ok (at 0s)
-/a at 1s: timeout (on a reused connection), sent: true, may go again: false
+/a at 1s: timeout while waiting for the response (on a reused connection), sent: true, may go again: false
 connection 2 opens at 6s
 the server processes /b, on connection 2
 /b at 6s: 200 ok
@@ -592,13 +592,13 @@ connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, unanswered 
 a slice of 16000 bytes at 0.2s, as sent: true
 /b: 128000 bytes
 the slice at 2.2s, as sent: true
-then: timeout
+then: timeout while reading the response's body
 connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a slice held past the body's idle timeout does not change
 a slice of 16000 bytes at 0.2s, as sent: true
 /b: 128000 bytes
 the slice at 2.2s, as sent: true
-then: timeout
+then: timeout while reading the response's body
 connections opened: 1, open: 1, requests: 2, reused: 1
 == Keep-Alive: timeout=5 on the second response: closed 4 s after it
 200 ok (at 0s)
@@ -613,7 +613,7 @@ open: 0, its socket closed: true
 connections opened: 2, open: 1, requests: 2
 == HTTP/2: a connection whose writes fail leaves the pool, and its answered request goes on
 /long at 2s: 200 the beginning, the end
-/a at 60.5s: timeout (on a reused connection), sent: true, may go again: false
+/a at 60.5s: timeout while waiting for the response (on a reused connection), sent: true, may go again: false
 /b at 60.5s: 200 ok
 open: 1, the first's socket closed: true
 connections opened: 2, open: 1, requests: 3, reused: 1
@@ -627,17 +627,17 @@ connections opened: 2, open: 1, requests: 3, reused: 1
   opened: 1
   timers left: 0
  0.5 s, one connection, two requests:
-  2: timeout (the request was not sent), after 0.5s
+  2: timeout while waiting for a connection (the request was not sent), after 0.5s
   1: 200, after 3s
   opened: 1
   timers left: 0
  0 s, one connection, two requests:
-  2: timeout (the request was not sent), after 0s
+  2: timeout while waiting for a connection (the request was not sent), after 0s
   1: 200, after 3s
   opened: 1
   timers left: 0
  2.5 s, one connection, two requests:
-  2: timeout (the request was not sent), after 2.5s
+  2: timeout while waiting for a connection (the request was not sent), after 2.5s
   1: 200, after 3s
   opened: 1
   timers left: 0
@@ -652,16 +652,16 @@ connections opened: 2, open: 1, requests: 3, reused: 1
   opened: 1
   timers left: 0
  10 s, and a timeout of 0.3 s:
-  1: timeout, after 1.3s
+  1: timeout while waiting for the response, after 1.3s
   opened: 1
   timers left: 0
  -1: Httpc.Client.create: queue_timeout must not be negative
  nan: Httpc.Client.create: queue_timeout must not be negative
 == queue_timeout, a batch after ALPN
 first: ok, unsent timeouts: 1999
-== head_deadline across attempts
+== headers_timeout across attempts
 200 warm (at 0s)
-after 1.5s: timeout
+after 1.5s: timeout while waiting for the response
 connections opened: 2, open: 0, failures: 1, requests: 3, reused: 1, sent again: 1
 == queue_timeout, one timer for all
 3000 wait: timers added: 1
@@ -671,3 +671,50 @@ c at 0.9s: 1000
 none waits: timers added: 0
 one waits: 1, cancelled: 0
 first: answered
+== request: the whole response, and a limit on its body
+200, X-Kind: test, "hello"
+200, X-Kind: test, "hello"
+404, X-Kind: none, "nothing here"
+the response's body is larger than 4 bytes (on a reused connection)
+connections opened: 1, open: 0, requests: 4, reused: 3
+== the release of a request's stream
+sent: 200; released: 1
+next fails: the request's body failed: no more; released: 1
+answered before its end: 200; released: 1
+no answer: timeout while waiting for the response; released: 1
+cancelled: Dune__exe__Vrun.Cancelled; released: 1
+no connection: cannot connect: connection refused (the request was not sent); released: 1
+connecting: timeout while connecting (the request was not sent); released: 1
+not a URL: not an http or https URL (the request was not sent); released: 1
+client closed: the client is closed (the request was not sent); released: 1
+in the queue: timeout while waiting for a connection (the request was not sent); released: 1
+cancelled in the queue: Dune__exe__Vrun.Cancelled; released: 1
+== close lets the requests that wait for a connection finish
+third: closed, sent: false, may go again: false
+first: 200 conn 1 (at 1s)
+second: 200 conn 1 (at 2s)
+connections opened: 1, open: 0, requests: 2, reused: 1
+== Body.fold and Body.iter
+fold: [one][twothree] (at 5s)
+  one
+  two
+  three
+iter: done (at 9s)
+a timeout: timeout while reading the response's body (on a reused connection) (at 9.5s)
+f fails: then: aborted by the program
+f fails: Failure("no") (at 10.5s)
+connections opened: 2, open: 0, requests: 4, reused: 2
+== HTTP/1.1: a body read too late
+unread: aborted by the program; aborted by the program; aborted by the program; aborted by the program
+HEAD: aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection)
+a piece read: aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection)
+all read: ""; the end; the end; ""
+aborted: aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection)
+connections opened: 1, open: 0, requests: 5, reused: 4
+== HTTP/2: a body read too late
+unread: aborted by the program; aborted by the program; aborted by the program; aborted by the program
+HEAD: aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection)
+a piece read: aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection)
+all read: ""; the end; the end; ""
+aborted: aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection)
+connections opened: 1, open: 1, requests: 5, reused: 4

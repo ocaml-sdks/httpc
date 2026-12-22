@@ -43,16 +43,22 @@
       [connect_timeout].
     - From the moment the request has a connection to the end of the
       response's headers: [response_timeout], the longest time without
-      progress, and the request's own [timeout], if it has one, which
-      limits the total.
+      progress, and the request's own [attempt_timeout], if it has one,
+      which limits the total.
     - Reading the body: [read_timeout], for each wait for more bytes.
 
-    These settings are fields of {!config}. A request is cancelled the way
-    its driver cancels things: with [Lwt.cancel] for Lwt, by cancelling its
-    fiber for Eio, and with [Httpc_async.with_interrupt] for Async. A
-    request waiting for a connection then leaves the queue. A request in
-    progress ends, which closes an HTTP/1.1 connection, and resets only
-    its own stream on an HTTP/2 connection.
+    Two limits cover several steps, from the call: a request's
+    [headers_timeout] ends when the response's headers arrive, and its
+    [total_timeout] also covers reading the body. A [`Timeout] error says what
+    the request was doing when its time ran out ({!phase}).
+
+    [attempt_timeout], [headers_timeout] and [total_timeout] are arguments of
+    the request (see {!S.with_response}). The others are fields of {!config}. A
+    request is cancelled the way its driver cancels things: with [Lwt.cancel]
+    for Lwt, by cancelling its fiber for Eio, and with
+    [Httpc_async.with_interrupt] for Async. A request waiting for a connection
+    then leaves the queue. A request in progress ends, which closes an HTTP/1.1
+    connection, and resets only its own stream on an HTTP/2 connection.
 
     {1:retries When a request is sent twice}
 
@@ -367,27 +373,26 @@ type config = {
           is not reused. *)
   queue_timeout : float;
       (** Seconds a request may wait for a connection. It then fails with
-          [`Timeout], and [sent = false]. A request waits when its host has
-          [max_connections] busy connections, or when an HTTP/2 server
-          takes no more requests at once. The time to open a connection for
-          it does not count: see [connect_timeout]. [0.] never waits for a
-          busy connection, and [infinity] sets no limit. A
-          client cannot be made with a negative value or [nan]
-          ([Invalid_argument]). *)
+          [`Timeout `Queue], and [sent = false]. A request waits when its host
+          has [max_connections] busy connections, or when an HTTP/2 server takes
+          no more requests at once. The time to open a connection for it does
+          not count: see [connect_timeout]. [0.] never waits for a busy
+          connection, and [infinity] sets no limit. A client cannot be made with
+          a negative value or [nan] ([Invalid_argument]). *)
   response_timeout : float;
       (** Seconds a request may go without progress before its response's
-          status and headers arrive. It then fails with [`Timeout]. The
-          clock starts when the request gets a connection, and starts again
-          each time a piece of its body is written. So a long upload is not
-          cut off, but one that the server stops reading is. Once the body
-          is written, this is the time the server takes to answer. A server
-          that may think for longer, such as a language model's, needs
-          more. [infinity] turns the limit off, and a request can have its
-          own (see {!S.with_response}). *)
+          status and headers arrive. It then fails with
+          [`Timeout `Response]. The clock starts when the request gets a
+          connection, and starts again each time a piece of its body is written.
+          So a long upload is not cut off, but one that the server stops reading
+          is. Once the body is written, this is the time the server takes to
+          answer. A server that may think for longer, such as a language
+          model's, needs more. [infinity] turns the limit off, and a request can
+          have its own (see {!S.with_response}). *)
   read_timeout : float;
       (** Seconds that {!S.Body.next} may wait for the next bytes of a
-          body. The body then fails with [`Timeout], and the request ends,
-          as with {!S.Body.abort}. Only the time spent waiting counts. A
+          body. The body then fails with [`Timeout `Body], and the request
+          ends, as with {!S.Body.abort}. Only the time spent waiting counts. A
           stream of events that may stay quiet for longer, such as
           server-sent events, needs more. [infinity] turns the limit off,
           and a request can have its own (see {!S.with_response}). *)
@@ -534,6 +539,21 @@ val default_config : config
     the server may have processed the request. When it is [false], the
     server did not process it, and will not, whatever its method. *)
 
+type phase =
+  [ `Prepare
+    (** Before the client had the request: in the functions that a layer above
+        it calls first, such as [httpc-session]'s [prepare]. The client itself
+        never gives this case. *)
+  | `Queue  (** Waiting for a connection, with none being opened for it. *)
+  | `Connect
+    (** Waiting for a connection that was being opened for it. If the opening
+        itself passes [connect_timeout], the error is [`Connect] instead. *)
+  | `Response
+    (** The request had a connection, and its response's headers had not
+        arrived. This includes sending the request's body. *)
+  | `Body  (** Reading the response's body. *) ]
+(** What a request was doing when its time ran out, whichever limit that was. *)
+
 type error = {
   sent : bool;
       (** [true] when a byte of the request was written, or may still be, and
@@ -559,9 +579,15 @@ type error = {
       (** The connection could not be opened: TCP or TLS failed, it took
           longer than [connect_timeout], or the proxy could not be reached,
           refused, or would not open the tunnel. *)
-    | `Timeout
-      (** A limit passed: [queue_timeout], [response_timeout],
-          [read_timeout], or the request's own [timeout]. *)
+    | `Client_closed  (** {!S.close} was called before the request. *)
+    | `Aborted
+      (** The program gave up the response before its end: with
+          {!S.Body.abort}, by leaving {!S.with_response}, or by closing the
+          client. *)
+    | `Timeout of phase
+      (** A limit passed, during this phase: [queue_timeout],
+          [response_timeout], [read_timeout], or the request's own
+          [attempt_timeout], [headers_timeout] or [total_timeout]. *)
     | `Closed_before_response
       (** The connection closed before any byte of the response, or, if it had
           carried a request before, was reset. *)
@@ -592,8 +618,8 @@ val error_to_string : error -> string
 val is_retryable_unsent : error -> bool
 (** Whether it makes sense to send the request again, whatever its method. This
     is [true] if the server did not process the request ([e.sent] is [false]),
-    unless the request itself is not valid ([`Url _] and [`Invalid_request _]),
-    in which case it would fail again. *)
+    unless it would fail again: the request itself is not valid ([`Url _] and
+    [`Invalid_request _]), or the client is closed ([`Client_closed]). *)
 
 (** {1 Counters} *)
 
@@ -645,19 +671,40 @@ module type S = sig
   type body =
     | Empty
     | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
-        (** [next] gives the body's pieces, then [None]. Without [length],
-            the body is sent chunked over HTTP/1.1. *)
+    | Stream of {
+        length : int64 option;
+        next : unit -> string option io;
+        release : unit -> unit;
+      }
+        (** A body sent piece by piece. Use {!stream} to build one.
 
-  type request = {
-    meth : meth;
-    url : string;  (** An absolute http or https URL. *)
-    headers : (string * string) list;
-        (** Sent as they are. httpc adds [Host], the body's length, and with
-            [decompress], [Accept-Encoding] (see
-            {{!Httpc.Client.section-sent}What is sent}). *)
-    body : body;
-  }
+            [next] gives the body's pieces, then [None]. Without [length],
+            the body is sent chunked over HTTP/1.1.
+
+            The client calls [release] exactly once, when it no longer needs
+            the stream. Use it to close what the stream reads from, such as a
+            file. The client calls it:
+
+            - after the last piece;
+            - when [next] fails;
+            - when the request fails, times out or is cancelled, even if it was
+              never sent;
+            - when the response ends before the whole body was sent, for
+              instance if the server refuses the upload.
+
+            In the last two cases, a call to [next] may still be waiting. The
+            client no longer needs its result, so [release] should make it
+            return. [release] must not block. An exception that it raises does
+            not change the request's result: it goes to the client's
+            [on_error]. *)
+
+  val stream :
+    ?length:int64 ->
+    ?release:(unit -> unit) ->
+    (unit -> string option io) ->
+    body
+  (** [stream ?length ?release next] is [Stream { length; next; release }]. By
+      default, the length is unknown and [release] does nothing. *)
 
   (** A response's body. *)
   module Body : sig
@@ -685,22 +732,31 @@ module type S = sig
         exception, the body is aborted, and [iter_slices] raises the same
         exception. *)
 
+    val fold : t -> init:'a -> ('a -> string -> 'a io) -> ('a, error) result io
+    (** [fold b ~init f] reads the rest of the body, and calls [f] on each
+        piece, with the result of the previous call, or [init] for the first.
+        It waits for [f] before it reads the next piece. If [f] raises an
+        exception, the body is aborted, and [fold] raises the same
+        exception. *)
+
+    val iter : t -> (string -> unit io) -> (unit, error) result io
+    (** [iter b f] is like {!fold}, without a result to pass on. Unlike
+        {!iter_slices}, it copies each piece, and [f] can wait, for instance to
+        write the piece to a file. *)
+
     val abort : t -> unit
     (** Stops the body at once. Over HTTP/1.1, that closes the connection.
         Over HTTP/2, it resets the request's stream, and the connection
-        carries on. A body already read to its end is not affected. *)
-
-    val is_aborted : t -> bool
-    (** Whether {!abort} ended the body before it was complete. When {!val-next}
-        returns [Ok None], this tells an aborted body from a complete one. *)
+        carries on. Later reads fail with [`Aborted]. A body already read to
+        its end is not affected. *)
 
     val set_idle_timeout : t -> float -> unit
     (** [set_idle_timeout b d] aborts the body if it gives no piece for [d]
-        seconds. Later reads then fail with [`Timeout]. Unlike [read_timeout],
-        this also counts the time when nobody is reading. So it frees the
-        connection if the program forgets the body. The time starts again with
-        each piece. [infinity] turns the limit off. Raises [Invalid_argument] if
-        [d] is [nan] or [<= 0.]. *)
+        seconds. Later reads then fail with [`Timeout `Body]. Unlike
+        [read_timeout], this also counts the time when nobody is reading. So it
+        frees the connection if the program forgets the body. The time starts
+        again with each piece. [infinity] turns the limit off. Raises
+        [Invalid_argument] if [d] is [nan] or [<= 0.]. *)
 
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
@@ -730,32 +786,65 @@ module type S = sig
         closes. *)
   end
 
-  type response = {
+  type 'body response_of = {
     status : int;
     headers : (string * string) list;
-    body : Body.t;
+    body : 'body;
   }
-  (** A response: its status, its headers, and its body, which arrives as
-      it is read. *)
+  (** A response: its status, its headers, and its body. *)
+
+  type response = Body.t response_of
+  (** A response whose body arrives as it is read. *)
+
+  val request :
+    t ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    ?total_timeout:float ->
+    ?idempotent:bool ->
+    ?decompress:bool ->
+    ?headers:(string * string) list ->
+    ?body:body ->
+    ?max:int ->
+    meth ->
+    string ->
+    (string response_of, error) result io
+  (** [request t meth url] sends a request, and returns its response with the
+      whole body, as a string. This is the simplest way to make a request. Any
+      status gives [Ok], even a [404] or a [500].
+
+      The body is kept in memory. With [max], a body longer than [max] bytes
+      fails with [`Too_large]; without it, there is no limit. To read a body
+      piece by piece, use {!with_response}, which also describes the other
+      optional arguments. *)
 
   val with_response :
     t ->
-    ?timeout:float ->
-    ?head_deadline:float ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
-    ?deadline:float ->
+    ?total_timeout:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
-    request ->
+    ?headers:(string * string) list ->
+    ?body:body ->
+    meth ->
+    string ->
     (response -> 'a io) ->
     ('a, error) result io
-  (** [with_response t r f] sends [r], and gives its response to [f] once
-      the status and the headers have arrived. This is the usual way to
-      make a request. When [f] returns, raises or is cancelled, httpc ends
-      the body if [f] did not read all of it, so that the connection never
-      waits for a reader that has gone. The body cannot be read after [f]
-      returns.
+  (** [with_response t meth url f] sends a request, and gives its response to
+      [f] once the status and the headers have arrived. When [f] returns, raises
+      or is cancelled, httpc ends the body if [f] did not read all of it, so
+      that the connection never waits for a reader that has gone. A body read
+      after [f] returns fails with [`Aborted], unless [f] read it to its end.
+
+      [url] is an absolute http or https URL. [headers] are sent as they are.
+      httpc adds [Host], the body's length, and with [decompress],
+      [Accept-Encoding] (see {{!Httpc.Client.section-sent}What is sent}). By
+      default, [headers] and [body] are empty.
 
       A body read to its end, with {!Body.to_string}, or with {!Body.next}
       until it gives [None], leaves its connection in the pool. So does a
@@ -763,18 +852,19 @@ module type S = sig
       unread closes an HTTP/1.1 connection, and resets the request's
       stream on an HTTP/2 connection.
 
-      [timeout] limits the whole wait, in seconds, from the moment [r] gets a
-      connection to the end of its response's headers. [response_timeout] and
-      [read_timeout] replace the configuration's for this request: they limit
-      the time without progress.
+      [attempt_timeout] limits the whole wait, in seconds, from the moment the
+      request gets a connection to the end of its response's headers.
+      [response_timeout] and [read_timeout] replace the configuration's for this
+      request: they limit the time without progress.
 
-      [head_deadline] limits the time in seconds from the call until the
+      [headers_timeout] limits the time in seconds from the call until the
       response's headers arrive, including the wait for a connection, its
-      opening and any second attempt. [deadline] also covers reading the body.
-      The first limit reached ends the request with [`Timeout]. Raises
-      [Invalid_argument] if either deadline is negative or [nan].
+      opening and any second attempt. [total_timeout] also covers reading the
+      body. The first limit reached ends the request with [`Timeout]. Raises
+      [Invalid_argument] if [headers_timeout] or [total_timeout] is negative,
+      [nan], or finite and [1e9] or more: they are durations, not dates.
 
-      [idempotent] says whether [r] may be sent twice. By default it is
+      [idempotent] says whether the request may be sent twice. By default it is
       [true] for GET, HEAD, PUT, DELETE, OPTIONS and TRACE. A request that
       may not be sent twice reuses an HTTP/1.1 connection only if that
       connection was used in the last [non_idempotent_reuse] seconds;
@@ -790,20 +880,23 @@ module type S = sig
 
   val send :
     t ->
-    ?timeout:float ->
-    ?head_deadline:float ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
-    ?deadline:float ->
+    ?total_timeout:float ->
     ?idempotent:bool ->
     ?decompress:bool ->
-    request ->
+    ?headers:(string * string) list ->
+    ?body:body ->
+    meth ->
+    string ->
     (response, error) result io
-  (** [send t r] is like {!with_response}, but returns the response itself,
-      once its status and headers have arrived. Its body must then be read
-      to its end, or aborted with {!Body.abort}, to free the connection.
-      Use it when the body is read after the function that got the
-      response has returned. The optional arguments are those of
+  (** [send t meth url] is like {!with_response}, but returns the response
+      itself, once its status and headers have arrived. Its body must then be
+      read to its end, or aborted with {!Body.abort}, to free the connection.
+      Use it when the body is read after the function that got the response has
+      returned. The optional arguments are those of
       {!with_response}.
 
       When requests race, as with [Lwt.pick] or [Eio.Fiber.first], use
@@ -868,19 +961,21 @@ module type S = sig
 
   val upgrade :
     t ->
-    ?timeout:float ->
-    ?head_deadline:float ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
+    ?headers:(string * string) list ->
     protocol:string ->
-    request ->
+    meth ->
+    string ->
     ([ `Upgraded of Upgraded.t | `Response of response ], error) result io
-  (** [upgrade t ~protocol r] asks the server to switch the connection to
-      [protocol] (the [Upgrade] header), for a WebSocket for instance. For
-      a WebSocket, [protocol] is ["websocket"], and [r] carries the
-      [Sec-WebSocket-Key] and [Sec-WebSocket-Version] headers. httpc sets
-      the [Connection] and [Upgrade] headers. [r]'s URL may be ws or wss,
-      which mean http and https here, and [r] has no body.
+  (** [upgrade t ~protocol meth url] asks the server to switch the connection
+      to [protocol] (the [Upgrade] header), for a WebSocket for instance. For a
+      WebSocket, [protocol] is ["websocket"], [meth] is [`GET], and [headers]
+      has [Sec-WebSocket-Key] and [Sec-WebSocket-Version]. httpc sets the
+      [Connection] and [Upgrade] headers. The URL may be ws or wss, which mean
+      http and https here. The request has no body.
 
       The request goes over HTTP/1.1, on connections kept apart from the
       others. A connection that switches leaves the pool, so a long
@@ -905,14 +1000,25 @@ module type S = sig
   (** What happened so far, for all hosts. *)
 
   val close : t -> unit
-  (** Closes the idle connections, and those that become idle. It returns
-      at once: requests in progress carry on, and their connections close
-      when they end. Nothing waits for them, but with Eio, the end of the
-      switch closes them all. *)
+  (** Closes the client. New requests fail with [`Client_closed]. Those made
+      before carry on, including those that wait for a connection, and the
+      connections close when they are idle. [close] returns at once: nothing
+      waits for the requests in progress, but with Eio, the end of the switch
+      closes their connections. *)
+
+  val error_to_string : error -> string
+  (** The same as {!Httpc.Client.error_to_string}. *)
+
+  val is_retryable_unsent : error -> bool
+  (** The same as {!Httpc.Client.is_retryable_unsent}. *)
 
   (** The driver's basic concurrency operations. They are for libraries that
       work with any driver, such as [Httpc_session]. *)
   module Io : sig
+    val report : t -> exn -> unit
+    (** Gives an exception to the client's [on_error], and ignores what
+        [on_error] itself raises. *)
+
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
     val map : ('a -> 'b) -> 'a io -> 'b io
@@ -1044,8 +1150,15 @@ module Make (R : RUNNER) : sig
   include S with type 'a io = 'a R.io
 
   val create :
-    tls:tls -> ?certificate:certificate -> ?config:config -> R.scope -> t
+    tls:tls ->
+    ?certificate:certificate ->
+    ?config:config ->
+    ?on_error:(exn -> unit) ->
+    R.scope ->
+    t
   (** A client whose https connections are secured by [tls], with the
-      client certificate [certificate], if any. Each driver's [create]
+      client certificate [certificate], if any. [on_error] gets the exceptions
+      raised by the [release] functions of requests' streams. By default, they
+      are ignored. Each driver's [create]
       calls it, with defaults for these arguments. *)
 end

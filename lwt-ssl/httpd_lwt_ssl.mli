@@ -35,7 +35,7 @@
 
 val configure : ?protocols:Httpd.Server.protocol list -> Ssl.context -> unit
 (** Gives a server context that you made yourself the settings that
-    {!context} gives, leaving its certificate alone:
+    {!val-context} gives, leaving its certificate alone:
 
     - TLS 1.2 or later;
     - OpenSSL's security level 2, whatever the system's configuration says:
@@ -82,27 +82,31 @@ val create :
   ?context:Ssl.context ->
   ?tls:Tls.Config.server ->
   ?config:Httpd.Server.config ->
-  ?on_error:(exn -> unit) ->
+  ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
   handler ->
   t
 (** [create handler] makes a server that runs [handler] for each request.
 
-    - [context] secures the connections with OpenSSL. {!context} makes one.
+    - [context] secures the connections with OpenSSL. {!val-context} makes one.
     - [tls] secures the connections with ocaml-tls. {!create} then seeds its
       random number generator.
     - With neither, the connections are not encrypted.
     - [config] defaults to {!Httpd.Server.default_config}.
-    - [on_error], if given, is called when [handler] or a response stream
-      raises, or when {!listen} fails to accept a connection.
+    - [on_error] is called when [handler] or a response stream
+      raises, or when {!listen} fails to accept a connection. It gets the
+      request, if there is one, and a backtrace, which may be empty (see
+      {!Httpd.Server.Make.create}). By default, {!default_on_error} writes the
+      exception to the standard error.
 
     It also makes the program ignore [SIGPIPE]
     ({{!Httpd_lwt.ignore_sigpipe}[Httpd_lwt.ignore_sigpipe]}). Raises
     [Invalid_argument] if both [context] and [tls] are given. *)
 
-val serve : t -> Lwt_unix.file_descr -> unit Lwt.t
+val serve : ?peer:Unix.sockaddr -> t -> Lwt_unix.file_descr -> unit Lwt.t
 (** Serves a single connection on an already-accepted socket, running the
     OpenSSL handshake when [~context] was given, until it closes, then
-    closes the file descriptor. Does not fail. *)
+    closes the file descriptor. Does not fail.
+    [peer] is the client's address, for the handler: {!listen} gives it. *)
 
 val listen : t -> Lwt_unix.file_descr -> unit Lwt.t
 (** Accepts connections from a listening socket (already bound and

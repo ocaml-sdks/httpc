@@ -114,6 +114,8 @@ type request = S.request = {
   body : Body.t;
   protocol : Httpd.Server.protocol;
   https : bool;
+  peer : Unix.sockaddr option;
+  context : Httpd.Server.Context.t;
 }
 
 type response = S.response = {
@@ -123,12 +125,14 @@ type response = S.response = {
   trailers : unit -> (string * string) list io;
 }
 
+let request = S.request
 let response = S.response
 let stream = S.stream
 let upgrade = S.upgrade
 
 type handler = S.handler
 
+let default_on_error = S.default_on_error
 let compress_response = S.compress_response
 let compress = S.compress
 
@@ -138,7 +142,7 @@ type t = {
   server : S.t;
   config : Httpd.Server.config;
   ssl : Ssl.context option;
-  on_error : exn -> unit;
+  on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable handshaking : int;
@@ -147,6 +151,9 @@ type t = {
 }
 
 let connections t = S.connections t.server + t.handshaking
+
+let report t e =
+  try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
 
 let stop_listeners t =
   let stops = t.stops in
@@ -181,7 +188,7 @@ let close_fd fd =
       Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
 
 let create ?context ?tls ?(config = Httpd.Server.default_config)
-    ?(on_error = ignore) handler =
+    ?(on_error = default_on_error) handler =
   if context <> None && tls <> None then
     invalid_arg "Httpd_lwt_ssl.create: give either ~context or ~tls, not both";
   Httpd_lwt.ignore_sigpipe ();
@@ -319,7 +326,7 @@ let ssl_flow fd ssl =
           try ignore (Ssl.close_notify ssl : bool) with _ -> drain_errors ());
   }
 
-let serve_openssl t ctx fd =
+let serve_openssl ?peer t ctx fd =
   if t.closed || t.draining || connections t >= t.config.max_connections then (
     close_fd fd;
     Lwt.return ())
@@ -398,16 +405,16 @@ let serve_openssl t ctx fd =
                 Lwt.return ()
             | Some protocol ->
                 let sock = Httpd_lwt.Runner.of_fd ~flow:(ssl_flow fd ssl) fd in
-                S.serve_tls ~started t.server ~protocol sock)))
+                S.serve_tls ~started ?peer t.server ~protocol sock)))
 
-let serve t fd =
+let serve ?peer t fd =
   if t.closed || t.draining then (
     close_fd fd;
     Lwt.return ())
   else
     match t.ssl with
-    | Some ctx -> serve_openssl t ctx fd
-    | None -> S.serve t.server (Httpd_lwt.Runner.of_fd fd)
+    | Some ctx -> serve_openssl ?peer t ctx fd
+    | None -> S.serve ?peer t.server (Httpd_lwt.Runner.of_fd fd)
 
 let listen t sock =
   if t.closed || t.draining then Lwt.return ()
@@ -428,13 +435,13 @@ let listen t sock =
                of the loop, called from there, would keep its handler, and
                memory, for each connection. *)
             Lwt.bind (accept ()) (function
-              | `Accepted fd ->
+              | `Accepted (fd, peer) ->
                   cancel_accept := ignore;
                   if !stopped || t.closed || t.draining then (
                     close_fd fd;
                     Lwt.return ())
                   else (
-                    Lwt.async (fun () -> serve t fd);
+                    Lwt.async (fun () -> serve ~peer t fd);
                     loop ())
               | `Again -> loop ()
               | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop
@@ -444,7 +451,7 @@ let listen t sock =
             (fun () ->
               let p = Lwt_unix.accept ~cloexec:true sock in
               (cancel_accept := fun () -> Lwt.cancel p);
-              Lwt.map (fun (fd, _) -> `Accepted fd) p)
+              Lwt.map (fun accepted -> `Accepted accepted) p)
             (function
               | Lwt.Canceled when !stopped -> Lwt.return `Stop
               | Lwt.Canceled as e -> Lwt.fail e
@@ -461,11 +468,10 @@ let listen t sock =
                   (* The system's or the network's, not the socket's, so it
                      may pass: no descriptor or memory left, or an error of
                      the new connection, which accept gives on Linux. *)
-                  (try t.on_error e with _ -> ());
+                  report t e;
                   Lwt.return `Later
               | e ->
-                  (if not (!stopped || t.closed || t.draining) then
-                     try t.on_error e with _ -> ());
+                  if not (!stopped || t.closed || t.draining) then report t e;
                   Lwt.return `Stop)
         in
         loop ())

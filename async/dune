@@ -1,9 +1,18 @@
+; Not for programs, but both libraries below need it.
+
+(library
+ (name navette_async_interrupt)
+ (public_name navette-async.interrupt)
+ (modules navette_async_interrupt)
+ (libraries async_kernel core))
+
 (library
  (name httpc_async)
  (public_name navette-async.httpc)
  (modules httpc_async)
  (libraries
   httpc
+  navette_async_interrupt
   ipaddr
   ipaddr.unix
   mtime
@@ -25,6 +34,7 @@
  (modules httpd_async)
  (libraries
   httpd
+  navette_async_interrupt
   tls
   mtime
   mtime.clock.os

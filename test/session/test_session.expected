@@ -50,7 +50,7 @@ custom auth cross-origin: 200 landed leaked=false derived_kept=true
 with_ auth=None: has_key=false
 on_response count: 5
 session.send sse: hello,world
-idle_timeout pause: c1=true aborted_mid_pause=true c2=timeout
+idle_timeout pause: c1=true closed_mid_pause=true c2=timeout
 io.with_timeout: slow=true fast=fast
 io.semaphore: done=5 peak=2
 == credentials stay with the origin they are for
@@ -211,7 +211,7 @@ no base_url, elsewhere then back: 200
 == session deadlines
 connect, timeout: timeout sent=false after 0.1s
   requests received: 0
-connect, max_elapsed: timeout sent=false after 0.1s
+connect, session_timeout: timeout sent=false after 0.1s
   requests received: 0
 queue: timeout sent=false after 0.1s
   requests received: 1
@@ -239,3 +239,49 @@ a 503, then no time, request: error, sent=true, received: 1
 a 503, then no time, send: error, sent=true, received: 1
 a 503, then no connection, request: error, sent=true, received: 1
 a 503, then no connection, send: error, sent=true, received: 1
+== Session.request
+/old: 404 "missing" from http://api.test/new, x-n: none
+/tagged: 200 "tagged" from http://api.test/tagged, x-n: 1
+/tagged: 200 "tagged" from http://api.test/tagged, x-n: 2
+/tagged: the client is closed (the request was not sent)
+== a bearer token provider
+/: Bearer t1; calls: 1
+  503 to Bearer t1
+/busy: Bearer t2; calls: 2
+/: mine; calls: 0
+/away: none; calls: 1
+http://other.test/direct: none; calls: 0
+/dated: Bearer t1; calls: 1
+/dated: Bearer t1; calls: 1
+/: timeout while preparing the request (the request was not sent); calls: 1
+== the release of a session's stream
+sent, request: streamed; released: 1
+sent, send: streamed; released: 1
+no such URL, request: invalid request: cannot resolve URL (the request was not sent); released: 1
+no such URL, send: invalid request: cannot resolve URL (the request was not sent); released: 1
+redirected, request: redirect refused: cannot redirect a streamed request body; released: 1
+redirected, send: redirect refused: cannot redirect a streamed request body; released: 1
+replaced, request: replaced; released: 1
+replaced, send: replaced; released: 1
+prepare fails, request: Failure("prepare"); released: 1
+prepare fails, send: Failure("prepare"); released: 1
+prepare is slow, request: timeout while preparing the request (the request was not sent); released: 1
+prepare is slow, send: timeout while preparing the request (the request was not sent); released: 1
+refused, request: cannot connect: connection refused (the request was not sent); released: 1
+refused, send: cannot connect: connection refused (the request was not sent); released: 1
+== a streamed multipart body
+lengths known: multipart/form-data; boundary=XX, length 267 (true), as encode: true: a a.txt text/plain "onetw"; note - - "hi"; b b.txt text/plain "onetw"
+  a:one, a:tw, a released, b:one, b:tw, b released
+no length: multipart/form-data; boundary=XX, length none (false), as encode: true: a a.txt text/plain "onetwo"; note - - "hi"; b b.txt text/plain "onetwo"
+  a:one, a:, a:two, a released, b:one, b:, b:two, b released
+empty: multipart/form-data; boundary=XX, length 257 (true), as encode: true: a a.txt text/plain ""; note - - "hi"; b b.txt text/plain ""
+  a released, b released
+too long: the request's body failed: the part "a" is longer than its length (on a reused connection)
+  a:one, a released, b released
+too short: the request's body failed: the part "a" is shorter than its length
+  a:one, a released, b released
+refused: cannot connect: connection refused (the request was not sent)
+  a released, b released
+not valid: Invalid_argument("Navette_kit.Multipart.part_header: invalid content-type")
+  a released, b released
+helpers: 81, true, 0 links

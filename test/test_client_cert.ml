@@ -54,9 +54,7 @@ let first_line m =
   match String.index_opt m '\n' with Some i -> String.sub m 0 i | None -> m
 
 let fetch client url =
-  let* r =
-    Client.send client { meth = `GET; url; headers = []; body = Client.Empty }
-  in
+  let* r = Client.send client `GET url in
   match r with
   | Error e ->
       print "%s (sent: %b)" (first_line (C.error_to_string e)) e.sent;

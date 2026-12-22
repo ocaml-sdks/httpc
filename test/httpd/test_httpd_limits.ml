@@ -32,7 +32,7 @@ let config = Httpd.Server.default_config
 let run name ?(config = config) handler f =
   print "== %s" name;
   Vrun.reset ();
-  let on_error e = print "on_error: %s" (Printexc.to_string e) in
+  let on_error _ e _ = print "on_error: %s" (Printexc.to_string e) in
   let server = S.create ~config ~on_error () handler in
   let pipe () : Vrun.pipe =
     { data = Buffer.create 256; eof = false; gone = false }

@@ -4,7 +4,7 @@ first: hi
 sent hello, got HELLO
 sent again, got AGAIN
 pool: 0 connection(s)
-write after close: aborted
+write after close: aborted by the program
   the server got:
     GET /chat HTTP/1.1
     Host: example.test
@@ -33,7 +33,6 @@ sent still here, got STILL HERE
   the server got:
     GET /plain HTTP/1.1
     Host: example.test
-    Sec-WebSocket-Version: 13
   sockets closed: true, timers left: 0, opened: 2
 == the server refuses: an ordinary response
 no switch: 401 who are
@@ -160,8 +159,8 @@ read at 1.1s: the end
 == writes that wait, then close
 switched: Upgrade: websocket, Connection: Upgrade
 close at 1s
-write second at 1s: aborted
-write first at 1s: aborted
+write second at 1s: aborted by the program
+write first at 1s: aborted by the program
   the server got:
     GET /chat HTTP/1.1
     Host: example.test

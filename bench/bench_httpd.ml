@@ -202,10 +202,7 @@ let run_eio ~duration mode =
   let scheme = if mode_https mode then "https" else "http" in
   let url path = Printf.sprintf "%s://127.0.0.1:%d%s" scheme port path in
   let get_once path =
-    match
-      Httpc_eio_ssl.send client
-        { meth = `GET; url = url path; headers = []; body = Empty }
-    with
+    match Httpc_eio_ssl.send client `GET (url path) with
     | Error e -> failwith (C.error_to_string e)
     | Ok resp ->
         if resp.status <> 200 then failwith (string_of_int resp.status);
@@ -340,10 +337,7 @@ let run_lwt ~duration mode =
     let scheme = if mode_https mode then "https" else "http" in
     let url path = Printf.sprintf "%s://127.0.0.1:%d%s" scheme port path in
     let get_once path =
-      let* r =
-        Httpc_lwt_ssl.send client
-          { meth = `GET; url = url path; headers = []; body = Empty }
-      in
+      let* r = Httpc_lwt_ssl.send client `GET (url path) in
       match r with
       | Error e -> failwith (C.error_to_string e)
       | Ok resp ->
@@ -472,10 +466,7 @@ let run_async ~duration modes =
     let scheme = if mode_https mode then "https" else "http" in
     let url path = Printf.sprintf "%s://127.0.0.1:%d%s" scheme port path in
     let get_once path =
-      let* r =
-        Httpc_async.send client
-          { meth = `GET; url = url path; headers = []; body = Empty }
-      in
+      let* r = Httpc_async.send client `GET (url path) in
       match r with
       | Error e -> failwith (C.error_to_string e)
       | Ok resp ->

@@ -171,7 +171,9 @@ fuzz/tls_seeds.exe -- fuzz/corpus`), and from four
 public root certificates (`root-*`). `dune runtest` replays them all.
 
 To fuzz, with a compiler that instruments the code for AFL (the
-`ocaml-option-afl` option) and AFL++:
+`ocaml-option-afl` option), AFL++, and the `afl-persistent` package, with
+which one process checks many inputs (without it, the harnesses still work,
+hundreds of times slower):
 
 ```
 dune build fuzz/fuzz_h2.exe
@@ -180,5 +182,8 @@ AFL_SKIP_CPUFREQ=1 afl-fuzz -i fuzz/corpus/h2 -o out -m none -t 2000 \
 ```
 
 A crash's input replays with `_build/default/fuzz/fuzz_h2.exe FILE`,
-which prints the traces that differ. The Fuzz workflow runs each harness
-for an hour every day, and can be started by hand for as long as asked.
+which prints the traces that differ. AFL puts the inputs that take too long
+in `hangs`, apart from the crashes: look at them too, one that never ends can
+stop a whole server. The Fuzz workflow runs each harness for an hour every
+day, and can be started by hand for as long as asked. It fails if AFL finds a
+crash, or an input that still takes more than 30 seconds when replayed.

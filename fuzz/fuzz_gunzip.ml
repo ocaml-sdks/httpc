@@ -1,5 +1,5 @@
 (* The file being replayed, if any. *)
-let current = ref ""
+let current = Fuzz_main.current
 
 (* AFL counts a crash when the process dies of a signal. *)
 let abort () =
@@ -113,18 +113,4 @@ let check input =
 (* Without arguments, as AFL runs it: the input on stdin. With
    arguments, files or directories of files, each checked in turn, which
    replays a corpus. *)
-let () =
-  match List.tl (Array.to_list Sys.argv) with
-  | [] -> check (In_channel.input_all stdin)
-  | paths ->
-      let files p =
-        if Sys.is_directory p then
-          List.map (Filename.concat p)
-            (List.sort compare (Array.to_list (Sys.readdir p)))
-        else [ p ]
-      in
-      List.iter
-        (fun f ->
-          current := f;
-          check (In_channel.with_open_bin f In_channel.input_all))
-        (List.concat_map files paths)
+let () = Fuzz_main.run check

@@ -18,7 +18,7 @@
 module HE = Httpc.Happy_eyeballs
 module Race = HE.Make (Vrun)
 
-let current = ref ""
+let current = Fuzz_main.current
 
 let abort fmt =
   Printf.ksprintf
@@ -293,18 +293,4 @@ let check input =
     check_pure input;
     if String.length input >= 3 then check_race input)
 
-let () =
-  match List.tl (Array.to_list Sys.argv) with
-  | [] -> check (In_channel.input_all stdin)
-  | paths ->
-      let files p =
-        if Sys.is_directory p then
-          List.map (Filename.concat p)
-            (List.sort compare (Array.to_list (Sys.readdir p)))
-        else [ p ]
-      in
-      List.iter
-        (fun f ->
-          current := f;
-          check (In_channel.with_open_bin f In_channel.input_all))
-        (List.concat_map files paths)
+let () = Fuzz_main.run check

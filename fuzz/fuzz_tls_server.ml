@@ -19,7 +19,7 @@
      close_notify succeeds.
    - Whole, two-piece, and chunked delivery yield the same outcome. *)
 
-let current = ref ""
+let current = Fuzz_main.current
 
 let abort fmt =
   Printf.ksprintf
@@ -221,18 +221,9 @@ let check_input s =
       if Sys.getenv_opt "SHOW" <> None then print_endline "known bug"
   | e -> abort "exception %s" (Printexc.to_string e)
 
+(* The certificates are made before the first input, not by it: AFL would see
+   that input run code that no other does. *)
 let () =
-  match List.tl (Array.to_list Sys.argv) with
-  | [] -> check_input (In_channel.input_all stdin)
-  | paths ->
-      let files p =
-        if Sys.is_directory p then
-          List.map (Filename.concat p)
-            (List.sort compare (Array.to_list (Sys.readdir p)))
-        else [ p ]
-      in
-      List.iter
-        (fun f ->
-          current := f;
-          check_input (In_channel.with_open_bin f In_channel.input_all))
-        (List.concat_map files paths)
+  Tls_fixed.reset_server_rng ();
+  ignore (Lazy.force Tls_fixed.server_materials);
+  Fuzz_main.run check_input

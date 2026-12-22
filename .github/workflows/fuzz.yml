@@ -1,7 +1,7 @@
 name: Fuzz
 
 # AFL on each harness of fuzz/, starting from its corpus. A run fails if
-# AFL finds a crash: the inputs are then in the run's artifacts. Every
+# AFL finds a crash or a hang: the inputs are then in the run's artifacts. Every
 # CI run replays the corpus (fuzz/dune); this looks for new inputs.
 on:
   schedule:
@@ -28,7 +28,10 @@ jobs:
       - run: sudo apt-get install -y afl++
       - run: |
           opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./navette-zstd.opam ./navette-ws.opam
+          opam install afl-persistent
           opam exec -- dune build fuzz/fuzz_${{ matrix.target }}.exe
+          # Without afl-persistent, the harness builds, but is far slower.
+          grep -q '##SIG_AFL_PERSISTENT##' _build/default/fuzz/fuzz_${{ matrix.target }}.exe
       - env:
           TARGET: ${{ matrix.target }}
           MINUTES: ${{ inputs.minutes || '60' }}
@@ -38,11 +41,27 @@ jobs:
         run: |
           afl-fuzz -V $((MINUTES * 60)) -i fuzz/corpus/$TARGET -o out -m none -t 2000 \
             -- _build/default/fuzz/fuzz_$TARGET.exe
-          tail -n +1 out/default/fuzzer_stats | grep -E "execs_done|corpus_count|saved_crashes|saved_hangs"
+          tail -n +1 out/default/fuzzer_stats | grep -E "execs_done|corpus_count|stability|saved_crashes|saved_hangs"
           if ls out/default/crashes/id* > /dev/null 2>&1; then
             echo "::error::AFL found crashes in fuzz_$TARGET"
             exit 1
           fi
+          # The same input should run the same code each time. If it seldom
+          # does, one input changes what the next ones do, or they are not
+          # read as they should be: finding nothing then means nothing.
+          if ! awk '/^stability/ { sub("%", "", $3); ok = $3 >= 80 } END { exit !ok }' out/default/fuzzer_stats; then
+            echo "::error::fuzz_$TARGET does not run the same way twice"
+            exit 1
+          fi
+          # An input can be slow for AFL because the machine is busy: only
+          # those that are still slow alone count.
+          for f in out/default/hangs/id*; do
+            [ -e "$f" ] || continue
+            if ! timeout 30 _build/default/fuzz/fuzz_$TARGET.exe "$f"; then
+              echo "::error::AFL found an input that hangs fuzz_$TARGET"
+              exit 1
+            fi
+          done
       # AFL's file names hold colons, which artifacts do not allow: the
       # inputs go in a tarball.
       - if: failure()

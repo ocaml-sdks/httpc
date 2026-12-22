@@ -42,7 +42,7 @@
 open Httpc_test_support
 module S = Httpd.Server.Make (Vrun)
 
-let current = ref ""
+let current = Fuzz_main.current
 let show = Sys.getenv_opt "SHOW" <> None
 let say fmt = Printf.ksprintf (fun m -> if show then prerr_endline m) fmt
 
@@ -1134,18 +1134,4 @@ let check input =
   if input <> "" then
     try run input with e -> abort "exception %s" (Printexc.to_string e)
 
-let () =
-  match List.tl (Array.to_list Sys.argv) with
-  | [] -> check (In_channel.input_all stdin)
-  | paths ->
-      let files p =
-        if Sys.is_directory p then
-          List.map (Filename.concat p)
-            (List.sort compare (Array.to_list (Sys.readdir p)))
-        else [ p ]
-      in
-      List.iter
-        (fun f ->
-          current := f;
-          check (In_channel.with_open_bin f In_channel.input_all))
-        (List.concat_map files paths)
+let () = Fuzz_main.run check

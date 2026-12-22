@@ -6,7 +6,7 @@
 module Proxy = Httpc.Proxy
 
 (* The file being replayed, if any. *)
-let current = ref ""
+let current = Fuzz_main.current
 
 (* AFL counts a crash when the process dies of a signal. *)
 let abort fmt =
@@ -255,18 +255,4 @@ let check input =
       | 1 -> check_url data
       | _ -> check_no_proxy data
 
-let () =
-  match List.tl (Array.to_list Sys.argv) with
-  | [] -> check (In_channel.input_all stdin)
-  | paths ->
-      let files p =
-        if Sys.is_directory p then
-          List.map (Filename.concat p)
-            (List.sort compare (Array.to_list (Sys.readdir p)))
-        else [ p ]
-      in
-      List.iter
-        (fun f ->
-          current := f;
-          check (In_channel.with_open_bin f In_channel.input_all))
-        (List.concat_map files paths)
+let () = Fuzz_main.run check

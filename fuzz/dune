@@ -2,6 +2,21 @@
 ; ocaml-tls and x509, and the client itself. See README.md here. The
 ; tests replay the corpus.
 
+; Where the harnesses' inputs come from: AFL, many for one process when
+; afl-persistent is installed, or files. The tests do not need it.
+
+(library
+ (name fuzz_main)
+ (wrapped false)
+ (modules fuzz_main persistent)
+ (libraries
+  unix
+  (select
+   persistent.ml
+   from
+   (afl-persistent -> persistent.afl.ml)
+   (-> persistent.once.ml))))
+
 (executables
  (names fuzz_h1 fuzz_h2 fuzz_h1_server fuzz_h2_server fuzz_hpack fuzz_h2_tap)
  (modules
@@ -13,14 +28,14 @@
   fuzz_h2_tap)
  (flags
   (:standard -open Navette_wire))
- (libraries unix navette-wire angstrom faraday bigstringaf))
+ (libraries fuzz_main unix navette-wire angstrom faraday bigstringaf))
 
 ; navette-kit's URL parser, header helpers, and HTTP vocabulary parsers.
 
 (executables
  (names fuzz_url fuzz_kit)
  (modules fuzz_url fuzz_kit)
- (libraries unix navette-kit))
+ (libraries fuzz_main unix navette-kit))
 
 ; httpc's gzip decoder, private to the library: its source is copied
 ; here.
@@ -31,17 +46,17 @@
 (executable
  (name fuzz_gunzip)
  (modules gunzip fuzz_gunzip)
- (libraries unix bigstringaf camlzip))
+ (libraries fuzz_main unix bigstringaf camlzip))
 
 (executable
  (name fuzz_zstd)
  (modules fuzz_zstd)
- (libraries unix bigstringaf navette-zstd))
+ (libraries fuzz_main unix bigstringaf navette-zstd))
 
 (executable
  (name fuzz_ws)
  (modules fuzz_ws)
- (libraries unix bigstringaf navette-ws))
+ (libraries fuzz_main unix bigstringaf navette-ws))
 
 ; The whole client and server, over the tests' virtual runner.
 
@@ -61,6 +76,7 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
+  fuzz_main
   unix
   httpc
   fuzz_vrun
@@ -77,6 +93,7 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
+  fuzz_main
   unix
   httpc
   httpd
@@ -93,7 +110,7 @@
 (executable
  (name fuzz_proxy)
  (modules fuzz_proxy)
- (libraries unix httpc))
+ (libraries fuzz_main unix httpc))
 
 ; ocaml-tls's client and parsers, and x509, sharing a CA and a client
 ; whose random bytes are the same on every run (tls_fixed.ml), and the
@@ -109,6 +126,7 @@
  (names fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
  (modules fuzz_x509 fuzz_tls_client fuzz_tls_reader tls_seeds)
  (libraries
+  fuzz_main
   unix
   fuzz_tls_fixed
   tls
@@ -123,7 +141,16 @@
 (executable
  (name fuzz_tls_server)
  (modules fuzz_tls_server)
- (libraries unix httpd fuzz_tls_fixed tls x509 mirage-crypto-rng ptime fmt))
+ (libraries
+  fuzz_main
+  unix
+  httpd
+  fuzz_tls_fixed
+  tls
+  x509
+  mirage-crypto-rng
+  ptime
+  fmt))
 
 (rule
  (alias runtest)

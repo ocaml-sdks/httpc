@@ -190,6 +190,22 @@ let negotiated_protocol protocols ssl =
   | _ when List.mem `Http1 protocols -> Some `Http1
   | _ -> None
 
+(* eio-ssl gives up on a call that waited 64 times for the socket, as one
+   record that comes in many segments, or leaves in many, makes it do.
+   Nothing is lost then: OpenSSL goes on from there when it is called again,
+   for a write with the same bytes. *)
+let rec patiently f =
+  match f () with v -> v | exception Eio_ssl.Exn.Too_many_polls -> patiently f
+
+(* At most a record at a time: past one, eio-ssl would not say which bytes are
+   already written. *)
+let write_record flow bufs =
+  match List.find_opt (fun b -> Cstruct.length b > 0) bufs with
+  | None -> 0
+  | Some b ->
+      let b = Cstruct.sub b 0 (min (Cstruct.length b) 16384) in
+      patiently (fun () -> Eio.Flow.single_write flow [ b ])
+
 (* The secured flow. Once both sides have sent close_notify, eio-ssl reads
    the TCP socket itself, whose bytes are not TLS's: the end, once read,
    stays. *)
@@ -204,12 +220,12 @@ module Secured = struct
 
   let single_read t buf =
     if t.ended then raise End_of_file;
-    try Eio.Flow.single_read t.flow buf
+    try patiently (fun () -> Eio.Flow.single_read t.flow buf)
     with End_of_file ->
       t.ended <- true;
       raise End_of_file
 
-  let single_write t bufs = Eio.Flow.single_write t.flow bufs
+  let single_write t bufs = write_record t.flow bufs
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
   (* [`Send] sends close_notify whole, which a full socket holds back;
@@ -259,7 +275,7 @@ let serve_openssl t ctx socket =
             let run_accept () =
               let c = Eio_ssl.Context.create ~ctx stream in
               let ssl = Eio_ssl.Context.ssl_socket c in
-              let flow = Eio_ssl.accept c in
+              let flow = patiently (fun () -> Eio_ssl.accept c) in
               (flow, ssl)
             in
             match

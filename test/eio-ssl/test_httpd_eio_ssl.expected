@@ -8,6 +8,11 @@ listen stopped
 == OpenSSL HTTPS HTTP/1.1 (PEM files)
 200 http1 https=true /ssl1
 listen stopped
+== records in many segments
+200, the same bytes back: true
+listen stopped
+== a large write to a slow reader
+all the bytes came: true, to the end: true
 == behind a proxy that runs TLS: tls_proxy
 200 http1 https=true /proxied
 200 http1 https=false /proxied

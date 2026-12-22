@@ -115,6 +115,22 @@ let ended_properly ssl =
       drain 64;
       false
 
+(* eio-ssl gives up on a call that waited 64 times for the socket, as one
+   record that comes in many segments, or leaves in many, makes it do.
+   Nothing is lost then: OpenSSL goes on from there when it is called again,
+   for a write with the same bytes. *)
+let rec patiently f =
+  match f () with v -> v | exception Eio_ssl.Exn.Too_many_polls -> patiently f
+
+(* At most a record at a time: past one, eio-ssl would not say which bytes are
+   already written. *)
+let write_record flow bufs =
+  match List.find_opt (fun b -> Cstruct.length b > 0) bufs with
+  | None -> 0
+  | Some b ->
+      let b = Cstruct.sub b 0 (min (Cstruct.length b) 16384) in
+      patiently (fun () -> Eio.Flow.single_write flow [ b ])
+
 (* The secured flow, whose reads raise [Handshake_refused] for such an
    alert, and [Input_cut] at an end without close_notify. Once both sides have sent close_notify, eio-ssl reads the TCP
    socket itself, whose bytes are not TLS's: the end, once read, stays. *)
@@ -130,7 +146,7 @@ module Checked = struct
 
   let single_read t buf =
     if t.ended then raise End_of_file;
-    match Eio.Flow.single_read t.flow buf with
+    match patiently (fun () -> Eio.Flow.single_read t.flow buf) with
     | n ->
         if n > 0 then t.heard <- true;
         n
@@ -143,7 +159,7 @@ module Checked = struct
         | Some refused -> raise refused
         | None -> raise exn)
 
-  let single_write t bufs = Eio.Flow.single_write t.flow bufs
+  let single_write t bufs = write_record t.flow bufs
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
   (* [`Send] sends close_notify whole, which a full socket holds back;
@@ -176,7 +192,7 @@ module Openssl = struct
           Ssl.set_hostflags ssl [ Ssl.No_partial_wildcards ];
           Ssl.set_host ssl host);
       if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
-      let flow = Eio_ssl.connect c in
+      let flow = patiently (fun () -> Eio_ssl.connect c) in
       check_peer ssl;
       ( checked (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl,
         Ssl.get_negotiated_alpn_protocol ssl )

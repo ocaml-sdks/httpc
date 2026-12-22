@@ -139,6 +139,103 @@ let () =
       let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
       fetch c (Printf.sprintf "https://127.0.0.1:%d/ssl1" port);
       Httpc_eio_ssl.close c);
+  (* eio-ssl gives up after 64 waits for the socket: a record of 12 KB in
+     segments of 100 bytes makes it wait more. *)
+  print "== records in many segments";
+  with_server ~net ~clock ~context:ctx_h1
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
+    (fun ~sw ~port ~server:_ ->
+      let relay =
+        Eio.Net.listen ~sw ~backlog:1 net (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+      in
+      let relay_port =
+        match Eio.Net.listening_addr relay with
+        | `Tcp (_, p) -> p
+        | _ -> assert false
+      in
+      Eio.Fiber.fork_daemon ~sw (fun () ->
+          let near, _ = Eio.Net.accept ~sw relay in
+          let far =
+            Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
+          in
+          Eio.Net.setsockopt near Eio.Net.Sockopt.TCP_NODELAY true;
+          Eio.Net.setsockopt far Eio.Net.Sockopt.TCP_NODELAY true;
+          let pump from into =
+            let buf = Cstruct.create 100 in
+            try
+              while true do
+                let n = Eio.Flow.single_read from buf in
+                Eio.Flow.write into [ Cstruct.sub buf 0 n ];
+                Eio.Time.sleep clock 0.001
+              done
+            with End_of_file | Eio.Io _ -> ()
+          in
+          Eio.Fiber.both (fun () -> pump near far) (fun () -> pump far near);
+          `Stop_daemon);
+      let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
+      let sent = String.init 12_000 (fun i -> Char.chr (97 + (i mod 26))) in
+      (match
+         Httpc_eio_ssl.send c
+           {
+             meth = `POST;
+             url = Printf.sprintf "https://127.0.0.1:%d/echo" relay_port;
+             headers = [];
+             body = String sent;
+           }
+       with
+      | Error e -> print "err: %s" (C.error_to_string e)
+      | Ok resp -> (
+          match Httpc_eio_ssl.Body.to_string resp.body with
+          | Ok b ->
+              print "%d, the same bytes back: %b" resp.status
+                (String.ends_with ~suffix:sent b)
+          | Error e -> print "body err: %s" (C.error_to_string e)));
+      Httpc_eio_ssl.close c);
+  (* A client that reads slowly, over small buffers: the write of a large
+     piece waits more than 64 times. *)
+  print "== a large write to a slow reader";
+  let piece = String.init 4_000_000 (fun i -> Char.chr (97 + (i mod 26))) in
+  Eio.Switch.run (fun sw ->
+      let server =
+        Httpd_eio_ssl.create ~context:ctx_h1
+          ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
+          ~sw ~clock (fun _ ->
+            let left = ref [ piece ] in
+            Httpd_eio_ssl.response 200
+              (Httpd_eio_ssl.stream (fun () ->
+                   match !left with
+                   | [] -> None
+                   | p :: l ->
+                       left := l;
+                       Some p)))
+      in
+      let near, far = Eio_unix.Net.socketpair_stream ~sw () in
+      List.iter
+        (fun s ->
+          Eio_unix.Fd.use_exn "buffers" (Eio_unix.Net.fd s) (fun fd ->
+              Unix.setsockopt_int fd Unix.SO_SNDBUF 4096;
+              Unix.setsockopt_int fd Unix.SO_RCVBUF 4096))
+        [ near; far ];
+      Eio.Fiber.fork ~sw (fun () -> Httpd_eio_ssl.serve server near);
+      let c = Eio_ssl.Context.create ~ctx:client_ctx far in
+      let ssl = Eio_ssl.Context.ssl_socket c in
+      Ssl.set_ip ssl "127.0.0.1";
+      let flow = Eio_ssl.connect c in
+      Eio.Flow.copy_string
+        "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" flow;
+      let got = Buffer.create 4_100_000 in
+      let buf = Cstruct.create 16384 in
+      (try
+         while true do
+           let n = Eio.Flow.single_read flow buf in
+           Buffer.add_string got (Cstruct.to_string ~len:n buf)
+         done
+       with End_of_file | Eio.Io _ | Eio_ssl.Exn.Ssl_exception _ -> ());
+      let whole = Buffer.contents got in
+      print "all the bytes came: %b, to the end: %b"
+        (String.length whole > String.length piece)
+        (String.ends_with ~suffix:"0\r\n\r\n" whole);
+      Httpd_eio_ssl.close server);
   print "== behind a proxy that runs TLS: tls_proxy";
   with_server ~net ~clock
     ~config:

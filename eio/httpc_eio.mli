@@ -141,7 +141,12 @@ val create :
     the system's [getaddrinfo], in a separate thread, asking for IPv6 and
     IPv4 addresses separately (RFC 8305), which Eio's own resolver does
     not do. So a [net] that you implement yourself is not asked to resolve
-    names. *)
+    names.
+
+    [getaddrinfo] cannot be interrupted. A request that times out or is
+    cancelled while a name is being resolved ends at once, but the end of [sw]
+    waits for the resolver, which gives up by itself, after 5 to 30 seconds
+    with the usual settings of [resolv.conf]. *)
 
 include Httpc.Client.S with type 'a io = 'a and type t := t
 

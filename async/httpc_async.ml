@@ -353,12 +353,18 @@ module Make_runner (T : TLS) = struct
   let with_timeout scope d f =
     let stop = Ivar.create () in
     let cancel_timer = timer scope d (fun () -> Ivar.fill_if_empty stop ()) in
-    let work = with_interrupt ~interrupt:(Ivar.read stop) f in
+    (* [f]'s failure as a value: raised only if it comes before the timeout,
+       it would otherwise reach the caller's monitor once it is gone. *)
+    let work =
+      with_interrupt ~interrupt:(Ivar.read stop) (fun () ->
+          Async_kernel.Monitor.try_with ~extract_exn:true f)
+    in
     Deferred.bind
       (Deferred.choose
          [
            Deferred.choice work (function
-             | `Ok v -> `Ok v
+             | `Ok (Ok v) -> `Ok v
+             | `Ok (Error e) -> raise e
              | `Interrupted -> `Timeout);
            Deferred.choice (Ivar.read stop) (fun () -> `Timeout);
          ])

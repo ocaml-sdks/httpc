@@ -79,3 +79,7 @@ err (sent=false): cannot connect: TLS: alert bad certificate (the request was no
 == catch_all, a failure and an interrupt
 caught Failure("no")
 interrupted
+== with_timeout, and a function that fails
+before: Failure("no")
+after: timeout
+still here

@@ -412,9 +412,36 @@ let test_catch_all () =
   (match r with `Interrupted -> print "interrupted" | `Ok s -> print "%s" s);
   return ()
 
+(* A failure after the timeout is dropped, one before it is raised. *)
+let test_with_timeout () =
+  print "== with_timeout, and a function that fails";
+  let client = Httpc_async.create ~tls:C.No_tls () in
+  let after s = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec s) in
+  let run label d =
+    let* r =
+      Async_kernel.Monitor.try_with ~extract_exn:true (fun () ->
+          Httpc_async.Io.with_timeout client 0.05 (fun () ->
+              let* () = after d in
+              failwith "no"))
+    in
+    print "%s: %s" label
+      (match r with
+      | Ok (`Ok ()) -> "ok"
+      | Ok `Timeout -> "timeout"
+      | Error e -> Printexc.to_string e);
+    return ()
+  in
+  let* () = run "before" 0.001 in
+  let* () = run "after" 0.1 in
+  let* () = after 0.1 in
+  print "still here";
+  Httpc_async.close client;
+  return ()
+
 let () =
   Deferred.upon
     (let* () = main () in
-     test_catch_all ())
+     let* () = test_catch_all () in
+     test_with_timeout ())
     (fun () -> Async_unix.Shutdown.shutdown 0);
   Core.never_returns (Async_unix.Scheduler.go ())

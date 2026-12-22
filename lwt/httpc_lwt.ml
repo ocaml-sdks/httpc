@@ -264,7 +264,8 @@ module Make_runner (T : TLS) = struct
           | Lwt.Canceled as e -> Lwt.fail e
           | End_of_file -> Lwt.return 0
           | _ when s.closed -> Lwt.return 0
-          | Httpc.Client.Handshake_refused _ as e -> Lwt.fail e
+          | (Httpc.Client.Handshake_refused _ | Httpc.Client.Input_cut) as e ->
+              Lwt.fail e
           | e -> Lwt.fail (Failure (message e)))
 
   (* Small writes go as one: a TLS of the runner's own makes a record of

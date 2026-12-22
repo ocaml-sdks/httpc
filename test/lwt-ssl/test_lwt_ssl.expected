@@ -73,3 +73,9 @@ h2: 200 len=150000 match=true
 == the output ends, the input goes on
 the peer read "hello", close_notify, TCP's end: true
 it answered "bye"
+== the connection's end, with and without close_notify
+/closed: 200 some (failures 0)
+/cut: body: read: the connection closed without TLS's closing message, so the body may be cut short (failures 1)
+/length: 200 some (failures 1)
+/nothing: the connection closed before the response (failures 1)
+/closed: 200 some (failures 1)

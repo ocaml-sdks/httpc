@@ -530,7 +530,8 @@ module Make_runner (T : TLS) = struct
         (function
           | End_of_file -> return 0
           | _ when s.closed -> return 0
-          | Httpc.Client.Handshake_refused _ as e -> raise e
+          | (Httpc.Client.Handshake_refused _ | Httpc.Client.Input_cut) as e ->
+              raise e
           | e -> failwith (message e))
 
   (* Small writes go as one: a TLS of the runner's own makes a record of

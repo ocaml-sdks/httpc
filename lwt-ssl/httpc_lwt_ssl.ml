@@ -20,6 +20,12 @@ let init =
     loop ()
 
 (* Drains OpenSSL's per-thread error queue and returns its earliest entry. *)
+(* The end of the TCP connection without close_notify: OpenSSL 3 and later
+   say "unexpected eof while reading" (library SSL, reason 294); before,
+   and with nothing in the queue, it is a failed system call. *)
+let unexpected_eof (e : Ssl.Error.t) =
+  e.library_number = 20 && e.reason_code = 294
+
 let drain_errors () =
   let first = Ssl.Error.get_error () in
   let rec loop n =
@@ -201,10 +207,18 @@ module Openssl = struct
                         ( Ssl.Error_want_read | Ssl.Error_want_write
                         | Ssl.Error_zero_return ) ->
                       total
-                  | exception exn ->
+                  | exception Ssl.Read_error Ssl.Error_syscall ->
                       fatal := true;
                       ignore (drain_errors () : Ssl.Error.t);
-                      later := Some exn;
+                      later := Some Httpc.Client.Input_cut;
+                      total
+                  | exception exn ->
+                      fatal := true;
+                      let e = drain_errors () in
+                      later :=
+                        Some
+                          (if unexpected_eof e then Httpc.Client.Input_cut
+                           else exn);
                       total
               in
               let rec loop () =
@@ -228,13 +242,16 @@ module Openssl = struct
                       Lwt.bind (Lwt_unix.wait_write fd) loop
                   | exception (Ssl.Read_error Ssl.Error_ssl as exn) -> (
                       fatal := true;
-                      match refusal ssl ~heard:!heard (drain_errors ()) with
-                      | Some refused -> Lwt.fail refused
-                      | None -> Lwt.fail exn)
-                  | exception (Ssl.Read_error Ssl.Error_syscall as exn) ->
+                      let e = drain_errors () in
+                      if unexpected_eof e then Lwt.fail Httpc.Client.Input_cut
+                      else
+                        match refusal ssl ~heard:!heard e with
+                        | Some refused -> Lwt.fail refused
+                        | None -> Lwt.fail exn)
+                  | exception Ssl.Read_error Ssl.Error_syscall ->
                       fatal := true;
                       ignore (drain_errors () : Ssl.Error.t);
-                      Lwt.fail exn
+                      Lwt.fail Httpc.Client.Input_cut
                   | exception exn -> Lwt.fail exn
               in
               loop ()

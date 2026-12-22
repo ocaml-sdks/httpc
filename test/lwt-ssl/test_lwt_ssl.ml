@@ -469,6 +469,45 @@ let test_shutdown_write context =
   R.close s;
   Lwt.return ()
 
+(* A body that lasts until the connection's end, which close_notify tells from
+   a cut by someone on the path; one with a length, which needs none; and a
+   connection that ends before any response. Only the cut body fails, and
+   only it counts as a failure. *)
+let test_cut context =
+  print "== the connection's end, with and without close_notify";
+  let port =
+    ssl_server (fun _ ssl ->
+        let buf = Bytes.create 4096 in
+        let n = Ssl.read ssl buf 0 4096 in
+        let path =
+          List.nth (String.split_on_char ' ' (Bytes.sub_string buf 0 n)) 1
+        in
+        if path <> "/nothing" then
+          ssl_write ssl
+            (if path = "/length" then
+               "HTTP/1.1 200 OK\r\n\
+                Content-Length: 4\r\n\
+                Connection: close\r\n\
+                \r\n\
+                some"
+             else "HTTP/1.1 200 OK\r\n\r\nsome");
+        if path = "/closed" then ignore (Ssl.close_notify ssl : bool))
+  in
+  let client = Httpc_lwt_ssl.create ~context () in
+  let* () =
+    Lwt_list.iter_s
+      (fun path ->
+        let* r =
+          fetch client (Printf.sprintf "https://127.0.0.1:%d%s" port path)
+        in
+        let st = Httpc_lwt_ssl.stats client in
+        print "%s: %s (failures %d)" path r st.failures;
+        Lwt.return ())
+      [ "/closed"; "/cut"; "/length"; "/nothing"; "/closed" ]
+  in
+  Httpc_lwt_ssl.close client;
+  Lwt.return ()
+
 let () =
   let ca_file = Filename.temp_file "httpc" ".pem" in
   at_exit (fun () -> Sys.remove ca_file);
@@ -478,5 +517,6 @@ let () =
     (let* () = main ca_file in
      let context = Httpc_lwt_ssl.context ~ca_file () in
      let* () = test_last_record context in
-     test_shutdown_write context);
+     let* () = test_shutdown_write context in
+     test_cut context);
   exit 0

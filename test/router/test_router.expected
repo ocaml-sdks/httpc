@@ -1,7 +1,7 @@
 == router: params, wildcards, scopes, HEAD/OPTIONS/405, Req & Resp
 home: 200 ct=text/plain; charset=utf-8 vary=Origin body=home
 user: 200 ct=application/json; charset=utf-8 vary=Origin body={"id":"john doe","tab":"bio","tags":"a,b","ck":"42"}
-user link=</users/john%20doe/posts>; rel="next" x-frame=DENY set-cookie=seen=john%20doe; Path=/; HttpOnly; SameSite=Lax
+user link=</users/john%20doe/posts>; rel="next" x-frame=DENY set-cookie=seen=john%20doe; Path=/; Secure; HttpOnly; SameSite=Lax
 304-etag: 304 ct=- vary=Origin body=
 304-ims: 304 ct=- vary=Origin body=
 200-inm-miss: 200 ct=application/json; charset=utf-8 vary=Origin body={"id":"1","tab":"-","tags":"","ck":"-"}
@@ -72,3 +72,28 @@ GET /users: 200
 GET /users/: 404
 GET //users: 404
 GET /Users: 404
+== router: require_https
+  refused: Bearer good
+GET /api/x: 403 HTTPS required
+  refused: Bearer bad
+GET /api/x: 403 HTTPS required
+  refused: -
+GET /api/x: 403 HTTPS required
+  refused: Bearer good
+GET /api/nope: 403 HTTPS required
+  refused: Bearer good
+GET /api/x: 403 HTTPS required
+  check
+GET /tls/x: 200 ok
+  check
+GET /tls/x: 401 Unauthorized
+  check
+GET /proxied/x: 200 ok
+GET /proxied/x: 403 HTTPS required
+GET /proxied/x: 403 HTTPS required
+GET /bearer/x: 403 HTTPS required
+GET /bearer/x: 403 HTTPS required
+GET /bearer/x: 403 HTTPS required
+GET /basic/x: 403 HTTPS required
+GET /basic/x: 403 HTTPS required
+GET /open: 200 ok

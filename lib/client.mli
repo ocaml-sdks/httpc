@@ -224,7 +224,10 @@ type cleartext =
           because the proxy, not httpc, resolves its name. Through a
           socks5:// proxy, httpc resolves the name itself, and checks that
           the address it gives the proxy is local. *)
-  | No_cleartext  (** None: http URLs fail. *)
+  | No_cleartext
+      (** None: http URLs fail. So does every request, even to an https URL,
+          through an http://, socks5:// or socks5h:// proxy whose URL contains
+          a password, since the password would travel unencrypted. *)
 
 (** Where the proxy comes from. It is the [proxy] field of {!config}. *)
 type proxy =
@@ -463,7 +466,13 @@ type config = {
           written [http://] by mistake does not send credentials across the
           network unencrypted. A refused request fails with [`Connect] and
           [sent = false]. An https request through a proxy is not affected,
-          since it travels encrypted, through a tunnel. *)
+          since it travels encrypted, through a tunnel.
+
+          The password of a proxy is another matter. If the URL of an http://,
+          socks5:// or socks5h:// proxy contains one, httpc sends it to the
+          proxy unencrypted, even for an https request, unless this setting is
+          [No_cleartext], which refuses the request. Use an https:// proxy to
+          protect the password. *)
   sensitive_headers : string list;
       (** Headers that HTTP/2's header compression must never remember.
           HTTP/2 sends a header value that it has sent before as a short

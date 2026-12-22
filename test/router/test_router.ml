@@ -98,7 +98,10 @@ let () =
       App.scope
         ~middlewares:
           [
-            App.Middleware.bearer_auth ~realm:"admin" ~check:(fun tok ->
+            App.Middleware.bearer_auth
+              ~is_secure:(fun _ -> true)
+              ~realm:"admin"
+              ~check:(fun tok ->
                 return (Auth.constant_time_equal tok "secret-tok"));
           ]
         "/admin"
@@ -110,7 +113,9 @@ let () =
       App.scope
         ~middlewares:
           [
-            App.Middleware.basic_auth ~realm:"basic"
+            App.Middleware.basic_auth
+              ~is_secure:(fun _ -> true)
+              ~realm:"basic"
               ~check:(fun ~user ~password ->
                 return
                   (Auth.constant_time_equal user "bob"
@@ -791,6 +796,111 @@ let () =
             "/users/";
             "//users";
             "/Users";
+          ]
+      in
+      Client.close client;
+      return ());
+  Vrun.settle ()
+
+let () =
+  print "== router: require_https";
+  Vrun.reset ();
+  let ok _ = return (App.Resp.text "ok") in
+  let auth ?is_secure () =
+    App.Middleware.bearer_auth ?is_secure ~realm:"api" ~check:(fun tok ->
+        print "  check";
+        return (Auth.constant_time_equal tok "good"))
+  in
+  let forwarded_https (req : S.request) =
+    Headers.get req.headers "x-forwarded-proto" = Some "https"
+  in
+  let on_refused (req : S.request) =
+    print "  refused: %s"
+      (Option.value (Headers.get req.headers "authorization") ~default:"-");
+    return ()
+  in
+  (* As if the connection was over TLS. *)
+  let over_tls handler (req : S.request) = handler { req with https = true } in
+  let app =
+    App.to_handler
+      [
+        App.scope
+          ~middlewares:[ App.Middleware.require_https ~on_refused (); auth () ]
+          "/api"
+          [ App.get "/x" ok ];
+        App.scope
+          ~middlewares:[ over_tls; App.Middleware.require_https (); auth () ]
+          "/tls"
+          [ App.get "/x" ok ];
+        App.scope
+          ~middlewares:
+            [
+              App.Middleware.require_https ~is_secure:forwarded_https ();
+              auth ~is_secure:forwarded_https ();
+            ]
+          "/proxied"
+          [ App.get "/x" ok ];
+        App.scope ~middlewares:[ auth () ] "/bearer" [ App.get "/x" ok ];
+        App.scope
+          ~middlewares:
+            [
+              App.Middleware.basic_auth ~realm:"b"
+                ~check:(fun ~user:_ ~password:_ ->
+                  print "  check";
+                  return true);
+            ]
+          "/basic"
+          [ App.get "/x" ok ];
+        App.get "/open" ok;
+      ]
+  in
+  serve_single (S.create () app);
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let call (target, headers) =
+        let* r =
+          Client.with_response client
+            {
+              meth = `GET;
+              url = "http://app.example.test" ^ target;
+              headers;
+              body = Empty;
+            }
+            (fun resp ->
+              let* body = Client.Body.to_string resp.body in
+              return (resp.status, Result.value body ~default:"(error)"))
+        in
+        (match r with
+        | Ok (status, body) -> print "GET %s: %d %s" target status body
+        | Error e -> print "%s: %s" target (C.error_to_string e));
+        return ()
+      in
+      let good = ("authorization", "Bearer good") in
+      let bad = ("authorization", "Bearer bad") in
+      let proto p = ("x-forwarded-proto", p) in
+      let* () =
+        List.fold_left
+          (fun acc c ->
+            let* () = acc in
+            call c)
+          (return ())
+          [
+            ("/api/x", [ good ]);
+            ("/api/x", [ bad ]);
+            ("/api/x", []);
+            ("/api/nope", [ good ]);
+            ("/api/x", [ good; proto "https" ]);
+            ("/tls/x", [ good ]);
+            ("/tls/x", [ bad ]);
+            ("/proxied/x", [ good; proto "https" ]);
+            ("/proxied/x", [ good; proto "http" ]);
+            ("/proxied/x", [ good ]);
+            ("/bearer/x", [ good ]);
+            ("/bearer/x", [ bad ]);
+            ("/bearer/x", []);
+            ("/basic/x", [ ("authorization", "Basic Ym9iOnB3") ]);
+            ("/basic/x", []);
+            ("/open", []);
           ]
       in
       Client.close client;

@@ -125,6 +125,9 @@ module Make (S : Httpd.Server.S) : sig
       string ->
       S.response ->
       S.response
+    (** [with_cookie name value resp] sets a cookie, with
+        {!Navette_kit.Cookie.set_cookie}. The cookie is [Secure], unless
+        [secure] is [false]. *)
 
     val clear_cookie :
       ?domain:string ->
@@ -176,19 +179,62 @@ module Make (S : Httpd.Server.S) : sig
         the origins: [cors] raises [Invalid_argument] if [credentials] is [true]
         and [origins] is [`Any]. *)
 
+    val require_https :
+      ?is_secure:(S.request -> bool) ->
+      ?on_refused:(S.request -> unit S.io) ->
+      unit ->
+      t
+    (** Refuses the requests that did not come over TLS, with a
+        [403 Forbidden], as RFC 10095 recommends for APIs with authentication.
+        {!basic_auth} and {!bearer_auth} already do this. Use [require_https]
+        for other kinds of credentials, such as cookies or API keys, or for
+        [on_refused]. Put it before the middleware that checks the credentials,
+        so that the answer does not reveal whether they are valid.
+
+        It does not redirect to https: by then, the credentials have already
+        crossed the network unencrypted, and a redirect would hide the mistake.
+
+        - [is_secure] says whether a request came over TLS. By default, it is
+          the [https] field of the request. Behind a proxy that runs TLS and
+          forwards the requests unencrypted, this field is always [false], and
+          every request would be refused. In that case, read the header that
+          the proxy sets, such as [X-Forwarded-Proto], but only if clients
+          cannot reach the server directly, and the proxy replaces the header
+          when a client sends it.
+        - [on_refused] is called before each refusal, for instance to revoke the
+          credentials that the request exposed. The answer waits for it, so do
+          any work that depends on the credentials in the background: otherwise,
+          the time taken, or an exception, could reveal whether they are valid.
+          If you revoke credentials, also limit the rate of these requests, or
+          an attacker could guess credentials to have them revoked. *)
+
     val basic_auth :
-      realm:string -> check:(user:string -> password:string -> bool S.io) -> t
+      ?is_secure:(S.request -> bool) ->
+      realm:string ->
+      check:(user:string -> password:string -> bool S.io) ->
+      t
     (** Accepts only the requests whose user and password pass [check] (Basic
         authentication). The others get a [401 Unauthorized]. In [check],
         compare passwords with {!Navette_kit.Auth.constant_time_equal}, so that
         the time taken does not reveal how much of a guess is right. Raises
-        [Invalid_argument] if [realm] is not a valid header value. *)
+        [Invalid_argument] if [realm] is not a valid header value.
 
-    val bearer_auth : ?realm:string -> check:(string -> bool S.io) -> t
+        A request that did not come over TLS gets a [403 Forbidden], and [check]
+        is not called. [is_secure] says which requests came over TLS, as for
+        {!require_https}: give it if the server is behind a proxy that runs TLS.
+        To accept unencrypted requests, for instance on your own machine, pass
+        [~is_secure:(fun _ -> true)]. *)
+
+    val bearer_auth :
+      ?is_secure:(S.request -> bool) ->
+      ?realm:string ->
+      check:(string -> bool S.io) ->
+      t
     (** Accepts only the requests whose Bearer token passes [check]. The others
         get a [401 Unauthorized]. In [check], compare tokens with
         {!Navette_kit.Auth.constant_time_equal}. Raises [Invalid_argument] if
-        [realm] is not a valid header value. *)
+        [realm] is not a valid header value. Requests that did not come over TLS
+        are refused, as with {!basic_auth}. *)
 
     val recover : (S.request -> exn -> S.response S.io) -> t
     (** [recover f] calls [f] when the handler raises an exception, and sends

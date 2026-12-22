@@ -340,6 +340,13 @@
   200 HTTP/1.1 /
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
   connections opened: 2
+== no cleartext: https, a proxy without a password
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+  connections opened: 1
+== no cleartext: https, the password of an http:// proxy
+  cannot connect: proxy proxy.test:3128: its password is refused in cleartext: use an https:// proxy (the request was not sent) [sent = false]
+  connections opened: 0
 == https:// proxy, http: absolute form over TLS, with credentials
   200 conn 1: GET http://example.test/a HTTP/1.1
   200 conn 1: GET http://other.test/b HTTP/1.1
@@ -562,5 +569,14 @@
   200 HTTP/1.1 /
   the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\001\187"
   connections opened: 2
+== no cleartext: https, the password of a SOCKS5 proxy
+  cannot connect: proxy proxy.test:3128: its password is refused in cleartext: use an https:// proxy (the request was not sent) [sent = false]
+  connections opened: 0
+== no cleartext: https, the password of an https:// proxy
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  the proxy's TLS: ALPN http/1.1
+  the proxy got the client's close_notify: true
+  connections opened: 1
 == stricter URL, no_proxy, CONNECT and SOCKS5 checks
 == 0 failed checks

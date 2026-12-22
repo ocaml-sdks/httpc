@@ -31,7 +31,8 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
               (App.Resp.json
                  (Printf.sprintf "{\"hello\":%S,\"proto\":%S}" name p)
               |> App.Resp.with_etag "\"h1\""
-              |> App.Resp.with_cookie ~path:"/" ~http_only:true "greeted"
+              |> App.Resp.with_cookie ~path:"/" ~secure:false ~http_only:true
+                   "greeted"
                    (Pct.encode Pct.path_segment name)));
         App.get "/login" (fun ctx ->
             let secure = (App.Req.raw ctx).https in
@@ -82,7 +83,10 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
         App.scope
           ~middlewares:
             [
-              App.Middleware.bearer_auth ~realm:"api" ~check:(fun tok ->
+              App.Middleware.bearer_auth
+                ~is_secure:(fun _ -> true)
+                ~realm:"api"
+                ~check:(fun tok ->
                   s_ret (Auth.constant_time_equal tok "s3cr3t"));
             ]
           "/secret/"

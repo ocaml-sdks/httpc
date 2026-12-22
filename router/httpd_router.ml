@@ -293,7 +293,17 @@ module Make (S : Httpd.Server.S) = struct
                   in
                   return { resp with headers = hs })
 
-    let basic_auth ~realm ~check =
+    let require_https ?(is_secure = fun (req : S.request) -> req.https)
+        ?(on_refused = fun _ -> return ()) () handler req =
+      if is_secure req then handler req
+      else
+        (* The same answer whether the request has credentials or not, and
+           whether they are valid or not (RFC 10095 §2.4). *)
+        let* () = on_refused req in
+        return (Resp.text ~status:403 "HTTPS required")
+
+    let basic_auth ?is_secure ~realm ~check =
+      let protect = require_https ?is_secure () in
       let chall =
         Auth.challenge_to_string
           { scheme = "basic"; params = [ ("realm", realm) ] }
@@ -304,17 +314,19 @@ module Make (S : Httpd.Server.S) = struct
              ~headers:[ ("www-authenticate", chall) ]
              "Unauthorized")
       in
-      fun handler (req : S.request) ->
-        match Headers.get req.headers "authorization" with
-        | None -> unauthorized ()
-        | Some v -> (
-            match Auth.parse_basic v with
+      fun handler ->
+        protect (fun (req : S.request) ->
+            match Headers.get req.headers "authorization" with
             | None -> unauthorized ()
-            | Some (user, password) ->
-                let* ok = check ~user ~password in
-                if ok then handler req else unauthorized ())
+            | Some v -> (
+                match Auth.parse_basic v with
+                | None -> unauthorized ()
+                | Some (user, password) ->
+                    let* ok = check ~user ~password in
+                    if ok then handler req else unauthorized ()))
 
-    let bearer_auth ?realm ~check =
+    let bearer_auth ?is_secure ?realm ~check =
+      let protect = require_https ?is_secure () in
       let params = match realm with Some r -> [ ("realm", r) ] | None -> [] in
       let chall = Auth.challenge_to_string { scheme = "bearer"; params } in
       let unauthorized () =
@@ -323,15 +335,16 @@ module Make (S : Httpd.Server.S) = struct
              ~headers:[ ("www-authenticate", chall) ]
              "Unauthorized")
       in
-      fun handler (req : S.request) ->
-        match Headers.get req.headers "authorization" with
-        | None -> unauthorized ()
-        | Some v -> (
-            match Auth.parse_bearer v with
+      fun handler ->
+        protect (fun (req : S.request) ->
+            match Headers.get req.headers "authorization" with
             | None -> unauthorized ()
-            | Some token ->
-                let* ok = check token in
-                if ok then handler req else unauthorized ())
+            | Some v -> (
+                match Auth.parse_bearer v with
+                | None -> unauthorized ()
+                | Some token ->
+                    let* ok = check token in
+                    if ok then handler req else unauthorized ()))
 
     let recover on_exn handler req =
       S.Io.catch

@@ -214,7 +214,8 @@ request. A path can contain parameters (`:param`) and end with a
 `HEAD` and `OPTIONS` requests, and sends `405 Method Not Allowed`,
 without any code of yours. Its middleware covers CORS, Basic and Bearer
 authentication, errors, body size limits, logging, `ETag` and `304 Not
-Modified`, and compression.
+Modified`, and compression. By default, authentication refuses
+the requests sent without TLS, and cookies are `Secure`.
 
 ## WebSockets and Zstandard
 

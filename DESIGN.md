@@ -966,6 +966,23 @@ default (reqwest has an `https_only` option); Android and iOS refuse it
 unless the application allows it. `Cleartext_anywhere` gives libcurl's
 behaviour, and `No_cleartext` refuses every http URL.
 
+RFC 10095 (BCP 249) asks the same of the clients of HTTP APIs: with
+credentials, https only, unless the caller says otherwise by something
+else than the URL. httpc departs from it in three ways:
+
+- local addresses are allowed without being asked for, for the reasons
+  above;
+- a password in the URL of an http:// or SOCKS5 proxy goes to it in the
+  clear, even for an https request. The RFC forbids it, but many
+  companies have such proxies, and libcurl does the same. An https://
+  proxy protects the password, and `No_cleartext` refuses the others
+  when they have one;
+- httpc reads neither HSTS headers nor HTTPS DNS records. HSTS needs a
+  storage that outlives the program, and `getaddrinfo` does not give the
+  HTTPS records. Both would turn http URLs into https ones, or refuse
+  them, and the default already refuses those that leave the local
+  network.
+
 A TCP connection may end without TLS's closing message, and anyone on
 the path can end it so. A body with a length or chunks shows that it is
 cut, but one that lasts until the connection's end does not: that
@@ -1167,6 +1184,17 @@ under a scope that no route takes is not found through the scope's
 middleware: a scope with authentication then guards its whole prefix,
 and does not tell a client without credentials which of its paths exist;
 a rate limiter or a logger sees those requests too.
+
+The middleware `require_https` answers 403 to every request that did not
+come over TLS, with or without credentials (RFC 10095 §2.4). The router
+cannot know every header or parameter that holds a credential, and one
+answer for all reveals nothing about those it was sent. `basic_auth` and
+`bearer_auth` include it: a 401 in the clear would ask the client for
+its password in the clear. A server behind a proxy that ends TLS sees
+only unencrypted requests, and so refuses them all until the program
+says how to tell them apart (`is_secure`): a mistake there shows at the
+first request, while an exposed password does not show. For the same
+reason, cookies are `Secure` unless the program says otherwise.
 
 `navette-ws` checks the `Origin` of a handshake: by default, a page may
 open a WebSocket only to its own host. A browser lets any page open one

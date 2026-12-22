@@ -2925,9 +2925,21 @@ module Make (R : RUNNER) = struct
      looking at the addresses: those through a proxy that resolves the
      name, to a host that is not local by its name, and all of them with
      [No_cleartext]. Directly, and through a socks5:// proxy, to which the
-     client gives an address, the address is checked. *)
+     client gives an address, the address is checked. With [No_cleartext],
+     also any request, https ones included, that would send the proxy's
+     password in cleartext. *)
   let cleartext_refused t (u : Url.t) route =
-    if u.https then None
+    if u.https then
+      match (t.config.cleartext, route) with
+      | No_cleartext, (Forward p | Tunnel p | Socks p)
+        when p.kind <> Https
+             && (p.authorization <> None || p.credentials <> None) ->
+          Some
+            (Printf.sprintf
+               "proxy %s: its password is refused in cleartext: use an \
+                https:// proxy"
+               (Proxy.authority ~host:p.host ~port:p.port))
+      | _ -> None
     else
       match (t.config.cleartext, route) with
       | Cleartext_anywhere, _

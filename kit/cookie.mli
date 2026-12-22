@@ -85,4 +85,9 @@ val set_cookie :
     a valid RFC 6265 [cookie-value] (e.g. contains whitespace, [';'], [','],
     ['\\'], or control characters), [domain] is not an ASCII hostname, [path]
     contains [';'] or control characters, or [expires] is outside
-    {!Date.to_string}'s range. *)
+    {!Date.to_string}'s range.
+
+    [secure] is [true] by default, so that clients never send the cookie
+    unencrypted. They also ignore a [Secure] cookie that comes from an
+    [http://] URL, except, in some browsers, one of [localhost]: pass
+    [~secure:false] if the server does not use TLS. *)

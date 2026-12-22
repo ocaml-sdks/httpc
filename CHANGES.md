@@ -119,6 +119,10 @@ Each package contains a client library and a server library:
 - Functions that read requests (`Req`) and build responses (`Resp`).
 - Middleware for CORS, Basic and Bearer authentication, exceptions, body
   size limits, logging, `ETag` and `304 Not Modified`, and compression.
+- The Basic and Bearer middleware refuses the requests sent without TLS,
+  as RFC 10095 recommends, unless `is_secure` says otherwise.
+  `require_https` does the same for other credentials.
+- Cookies are `Secure` by default.
 
 ### WebSockets: `navette-ws`
 

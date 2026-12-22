@@ -991,6 +991,19 @@ let () =
       let* () = fetch client "http://localhost/" in
       fetch client "https://example.test/")
 
+let () =
+  test "no cleartext: https, a proxy without a password"
+    ~cleartext:C.No_cleartext ~tls:ocaml_tls (fun client ->
+      connect_proxy (Open (origin ~tls:(server_tls [ "http/1.1" ])));
+      fetch client "https://example.test/")
+
+let () =
+  test "no cleartext: https, the password of an http:// proxy"
+    ~cleartext:C.No_cleartext ~proxy:proxy_url_with_password ~tls:ocaml_tls
+    (fun client ->
+      connect_proxy (Open (origin ~tls:(server_tls [ "http/1.1" ])));
+      fetch client "https://example.test/")
+
 (* {1 https:// proxies} *)
 
 let https_proxy_url = "https://proxy.test:3128"
@@ -1545,6 +1558,23 @@ let () =
         (Socks_open
            { auth = None; origin = origin ~tls:(server_tls [ "http/1.1" ]) });
       let* () = fetch client "http://localhost/" in
+      fetch client "https://example.test/")
+
+let () =
+  test "no cleartext: https, the password of a SOCKS5 proxy"
+    ~cleartext:C.No_cleartext ~proxy:socks_url_with_password ~tls:ocaml_tls
+    (fun client ->
+      socks_proxy
+        (Socks_open
+           { auth = None; origin = origin ~tls:(server_tls [ "http/1.1" ]) });
+      fetch client "https://example.test/")
+
+let () =
+  test "no cleartext: https, the password of an https:// proxy"
+    ~cleartext:C.No_cleartext ~proxy:https_proxy_url_with_password
+    ~tls:ocaml_tls (fun client ->
+      connect_proxy ~tls:(proxy_tls ())
+        (Open (origin ~tls:(server_tls [ "http/1.1" ])));
       fetch client "https://example.test/")
 
 let () =

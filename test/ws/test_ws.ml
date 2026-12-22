@@ -453,8 +453,11 @@ let () =
   in
   let handler =
     App.to_handler routes
-    |> App.Middleware.bearer_auth ~realm:"ws" ~check:(fun tok ->
-        return (Navette_kit.Auth.constant_time_equal tok "secret"))
+    |> App.Middleware.bearer_auth
+         ~is_secure:(fun _ -> true)
+         ~realm:"ws"
+         ~check:(fun tok ->
+           return (Navette_kit.Auth.constant_time_equal tok "secret"))
     |> App.Middleware.compress ?level:None
   in
   let srv = S.create () handler in

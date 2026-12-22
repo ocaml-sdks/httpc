@@ -1,73 +1,26 @@
-{0 httpc}
+{0 httpc and httpd}
 
-An HTTP client for OCaml. It speaks HTTP/1.1 and HTTP/2, keeps a pool of
-connections, and runs with Eio, Lwt or Async. https goes through
-ocaml-tls, or through OpenSSL with the [-ssl] packages.
+HTTP for OCaml: a client, httpc, and a server, httpd. Both speak
+HTTP/1.1 and HTTP/2, over TLS or in clear, and run with Eio, Lwt or
+Async. Each is written once, without I/O of its own, and a small driver
+for each concurrency library does the reading and writing. Around them
+are packages for what most programs need next: client sessions with
+cookies and retries, a router for the server, WebSockets and Zstandard.
+Their names start with [navette], French for a shuttle.
 
 {1 Getting started}
 
-httpc is not on opam yet. To use it, pin the repository without installing
-all packages at once, then install the driver for your runtime:
+The packages are not on opam yet. To use them, pin the repository
+without installing every package, then install the driver for your
+concurrency library:
 
 {[
 opam pin add -n git+https://github.com/ocaml-sdks/httpc.git
 opam install navette-eio
 ]}
 
-Then pick the package for your concurrency library, and its library
-[httpc] or [httpd] in your dune file ([navette-eio.httpc] or
-[navette-eio.httpd] for instance). Each module has a page with examples:
-
-- {{:../navette-eio/Httpc_eio/index.html}[Httpc_eio]} and
-  {{:../navette-eio/Httpd_eio/index.html}[Httpd_eio]}, in [navette-eio],
-  for Eio (OCaml 5.1+), and
-  {{:../navette-eio-ssl/Httpc_eio_ssl/index.html}[Httpc_eio_ssl]} and
-  {{:../navette-eio-ssl/Httpd_eio_ssl/index.html}[Httpd_eio_ssl]}, in
-  [navette-eio-ssl], the same with OpenSSL (requires a development pin of
-  [eio-ssl]; see the README);
-- {{:../navette-lwt/Httpc_lwt/index.html}[Httpc_lwt]} and
-  {{:../navette-lwt/Httpd_lwt/index.html}[Httpd_lwt]}, in [navette-lwt],
-  for Lwt, and {{:../navette-lwt-ssl/Httpc_lwt_ssl/index.html}[Httpc_lwt_ssl]}
-  and {{:../navette-lwt-ssl/Httpd_lwt_ssl/index.html}[Httpd_lwt_ssl]},
-  in [navette-lwt-ssl], the same with OpenSSL;
-- {{:../navette-async/Httpc_async/index.html}[Httpc_async]} and
-  {{:../navette-async/Httpd_async/index.html}[Httpd_async]}, in
-  [navette-async], for Async.
-
-Each of these pulls in {{!Httpc}[httpc]},
-{{:../navette-kit/Navette_kit/index.html}[navette-kit]} and
-[navette-wire], which httpc shares with the server,
-{{:../httpd/Httpd/index.html}[httpd]}. [navette-kit] holds the shared HTTP
-vocabulary (stdlib-only, OCaml 4.14+ and js_of_ocaml/wasm_of_ocaml compatible):
-methods, headers, URLs and RFC 3986 resolution, percent-encoding, query
-strings, forms, media types, RFC 9110 dates and [Retry-After], RFC 8288 links,
-Basic/Bearer auth and challenges, [Content-Disposition], [multipart/form-data],
-RFC 6265 cookies and jar, redirect rules, retry backoff, rate-limit headers,
-conditional requests, URL redaction for logs, and Server-Sent Events.
-[navette-wire]
-holds httpc's copies of httpun and h2, and the signature of the drivers'
-runners.
-
-For higher-level client sessions and server routing on top of any driver:
-
-- {{:../httpc-session/Httpc_session/index.html}[Httpc_session]}, in
-  [httpc-session]: base URLs, default headers, credentials, cookie jar, safe
-  redirects, idempotent retries with [Retry-After], form/JSON/multipart bodies,
-  and a per-attempt [~prepare] signing hook;
-- {{:../httpd-router/Httpd_router/index.html}[Httpd_router]}, in
-  [httpd-router]: path routing ([:param], [*wildcard], [scope], automatic
-  [HEAD]/[OPTIONS]/[405 Allow]), [Req]/[Resp] helpers, and composable
-  middleware (CORS, Basic/Bearer auth, error recovery, [max_body_size],
-  logging, conditional [ETag]/[304], compression);
-- {{:../navette-zstd/Navette_zstd/index.html}[Navette_zstd]}, in
-  [navette-zstd]: optional streaming Zstandard ([Content-Encoding: zstd])
-  decoder and encoder plugging into {!Httpc.Client.config.decoders} and
-  [Httpd.Server.S.compress ~encoders];
-- {{:../navette-ws/Navette_ws/index.html}[Navette_ws]}, in [navette-ws]:
-  optional RFC 6455 WebSocket client and server over any {!Httpc} or
-  [Httpd] driver.
-
-This program fetches a page with Eio and prints it:
+This program fetches a page with Eio and prints it. Its dune file names
+the library [navette-eio.httpc]:
 
 {[
 let () =
@@ -88,19 +41,120 @@ let () =
 ]}
 
 [with_response] sends a request and gives the response to a function,
-which reads the body. Once the function returns, the connection goes back
-to the pool. Use [send] instead when the body must be read after that
-function has returned.
+which reads the body. The outer result is the request's; the inner one
+is the body's. Once the function returns, the connection goes back to
+the pool, whatever happened to the body. Use [send] instead when the
+body must be read after that function has returned.
 
-{1 The library}
+This one answers every request on port 8080, with the library
+[navette-eio.httpd]:
 
-Every driver gives the same functions to send requests and read
+{[
+let () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let server =
+    Httpd_eio.create ~sw ~clock:(Eio.Stdenv.clock env) (fun req ->
+        Httpd_eio.response 200 (String ("hello " ^ req.target)))
+  in
+  let socket =
+    Eio.Net.listen ~sw ~backlog:128 ~reuse_addr:true (Eio.Stdenv.net env)
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 8080))
+  in
+  Httpd_eio.listen server socket
+]}
+
+Each concurrency library has its package, with a client library and a
+server library. Each module has a page with examples:
+
+- for Eio, in [navette-eio]:
+  {{:../navette-eio/Httpc_eio/index.html}[Httpc_eio]} and
+  {{:../navette-eio/Httpd_eio/index.html}[Httpd_eio]};
+- for Lwt, in [navette-lwt]:
+  {{:../navette-lwt/Httpc_lwt/index.html}[Httpc_lwt]} and
+  {{:../navette-lwt/Httpd_lwt/index.html}[Httpd_lwt]};
+- for Async, in [navette-async]:
+  {{:../navette-async/Httpc_async/index.html}[Httpc_async]} and
+  {{:../navette-async/Httpd_async/index.html}[Httpd_async]}.
+
+These use ocaml-tls for TLS. Two packages use OpenSSL instead:
+
+- for Eio, in [navette-eio-ssl]:
+  {{:../navette-eio-ssl/Httpc_eio_ssl/index.html}[Httpc_eio_ssl]} and
+  {{:../navette-eio-ssl/Httpd_eio_ssl/index.html}[Httpd_eio_ssl]}. This
+  package needs a development version of eio-ssl: the README says how
+  to pin it;
+- for Lwt, in [navette-lwt-ssl]:
+  {{:../navette-lwt-ssl/Httpc_lwt_ssl/index.html}[Httpc_lwt_ssl]} and
+  {{:../navette-lwt-ssl/Httpd_lwt_ssl/index.html}[Httpd_lwt_ssl]}.
+
+There is no OpenSSL package for Async yet, because async_ssl does not
+build with OpenSSL 4. The Eio packages need OCaml 5.1 or later; the
+others work from OCaml 4.14.
+
+{1 The client}
+
+Every client driver gives the same functions to send requests and read
 responses. They are documented once, with the configuration and the
 errors, in {!Httpc.Client}.
+
+Connections are pooled per host. Over HTTP/2, many requests share one
+connection. Each step of a request has its own timeout, and an error
+says whether the request may have reached the server, so that you know
+whether it is safe to send it again. httpc sends a request as it is
+given, so that a request signed beforehand stays signed, and it does not
+follow redirects.
+
+{{:../httpc-session/Httpc_session/index.html}[Httpc_session]}, in
+[httpc-session], adds what a program that talks to one API needs: a base
+URL and default headers, credentials sent only to that API's origin,
+cookies, redirects followed safely, retries of idempotent requests,
+JSON, form and multipart bodies, a hook to sign each attempt, and an
+optional cache of responses to revalidate.
 
 {!Httpc.Happy_eyeballs} is only for those who write a driver of their
 own.
 
+{1 The server}
+
+Every server driver gives the same functions too, documented in
+{{:../httpd/Httpd/Server/index.html}[Httpd.Server]}. A handler takes a
+request and returns its response, and both bodies stream. httpd limits
+what a client can make it hold or run, and answers malformed requests
+with a 400.
+
+{{:../httpd-router/Httpd_router/index.html}[Httpd_router]}, in
+[httpd-router], routes requests by method and path, with [:param] and
+[*wildcard] segments and groups of routes that share a prefix. It
+answers [HEAD], [OPTIONS] and [405 Method Not Allowed] itself. Its
+middleware covers CORS, Basic and Bearer authentication, errors, body
+size limits, logging, [ETag] and [304 Not Modified], and compression.
+
+{1 The other packages}
+
+- {{:../navette-kit/Navette_kit/index.html}[Navette_kit]}, in
+  [navette-kit], is HTTP's vocabulary, shared by all the others: methods,
+  headers and URLs; percent-encoding, query strings, forms and multipart
+  bodies; media types, dates and [Retry-After]; [Link] headers; Basic and
+  Bearer credentials; [Content-Disposition]; cookies and a cookie jar;
+  the rules for following a redirect; retry backoff; rate-limit headers;
+  conditional requests; redacting URLs for logs; and a Server-Sent Events
+  parser. It depends on nothing but OCaml's standard library, and works
+  with js_of_ocaml and wasm_of_ocaml.
+- {{:../navette-ws/Navette_ws/index.html}[Navette_ws]}, in [navette-ws],
+  is a WebSocket client and server, on top of the upgrade that httpc and
+  httpd both provide.
+- {{:../navette-zstd/Navette_zstd/index.html}[Navette_zstd]}, in
+  [navette-zstd], decodes and encodes [Content-Encoding: zstd] with
+  libzstd, for the client ({!Httpc.Client.config.decoders}) and the
+  server.
+- [navette-wire] holds httpc's and httpd's copies of httpun and h2. It is
+  for their use only, and may change in any version.
+
+URLs are plain strings everywhere. Nothing normalizes or re-encodes them
+behind the caller's back, which would break signed requests such as AWS
+SigV4.
+
 The README and DESIGN.md, on
-{{:https://github.com/ocaml-sdks/httpc}GitHub}, say more about how httpc
-is built.
+{{:https://github.com/ocaml-sdks/httpc}GitHub}, say more about how the
+packages are built and tested.

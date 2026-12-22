@@ -16,8 +16,8 @@ depends: [
   "navette-eio" {= version}
   "tls" {>= "2.0"}
   "eio" {>= "1.4"}
-  "eio-ssl"
-  "ssl" {>= "0.7.0"}
+  "eio-ssl" {> "0.3.0"}
+  "ssl" {>= "0.8.1"}
   "x509"
   "navette-wire" {with-test & = version}
   "ptime" {with-test}

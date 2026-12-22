@@ -906,3 +906,88 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+let () =
+  print "== router: behind a proxy that runs TLS";
+  let app =
+    App.to_handler
+      [
+        App.scope
+          ~middlewares:
+            [
+              App.Middleware.bearer_auth ~realm:"api" ~check:(fun tok ->
+                  return (Auth.constant_time_equal tok "good"));
+            ]
+          "/api"
+          [
+            App.get "/x" (fun ctx ->
+                return
+                  (App.Resp.text
+                     (Printf.sprintf "https=%b" (App.Req.raw ctx).https)));
+          ];
+      ]
+  in
+  let run name tls_proxy protocols cases =
+    Vrun.reset ();
+    serve_single
+      (S.create ~config:{ Httpd.Server.default_config with tls_proxy } () app);
+    Vrun.run (fun () ->
+        let client = make_client ~protocols () in
+        let call values =
+          let* r =
+            Client.with_response client
+              {
+                meth = `GET;
+                url = "http://app.example.test/api/x";
+                headers =
+                  ("authorization", "Bearer good")
+                  :: List.map (fun v -> ("X-Forwarded-Proto", v)) values;
+                body = Empty;
+              }
+              (fun resp ->
+                let* body = Client.Body.to_string resp.body in
+                return (resp.status, Result.value body ~default:"(error)"))
+          in
+          (match r with
+          | Ok (status, body) ->
+              print "%s [%s]: %d %s" name
+                (String.concat " | " values)
+                status body
+          | Error e -> print "%s: %s" name (C.error_to_string e));
+          return ()
+        in
+        let* () =
+          List.fold_left
+            (fun acc c ->
+              let* () = acc in
+              call c)
+            (return ()) cases
+        in
+        Client.close client;
+        return ());
+    Vrun.settle ()
+  in
+  let header = Httpd.Server.Proto_header "x-forwarded-proto" in
+  run "none" No_tls_proxy [ `Http1 ] [ []; [ "https" ] ];
+  run "https only" Https_only [ `Http1 ] [ []; [ "http" ] ];
+  run "header" header [ `Http1 ]
+    [
+      [];
+      [ "https" ];
+      [ "HTTPS" ];
+      [ "http" ];
+      [ "" ];
+      [ "https, http" ];
+      [ "https"; "http" ];
+      [ "https, https" ];
+    ];
+  run "header, HTTP/2" header [ `Http2_cleartext ] [ [ "https" ]; [ "http" ] ];
+  print "invalid header name: %s"
+    (match
+       S.create
+         ~config:
+           { Httpd.Server.default_config with tls_proxy = Proto_header "a b" }
+         () app
+     with
+    | _ -> "accepted"
+    | exception Invalid_argument m -> m)

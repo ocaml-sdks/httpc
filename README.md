@@ -151,7 +151,9 @@ set in the configuration.
 By default, httpc accepts http URLs only for this machine and for
 link-local addresses, which cloud metadata servers use. This way, a URL
 written `http://` by mistake does not send credentials unencrypted
-across the network. The `cleartext` setting changes this.
+across the network. The `cleartext` setting changes this. In the same
+way, httpc refuses to send a proxy's password unencrypted across the
+network, unless `cleartext_proxy_password` is set.
 
 When a host has both IPv6 and IPv4 addresses, httpc tries them in turn,
 a quarter of a second apart, and keeps the first connection that opens.
@@ -215,7 +217,9 @@ request. A path can contain parameters (`:param`) and end with a
 without any code of yours. Its middleware covers CORS, Basic and Bearer
 authentication, errors, body size limits, logging, `ETag` and `304 Not
 Modified`, and compression. By default, authentication refuses
-the requests sent without TLS, and cookies are `Secure`.
+the requests sent without TLS, and cookies are `Secure`. If your server
+is behind a proxy that runs TLS, say so with the server's `tls_proxy`
+setting.
 
 ## WebSockets and Zstandard
 

@@ -225,9 +225,9 @@ type cleartext =
           socks5:// proxy, httpc resolves the name itself, and checks that
           the address it gives the proxy is local. *)
   | No_cleartext
-      (** None: http URLs fail. So does every request, even to an https URL,
-          through an http://, socks5:// or socks5h:// proxy whose URL contains
-          a password, since the password would travel unencrypted. *)
+      (** None: http URLs fail. Unless [cleartext_proxy_password] is set, so
+          does every request that would send the password of a proxy
+          unencrypted, even to an https URL. *)
 
 (** Where the proxy comes from. It is the [proxy] field of {!config}. *)
 type proxy =
@@ -468,11 +468,22 @@ type config = {
           [sent = false]. An https request through a proxy is not affected,
           since it travels encrypted, through a tunnel.
 
-          The password of a proxy is another matter. If the URL of an http://,
-          socks5:// or socks5h:// proxy contains one, httpc sends it to the
-          proxy unencrypted, even for an https request, unless this setting is
-          [No_cleartext], which refuses the request. Use an https:// proxy to
-          protect the password. *)
+          The password of a proxy is another matter: see
+          [cleartext_proxy_password]. *)
+  cleartext_proxy_password : bool;
+      (** Whether the password of a proxy may travel unencrypted.
+
+          If the URL of an http://, socks5:// or socks5h:// proxy contains a
+          password, httpc has to send it to the proxy unencrypted, even for an
+          https request. By default, this is [false], and [cleartext] decides:
+          with [Cleartext_local], the proxy must be local; with
+          [No_cleartext], the request fails; with [Cleartext_anywhere], the
+          password is sent. A refused request fails with [`Connect] and
+          [sent = false].
+
+          It is better to use an https:// proxy, which protects the password.
+          If you cannot, and you trust the network between you and the proxy,
+          set this to [true]. http URLs still follow [cleartext]. *)
   sensitive_headers : string list;
       (** Headers that HTTP/2's header compression must never remember.
           HTTP/2 sends a header value that it has sent before as a short
@@ -508,6 +519,7 @@ val default_config : config
     - [max_decompressed]: 64 MiB
     - [proxy = From_env]
     - [cleartext = Cleartext_local]
+    - [cleartext_proxy_password = false]
     - [sensitive_headers]: ["auth"] (for [Authorization], [X-Auth],
       [Authentication]), ["cookie"], ["key"], ["token"], ["secret"],
       ["password"], ["session"] and ["signature"] *)

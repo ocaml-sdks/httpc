@@ -648,7 +648,7 @@ let fetch ?(headers = []) ?(label = "") client url =
 (* The tests send http requests to hosts that are not local: in cleartext
    to any host, unless the test says otherwise. *)
 let test name ?(proxy = proxy_url) ?(no_proxy = "") ?(tls = C.No_tls)
-    ?(cleartext = C.Cleartext_anywhere)
+    ?(cleartext = C.Cleartext_anywhere) ?(cleartext_proxy_password = false)
     ?(protocols = C.default_config.protocols) f =
   print "== %s" name;
   Vrun.reset ();
@@ -657,6 +657,7 @@ let test name ?(proxy = proxy_url) ?(no_proxy = "") ?(tls = C.No_tls)
       C.default_config with
       proxy = Proxy { url = proxy; no_proxy };
       cleartext;
+      cleartext_proxy_password;
       protocols;
     }
   in
@@ -1576,6 +1577,56 @@ let () =
       connect_proxy ~tls:(proxy_tls ())
         (Open (origin ~tls:(server_tls [ "http/1.1" ])));
       fetch client "https://example.test/")
+
+(* The password of a proxy, for https requests, with the default
+   [cleartext]. *)
+let () =
+  let remote_proxy () =
+    Vrun.remote :=
+      function "proxy.test" -> [ Ipaddr.of_string_exn "192.0.2.7" ] | _ -> []
+  in
+  let connect () =
+    connect_proxy (Open (origin ~tls:(server_tls [ "http/1.1" ])))
+  in
+  let socks auth =
+    socks_proxy
+      (Socks_open { auth; origin = origin ~tls:(server_tls [ "http/1.1" ]) })
+  in
+  let test = test ~cleartext:C.Cleartext_local ~tls:ocaml_tls in
+  test "proxy password: a local http:// proxy" ~proxy:proxy_url_with_password
+    (fun client ->
+      connect ();
+      fetch client "https://example.test/");
+  test "proxy password: an http:// proxy that is not local"
+    ~proxy:proxy_url_with_password (fun client ->
+      remote_proxy ();
+      connect ();
+      fetch client "https://example.test/");
+  test "proxy password: allowed; http URLs still are not"
+    ~cleartext_proxy_password:true ~proxy:proxy_url_with_password (fun client ->
+      remote_proxy ();
+      connect ();
+      let* () = fetch client "https://example.test/" in
+      let* () = fetch client "http://example.test/" in
+      fetch client "http://localhost/");
+  test "proxy password: a SOCKS5 proxy that is not local"
+    ~proxy:socks_url_with_password (fun client ->
+      remote_proxy ();
+      socks (Some ("user", secret));
+      fetch client "https://example.test/");
+  test "proxy password: allowed, SOCKS5" ~cleartext_proxy_password:true
+    ~proxy:socks_url_with_password (fun client ->
+      remote_proxy ();
+      socks (Some ("user", secret));
+      fetch client "https://example.test/")
+
+let () =
+  test "proxy password: allowed, with no cleartext" ~cleartext:C.No_cleartext
+    ~cleartext_proxy_password:true ~proxy:proxy_url_with_password ~tls:ocaml_tls
+    (fun client ->
+      connect_proxy (Open (origin ~tls:(server_tls [ "http/1.1" ])));
+      let* () = fetch client "https://example.test/" in
+      fetch client "http://localhost/")
 
 let () =
   print "== stricter URL, no_proxy, CONNECT and SOCKS5 checks";

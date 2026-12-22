@@ -36,6 +36,8 @@ let is_local_name host =
   in
   match Ipaddr.of_string host with Ok a -> is_local a | Error _ -> false
 
+let refused_suffix = ": refused in cleartext (http://)"
+
 let refused_message host addresses =
   let addresses =
     List.fold_left
@@ -44,9 +46,13 @@ let refused_message host addresses =
       [] addresses
     |> List.rev
   in
-  Printf.sprintf "%s: not a local address (%s): refused in cleartext (http://)"
-    host
+  Printf.sprintf "%s: not a local address (%s)%s" host
     (String.concat ", " (List.map Ipaddr.to_string addresses))
+    refused_suffix
+
+let is_refused_message m =
+  let n = String.length m and k = String.length refused_suffix in
+  n >= k && String.sub m (n - k) k = refused_suffix
 
 module Make (R : sig
   type 'a io

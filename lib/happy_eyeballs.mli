@@ -36,6 +36,9 @@ val refused_message : string -> Ipaddr.t list -> string
 (** The error of a cleartext request refused for going to these addresses
     of the host. *)
 
+val is_refused_message : string -> bool
+(** Whether a message is one of {!refused_message}'s. *)
+
 module Make (R : sig
   type 'a io
 

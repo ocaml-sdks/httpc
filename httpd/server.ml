@@ -1,6 +1,7 @@
 module type RUNNER = Runner.S
 
 type protocol = [ `Http1 | `Http2 ]
+type tls_proxy = No_tls_proxy | Https_only | Proto_header of string
 
 type config = {
   protocols : protocol list;
@@ -12,6 +13,7 @@ type config = {
   idle_timeout : float;
   read_timeout : float;
   write_timeout : float;
+  tls_proxy : tls_proxy;
 }
 
 let default_config =
@@ -25,7 +27,26 @@ let default_config =
     idle_timeout = 60.;
     read_timeout = 30.;
     write_timeout = 30.;
+    tls_proxy = No_tls_proxy;
   }
+
+(* Whether a client's request came over TLS, given whether the connection is.
+   A proxy may add its value to one that the client sent: every value must
+   then be https, so that the client's cannot pass for the proxy's. *)
+let request_https tls_proxy ~https headers =
+  match tls_proxy with
+  | No_tls_proxy -> https
+  | Https_only -> true
+  | Proto_header name -> (
+      match
+        Navette_kit.Headers.get_all headers name
+        |> List.concat_map (String.split_on_char ',')
+      with
+      | [] -> false
+      | values ->
+          List.for_all
+            (fun v -> String.lowercase_ascii (String.trim v) = "https")
+            values)
 
 type error = [ `Ended of string | `Too_large ]
 
@@ -791,6 +812,10 @@ module Make (R : RUNNER) = struct
       invalid_arg "Httpd.Server.create: stream_window must be >= 65535";
     if config.connection_window < 65535 || config.connection_window > max_i32
     then invalid_arg "Httpd.Server.create: connection_window must be >= 65535";
+    (match config.tls_proxy with
+    | Proto_header name when not (Navette_kit.Headers.is_name name) ->
+        invalid_arg "Httpd.Server.create: tls_proxy: invalid header name"
+    | _ -> ());
     if config.max_connections < 1 then
       invalid_arg "Httpd.Server.create: max_connections must be >= 1";
     let check_timeout name d =
@@ -1182,14 +1207,17 @@ module Make (R : RUNNER) = struct
           }
         in
         let meth = Navette_kit.Method.of_string (Connection.meth r) in
+        let headers = Connection.headers r in
         let request =
           {
             meth;
             target = Connection.target r;
-            headers = Connection.headers r;
+            headers;
             body;
             protocol = Connection.request_protocol r;
-            https = Connection.https r;
+            https =
+              request_https t.config.tls_proxy ~https:(Connection.https r)
+                headers;
           }
         in
         let* result =

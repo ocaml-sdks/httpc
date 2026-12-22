@@ -140,6 +140,7 @@ type config = {
   max_decompressed : int;
   proxy : proxy;
   cleartext : cleartext;
+  cleartext_proxy_password : bool;
   sensitive_headers : string list;
 }
 
@@ -165,6 +166,7 @@ let default_config =
     max_decompressed = 64 * 1024 * 1024;
     proxy = From_env;
     cleartext = Cleartext_local;
+    cleartext_proxy_password = false;
     sensitive_headers =
       [
         "auth";
@@ -177,6 +179,13 @@ let default_config =
         "signature";
       ];
   }
+
+(* Whether going through this proxy sends its password in cleartext, which
+   [config.cleartext_proxy_password] does not allow. *)
+let exposes_password config (p : Proxy.t) =
+  (not config.cleartext_proxy_password)
+  && p.kind <> Https
+  && (p.authorization <> None || p.credentials <> None)
 
 let gunzip_decoder () =
   let g = Gunzip.create () in
@@ -1394,9 +1403,20 @@ module Make (R : RUNNER) = struct
     let cleartext_local =
       (not h.https) && t.config.cleartext = Cleartext_local
     in
+    (* An https request that would send the proxy's password in cleartext:
+       the proxy must be local too. *)
+    let password_local =
+      h.https
+      && t.config.cleartext = Cleartext_local
+      &&
+      match proxy with
+      | Some p -> exposes_password t.config p
+      | None -> false
+    in
     let local_only =
-      cleartext_local
-      && match proxy with Some { kind = Https; _ } -> false | _ -> true
+      password_local
+      || cleartext_local
+         && match proxy with Some { kind = Https; _ } -> false | _ -> true
     in
     (* TLS to an https:// proxy: ocaml-tls's, with ALPN http/1.1 only, as
        CONNECT over HTTP/2 is not supported, no client certificate, which
@@ -1568,7 +1588,14 @@ module Make (R : RUNNER) = struct
             cancel_connect_timer ();
             close_socket conn;
             let msg =
-              match e with Failure m -> m | e -> Printexc.to_string e
+              match e with
+              | Failure m
+                when password_local && Happy_eyeballs.is_refused_message m ->
+                  m
+                  ^ ", as the proxy's URL has a password: use an https:// \
+                     proxy, or set cleartext_proxy_password"
+              | Failure m -> m
+              | e -> Printexc.to_string e
             in
             connect_failed t h conn (failure msg);
             return ()))
@@ -2926,18 +2953,17 @@ module Make (R : RUNNER) = struct
      name, to a host that is not local by its name, and all of them with
      [No_cleartext]. Directly, and through a socks5:// proxy, to which the
      client gives an address, the address is checked. With [No_cleartext],
-     also any request, https ones included, that would send the proxy's
-     password in cleartext. *)
+     also any https request that would send the proxy's password in
+     cleartext; with [Cleartext_local], the proxy's address is checked. *)
   let cleartext_refused t (u : Url.t) route =
     if u.https then
       match (t.config.cleartext, route) with
       | No_cleartext, (Forward p | Tunnel p | Socks p)
-        when p.kind <> Https
-             && (p.authorization <> None || p.credentials <> None) ->
+        when exposes_password t.config p ->
           Some
             (Printf.sprintf
                "proxy %s: its password is refused in cleartext: use an \
-                https:// proxy"
+                https:// proxy, or set cleartext_proxy_password"
                (Proxy.authority ~host:p.host ~port:p.port))
       | _ -> None
     else

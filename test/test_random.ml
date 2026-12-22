@@ -799,6 +799,7 @@ let run_seed seed =
       proxy = No_proxy;
       sensitive_headers = C.default_config.sensitive_headers;
       cleartext = C.default_config.cleartext;
+      cleartext_proxy_password = C.default_config.cleartext_proxy_password;
     }
   in
   (* The same idle timeout for both protocols, and PINGs within it, without

@@ -972,11 +972,11 @@ else than the URL. httpc departs from it in three ways:
 
 - local addresses are allowed without being asked for, for the reasons
   above;
-- a password in the URL of an http:// or SOCKS5 proxy goes to it in the
-  clear, even for an https request. The RFC forbids it, but many
-  companies have such proxies, and libcurl does the same. An https://
-  proxy protects the password, and `No_cleartext` refuses the others
-  when they have one;
+- a password in the URL of an http:// or SOCKS5 proxy must go to it in
+  the clear, even for an https request. httpc refuses to send it, unless
+  the proxy is local. But many companies have such proxies, which libcurl
+  accepts: a setting of its own, `cleartext_proxy_password`, allows
+  them, so that nobody has to allow http URLs everywhere for that;
 - httpc reads neither HSTS headers nor HTTPS DNS records. HSTS needs a
   storage that outlives the program, and `getaddrinfo` does not give the
   HTTPS records. Both would turn http URLs into https ones, or refuse
@@ -1192,9 +1192,16 @@ answer for all reveals nothing about those it was sent. `basic_auth` and
 `bearer_auth` include it: a 401 in the clear would ask the client for
 its password in the clear. A server behind a proxy that ends TLS sees
 only unencrypted requests, and so refuses them all until the program
-says how to tell them apart (`is_secure`): a mistake there shows at the
-first request, while an exposed password does not show. For the same
-reason, cookies are `Secure` unless the program says otherwise.
+says how to tell them apart: a mistake there shows at the first request,
+while an exposed password does not show. For the same reason, cookies
+are `Secure` unless the program says otherwise.
+
+That is a setting of the server, `config.tls_proxy`, not of each
+middleware, so that every handler reads the same answer in the request's
+`https`. The proxy either takes only https, or gives the client's scheme
+in a header. httpd reads no such header by default: without a proxy to
+set it, a client could write it. When the header has several values, as
+with a proxy that adds its own to the client's, all must be `https`.
 
 `navette-ws` checks the `Origin` of a handshake: by default, a page may
 open a WebSocket only to its own host. A browser lets any page open one

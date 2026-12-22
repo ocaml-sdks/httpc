@@ -34,6 +34,9 @@ extend them.
 - http URLs only work for this machine and for link-local addresses by
   default (`Cleartext_local`), so that a URL written `http://` by
   mistake does not send credentials unencrypted across the network.
+- The password of an http:// or SOCKS5 proxy is only sent to a proxy on
+  this machine or its local link, unless `cleartext_proxy_password` is
+  set.
 - http://, https:// and SOCKS5 proxies, from the environment, as with
   curl, or from the configuration.
 - For a host with IPv6 and IPv4 addresses, httpc tries both, a short
@@ -59,6 +62,9 @@ extend them.
 - gzip and deflate compression of responses (`compress` and
   `compress_response`).
 - TLS 1.3 session resumption by default (`ticket_cache`).
+- A setting for servers behind a proxy that runs TLS with the clients
+  (`config.tls_proxy`), so that requests say whether the client used
+  https.
 - Protection against hostile clients: limits on the connections, the
   headers, the handlers that run at once, the unread bodies kept in
   memory, the output that waits, and the rate of HTTP/2 resets and
@@ -120,7 +126,7 @@ Each package contains a client library and a server library:
 - Middleware for CORS, Basic and Bearer authentication, exceptions, body
   size limits, logging, `ETag` and `304 Not Modified`, and compression.
 - The Basic and Bearer middleware refuses the requests sent without TLS,
-  as RFC 10095 recommends, unless `is_secure` says otherwise.
+  as RFC 10095 recommends.
   `require_https` does the same for other credentials.
 - Cookies are `Secure` by default.
 

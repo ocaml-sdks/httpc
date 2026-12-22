@@ -195,12 +195,10 @@ module Make (S : Httpd.Server.S) : sig
         crossed the network unencrypted, and a redirect would hide the mistake.
 
         - [is_secure] says whether a request came over TLS. By default, it is
-          the [https] field of the request. Behind a proxy that runs TLS and
-          forwards the requests unencrypted, this field is always [false], and
-          every request would be refused. In that case, read the header that
-          the proxy sets, such as [X-Forwarded-Proto], but only if clients
-          cannot reach the server directly, and the proxy replaces the header
-          when a client sends it.
+          the [https] field of the request. If the server is behind a proxy that
+          runs TLS, set [tls_proxy] in the server's configuration
+          ({!Httpd.Server.config}), or every request is refused. Give
+          [is_secure] only for a rule that the configuration cannot express.
         - [on_refused] is called before each refusal, for instance to revoke the
           credentials that the request exposed. The answer waits for it, so do
           any work that depends on the credentials in the background: otherwise,
@@ -220,8 +218,9 @@ module Make (S : Httpd.Server.S) : sig
         [Invalid_argument] if [realm] is not a valid header value.
 
         A request that did not come over TLS gets a [403 Forbidden], and [check]
-        is not called. [is_secure] says which requests came over TLS, as for
-        {!require_https}: give it if the server is behind a proxy that runs TLS.
+        is not called. If the server is behind a proxy that runs TLS, set
+        [tls_proxy] in its configuration ({!Httpd.Server.config}). [is_secure]
+        is as for {!require_https}.
         To accept unencrypted requests, for instance on your own machine, pass
         [~is_secure:(fun _ -> true)]. *)
 

@@ -345,7 +345,7 @@
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
   connections opened: 1
 == no cleartext: https, the password of an http:// proxy
-  cannot connect: proxy proxy.test:3128: its password is refused in cleartext: use an https:// proxy (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: its password is refused in cleartext: use an https:// proxy, or set cleartext_proxy_password (the request was not sent) [sent = false]
   connections opened: 0
 == https:// proxy, http: absolute form over TLS, with credentials
   200 conn 1: GET http://example.test/a HTTP/1.1
@@ -570,13 +570,38 @@
   the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\001\187"
   connections opened: 2
 == no cleartext: https, the password of a SOCKS5 proxy
-  cannot connect: proxy proxy.test:3128: its password is refused in cleartext: use an https:// proxy (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: its password is refused in cleartext: use an https:// proxy, or set cleartext_proxy_password (the request was not sent) [sent = false]
   connections opened: 0
 == no cleartext: https, the password of an https:// proxy
   200 HTTP/1.1 /
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
   the proxy's TLS: ALPN http/1.1
   the proxy got the client's close_notify: true
+  connections opened: 1
+== proxy password: a local http:// proxy
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  connections opened: 1
+== proxy password: an http:// proxy that is not local
+  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://), as the proxy's URL has a password: use an https:// proxy, or set cleartext_proxy_password (the request was not sent) [sent = false]
+  connections opened: 1
+== proxy password: allowed; http URLs still are not
+  200 HTTP/1.1 /
+  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://) (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
+  connections opened: 2
+== proxy password: a SOCKS5 proxy that is not local
+  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://), as the proxy's URL has a password: use an https:// proxy, or set cleartext_proxy_password (the request was not sent) [sent = false]
+  connections opened: 1
+== proxy password: allowed, SOCKS5
+  200 HTTP/1.1 /
+  the proxy's connection 1 got "\005\002\000\002\001\004user\006s3cret\005\001\000\003\012example.test\001\187"
+  connections opened: 1
+== proxy password: allowed, with no cleartext
+  200 HTTP/1.1 /
+  cannot connect: localhost: refused in cleartext (http://) (the request was not sent) [sent = false]
+  the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
   connections opened: 1
 == stricter URL, no_proxy, CONNECT and SOCKS5 checks
 == 0 failed checks

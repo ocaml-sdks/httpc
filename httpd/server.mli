@@ -212,6 +212,25 @@
 
 type protocol = [ `Http1 | `Http2 ]
 
+(** Whether a proxy in front of the server runs TLS with the clients, and
+    forwards their requests, usually unencrypted. It is the [tls_proxy] field of
+    {!config}, and decides the [https] field of {!S.request}. *)
+type tls_proxy =
+  | No_tls_proxy
+      (** There is none: [https] says whether the connection is over TLS. This
+          is the default. *)
+  | Https_only
+      (** All the requests come from a proxy that accepts only https: [https] is
+          always [true]. *)
+  | Proto_header of string
+      (** The proxy gives the scheme that the client used in this header,
+          usually ["X-Forwarded-Proto"]. [https] is [true] if the header is
+          there and contains only [https], or a list of them.
+
+          {b Security.} The proxy must set this header on every request, and
+          replace the one that a client may send. Otherwise, a client can claim
+          that its request came over TLS. *)
+
 type config = {
   protocols : protocol list;
       (** The protocols that clients may use, both by default. Over TLS, the
@@ -267,6 +286,11 @@ type config = {
           wait until the client accepts more data. The time starts again
           whenever the client accepts some, and when it runs out, the stream is
           reset. 30 by default. [infinity] turns the limit off. *)
+  tls_proxy : tls_proxy;
+      (** Whether a proxy in front of the server runs TLS with the clients.
+          [No_tls_proxy] by default. If there is one, clients must not be able
+          to reach the server without going through it, since the server
+          believes what the proxy says. *)
 }
 
 val default_config : config
@@ -486,7 +510,10 @@ module type S = sig
             {!Navette_kit.Headers.get} to find a header whatever its case. *)
     body : Body.t;
     protocol : protocol;
-    https : bool;  (** Whether the connection is over TLS. *)
+    https : bool;
+        (** Whether the client sent the request over TLS: whether the connection
+            is, or what the proxy says, if the configuration has a
+            {!type-tls_proxy}. *)
   }
 
   type response = {

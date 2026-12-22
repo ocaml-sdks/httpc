@@ -1,0 +1,7 @@
+d
+CONNECT a:80 HTTP/1.1
+host: a:80
+
+GET /b HTTP/1.1
+host: a
+

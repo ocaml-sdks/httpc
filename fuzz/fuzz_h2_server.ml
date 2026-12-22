@@ -97,8 +97,13 @@ let client_data_bytes wire =
 
 let large_body = String.make 90_000 'x'
 
+let headers_size l =
+  List.fold_left
+    (fun n (name, v) -> n + String.length name + String.length v + 32)
+    0 l
+
 let trace ~initial_window ~interleave_writes ~in_place ?(max_write = max_int)
-    ?(large = false) pieces =
+    ?(large = false) ?max_headers pieces =
   let log = Buffer.create 256 in
   let add fmt = Printf.bprintf log (fmt ^^ "\n") in
   let written = Buffer.create 256 in
@@ -124,6 +129,12 @@ let trace ~initial_window ~interleave_writes ~in_place ?(max_write = max_int)
     let id = !req_n in
     let req = Reqd.request reqd in
     check_headers "request" req.headers;
+    Option.iter
+      (fun max ->
+        if headers_size (Headers.to_list req.headers) > max then (
+          prerr_endline "a request over max_header_list_size";
+          abort ()))
+      max_headers;
     add "req %d %s %s %s" id
       (Method.to_string req.meth)
       req.target
@@ -162,6 +173,7 @@ let trace ~initial_window ~interleave_writes ~in_place ?(max_write = max_int)
       initial_window_size = Int32.of_int initial_window;
       max_concurrent_streams = 16l;
       enable_server_push = false;
+      max_header_list_size = max_headers;
     }
   in
   let t = Server_connection.create ~config ~error_handler request_handler in
@@ -227,7 +239,7 @@ let trace ~initial_window ~interleave_writes ~in_place ?(max_write = max_int)
   drain_writes 0;
   (Buffer.contents log, Buffer.contents written)
 
-let check input =
+let check_frames input =
   if String.length input > 0 then (
     let wire = preface ^ String.sub input 1 (String.length input - 1) in
     let n = String.length wire in
@@ -285,12 +297,94 @@ let check input =
     let two_ip, _ =
       trace ~initial_window ~interleave_writes:false ~in_place:true pieces_two
     in
+    (* 4. The same with a limit that a few headers pass. *)
+    let limited pieces =
+      fst
+        (trace ~initial_window ~interleave_writes:false ~in_place:false
+           ~max_headers:200 pieces)
+    in
+    let l_whole = limited [ wire ] in
+    let l_two = limited pieces_two and l_bytes = limited pieces_bytes in
+    if l_whole <> l_two || l_whole <> l_bytes then (
+      prerr_string
+        ("limited headers, whole:\n" ^ l_whole ^ "two pieces:\n" ^ l_two
+       ^ "bytes:\n" ^ l_bytes);
+      abort ());
     if whole <> two || whole <> bytes || whole <> whole_ip || whole <> two_ip
     then (
       prerr_string
         ("whole:\n" ^ whole ^ "two pieces:\n" ^ two ^ "bytes:\n" ^ bytes
        ^ "whole_ip:\n" ^ whole_ip ^ "two_ip:\n" ^ two_ip);
       abort ()))
+
+let frame ~typ ~flags ~stream payload =
+  let b = Bytes.create 9 in
+  Bytes.set_int32_be b 0 (Int32.of_int (String.length payload lsl 8));
+  Bytes.set_uint8 b 3 typ;
+  Bytes.set_uint8 b 4 flags;
+  Bytes.set_int32_be b 5 (Int32.of_int stream);
+  Bytes.to_string b ^ payload
+
+(* The streams that the server ended, in the frames it wrote. *)
+let ended_streams wire =
+  let rec go off acc =
+    if off + 9 > String.length wire then List.rev acc
+    else
+      let len = Int32.to_int (String.get_int32_be wire off) lsr 8 in
+      let typ = Char.code wire.[off + 3] and flags = Char.code wire.[off + 4] in
+      let stream = Int32.to_int (String.get_int32_be wire (off + 5)) in
+      go
+        (off + 9 + len)
+        (if typ <= 1 && flags land 1 <> 0 then stream :: acc else acc)
+  in
+  go 0 []
+
+(* A client that sends GOAWAY without an error still sends the request it
+   has begun, and gets its response; a request it opens after that is not
+   answered. The input is the request's body, in two pieces, and its first
+   byte says where GOAWAY comes. *)
+let check_goaway input =
+  let n = min 16_000 (String.length input) in
+  let k = Char.code input.[0] * n / 256 in
+  let post ~stream ~flags =
+    (* :method POST, :scheme http, :path / *)
+    frame ~typ:1 ~flags:(4 lor flags) ~stream "\x83\x86\x84"
+  in
+  let goaway = frame ~typ:7 ~flags:0 ~stream:0 (String.make 8 '\000') in
+  let first = frame ~typ:0 ~flags:0 ~stream:1 (String.sub input 0 k)
+  and last = frame ~typ:0 ~flags:1 ~stream:1 (String.sub input k (n - k)) in
+  let late = post ~stream:3 ~flags:1 in
+  let wire =
+    preface ^ post ~stream:1 ~flags:0
+    ^
+    if Char.code input.[0] land 1 = 0 then goaway ^ late ^ first ^ last
+    else first ^ goaway ^ late ^ last
+  in
+  let cut = Char.code input.[n - 1] * String.length wire / 256 in
+  let expected =
+    Printf.sprintf "req 1 POST / :method:POST|:scheme:http|:path:/\nbody 1 %S\n"
+      (String.sub input 0 n)
+  in
+  List.iter
+    (fun pieces ->
+      let log, written =
+        trace ~initial_window:65535 ~interleave_writes:true ~in_place:false
+          pieces
+      in
+      if
+        (not (String.starts_with ~prefix:expected log))
+        || ended_streams written <> [ 1 ]
+      then (
+        prerr_string ("after GOAWAY:\n" ^ log);
+        abort ()))
+    [
+      [ wire ];
+      [ String.sub wire 0 cut; String.sub wire cut (String.length wire - cut) ];
+    ]
+
+let check input =
+  check_frames input;
+  if input <> "" then check_goaway input
 
 let () =
   match List.tl (Array.to_list Sys.argv) with

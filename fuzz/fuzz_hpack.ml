@@ -13,7 +13,9 @@ let abort () =
    [decode_headers_bigstring] agree on every block and dynamic-table state;
    and the headers of each block that decodes, encoded again by one encoder
    (both at fixed capacity and across capacity updates), decode to the same
-   headers. *)
+   headers. Decoders with a limit on the headers' size agree with the first
+   ones on the blocks within it, refuse the others, and follow them on the
+   blocks after. *)
 let decode_angstrom d block =
   match
     Angstrom.parse_string ~consume:All (Hpack.Decoder.decode_headers d) block
@@ -31,10 +33,35 @@ let decode_bigstring d block =
   | Ok hs -> Some hs
   | Error _ -> None
 
+let max_size = 200
+
+let decode_limited d_ang d_bs block =
+  let of_result = function
+    | Ok hs -> `Headers hs
+    | Error Hpack.Header_list_too_large -> `Too_large
+    | Error Hpack.Decoding_error -> `Error
+  in
+  let len = String.length block in
+  let bs = Bigstringaf.of_string block ~off:0 ~len in
+  ( (match
+       Angstrom.parse_string ~consume:All
+         (Hpack.Decoder.decode_headers d_ang)
+         block
+     with
+    | Ok r -> of_result r
+    | Error _ -> `Error),
+    of_result (Hpack.Decoder.decode_headers_bigstring d_bs ~off:0 ~len bs) )
+
 let pairs l = List.map (fun { Hpack.name; value; _ } -> (name, value)) l
 
 let full_headers l =
   List.map (fun { Hpack.name; value; sensitive } -> (name, value, sensitive)) l
+
+let size l =
+  List.fold_left
+    (fun n { Hpack.name; value; _ } ->
+      n + String.length name + String.length value + 32)
+    0 l
 
 let capacities = [| 4096; 0; 64; 256; 1024; 4096 |]
 
@@ -42,6 +69,8 @@ let check input =
   let blocks = String.split_on_char '\xfe' input in
   let d_ang = Hpack.Decoder.create 4096
   and d_bs = Hpack.Decoder.create 4096
+  and dl_ang = Hpack.Decoder.create ~max_header_list_size:max_size 4096
+  and dl_bs = Hpack.Decoder.create ~max_header_list_size:max_size 4096
   and e = Hpack.Encoder.create 4096
   and d2_ang = Hpack.Decoder.create 4096
   and d2_bs = Hpack.Decoder.create 4096
@@ -60,6 +89,20 @@ let check input =
             prerr_endline
               "decode_headers and decode_headers_bigstring disagreed";
             abort ());
+        let expected =
+          match r_ang with
+          | None -> `Error
+          | Some hs when size hs > max_size -> `Too_large
+          | Some hs -> `Headers (full_headers hs)
+        in
+        let seen = function
+          | `Headers hs -> `Headers (full_headers hs)
+          | (`Too_large | `Error) as r -> r
+        in
+        let l_ang, l_bs = decode_limited dl_ang dl_bs block in
+        if seen l_ang <> expected || seen l_bs <> expected then (
+          prerr_endline "a decoder with a limit disagreed";
+          abort ());
         match r_ang with
         | None -> ()
         | Some hs ->

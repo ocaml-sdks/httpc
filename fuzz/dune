@@ -80,6 +80,7 @@
   unix
   httpc
   httpd
+  navette-kit
   fuzz_vrun
   httpc_test_support
   navette-wire

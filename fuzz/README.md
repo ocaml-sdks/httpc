@@ -13,19 +13,24 @@ code, for ocaml-tls and x509, and for the client as a whole:
   (up to 20 KiB under partial write feedback).
 - `fuzz_h1_server`: httpun's server reads raw client bytes (whole, in two
   pieces, and one byte at a time), checking identical traces across
-  chunkings and between `schedule_read` and `schedule_read_in_place`, with
-  no exceptions.
+  chunkings, between `schedule_read` and `schedule_read_in_place`, and with
+  `stop_between_requests`, where no read may go on past the end of a
+  request, with no exceptions.
 - `fuzz_h2_server`: h2's server reads raw client bytes after the HTTP/2
   preface and initial SETTINGS frame (whole, in two pieces, and one byte at
   a time), exercising early responses, large (>80 KiB) responses under
   partial write feedback, `schedule_read` vs `schedule_read_in_place`, and
   body reads, checking valid request headers, identical traces, and that
-  connection-level `WINDOW_UPDATE`s never exceed `DATA` received.
+  connection-level `WINDOW_UPDATE`s never exceed `DATA` received. With
+  `max_header_list_size`, no request over it may reach the handler. After a
+  client's GOAWAY without an error, the request it has begun gets its
+  response, and one it opens later is not handled.
 - `fuzz_hpack`: HPACK decodes header blocks with both Angstrom
   `decode_headers` and direct `decode_headers_bigstring` (checking exact
   equivalence across blocks and dynamic table state), and re-encodes
   decoded headers both at fixed capacity and across dynamic table capacity
-  updates.
+  updates. Decoders with a limit on the headers' size must refuse the
+  blocks over it, and agree with the others on the rest.
 - `fuzz_h2_tap`: `Navette_wire.H2_tap` fed frames (whole via `feed` and
   `feed_bigstring`, in two pieces, and one byte at a time), with varying
   `preface` and `max_block`, checking exact event-list equivalence.
@@ -35,8 +40,9 @@ code, for ocaml-tls and x509, and for the client as a whole:
   that parse errors never leak a secret from the URL.
 - `fuzz_httpd`: `Httpd.Server` over `Vrun`, fed raw cleartext client bytes
   (HTTP/1.1, HTTP/2 prior knowledge, protocol restrictions, split input,
-  and mid-run `close`), checking no exceptions, protocol enforcement, clean
-  termination, and zero leaked connections.
+  and mid-run `close`), checking no exceptions, protocol enforcement, one
+  host at most in an HTTP/2 request, clean termination, and zero leaked
+  connections.
 - `fuzz_httpd_streams`: stateful multi-stream, multi-connection fuzzer for
   `Httpd.Server` over `Vrun` (server counterpart to `fuzz_streams`),
   scripting up to 3 connections over HTTP/2 or HTTP/1.1 (`serve` and

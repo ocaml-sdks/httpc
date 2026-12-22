@@ -11,10 +11,14 @@ let abort () =
 (* httpun's server, given raw client bytes: no exception, the same trace
    whether the bytes come at once, in two pieces cut where the input's first
    byte says, or one at a time, and the same trace with [schedule_read] as
-   with [schedule_read_in_place] (exercising the [Fixed_body] fast path). *)
+   with [schedule_read_in_place] (exercising the [Fixed_body] fast path), and
+   with [stop_between_requests], where a read takes one request at most. *)
 open Httpun
 
-let trace ~in_place pieces =
+(* [on_head] is given the number of bytes fed when a request comes, and
+   [on_read] what each read took: from where, to where. *)
+let trace ?(stop = false) ?(on_head = ignore) ?(on_read = fun _ _ -> ())
+    ~in_place pieces =
   let log = Buffer.create 256 in
   let add fmt = Printf.bprintf log (fmt ^^ "\n") in
   let error_handler ?request:_ err start_response =
@@ -33,10 +37,11 @@ let trace ~in_place pieces =
     if in_place then Body.Reader.schedule_read_in_place
     else Body.Reader.schedule_read
   in
-  let req_n = ref 0 in
+  let req_n = ref 0 and fed = ref 0 in
   let request_handler reqd =
     incr req_n;
     let id = !req_n in
+    on_head !fed;
     let req = Reqd.request reqd in
     add "req %d %s %s %s" id
       (Method.to_string req.meth)
@@ -77,7 +82,8 @@ let trace ~in_place pieces =
       in
       go ()
   in
-  let t = Server_connection.create ~error_handler request_handler in
+  let config = { Config.default with stop_between_requests = stop } in
+  let t = Server_connection.create ~config ~error_handler request_handler in
   let pending = ref "" and pieces = ref pieces and eof = ref false in
   let rec loop n =
     if n < 100_000 then
@@ -96,10 +102,16 @@ let trace ~in_place pieces =
               pending := !pending ^ p;
               let s = !pending in
               let bs = Bigstringaf.of_string s ~off:0 ~len:(String.length s) in
+              fed := !fed + String.length p;
               let c =
                 Server_connection.read t bs ~off:0 ~len:(String.length s)
               in
+              let start = !fed - String.length s in
+              on_read start (start + c);
               pending := String.sub s c (String.length s - c);
+              (* It may have stopped at the end of a request: the rest is
+                 given again. *)
+              if stop && c > 0 && !pending <> "" then pieces := "" :: !pieces;
               loop (n + 1)
           | [] ->
               if not !eof then (
@@ -129,10 +141,29 @@ let check input =
     let whole = trace ~in_place:false [ wire ] in
     if Sys.getenv_opt "SHOW" <> None then prerr_string whole;
     let two = trace ~in_place:false two_pieces in
-    let bytes = trace ~in_place:false byte_pieces in
+    let heads = ref [] in
+    let bytes =
+      trace ~on_head:(fun n -> heads := n :: !heads) ~in_place:false byte_pieces
+    in
     let whole_ip = trace ~in_place:true [ wire ] in
     let two_ip = trace ~in_place:true two_pieces in
     let bytes_ip = trace ~in_place:true byte_pieces in
+    (* A read that took the end of two heads went on past a request. The
+       requests are queued: counting the handler's calls would not tell. *)
+    let on_read start stop =
+      if List.length (List.filter (fun n -> n > start && n <= stop) !heads) > 1
+      then (
+        prerr_endline "a read went on with the next request";
+        abort ())
+    in
+    let stop = trace ~stop:true ~on_read ~in_place:false [ wire ] in
+    let stop_two = trace ~stop:true ~in_place:true two_pieces in
+    let stop_bytes = trace ~stop:true ~in_place:false byte_pieces in
+    if whole <> stop || whole <> stop_two || whole <> stop_bytes then (
+      prerr_string
+        ("whole:\n" ^ whole ^ "stop between requests:\n" ^ stop
+       ^ "in two pieces:\n" ^ stop_two ^ "bytes:\n" ^ stop_bytes);
+      abort ());
     if
       whole <> two || whole <> bytes || whole <> whole_ip || whole <> two_ip
       || whole <> bytes_ip

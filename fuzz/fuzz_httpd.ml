@@ -21,7 +21,7 @@ let abort fmt =
    - bit 3: split client input into chunks using byte 1
    - bit 4: close server mid-run via a timer
    Whatever the bytes: no exception escapes; every delivered request obeys
-   config.protocols and https = false; the run finishes without hanging;
+   config.protocols and https = false, and names one host over HTTP/2; the run finishes without hanging;
    and no connection or timer is left after the connection closes. *)
 
 open Httpc_test_support
@@ -39,6 +39,20 @@ let run ~protocols ~close_mid ~chunks =
     if req.https then abort "cleartext request marked https=true";
     if not (List.mem req.protocol protocols) then
       abort "request protocol not allowed by config";
+    (if req.protocol = `Http2 then
+       match Navette_kit.Headers.get_all req.headers "host" with
+       | [] -> ()
+       | host :: others ->
+           let name h =
+             let h = String.lowercase_ascii h in
+             if String.ends_with ~suffix:":80" h then
+               String.sub h 0 (String.length h - 3)
+             else if String.ends_with ~suffix:":443" h then
+               String.sub h 0 (String.length h - 4)
+             else h
+           in
+           if List.exists (fun h -> name h <> name host) others then
+             abort "an HTTP/2 request with two hosts");
     match req.target with
     | "/early" -> return (S.response 200 (String "early"))
     | "/empty" -> return (S.response 204 Empty)

@@ -1048,7 +1048,15 @@ time. The bytes of the next request wait in the server's buffer.
 
 Over HTTP/2, a request whose `Host` is not its `:authority` gets a 400
 response: a proxy may have let it in by the one, and the handler would read
-the other.
+the other. httpun and h2 refuse only what would break the framing (CR, LF,
+NUL), so the server checks the rest of RFC 9112 §3 and RFC 9113 §8.3.1:
+a method that is a token, a target in one of the four forms, in visible
+ASCII and without a fragment, a `Host` without a user, a path or a query.
+A handler may then build a log line, a redirect or a request to a backend
+from these strings. The absolute form, which a client sends to a proxy,
+reaches the handler as its path and query, with the URL's host as `Host`:
+the target's host wins (RFC 9112 §3.2.2), and a check of `Host` would
+otherwise pass for a request about another host.
 
 A socket closed with bytes not read, or before those on their way, resets
 the connection, and the client may lose the end of the response. So when

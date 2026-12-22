@@ -67,15 +67,106 @@
 == absolute-form target
   RFC 9112 §3.2.2: absolute-form request target
   CONFORMS
-  handler: GET http://example.test/abs host=example.test ok(0:"")
+  handler: GET /abs host=example.test ok(0:"")
   handler: GET /next host=example.test ok(0:"")
-  server: HTTP/1.1 200 OK [cl=26] body="ok:http://example.test/abs"
+  server: HTTP/1.1 200 OK [cl=7] body="ok:/abs"
   server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
 == malformed HTTP version
   RFC 9112 §2.3: invalid HTTP version syntax MUST get 400
   CONFORMS
   handler: (not called)
   server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== HTTP/2.0 in a request line
+  RFC 9112 §2.3: a major version other than 1: 505
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 505 HTTP Version Not Supported [connection=close] body="HTTP version not supported\n"
+== HTTP/0.9 in a request line
+  RFC 9112 §2.3: a major version other than 1: 505
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 505 HTTP Version Not Supported [connection=close] body="HTTP version not supported\n"
+== a method that is not a token
+  RFC 9110 §9.1: a method is a token
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== a relative target
+  RFC 9112 §3.2: a target in none of the four forms
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== an authority, for GET
+  RFC 9112 §3.2.3: the authority form is CONNECT's
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== *, for GET
+  RFC 9112 §3.2.4: the asterisk form is OPTIONS's
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== CONNECT to a path
+  RFC 9112 §3.2.3: CONNECT's target is an authority
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== DEL in a target
+  RFC 3986 §2: no byte outside visible ASCII in a target
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== a byte over 0x7F in a target
+  RFC 3986 §2: no byte outside visible ASCII in a target
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== a fragment in a target
+  RFC 9112 §3.2.1: no fragment in a target
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== absolute-form target, another host
+  RFC 9112 §3.2.2: the target's host wins over Host
+  CONFORMS
+  handler: GET /admin?x=1 host=internal.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=13] body="ok:/admin?x=1"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== absolute-form target without a path
+  RFC 9112 §3.2.2: absolute-form, a query without a path
+  CONFORMS
+  handler: GET /?x=1 host=example.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/?x=1"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== OPTIONS in absolute form, without a path
+  RFC 9112 §3.2.4: a proxy's OPTIONS to an authority
+  CONFORMS
+  handler: OPTIONS * host=example.test:8001 ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=4] body="ok:*"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== absolute-form target with a user
+  RFC 9110 §4.2.4: no user in an http URI
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== absolute-form target of another scheme
+  RFC 9112 §3.2.2: an http or https URI
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== a user in Host
+  RFC 9112 §3.2: Host is uri-host [:port]
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== a path in Host
+  RFC 9112 §3.2: Host is uri-host [:port]
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
 == space before colon in header name
   RFC 9112 §5.1: whitespace between field name and colon MUST get 400
   CONFORMS

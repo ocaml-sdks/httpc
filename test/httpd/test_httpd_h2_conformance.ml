@@ -348,6 +348,42 @@ let run_case c =
     if by_byte <> whole then
       Printf.printf "  MISMATCH one-byte-at-a-time:\n%s" by_byte
 
+let target_cases =
+  let get ?(meth = "GET") ?(extra = []) path =
+    headers_frame ~end_stream:true ~stream:1
+      (hpack_block
+         ([ (":method", meth); (":scheme", "http"); (":path", path) ] @ extra))
+  in
+  let t name rule input = case ~rule name input in
+  [
+    t "a method that is not a token" "RFC 9110 §9.1: a token"
+      (get ~meth:"GE T" "/");
+    t "a method with a tab" "RFC 9110 §9.1: a token" (get ~meth:"GE\tT" "/");
+    t "an empty method" "RFC 9110 §9.1: a token" (get ~meth:"" "/");
+    t "a relative :path" "RFC 9113 §8.3.1: origin-form or *" (get "foo");
+    t "an absolute URL in :path" "RFC 9113 §8.3.1: origin-form or *"
+      (get "http://evil/x");
+    t "a space in :path" "RFC 3986 §2: visible ASCII" (get "/a b");
+    t "a fragment in :path" "RFC 9113 §8.3.1: no fragment" (get "/a#b");
+    t "a byte over 0x7F in :path" "RFC 3986 §2: visible ASCII" (get "/a\xff");
+    t "*, for GET" "RFC 9113 §8.3.1: * is OPTIONS's" (get "*");
+    t "*, for OPTIONS" "RFC 9113 §8.3.1: * is OPTIONS's"
+      (get ~meth:"OPTIONS" "*");
+    t "a user in :authority" "RFC 9113 §8.3.1: no userinfo"
+      (get ~extra:[ (":authority", "user@a.test") ] "/");
+    t "a path in :authority" "RFC 9113 §8.3.1: an authority"
+      (get ~extra:[ (":authority", "a/b?c") ] "/");
+    t "a user in host" "RFC 9112 §3.2: uri-host [:port]"
+      (get ~extra:[ ("host", "user@a.test") ] "/");
+    t "CONNECT, the target is the :authority"
+      "RFC 9113 §8.5: :authority is the target"
+      (headers_frame ~end_stream:true ~stream:1
+         (hpack_block [ (":method", "CONNECT"); (":authority", "a.test:443") ]));
+    t "CONNECT to a host without a port" "RFC 9113 §8.5: host and port"
+      (headers_frame ~end_stream:true ~stream:1
+         (hpack_block [ (":method", "CONNECT"); (":authority", "a.test") ]));
+  ]
+
 let cases =
   [
     (* --- Connection preface (RFC 9113 §3.4) --- *)
@@ -660,4 +696,4 @@ let cases =
             (std_post () @ [ ("expect", "unknown"); ("content-length", "5") ])));
   ]
 
-let () = List.iter run_case cases
+let () = List.iter run_case (cases @ target_cases)

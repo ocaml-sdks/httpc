@@ -343,6 +343,50 @@ let cases =
       "GET http://example.test/abs HTTP/1.1\r\nHost: example.test\r\n\r\n";
     case ~rule:"RFC 9112 §2.3: invalid HTTP version syntax MUST get 400"
       "malformed HTTP version" "GET / HTTP/1.11\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §2.3: a major version other than 1: 505"
+      "HTTP/2.0 in a request line"
+      "GET / HTTP/2.0\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §2.3: a major version other than 1: 505"
+      "HTTP/0.9 in a request line"
+      "GET / HTTP/0.9\r\nHost: example.test\r\n\r\n";
+    (* --- Methods and targets (RFC 9112 §3) --- *)
+    case ~rule:"RFC 9110 §9.1: a method is a token"
+      "a method that is not a token"
+      "g\"et / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2: a target in none of the four forms"
+      "a relative target" "GET foo HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.3: the authority form is CONNECT's"
+      "an authority, for GET" "GET a:80 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.4: the asterisk form is OPTIONS's" "*, for GET"
+      "GET * HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.3: CONNECT's target is an authority"
+      "CONNECT to a path" "CONNECT /x HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 3986 §2: no byte outside visible ASCII in a target"
+      "DEL in a target" "GET /a\x7f HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 3986 §2: no byte outside visible ASCII in a target"
+      "a byte over 0x7F in a target"
+      "GET /a\xff HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.1: no fragment in a target"
+      "a fragment in a target" "GET /a#b HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.2: the target's host wins over Host"
+      "absolute-form target, another host"
+      "GET http://internal.test/admin?x=1 HTTP/1.1\r\nHost: public.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.2: absolute-form, a query without a path"
+      "absolute-form target without a path"
+      "GET HTTP://example.test?x=1 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.4: a proxy's OPTIONS to an authority"
+      "OPTIONS in absolute form, without a path"
+      "OPTIONS http://example.test:8001 HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9110 §4.2.4: no user in an http URI"
+      "absolute-form target with a user"
+      "GET http://user@example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.2: an http or https URI"
+      "absolute-form target of another scheme"
+      "GET ftp://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2: Host is uri-host [:port]" "a user in Host"
+      "GET / HTTP/1.1\r\nHost: user@example.test\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2: Host is uri-host [:port]" "a path in Host"
+      "GET / HTTP/1.1\r\nHost: example.test/x?y\r\n\r\n";
     (* --- Header syntax (RFC 9112 §5) --- *)
     case
       ~rule:

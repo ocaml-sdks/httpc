@@ -36,6 +36,14 @@
     client split, as one. A request whose [Host] is not its [:authority] gets
     a [400] response, and does not reach the handler.
 
+    So does a request whose method is not a token, whose target is not in
+    one of the forms of RFC 9112 §3.2 ([*] only for [OPTIONS], an authority
+    only for [CONNECT], a path from [/], or over HTTP/1.1 an [http] or
+    [https] URL without a user), or has a byte outside visible ASCII or a
+    [#], and one whose [Host] or [:authority] has a user, a path or a query
+    ([@], [/], [?]). Over HTTP/1.1, a version other than 1.x gets a [505]
+    response; the connection closes after either.
+
     A connection closes after the response to a request with both
     [Transfer-Encoding] and [Content-Length] (RFC 9112 §6.1), or to a
     [CONNECT] request, unless the handler upgrades it: what follows may not be
@@ -350,7 +358,12 @@ module type S = sig
 
   type request = {
     meth : Navette_kit.Method.t;
-    target : string;  (** The path and the query, as the client sent them. *)
+    target : string;
+        (** The path and the query, as the client sent them; [*] for an
+            [OPTIONS] request about the server itself, and the host and the
+            port for [CONNECT] (over HTTP/2, its [:authority]). A target in
+            absolute form, as a client sends it to a proxy, comes as its path
+            and query, and its host replaces [Host] (RFC 9112 §3.2.2). *)
     headers : (string * string) list;
         (** As the client sent them: HTTP/1.1 preserves the case, while
             HTTP/2 lowercases names. Use {!Navette_kit.Headers.get} to look

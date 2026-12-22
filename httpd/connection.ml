@@ -1171,44 +1171,150 @@ let has_both_lengths headers =
   let has name = List.exists (fun (n, _) -> equal_lower n name) headers in
   has "transfer-encoding" && has "content-length"
 
+(* {2 What a request's line may hold}
+
+   httpun and h2 refuse what would break the framing (CR, LF, NUL), and leave
+   the rest to the server: RFC 9112 §3 and RFC 9113 §8.3.1 are stricter. *)
+
+(* Visible ASCII, but [#]: a fragment is not sent. *)
+let is_target_char c = c > ' ' && c < '\127' && c <> '#'
+
+let all p s =
+  let rec go i = i = String.length s || (p s.[i] && go (i + 1)) in
+  go 0
+
+(* A [Host] or an [:authority]: no user, path or query. Empty, as RFC 9112
+   §3.2 allows when the target has no host. *)
+let is_host s =
+  all (fun c -> is_target_char c && c <> '@' && c <> '/' && c <> '?') s
+
+(* RFC 9112 §3.2.3: host ":" port, for CONNECT. *)
+let is_authority s =
+  s <> "" && is_host s
+  &&
+  match String.rindex_opt s ':' with
+  | Some i when i > 0 && i < String.length s - 1 ->
+      all
+        (fun c -> c >= '0' && c <= '9')
+        (String.sub s (i + 1) (String.length s - i - 1))
+  | _ -> false
+
+let is_origin_form s = s <> "" && s.[0] = '/' && all is_target_char s
+
+(* The target that the handler gets, given as [meth target] in a request's
+   line (HTTP/1.1) or in [:path] (HTTP/2), and the host that it names, for
+   the absolute form, or [None] if the server refuses it. *)
+type target =
+  | Origin of string
+  | Absolute of { target : string; host : string }
+
+let check_target ~absolute ~meth target =
+  match target with
+  | "*" when meth = "OPTIONS" -> Some (Origin target)
+  | _ when meth = "CONNECT" ->
+      if is_authority target then Some (Origin target) else None
+  | _ when is_origin_form target -> Some (Origin target)
+  | _ when absolute && all is_target_char target -> (
+      (* RFC 9112 §3.2.2: the absolute form, as to a proxy. *)
+      match String.index_opt target ':' with
+      | Some i
+        when (match String.lowercase_ascii (String.sub target 0 i) with
+               | "http" | "https" -> true
+               | _ -> false)
+             && String.length target >= i + 3
+             && String.sub target (i + 1) 2 = "//" -> (
+          let rest = String.sub target (i + 3) (String.length target - i - 3) in
+          let n = String.length rest in
+          let j =
+            match (String.index_opt rest '/', String.index_opt rest '?') with
+            | Some a, Some b -> min a b
+            | Some a, None | None, Some a -> a
+            | None, None -> n
+          in
+          let host = String.sub rest 0 j and path = String.sub rest j (n - j) in
+          if host = "" || not (is_host host) then None
+          else
+            match path with
+            (* RFC 9112 §3.2.4: a proxy's last hop sends "*". *)
+            | "" when meth = "OPTIONS" -> Some (Absolute { target = "*"; host })
+            | "" -> Some (Absolute { target = "/"; host })
+            | _ when path.[0] = '?' ->
+                Some (Absolute { target = "/" ^ path; host })
+            | _ -> Some (Absolute { target = path; host }))
+      | _ -> None)
+  | _ -> None
+
+let hosts_ok headers =
+  List.for_all (fun (n, v) -> (not (equal_lower n "host")) || is_host v) headers
+
+(* The headers, with [Host] as the target's: RFC 9112 §3.2.2 says that it
+   wins. In the place of the first [Host], if any. *)
+let with_host host headers =
+  let seen = ref false in
+  let l =
+    List.filter_map
+      (fun ((n, _) as h) ->
+        if not (equal_lower n "host") then Some h
+        else if !seen then None
+        else (
+          seen := true;
+          Some (n, host)))
+      headers
+  in
+  if !seen then l else ("Host", host) :: l
+
 let request_of_h1 t q =
   let req = H.Reqd.request q in
   let b = H.Reqd.request_body q in
   let headers = H.Headers.to_list req.headers in
   let meth = H.Method.to_string req.meth in
+  let checked =
+    if req.version.major <> 1 then Error 505
+    else if not (Navette_kit.Headers.is_name meth && hosts_ok headers) then
+      Error 400
+    else
+      match check_target ~absolute:true ~meth req.target with
+      | None -> Error 400
+      | Some (Origin target) -> Ok (target, headers)
+      | Some (Absolute { target; host }) -> Ok (target, with_host host headers)
+  in
+  let target, headers =
+    match checked with Ok th -> th | Error _ -> (req.target, headers)
+  in
   t.h1_body <- Some b;
-  {
-    conn = t;
-    q = Q1 q;
-    meth;
-    target = req.target;
-    headers;
-    expect = parse_expect headers;
-    h1_0 =
-      req.version.major < 1 || (req.version.major = 1 && req.version.minor < 1);
-    must_close = String.equal meth "CONNECT" || has_both_lengths headers;
-    has_body = not (H.Body.Reader.is_closed b);
-    reader = R1 b;
-    continued = false;
-    no_drain = false;
-    body_ended = false;
-    h2_trailers = [];
-    pending_eof = None;
-    writer = No_writer;
-    responded = false;
-    upgrading = false;
-    finished = false;
-    ended = None;
-    flushes = [];
-    watcher = None;
-    tracked = false;
-    held_back = max_int;
-    overdue = false;
-    stop_deadline = ignore;
-    in_active = false;
-    prev_active = None;
-    next_active = None;
-  }
+  ( Result.map ignore checked,
+    {
+      conn = t;
+      q = Q1 q;
+      meth;
+      target;
+      headers;
+      expect = parse_expect headers;
+      h1_0 =
+        req.version.major < 1 || (req.version.major = 1 && req.version.minor < 1);
+      must_close = String.equal meth "CONNECT" || has_both_lengths headers;
+      has_body = not (H.Body.Reader.is_closed b);
+      reader = R1 b;
+      continued = false;
+      no_drain = false;
+      body_ended = false;
+      h2_trailers = [];
+      pending_eof = None;
+      writer = No_writer;
+      responded = false;
+      upgrading = false;
+      finished = false;
+      ended = None;
+      flushes = [];
+      watcher = None;
+      tracked = false;
+      held_back = max_int;
+      overdue = false;
+      stop_deadline = ignore;
+      in_active = false;
+      prev_active = None;
+      next_active = None;
+    } )
 
 (* The [cookie] fields as one, in the first's place: HTTP/2 clients may split
    the header, and whoever is not HTTP/2 must see it whole (RFC 9113
@@ -1260,40 +1366,58 @@ let one_host (req : H2.Request.t) =
   | [] -> true
   | host :: others -> List.for_all (String.equal host) others
 
+(* Whether the request's method, target and hosts may reach the handler. *)
+let h2_checks (req : H2.Request.t) ~meth ~target =
+  Navette_kit.Headers.is_name meth
+  && check_target ~absolute:false ~meth target <> None
+  && List.for_all
+       (fun (n, v) -> (n <> ":authority" && n <> "host") || is_host v)
+       (H2.Headers.to_list req.headers)
+  && one_host req
+
 let request_of_h2 t q =
   let req = H2.Reqd.request q in
   let headers = h2_request_headers req in
-  {
-    conn = t;
-    q = Q2 q;
-    meth = H2.Method.to_string req.meth;
-    target = req.target;
-    headers;
-    expect = parse_expect headers;
-    h1_0 = false;
-    must_close = false;
-    has_body = false;
-    reader = R2 (H2.Reqd.request_body q);
-    continued = false;
-    no_drain = false;
-    body_ended = false;
-    h2_trailers = [];
-    pending_eof = None;
-    writer = No_writer;
-    responded = false;
-    upgrading = false;
-    finished = false;
-    ended = None;
-    flushes = [];
-    watcher = None;
-    tracked = false;
-    held_back = max_int;
-    overdue = false;
-    stop_deadline = ignore;
-    in_active = false;
-    prev_active = None;
-    next_active = None;
-  }
+  let meth = H2.Method.to_string req.meth in
+  (* CONNECT has no [:path]: its target is the [:authority], as over
+     HTTP/1.1. *)
+  let target =
+    if meth = "CONNECT" then
+      Option.value (H2.Headers.get req.headers ":authority") ~default:""
+    else req.target
+  in
+  ( h2_checks req ~meth ~target,
+    {
+      conn = t;
+      q = Q2 q;
+      meth;
+      target;
+      headers;
+      expect = parse_expect headers;
+      h1_0 = false;
+      must_close = false;
+      has_body = false;
+      reader = R2 (H2.Reqd.request_body q);
+      continued = false;
+      no_drain = false;
+      body_ended = false;
+      h2_trailers = [];
+      pending_eof = None;
+      writer = No_writer;
+      responded = false;
+      upgrading = false;
+      finished = false;
+      ended = None;
+      flushes = [];
+      watcher = None;
+      tracked = false;
+      held_back = max_int;
+      overdue = false;
+      stop_deadline = ignore;
+      in_active = false;
+      prev_active = None;
+      next_active = None;
+    } )
 
 let h1_codec t =
   let error_handler ?request:_ error start =
@@ -1328,9 +1452,18 @@ let h1_codec t =
   in
   let c =
     H.Server_connection.create ~config:h1_config ~error_handler (fun q ->
-        let r = request_of_h1 t q in
+        let checked, r = request_of_h1 t q in
         add_active r;
-        after_codec t (fun () -> t.on_request r))
+        match checked with
+        | Ok () -> after_codec t (fun () -> t.on_request r)
+        | Error status ->
+            (* What follows may not be a request either. *)
+            t.close_when_done <- true;
+            after_codec t (fun () ->
+                respond_string r ~status
+                  ~headers:[ ("connection", "close") ]
+                  (if status = 505 then "HTTP version not supported\n"
+                   else "bad request\n")))
   in
   {
     next_read_operation = (fun () -> H.Server_connection.next_read_operation c);
@@ -1380,10 +1513,9 @@ let h2_codec t =
   in
   let c =
     H2.Server_connection.create ~config:t.h2_config ~error_handler (fun q ->
-        let r = request_of_h2 t q in
+        let ok, r = request_of_h2 t q in
         add_active r;
-        if one_host (H2.Reqd.request q) then
-          after_codec t (fun () -> t.on_request r)
+        if ok then after_codec t (fun () -> t.on_request r)
         else
           after_codec t (fun () ->
               respond_string r ~status:400 ~headers:[] "bad request\n"))

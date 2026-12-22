@@ -980,6 +980,9 @@ let () =
       [ "https, http" ];
       [ "https"; "http" ];
       [ "https, https" ];
+      [ "wss" ];
+      [ "ws" ];
+      [ "wss, ws" ];
     ];
   run "header, HTTP/2" header [ `Http2_cleartext ] [ [ "https" ]; [ "http" ] ];
   print "invalid header name: %s"

@@ -93,9 +93,9 @@ Implemented across all three layers:
 - **`httpd-router`** (`Httpd_router.Make`): path router (`:param`,
   `*wildcard`, `scope`, automatic `HEAD`/`OPTIONS`/`405 Allow`), `Req` /
   `Resp` helpers, and composable middleware (`cors`, `basic_auth`,
-  `bearer_auth`, `require_https`, `recover`, `max_body_size`, `default_headers`, `logger`,
-  `conditional` ETag/304, `compress`), with `Vrun` and real-socket
-  Eio/Lwt/Async integration tests.
+  `bearer_auth`, `require_https`, `recover`, `max_body_size`,
+  `default_headers`, `logger`, `conditional` ETag/304, `compress`), with
+  `Vrun` and real-socket Eio/Lwt/Async integration tests.
 - **Not yet included (add if needed):** static file serving with range
   requests (`206 Partial Content`), streaming multipart body encoding for
   very large uploads, and `SameSite` enforcement in `Cookie.Jar`.

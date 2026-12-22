@@ -128,7 +128,7 @@ Each package contains a client library and a server library:
 - The Basic and Bearer middleware refuses the requests sent without TLS,
   as RFC 10095 recommends.
   `require_https` does the same for other credentials.
-- Cookies are `Secure` by default.
+- Cookies are `Secure` and `HttpOnly` by default.
 
 ### WebSockets: `navette-ws`
 

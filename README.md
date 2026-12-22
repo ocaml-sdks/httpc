@@ -217,9 +217,9 @@ request. A path can contain parameters (`:param`) and end with a
 without any code of yours. Its middleware covers CORS, Basic and Bearer
 authentication, errors, body size limits, logging, `ETag` and `304 Not
 Modified`, and compression. By default, authentication refuses
-the requests sent without TLS, and cookies are `Secure`. If your server
-is behind a proxy that runs TLS, say so with the server's `tls_proxy`
-setting.
+the requests sent without TLS, and cookies are `Secure` and `HttpOnly`.
+If your server is behind a proxy that runs TLS, say so with the server's
+`tls_proxy` setting.
 
 ## WebSockets and Zstandard
 

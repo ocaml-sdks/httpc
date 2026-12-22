@@ -366,6 +366,9 @@ let () =
   print "parse_header: %s"
     (String.concat ", "
        (List.map (fun (k, v) -> k ^ "=" ^ v) (Cookie.parse_header "a=1; b=two")));
+  print "set_cookie, by default: %s" (Cookie.set_cookie "k" "v");
+  print "set_cookie, neither: %s"
+    (Cookie.set_cookie ~secure:false ~http_only:false "k" "v");
   print "set_cookie: %s"
     (Cookie.set_cookie ~max_age:3600 ~path:"/" ~secure:true ~http_only:true
        ~same_site:`Lax "sid" "xyz");

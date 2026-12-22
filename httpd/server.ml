@@ -32,7 +32,8 @@ let default_config =
 
 (* Whether a client's request came over TLS, given whether the connection is.
    A proxy may add its value to one that the client sent: every value must
-   then be https, so that the client's cannot pass for the proxy's. *)
+   then be https, so that the client's cannot pass for the proxy's. Some
+   proxies write wss for a WebSocket handshake. *)
 let request_https tls_proxy ~https headers =
   match tls_proxy with
   | No_tls_proxy -> https
@@ -45,7 +46,10 @@ let request_https tls_proxy ~https headers =
       | [] -> false
       | values ->
           List.for_all
-            (fun v -> String.lowercase_ascii (String.trim v) = "https")
+            (fun v ->
+              match String.lowercase_ascii (String.trim v) with
+              | "https" | "wss" -> true
+              | _ -> false)
             values)
 
 type error = [ `Ended of string | `Too_large ]

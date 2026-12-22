@@ -126,8 +126,8 @@ module Make (S : Httpd.Server.S) : sig
       S.response ->
       S.response
     (** [with_cookie name value resp] sets a cookie, with
-        {!Navette_kit.Cookie.set_cookie}. The cookie is [Secure], unless
-        [secure] is [false]. *)
+        {!Navette_kit.Cookie.set_cookie}. The cookie is [Secure] and
+        [HttpOnly], unless [secure] or [http_only] is [false]. *)
 
     val clear_cookie :
       ?domain:string ->
@@ -193,6 +193,17 @@ module Make (S : Httpd.Server.S) : sig
 
         It does not redirect to https: by then, the credentials have already
         crossed the network unencrypted, and a redirect would hide the mistake.
+
+        RFC 10095 also recommends HSTS, a header that tells clients to use only
+        https with this host from then on. {!default_headers} can send it:
+
+        {[
+          Middleware.default_headers
+            [ ("Strict-Transport-Security", "max-age=86400") ]
+        ]}
+
+        Start with a short [max-age], in seconds: until it has passed, browsers
+        refuse to use http with the host, even if you remove the header.
 
         - [is_secure] says whether a request came over TLS. By default, it is
           the [https] field of the request. If the server is behind a proxy that

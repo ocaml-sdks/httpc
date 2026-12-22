@@ -570,7 +570,7 @@ let is_cookie_domain d =
   if d.[0] = '.' then len > 1 && go true 1 else go false 0
 
 let set_cookie ?max_age ?expires ?domain ?path ?(secure = true)
-    ?(http_only = false) ?same_site name value =
+    ?(http_only = true) ?same_site name value =
   if not (Headers.is_name name) then
     invalid_arg "Navette_kit.Cookie.set_cookie: invalid cookie name";
   if not (is_cookie_value value) then

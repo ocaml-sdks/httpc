@@ -156,6 +156,8 @@ jar other host @1005: -
 jar expired @1020: sid=abc; dom=ignored
 psl_jar sub.example.test: ok=1
 parse_header: a=1, b=two
+set_cookie, by default: k=v; Secure; HttpOnly
+set_cookie, neither: k=v
 set_cookie: sid=xyz; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax
 == Redirect & Retry
 303 cross-origin: GET https://b.example.test/done body=false hdrs=[X-Trace: t1]

@@ -225,7 +225,8 @@ type tls_proxy =
   | Proto_header of string
       (** The proxy gives the scheme that the client used in this header,
           usually ["X-Forwarded-Proto"]. [https] is [true] if the header is
-          there and contains only [https], or a list of them.
+          there and all its values are [https], or [wss], which some proxies
+          write for WebSockets.
 
           {b Security.} The proxy must set this header on every request, and
           replace the one that a client may send. Otherwise, a client can claim

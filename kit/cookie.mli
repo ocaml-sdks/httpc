@@ -90,4 +90,8 @@ val set_cookie :
     [secure] is [true] by default, so that clients never send the cookie
     unencrypted. They also ignore a [Secure] cookie that comes from an
     [http://] URL, except, in some browsers, one of [localhost]: pass
-    [~secure:false] if the server does not use TLS. *)
+    [~secure:false] if the server does not use TLS.
+
+    [http_only] is [true] by default, so that the scripts of a web page
+    cannot read the cookie. Pass [~http_only:false] for a cookie that they
+    need. *)

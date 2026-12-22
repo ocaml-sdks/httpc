@@ -1194,7 +1194,8 @@ its password in the clear. A server behind a proxy that ends TLS sees
 only unencrypted requests, and so refuses them all until the program
 says how to tell them apart: a mistake there shows at the first request,
 while an exposed password does not show. For the same reason, cookies
-are `Secure` unless the program says otherwise.
+are `Secure` unless the program says otherwise. They are `HttpOnly` too:
+a script injected in a page cannot then steal a session.
 
 That is a setting of the server, `config.tls_proxy`, not of each
 middleware, so that every handler reads the same answer in the request's

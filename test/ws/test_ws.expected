@@ -25,6 +25,8 @@ byte-by-byte coalesced: true
   huge64_before_alloc: message_too_big
   over_cap_16bit: message_too_big
   over_cap_7bit: message_too_big
+16 MiB declared, allocated under 1 MiB: true
+large payload in pieces: true
 == e2e ws cleartext
   connected proto=superchat x-server=navette-ws
   m1=true m2=true m3_len=true m4=true pongs=keepalive bad_send=invalid_utf8

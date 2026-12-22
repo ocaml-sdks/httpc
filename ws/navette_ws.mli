@@ -33,7 +33,9 @@ type protocol_error =
     size rules. *)
 
 val default_max_message : int
-(** Default maximum reassembled message size: 16 MiB ([16 * 1024 * 1024]). *)
+(** Default maximum reassembled message size: 16 MiB ([16 * 1024 * 1024]).
+    A peer that declares a large message must send its bytes for the memory
+    to be taken: buffers grow as they come. *)
 
 (** Standard RFC 6455 and IANA WebSocket close status codes. *)
 module Close_code : sig
@@ -144,10 +146,12 @@ module Frame : sig
       len:int ->
       int * [ `Need_input | `Frame of frame | `Error of protocol_error ]
     (** Feeds up to [len] bytes starting at [off], returning
-        [(consumed, event)]. [max_data_len] caps data frame payloads at the
-        header before allocating (default {!default_max_message}); control
-        frames are always capped at 125 bytes. Once [`Error] is returned, the
-        parser remains in the failed state. *)
+        [(consumed, event)]. [max_data_len] caps data frame payloads,
+        checked on the frame's header (default {!default_max_message});
+        control frames are always capped at 125 bytes. The payload's buffer
+        grows as its bytes come, from 64 KiB, so that the memory held
+        follows the bytes received, not the length that a header declares.
+        Once [`Error] is returned, the parser remains in the failed state. *)
 
     val step_bytes :
       ?max_data_len:int ->

@@ -188,7 +188,9 @@ module Parser = struct
         m1 : int;
         m2 : int;
         m3 : int;
-        payload : bytes;
+        mutable payload : bytes;
+            (* Grows as the payload comes, up to [payload_len]: a header
+               alone does not make the parser hold what it declares. *)
         mutable filled : int;
         payload_len : int;
       }
@@ -231,6 +233,18 @@ module Parser = struct
       incr i
     done
 
+  let initial_payload = 65536
+
+  (* Room for [n] bytes, doubling, but never past the payload's length, so
+     that the last buffer is the payload itself. *)
+  let reserve payload ~filled ~payload_len n =
+    if filled + n <= Bytes.length payload then payload
+    else
+      let cap = min payload_len (max (filled + n) (2 * Bytes.length payload)) in
+      let b = Bytes.create cap in
+      Bytes.blit payload 0 b 0 filled;
+      b
+
   let finalize_header p ~fin ~opcode ~masked ~mask_off hdr ~payload_len =
     if payload_len = 0 then (
       reset_header p;
@@ -254,7 +268,7 @@ module Parser = struct
             m1;
             m2;
             m3;
-            payload = Bytes.create payload_len;
+            payload = Bytes.create (min payload_len initial_payload);
             filled = 0;
             payload_len;
           };
@@ -390,6 +404,8 @@ module Parser = struct
             let want = pl.payload_len - pl.filled in
             let take = min want !rem in
             let start = pl.filled in
+            pl.payload <-
+              reserve pl.payload ~filled:start ~payload_len:pl.payload_len take;
             blit_to_bytes src !pos pl.payload start take;
             if pl.masked then
               unmask_range ~m0:pl.m0 ~m1:pl.m1 ~m2:pl.m2 ~m3:pl.m3 pl.payload

@@ -276,6 +276,29 @@ let () =
     "\x82\x7f\x7f\xff\xff\xff\xff\xff\xff\xff";
   check_err "over_cap_16bit" `Client ~max_data_len:200 "\x82\x7e\x01\x00";
   check_err "over_cap_7bit" `Client ~max_data_len:10 "\x82\x0b";
+  (* A header that declares 16 MiB, and no payload: the parser must not
+     take the 16 MiB before they come. *)
+  let allocated header =
+    let p = Frame.Parser.create ~mode:`Server in
+    let before = Gc.allocated_bytes () in
+    let _, ev =
+      Frame.Parser.step_string p header ~off:0 ~len:(String.length header)
+    in
+    assert (ev = `Need_input);
+    Gc.allocated_bytes () -. before
+  in
+  let mib = 1024. *. 1024. in
+  print "16 MiB declared, allocated under 1 MiB: %b"
+    (allocated "\x82\xff\x00\x00\x00\x00\x01\x00\x00\x00\x01\x02\x03\x04" < mib);
+  (* And the payload still comes whole, in pieces of all sizes. *)
+  let big = String.init 300_000 (fun i -> Char.chr (i * 7 mod 256)) in
+  let fbig = { Frame.fin = true; opcode = Binary; payload = big } in
+  print "large payload in pieces: %b"
+    (List.for_all
+       (fun chunk_size ->
+         parse_all ~mode:`Server ~chunk_size (Frame.encode ~mask fbig)
+         = Ok [ fbig ])
+       [ 1000; 65535; 65536; 70000; 300_014 ]);
 
   (* 4. End-to-end client <-> server (cleartext & TLS) *)
   let run_echo_e2e label ~https =

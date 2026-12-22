@@ -2,7 +2,7 @@
 opam-version: "2.0"
 synopsis: "The HTTP client httpc and server httpd on Eio"
 description:
-  "The libraries navette-eio.httpc (Httpc_eio) and navette-eio.httpd (Httpd_eio) run httpc and httpd with Eio: sockets, timers and connections on Eio's switches and clock, with TLS through ocaml-tls."
+  "The HTTP client httpc and the HTTP server httpd for programs that use Eio, with ocaml-tls for TLS. The libraries are navette-eio.httpc (Httpc_eio) and navette-eio.httpd (Httpd_eio)."
 maintainer: ["Jérôme Vouillon <jerome.vouillon@gmail.com>"]
 authors: ["Jérôme Vouillon"]
 license: "ISC"

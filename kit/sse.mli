@@ -1,8 +1,5 @@
-(** Incremental Server-Sent Events ([text/event-stream]) parser and formatter
-    (WHATWG HTML Living Standard, section 9.2).
-
-    Pure OCaml standard library; works on OCaml 4.14+, [js_of_ocaml], and
-    [wasm_of_ocaml]. *)
+(** Server-Sent Events ([text/event-stream]), read piece by piece or written
+    (WHATWG HTML Living Standard, section 9.2). *)
 
 type event = {
   event_type : string option;
@@ -17,45 +14,41 @@ type event = {
 }
 
 val default_max_event_size : int
-(** Default maximum buffered event/line size: 16 MiB ([16 * 1024 * 1024]). *)
+(** The largest event accepted by default: 16 MiB ([16 * 1024 * 1024]). *)
 
 val encode : ?event_type:string -> ?id:string -> ?retry:int -> string -> string
-(** [encode ?event_type ?id ?retry data] formats a single SSE event terminated
-    by a blank line (["\n\n"]), splitting multiline [data] on ['\n'] (and
-    ["\r\n"] / ['\r']) into separate [data:] lines. Raises [Invalid_argument]
-    if [event_type] contains CR/LF, [id] contains CR/LF/NUL, or [retry < 0]. *)
+(** [encode data] is an event, ready to send. [data] may have several lines.
+    Raises [Invalid_argument] if [event_type] or [id] contains a line break, if
+    [id] contains a NUL byte, or if [retry] is negative. *)
 
-(** Incremental SSE stream parser. *)
+(** A parser that takes the stream piece by piece. *)
 module Parser : sig
   type t
 
   val create : ?max_event_size:int -> unit -> t
-  (** [create ?max_event_size ()] creates a new parser. [max_event_size] bounds
-      the total bytes buffered for the current line and pending event data
-      (default {!default_max_event_size}). Raises [Invalid_argument] if
-      [max_event_size < 0]. *)
+  (** [create ()] is a new parser. [max_event_size] limits the bytes that it
+      keeps for an event that is not complete yet ({!default_max_event_size} by
+      default). Raises [Invalid_argument] if [max_event_size < 0]. *)
 
   val feed : t -> string -> (event list, [ `Too_large of int ]) result
-  (** [feed p chunk] feeds the next piece of the stream (which may split lines,
-      ["\r\n"] sequences, or the leading UTF-8 BOM across chunks) and returns
-      all events completed by blank lines in order. Returns [Error (`Too_large
-      max_event_size)] if buffered data exceeds [max_event_size]. If [chunk]
-      completed events before that, they are returned first, and the next call
-      to {!feed} or {!finish} returns the error. *)
+  (** [feed p chunk] gives the parser the next piece of the stream, which may be
+      cut anywhere, and returns the events that it completes, in order. The
+      result is [Error (`Too_large max_event_size)] if an event is too large. If
+      [chunk] also completes events before that one, they are returned first,
+      and the next call to {!feed} or {!finish} returns the error. *)
 
   val finish : t -> (event option, [ `Too_large of int ]) result
-  (** [finish p] flushes any final line without a trailing newline at EOF.
-      Per the WHATWG specification, an event not terminated by a blank line is
-      not normally dispatched, so [finish] returns [Ok (Some ev)] if pending
-      [data:] lines were buffered (allowing callers to either accept or reject
-      truncated streams) and [Ok None] otherwise. *)
+  (** [finish p] says that the stream has ended. An event ends with a blank
+      line. If the last one has data but no blank line after it, the result is
+      [Ok (Some ev)]. It may be cut short: the specification says to ignore it,
+      and the caller decides. Otherwise, the result is [Ok None]. *)
 
   val pending : t -> int
-  (** [pending p] is the bytes that [p] holds of the event in progress: its
-      data, and the line not yet ended. For a caller that bounds them
-      itself, with a [max_event_size] of [max_int]. *)
+  (** The number of bytes that the parser keeps for the event that is not
+      complete yet. It lets a caller apply a limit of its own, with a
+      [max_event_size] of [max_int]. *)
 
   val last_event_id : t -> string option
-  (** The most recent valid [id:] value observed on the stream (for sending as
-      [Last-Event-ID] on reconnect). *)
+  (** The last valid [id:] of the stream. A client that reconnects sends it in
+      the [Last-Event-ID] header. *)
 end

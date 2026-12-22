@@ -1,26 +1,28 @@
 {0 httpc and httpd}
 
-HTTP for OCaml: a client, httpc, and a server, httpd. Both speak
-HTTP/1.1 and HTTP/2, over TLS or in clear, and run with Eio, Lwt or
-Async. Each is written once, without I/O of its own, and a small driver
-for each concurrency library does the reading and writing. Around them
-are packages for what most programs need next: client sessions with
-cookies and retries, a router for the server, WebSockets and Zstandard.
-Their names start with [navette], French for a shuttle.
+HTTP for OCaml: a client, httpc, and a server, httpd. Both support
+HTTP/1.1 and HTTP/2, with or without TLS, and run with Eio, Lwt or
+Async. The code that handles HTTP does no I/O itself. A small package
+for each concurrency library, called a driver, reads and writes the
+sockets.
+
+Other packages add client sessions with cookies and retries, a router
+for the server, WebSockets, and Zstandard compression. Many of the
+packages have names that start with [navette], French for a shuttle.
 
 {1 Getting started}
 
-The packages are not on opam yet. To use them, pin the repository
-without installing every package, then install the driver for your
-concurrency library:
+The packages are not on opam yet. To use them, pin the repository, then
+install the driver for your concurrency library. With [-n], [opam pin]
+does not install every package:
 
 {[
 opam pin add -n git+https://github.com/ocaml-sdks/httpc.git
 opam install navette-eio
 ]}
 
-This program fetches a page with Eio and prints it. Its dune file names
-the library [navette-eio.httpc]:
+This program fetches a page with Eio and prints it. In its dune file,
+list the libraries [navette-eio.httpc] and [eio_main]:
 
 {[
 let () =
@@ -41,13 +43,14 @@ let () =
 ]}
 
 [with_response] sends a request and gives the response to a function,
-which reads the body. The outer result is the request's; the inner one
-is the body's. Once the function returns, the connection goes back to
-the pool, whatever happened to the body. Use [send] instead when the
-body must be read after that function has returned.
+which reads the body. There are two results, one inside the other. The
+outer one is an error if the request failed, and the inner one if the
+body did not arrive in full. When the function returns, [with_response]
+frees the connection, even if the body was not read to its end. To read
+the body after that point, use [send] instead.
 
-This one answers every request on port 8080, with the library
-[navette-eio.httpd]:
+This program answers every request on port 8080. It uses the libraries
+[navette-eio.httpd] and [eio_main]:
 
 {[
 let () =
@@ -64,8 +67,8 @@ let () =
   Httpd_eio.listen server socket
 ]}
 
-Each concurrency library has its package, with a client library and a
-server library. Each module has a page with examples:
+There is one package for each concurrency library. It contains a client
+library and a server library, whose pages have examples:
 
 - for Eio, in [navette-eio]:
   {{:../navette-eio/Httpc_eio/index.html}[Httpc_eio]} and
@@ -94,67 +97,70 @@ others work from OCaml 4.14.
 
 {1 The client}
 
-Every client driver gives the same functions to send requests and read
-responses. They are documented once, with the configuration and the
-errors, in {!Httpc.Client}.
+All the client drivers have the same functions to send requests and read
+responses. {!Httpc.Client} documents them, with the configuration and
+the errors.
 
-Connections are pooled per host. Over HTTP/2, many requests share one
-connection. Each step of a request has its own timeout, and an error
-says whether the request may have reached the server, so that you know
-whether it is safe to send it again. httpc sends a request as it is
-given, so that a request signed beforehand stays signed, and it does not
-follow redirects.
+httpc keeps connections open and reuses them. Over HTTP/2, many requests
+share one connection. Each step of a request has its own timeout. An
+error says whether the request may have reached the server, so that you
+know whether it is safe to send it again.
+
+httpc does not change the path, the query, or the order and case of the
+headers, so a request that you signed keeps a valid signature. It does
+not follow redirects.
 
 {{:../httpc-session/Httpc_session/index.html}[Httpc_session]}, in
-[httpc-session], adds what a program that talks to one API needs: a base
-URL and default headers, credentials sent only to that API's origin,
-cookies, redirects followed safely, retries of idempotent requests,
-JSON, form and multipart bodies, a hook to sign each attempt, and an
-optional cache of responses to revalidate.
+[httpc-session], adds features for programs that send many requests to
+the same API: a base URL and default headers, credentials sent only to
+that API's origin (its scheme, host and port), cookies, redirects,
+retries, and JSON, form and multipart bodies. It can also call a
+function of yours to sign each attempt, and keep a cache of responses.
 
-{!Httpc.Happy_eyeballs} is only for those who write a driver of their
-own.
+{!Httpc.Happy_eyeballs} is only useful for writing a driver.
 
 {1 The server}
 
-Every server driver gives the same functions too, documented in
-{{:../httpd/Httpd/Server/index.html}[Httpd.Server]}. A handler takes a
-request and returns its response, and both bodies stream. httpd limits
-what a client can make it hold or run, and answers malformed requests
-with a 400.
+All the server drivers have the same functions too, documented in
+{{:../httpd/Httpd/Server/index.html}[Httpd.Server]}. You write a
+handler, a function that takes a request and returns a response. Both
+bodies can be read and sent piece by piece. httpd limits the memory, the
+connections and the time that a client can use, and answers malformed
+requests with a 400.
 
 {{:../httpd-router/Httpd_router/index.html}[Httpd_router]}, in
-[httpd-router], routes requests by method and path, with [:param] and
-[*wildcard] segments and groups of routes that share a prefix. It
-answers [HEAD], [OPTIONS] and [405 Method Not Allowed] itself. Its
-middleware covers CORS, Basic and Bearer authentication, errors, body
-size limits, logging, [ETag] and [304 Not Modified], and compression.
+[httpd-router], chooses a handler from the method and the path of the
+request. A path can contain parameters ([:param]) and end with a
+[*wildcard]. Routes can be grouped under a prefix. The router answers
+[HEAD] and [OPTIONS] requests, and sends [405 Method Not Allowed],
+without any code of yours. Its middleware (functions that wrap handlers)
+covers CORS, Basic and Bearer authentication, errors, body size limits,
+logging, [ETag] and [304 Not Modified], and compression.
 
 {1 The other packages}
 
 - {{:../navette-kit/Navette_kit/index.html}[Navette_kit]}, in
-  [navette-kit], is HTTP's vocabulary, shared by all the others: methods,
-  headers and URLs; percent-encoding, query strings, forms and multipart
-  bodies; media types, dates and [Retry-After]; [Link] headers; Basic and
-  Bearer credentials; [Content-Disposition]; cookies and a cookie jar;
-  the rules for following a redirect; retry backoff; rate-limit headers;
-  conditional requests; redacting URLs for logs; and a Server-Sent Events
-  parser. It depends on nothing but OCaml's standard library, and works
+  [navette-kit], has functions for the parts of HTTP that the other
+  packages share: methods, headers, URLs, query strings, forms,
+  multipart bodies, media types, dates, cookies, credentials, redirects,
+  retries, rate limits, conditional requests and Server-Sent Events. It
+  has no I/O and depends only on OCaml's standard library. It also works
   with js_of_ocaml and wasm_of_ocaml.
 - {{:../navette-ws/Navette_ws/index.html}[Navette_ws]}, in [navette-ws],
-  is a WebSocket client and server, on top of the upgrade that httpc and
-  httpd both provide.
+  is a WebSocket client and server, built on httpc and httpd.
 - {{:../navette-zstd/Navette_zstd/index.html}[Navette_zstd]}, in
-  [navette-zstd], decodes and encodes [Content-Encoding: zstd] with
-  libzstd, for the client ({!Httpc.Client.config.decoders}) and the
-  server.
-- [navette-wire] holds httpc's and httpd's copies of httpun and h2. It is
-  for their use only, and may change in any version.
+  [navette-zstd], adds Zstandard compression ([Content-Encoding: zstd])
+  to the client ({!Httpc.Client.config.decoders}) and the server, with
+  the C library libzstd.
+- [navette-wire] contains copies of httpun and h2, the libraries that
+  read and write HTTP/1.1 and HTTP/2. It is for httpc and httpd only,
+  and may change in any version.
 
-URLs are plain strings everywhere. Nothing normalizes or re-encodes them
-behind the caller's back, which would break signed requests such as AWS
-SigV4.
+All the packages represent URLs as plain strings, and send the path and
+the query exactly as you wrote them. Rewriting a URL, even into an
+equivalent one, would break requests that are signed, such as those to
+AWS.
 
 The README and DESIGN.md, on
-{{:https://github.com/ocaml-sdks/httpc}GitHub}, say more about how the
-packages are built and tested.
+{{:https://github.com/ocaml-sdks/httpc}GitHub}, explain how the packages
+work and how they are tested.

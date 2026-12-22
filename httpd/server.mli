@@ -1,156 +1,212 @@
 (** Requests, responses and the server, shared by every driver.
 
-    A server runs a {!S.handler}, a function from a request to its response,
-    for each request that comes on a connection. The driver accepts the
-    connections, and gives each socket to the server. Each driver will
-    include the signature {!S}, documented here, with a [create] and a way
-    to listen of its own. This module gives {!Make}, which a driver applies
-    to its runner, and which the tests apply to a virtual one.
+    You run a server through a driver: [Httpd_eio], [Httpd_lwt] or
+    [Httpd_async], or [Httpd_eio_ssl] and [Httpd_lwt_ssl] for OpenSSL. Each
+    driver includes the signature {!S}, documented here, and adds its own
+    [create], [serve] and [listen].
+
+    You write a {!S.handler}, a function that takes a request and returns a
+    response. The server calls it for each request.
 
     {1 Protocols}
 
-    Over TLS, the protocol is the one that ALPN chooses: HTTP/2 when the
+    Over TLS, the client and the server choose the protocol while the
+    connection opens, with a TLS extension called ALPN. They use HTTP/2 if the
     client offers ["h2"] and the server's TLS configuration lists it in
-    [alpn_protocols], HTTP/1.1 otherwise. In clear, a client that starts
-    with HTTP/2's preface speaks HTTP/2 by prior knowledge (RFC 9113 §3.3),
-    as gRPC's clients do, and any other speaks HTTP/1.1. The [protocols]
-    field of {!config} limits the choice.
+    [alpn_protocols], and HTTP/1.1 otherwise.
+
+    Without TLS, the first bytes from the client decide. If they are the fixed
+    text that starts every HTTP/2 connection, the server uses HTTP/2, as
+    gRPC's clients expect (RFC 9113 §3.3, "prior knowledge"). Otherwise it uses
+    HTTP/1.1.
+
+    The [protocols] field of {!config} can turn off one of the two.
 
     {1 Requests and responses}
 
-    The handler gets a request whose body arrives as it reads it, and
-    returns a response whose body the server sends as it is produced. Both
-    bodies wait for their reader: a handler that does not read the
-    request's body stops the client after a window (HTTP/2) or the
-    socket's buffers (HTTP/1.1), and a client that does not read the
-    response stops the handler's stream likewise.
+    The handler can read the request's body while it arrives, and the server
+    can send the response's body while the handler produces it. The faster side
+    waits for the slower one:
 
-    The server sets the response's length: [Content-Length] for a body of
-    a known length, [Transfer-Encoding: chunked] for a stream without a
-    length over HTTP/1.1. A client of HTTP/1.0 does not know chunks: the end
-    of the connection is then that of the stream. Over HTTP/2, the headers that HTTP/2 does not
-    allow, such as [Connection], are left out, and names go in lowercase.
-    The response to a HEAD request has the headers of the body, which is
-    not sent. An HTTP/2 request's [:authority] is given as its [Host]
-    header, when it has none, and its [Cookie] fields, which HTTP/2 lets a
-    client split, as one. A request whose [Host] is not its [:authority] gets
-    a [400] response, and does not reach the handler.
+    - If the handler does not read the request's body, the client has to stop
+      sending: over HTTP/1.1 when the socket's buffers are full, and over
+      HTTP/2 after [stream_window] bytes.
+    - If the client does not read the response, the server stops asking the
+      handler for more of it.
 
-    So does a request whose method is not a token, whose target is not in
-    one of the forms of RFC 9112 §3.2 ([*] only for [OPTIONS], an authority
-    only for [CONNECT], a path from [/], or over HTTP/1.1 an [http] or
-    [https] URL without a user), or has a byte outside visible ASCII or a
-    [#], and one whose [Host] or [:authority] has a user, a path or a query
-    ([@], [/], [?]). Over HTTP/1.1, a version other than 1.x gets a [505]
-    response; the connection closes after either.
+    The server sets the headers that give the length of the response's body.
+    It sends [Content-Length] when the length is known. Over HTTP/1.1, it sends
+    [Transfer-Encoding: chunked] for a stream of unknown length. HTTP/1.0 does
+    not have chunks, so the server then marks the end of the body by closing
+    the connection.
 
-    A connection closes after the response to a request with both
-    [Transfer-Encoding] and [Content-Length] (RFC 9112 §6.1), or to a
-    [CONNECT] request, unless the handler upgrades it: what follows may not be
-    a request.
+    Some details:
 
-    A request with [Expect: 100-continue] gets [100 Continue] automatically
-    when the handler begins reading its body (over HTTP/1.1 and HTTP/2, never
-    HTTP/1.0). If the handler responds without reading the body, [100 Continue]
-    is not sent and the connection is closed over HTTP/1.1 (or the stream is
-    reset over HTTP/2). Any other [Expect] value is rejected with [417
-    Expectation Failed] without invoking the handler.
+    - The response to a HEAD request has the same headers as with GET, and the
+      server does not send its body.
+    - In an HTTP/2 response, header names are sent in lowercase, and the
+      headers that HTTP/2 does not allow, such as [Connection], are left out.
+    - In an HTTP/2 request, the host is in a field called [:authority]. The
+      handler gets it as the [Host] header, if the request has none. If the
+      client split its cookies between several [Cookie] headers, the handler
+      gets a single one.
+    - For a request with [Expect: 100-continue], the server sends
+      [100 Continue] when the handler starts to read the body. If the handler
+      responds without reading the body, the server does not send
+      [100 Continue]. It then closes the connection over HTTP/1.1, and resets
+      the stream over HTTP/2. HTTP/1.0 clients never get [100 Continue]. Any
+      other value of [Expect] gets a [417 Expectation Failed], without a call
+      to the handler.
 
-    A handler that raises gets a [500] response with an empty body, as does
-    one whose response has a status from [100] to [199]: the server sends
-    [100 Continue] itself, and [101] comes with {!S.upgrade}. A
-    response's stream that raises ends the response: over HTTP/1.1, that
-    closes the connection, and over HTTP/2, it resets the stream.
+    {1 Requests that the server refuses}
 
-    {1 Clients that leave and abuse}
+    These requests get a [400] response, and do not reach the handler:
 
-    A client may leave in the middle of a request: it closes the
-    connection, or resets the request's stream over HTTP/2. A read of the
-    request's body then fails with [`Ended], and the server stops waiting
-    for the response's stream, and releases it, even while a call to its
-    [next] is in progress (see {!S.type-body}).
+    - the method is not a valid token;
+    - the target is not in one of the forms that RFC 9112 §3.2 allows: a path
+      that starts with [/]; [*], only for [OPTIONS]; a host and a port, only
+      for [CONNECT]; or, over HTTP/1.1, an [http] or [https] URL without a
+      user;
+    - the target contains [#], or a character that is not visible ASCII;
+    - [Host] or [:authority] contains a user, a path or a query ([@], [/] or
+      [?]);
+    - over HTTP/2, [Host] and [:authority] are different.
 
-    A client may also end its side of the connection once its requests
-    are sent, and still read the responses; the server cannot tell such a
-    client from one that has left, short of writing to it. So once the
-    client's side has ended, over HTTP/1.1 as over HTTP/2, a response whose
-    stream gives no piece for a second ([read_timeout], if shorter) ends as
-    if the client had left, and the connection closes, which frees its place
-    among [max_connections]. A stream that gives its pieces as it produces
-    them, such as a file's, still reaches a client that only ended its side,
-    and the writes tell whether it is there. A client may also vanish without
-    ending its side, as a machine that sleeps does: only a write tells then.
-    A stream that may stay quiet for long, such as one of server-sent events
-    or a long poll, should send something every few seconds, a comment for
-    server-sent events, so that a client that is gone does not keep its
-    connection.
+    Over HTTP/1.1, a version other than 1.x gets a [505] response, and the
+    connection closes after a [400] or a [505].
 
-    Over HTTP/2, per-connection token buckets rate-limit stream resets
-    ([RST_STREAM] from the client, and those that its errors make the server
-    send) and control frames ([PING], [SETTINGS], [PRIORITY],
-    zero-length non-[END_STREAM] [DATA], and non-[END_HEADERS]
-    [CONTINUATION]). A client that exceeds these limits receives
-    [GOAWAY(ENHANCE_YOUR_CALM)] and is disconnected. The [DATA] that was on
-    its way when the server reset a stream, such as after a response that
-    did not read the upload, does not count, up to the stream's window. A
-    reset does not stop
-    the request's handler: at most [max_concurrent_streams] handlers run at
-    once for a connection, and further requests wait for one to end.
+    Over HTTP/1.1, the connection also closes after the response to a request
+    that has both [Transfer-Encoding] and [Content-Length] (RFC 9112 §6.1), and
+    after the response to a [CONNECT] request, unless the handler upgrades the
+    connection. In both cases, the bytes that follow may not be a request.
 
-    A request's head may take 1 MiB over HTTP/1.1, past which the connection
-    closes, without a [431] response, and 256 KiB over HTTP/2, uncompressed
-    ([SETTINGS_MAX_HEADER_LIST_SIZE]), past which the request gets a [431]
-    response. The number of header fields has no limit of its own, and
-    {!Navette_kit.Headers.get} goes through the list: a handler that looks
-    up many names in a head of many thousand fields pays for each. A
-    client that does not read its responses is not read from either, past
-    256 KiB of output.
+    {1 Errors in the handler}
 
-    A request's body has no limit by default: {!S.Body.to_string} without
-    [max] reads all of it. Give [max], or {!S.Body.set_limit}, or use
-    [Httpd_router]'s [Middleware.max_body_size]. What the server holds of
-    bodies that handlers have not read yet is bounded: over HTTP/1.1 by the
-    socket's buffers, and over HTTP/2 by [stream_window] for a request and
-    [connection_window] for a connection, 4 MiB by default, so 4 GiB over
+    If the handler raises an exception, the client gets a [500] response with
+    an empty body. The same happens if the handler returns a status from [100]
+    to [199]: the server sends [100 Continue] itself, and {!S.upgrade} is the
+    way to send a [101].
+
+    If the stream of a response raises an exception, the response is cut short.
+    Over HTTP/1.1, the connection closes. Over HTTP/2, the stream is reset.
+
+    {1 Clients that leave}
+
+    A client may leave in the middle of a request, by closing the connection,
+    or by resetting the request's stream over HTTP/2. If the handler is reading
+    the request's body, the read fails with [`Ended]. If the server is sending
+    a stream, it stops, and calls the stream's [release] function, even while a
+    call to [next] is in progress (see {!S.type-body}).
+
+    A client may also close only its sending side, once it has sent its
+    requests, and still read the responses. The server cannot tell such a
+    client from one that has left, unless it writes to it. So after the client
+    has closed its sending side, the server waits at most one second (or
+    [read_timeout], if it is shorter) for each piece of the response's stream.
+    If no piece comes in that time, the request ends as if the client had left,
+    and the connection closes. A stream that always has data ready, such as a
+    file's, is sent in full.
+
+    Some clients disappear without closing anything, such as a laptop that goes
+    to sleep. The server only notices when it writes to them. So a stream that
+    can stay quiet for a long time should send something every few seconds. For
+    server-sent events, this can be a comment. Otherwise, a client that has
+    gone keeps its connection.
+
+    {1 Limits on what a client can use}
+
+    {2 HTTP/2 control frames}
+
+    Over HTTP/2, the server limits how fast a connection may send these:
+
+    - resets of streams ([RST_STREAM]), including the resets that the server
+      sends because of the client's errors;
+    - control frames: [PING], [SETTINGS], [PRIORITY], empty [DATA] frames
+      without [END_STREAM], and [CONTINUATION] frames without [END_HEADERS].
+
+    A client that goes over these limits gets a [GOAWAY] frame with
+    [ENHANCE_YOUR_CALM], and is disconnected. When the server resets a stream,
+    for instance because the handler responded without reading an upload, some
+    [DATA] may already be on its way. It does not count, up to the size of the
+    stream's window.
+
+    The handler of a request keeps running after the client resets the stream.
+    At most [max_concurrent_streams] handlers run at once for a connection, and
+    further requests wait until one of them ends.
+
+    {2 Size of the headers}
+
+    The request line and the headers may take up to 1 MiB over HTTP/1.1. Past
+    that, the connection closes without a response. Over HTTP/2, the limit is
+    256 KiB once decompressed ([SETTINGS_MAX_HEADER_LIST_SIZE]), and a larger
+    request gets a [431] response.
+
+    The number of headers has no limit of its own. {!Navette_kit.Headers.get}
+    searches the whole list, so a handler that looks up many names in a request
+    with thousands of headers takes longer.
+
+    {2 Memory}
+
+    By default, a request's body can have any size, and {!S.Body.to_string}
+    without [max] reads all of it into memory. To set a limit, give [max], call
+    {!S.Body.set_limit}, or use [Middleware.max_body_size] from [Httpd_router].
+
+    The server also limits the data that it holds until a handler reads it.
+    Over HTTP/1.1, the limit is the size of the socket's buffers. Over HTTP/2,
+    it is [stream_window] for a request and [connection_window] for a
+    connection. The latter is 4 MiB by default, which makes 4 GiB for
     [max_connections] connections.
 
-    Some limits are for each step, not for the whole, and a client that
-    means harm can stretch them. [write_timeout] is for each write, and over
-    HTTP/2 it starts again whenever the client lets some of the response
-    through: a client that takes a few kilobytes every half minute keeps a
-    large response, its connection, and whatever the handler holds for it,
-    for days. There is no minimum rate, and no limit on a response's whole
-    time: a handler that must bound it ends its stream after a while.
+    If a client does not read its responses, the server stops reading from it
+    once 256 KiB of output are waiting.
 
-    [max_connections] bounds the memory that the connections take, not
-    what one client may take of them. A connection that sends nothing lasts
-    [header_timeout], 10 seconds by default: a client that opens a hundred
-    connections a second, and sends nothing, keeps a server of 1024
-    connections full, and others are then closed on accept. A server open
-    to the Internet wants a proxy in front, or a limit for each address.
+    {2 What the server does not limit}
 
-    When a connection closes while the client may still be sending, such as
-    the rest of a body that the handler did not want, the server ends its
-    output, and reads and drops what comes for a while: closing the socket at
-    once could make the client lose the response. This lasts until the client
-    closes, is silent for 5 seconds (1 second over HTTP/2), or for 30 seconds,
-    or [read_timeout] if it is shorter. The connection still counts in
-    {!S.connections}, and {!S.drain} waits for it. {!S.close} does not
-    wait.
+    The timeouts apply to each step, not to a whole request, so a hostile client
+    can make a request last. For instance, [write_timeout] applies to each
+    write, and over HTTP/2 it starts again each time the client accepts more of
+    the response. A client that accepts a few kilobytes every half minute can
+    keep a large response in progress for days, with its connection and
+    everything that the handler holds for it. The server has no minimum speed,
+    and no limit on the total time of a response. If you need one, end the
+    stream from the handler after some time.
+
+    [max_connections] limits the total number of connections, but one client can
+    take them all. A connection that sends nothing stays open for
+    [header_timeout], 10 seconds by default. So a client that opens a hundred
+    connections a second and sends nothing can occupy the 1024 connections that
+    a server accepts by default, and the server then closes the connections of
+    other clients as they arrive. If your server is open to the Internet, put a
+    proxy in front of it, or limit the number of connections from each address.
+
+    {1 How connections close}
+
+    The server may close a connection while the client is still sending, for
+    instance the rest of a body that the handler did not want. If it closed the
+    socket at once, the client could lose the response. So the server first
+    closes its sending side, then reads and ignores what the client sends. It
+    closes the socket when the first of these happens:
+
+    - the client closes its side;
+    - the client has sent nothing for 5 seconds (1 second over HTTP/2);
+    - 30 seconds have passed, or [read_timeout] if it is shorter.
+
+    Until then, the connection counts in {!S.connections}, and {!S.drain} waits
+    for it. {!S.close} does not wait.
 
     {1 Protocol upgrades}
 
-    Over HTTP/1.1, a handler may switch a connection to another protocol (such
-    as WebSockets) by returning {!S.upgrade}, which sends [101 Switching
-    Protocols] and hands the raw connection ({!S.Upgraded.t}) to a callback
-    for full-duplex reading and writing.
+    Over HTTP/1.1, a handler can switch the connection to another protocol,
+    such as WebSocket, by returning {!S.upgrade}. The server sends
+    [101 Switching Protocols], then gives the connection ({!S.Upgraded.t}) to a
+    function that can read and write at the same time.
 
     {1 Trailers}
 
-    Response trailers supplied via {!S.val-response} are sent as trailing [HEADERS]
-    over HTTP/2 and as a chunked trailer section over HTTP/1.1 (which switches
-    the response to [Transfer-Encoding: chunked]). Over HTTP/1.0, response
-    trailers are dropped. *)
+    Trailers are headers sent after the body. A handler gives them to
+    {!S.val-response}. Over HTTP/1.1, they require chunks, so the response is
+    sent with [Transfer-Encoding: chunked]. HTTP/1.0 does not have trailers, and
+    the server does not send them. *)
 
 (** {1 Configuration} *)
 
@@ -158,55 +214,59 @@ type protocol = [ `Http1 | `Http2 ]
 
 type config = {
   protocols : protocol list;
-      (** The protocols that clients may speak, both by default. Without
-          [`Http2], ALPN never chooses it, and a client that speaks it in
-          clear fails. Without [`Http1], a client in clear must speak
-          HTTP/2, and over TLS, ALPN must choose it. *)
+      (** The protocols that clients may use, both by default. Over TLS, the
+          server offers no other. A client that cannot use any of them is
+          disconnected. *)
   max_concurrent_streams : int;
-      (** HTTP/2: the requests that a connection carries at once, and the
-          handlers that run at once for it, 100 by default. *)
+      (** HTTP/2: the most requests in progress on a connection, and the most
+          handlers running at once for it. 100 by default. *)
   stream_window : int;
-      (** HTTP/2: the bytes of a request's body that a client may send
-          before the handler reads them, 1 MiB by default. *)
+      (** HTTP/2: how many bytes of a request's body a client may send before
+          the handler reads them. 1 MiB by default. *)
   connection_window : int;
-      (** HTTP/2: the bytes of the bodies of all the requests of a
-          connection together that a client may send before the handlers
-          read them, 4 MiB by default: four streams' windows, so that one
-          upload has the whole of its window even beside a few handlers that
-          do not read yet. This bounds what a connection makes the server
-          hold of bodies that nobody reads, and [max_connections] times
-          this, 4 GiB by default, what clients can make it hold in all.
-          When the bodies that nobody reads hold most of it, a handler that
-          reads can wait for bytes that the client cannot send: once that
-          read has waited [read_timeout], the requests whose handler has not
-          read its body for [read_timeout] end, the one that holds the most
-          first, until a stream's window is free and 1 MiB (or half the
-          connection's window, if less), and the read waits again.
-          With [read_timeout] at [infinity], they do not end. *)
+      (** HTTP/2: how many bytes of bodies a client may send on a connection,
+          for all its requests together, before the handlers read them. 4 MiB
+          by default, which is four times [stream_window], so that one upload
+          can still use its whole window while a few handlers are not reading.
+
+          This limits the memory that unread bodies can use: this number of
+          bytes for each connection, and [max_connections] times as much for
+          the server, which is 4 GiB by default.
+
+          If unread bodies take up most of the window, a handler that reads
+          can be left waiting for bytes that the client is not allowed to
+          send. After [read_timeout], the server then ends some of the
+          requests whose handler has not read its body for [read_timeout],
+          starting with the one that holds the most bytes. It stops once the
+          free part of the window reaches [stream_window] and 1 MiB (or half of
+          [connection_window], if that is less than 1 MiB). The handler that
+          was reading then waits again. If [read_timeout] is [infinity], the
+          server does not end these requests. *)
   max_connections : int;
-      (** The most connections served at once, 1024 by default. Extra
-          connections are closed immediately on accept. *)
+      (** The most connections open at once, 1024 by default. The server closes
+          any further connection as soon as it accepts it. *)
   header_timeout : float;
-      (** Seconds allowed for the TLS handshake and the first request's head,
-          and for any subsequent request's head once its first byte arrives,
-          10 by default. [infinity] disables this timeout. *)
+      (** Seconds that a client has to complete the TLS handshake and send the
+          headers of its first request, together. For the next requests, this is
+          the time to send the headers, counted from their first byte. 10 by
+          default. [infinity] turns the limit off. *)
   idle_timeout : float;
-      (** Seconds an idle connection with no active requests may stay open
-          waiting for the next request, 60 by default. [infinity] disables
-          this timeout. *)
+      (** Seconds that a connection without a request in progress stays open,
+          waiting for the next one. 60 by default. [infinity] turns the limit
+          off. *)
   read_timeout : float;
-      (** Seconds each read of a request's body ({!S.Body.next},
-          {!S.Body.next_slice}) may wait for bytes before aborting the
-          request with [`Ended "read timeout"], 30 by default. Over HTTP/1.1,
-          also the time that the rest of a body may take to come once the
-          response is over, before the connection closes. [infinity] disables
-          this timeout. *)
+      (** Seconds that each read of a request's body ({!S.Body.next},
+          {!S.Body.next_slice}) may wait for bytes. After that, the request
+          ends, and the read fails with [`Ended "read timeout"]. Over HTTP/1.1,
+          this is also how long the server waits for the rest of a body once the
+          response is complete, before it closes the connection. 30 by default.
+          [infinity] turns the limit off. *)
   write_timeout : float;
-      (** Seconds each write to a client socket may take before failing the
-          connection, 30 by default. Over HTTP/2, also the time that a response
-          may wait for the client to open its window: it starts again each time
-          the client lets some of the response through, and past it, the stream
-          is reset. [infinity] disables this timeout. *)
+      (** Seconds that each write to a client's socket may take. After that, the
+          connection fails. Over HTTP/2, this is also how long a response may
+          wait until the client accepts more data. The time starts again
+          whenever the client accepts some, and when it runs out, the stream is
+          reset. 30 by default. [infinity] turns the limit off. *)
 }
 
 val default_config : config
@@ -217,19 +277,19 @@ val ticket_cache :
   now:(unit -> float) ->
   unit ->
   Tls.Config.ticket_cache
-(** [ticket_cache ~now ()] builds a bounded, expiring TLS 1.3 ticket cache
-    for [Tls.Config.server ~ticket_cache]. At most [max_tickets] entries
-    (1024 by default) are retained in FIFO order, each valid for [lifetime]
-    seconds (3600 by default, at most 604800 per RFC 8446 §4.6.1). ocaml-tls
-    enforces [lifetime] against [timestamp], and expired entries are also
-    pruned whenever a new ticket is granted. [lookup] is non-destructive so
-    ocaml-tls's handshake state machine can query it twice per [ClientHello].
-    [now] supplies a monotonic clock in seconds. Not safe for concurrent use
-    across domains.
+(** A cache of TLS 1.3 tickets, for [Tls.Config.server ~ticket_cache]. A client
+    that has already connected can use its ticket to open a new connection with
+    less work for both sides.
 
-    {!Make.create} automatically attaches one of these caches to [tls] when
-    [tls] has no [ticket_cache] of its own; pass an explicit [~ticket_cache]
-    to [Tls.Config.server] to customize or disable resumption.
+    The cache holds at most [max_tickets] tickets (1024 by default), and removes
+    the oldest ones first. A ticket is valid for [lifetime] seconds: 3600 by
+    default, and at most 604800, a week, as RFC 8446 §4.6.1 requires. [now]
+    gives the time in seconds, from a clock that never goes back. A cache must
+    not be used from several domains at once.
+
+    If the TLS configuration given to a driver's [create] has no cache, the
+    server adds one with the default settings. To change them, give your own
+    [~ticket_cache] to [Tls.Config.server].
 
     Raises [Invalid_argument] if [max_tickets < 1], or if [lifetime <= 0l]
     or [lifetime > 604800l]. *)
@@ -238,39 +298,42 @@ val ticket_cache :
 
 type error =
   [ `Ended of string
-    (** The request ended before its body did: the client left, or the
-        connection failed. *)
-  | `Too_large  (** {!S.Body.to_string}'s [max] was passed. *) ]
+    (** The request ended before all of its body arrived: the client left, a
+        time limit passed, or the connection failed. *)
+  | `Too_large
+    (** The body is larger than the limit given to {!S.Body.to_string} or
+        {!S.Body.set_limit}. *)
+  ]
 
 val error_to_string : error -> string
 
 type encoder_stream = {
   feed : string -> string option;
-      (** Feeds a chunk of uncompressed bytes. Must return all of its compressed
-          bytes, flushed: a client that receives them can decompress the whole
-          chunk. The stream may give nothing more for long, as one of
-          server-sent events does. *)
+      (** Compresses a piece of the body. The result must be complete: the
+          client must be able to decompress the whole piece without waiting for
+          the next one, which may come much later, for instance with server-sent
+          events. *)
   finish : unit -> string option;
-      (** Flushes and finalizes the compressed stream, releasing resources. *)
+      (** Ends the compressed stream, returns its last bytes, and frees its
+          resources. *)
   close : unit -> unit;
-      (** Releases underlying resources early (e.g. if the stream fails).
-          Must be idempotent. *)
+      (** Frees the resources before the end, for instance if the stream fails.
+          It may be called several times. *)
 }
-(** A running incremental content-encoding compressor for {!S.compress} /
-    {!S.compress_response}. Used by pluggable encodings such as [zstd]
-    ([navette-zstd]). *)
+(** The compression of one body, piece by piece. *)
 
 type encoder = {
   encoding : string;
-      (** HTTP content-coding token (case-insensitive), e.g. ["zstd"]. Must
-          be a valid HTTP token and neither ["identity"] nor ["*"]. *)
+      (** The name of the encoding in HTTP headers, such as ["zstd"], in any
+          case. It must be a valid HTTP token, other than ["identity"] and
+          ["*"]. *)
   compress_string : string -> string;
-      (** One-shot compression for {!S.String} bodies. *)
+      (** Compresses a whole body, for {!S.String}. *)
   create_stream : unit -> encoder_stream;
-      (** Incremental compressor for {!S.Stream} bodies. *)
+      (** Starts the compression of a {!S.Stream} body. *)
 }
-(** A pluggable [Content-Encoding] encoder passed to {!S.compress} or
-    {!S.compress_response}. *)
+(** A compression format to add to gzip and deflate, for {!S.compress} and
+    {!S.compress_response}. [navette-zstd] provides one for Zstandard. *)
 
 (** {1 The server} *)
 
@@ -293,34 +356,33 @@ module type S = sig
         waits while no piece is asked for. *)
 
     val next_slice : t -> (slice option, error) result io
-    (** As {!next}, without the bigstring-to-string copy. The slice stays
+    (** Like {!next}, but does not copy the bytes to a string. The slice stays
         valid until the next call on this body. *)
 
     val abort : t -> unit
-    (** Aborts the request and its response early: closes the connection
-        over HTTP/1.1, or resets the stream over HTTP/2 (sending an empty
-        500 header before the reset if no response has started yet). *)
+    (** Ends the request and its response at once. Over HTTP/1.1, this closes
+        the connection. Over HTTP/2, it resets the stream, after an empty [500]
+        response if none has started yet. *)
 
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
         fails with [`Too_large]. *)
 
     val set_limit : t -> int -> unit
-    (** Caps the total number of bytes that may be read from this body (across
-        {!next}, {!next_slice}, and {!to_string}) at [max] bytes, failing with
-        [`Too_large] once exceeded. Calling [set_limit] again only tightens the
-        existing cap. Raises [Invalid_argument] if [max < 0]. *)
+    (** [set_limit b max] limits the size of the body to [max] bytes in total,
+        for {!next}, {!next_slice} and {!to_string} together. Past that, they
+        fail with [`Too_large]. A second call can lower the limit, but not raise
+        it. Raises [Invalid_argument] if [max < 0]. *)
 
     val trailers : t -> (string * string) list
-    (** The request's trailers, once its body has been read to its end
-        (chunked trailers over HTTP/1.1, trailing [HEADERS] over HTTP/2).
-        [[]] before the body has ended. *)
+    (** The request's trailers, the headers that a client may send after the
+        body. This is [[]] until the body has been read to its end. *)
   end
 
-  (** A connection handed over after [101 Switching Protocols], for a
-      WebSocket for instance. It carries the bytes of the new protocol,
-      both ways, as they are, until {!Upgraded.close} or until the upgrade callback
-      returns. *)
+  (** A connection that has switched to another protocol, such as WebSocket,
+      after [101 Switching Protocols]. You read and write the bytes of the new
+      protocol directly. The connection closes when you call {!Upgraded.close},
+      or when the function given to {!upgrade} returns. *)
   module Upgraded : sig
     type t
 
@@ -334,7 +396,8 @@ module type S = sig
         read. *)
 
     val read_slice : t -> (Body.slice option, error) result io
-    (** As {!val-read}, without a copy, as {!Body.next_slice}. *)
+    (** Like {!val-read}, but does not copy the bytes, like
+        {!Body.next_slice}. *)
 
     val write : t -> string -> (unit, error) result io
     (** Sends bytes, and returns once they are handed to the socket. Writes
@@ -347,20 +410,18 @@ module type S = sig
 
     (** {2 Time}
 
-        For a protocol over the connection that needs timers, such as a
-        WebSocket's closing handshake and its pings. They run in the
-        server's scope. *)
+        Timers and background tasks, for protocols that need them. For instance,
+        a WebSocket sends pings, and limits how long closing may take. *)
 
     val with_timeout :
       t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
-    (** [with_timeout u d f] gives the result of [f ()] if it comes within
-        [d] seconds, and [`Timeout] otherwise. [f ()] is not interrupted
-        then: it goes on in the background, and its result is dropped. Use
-        it for a write, and not for a read, which would then take the next
-        bytes. Passing [infinity] waits without a
-        timer, and [0.] returns [`Timeout] at once. Raises
-        [Invalid_argument] if [d] is [nan], negative, or finite and
-        [>= 1e9]. *)
+    (** [with_timeout u d f] returns the result of [f ()] if it comes within [d]
+        seconds, and [`Timeout] otherwise. After a timeout, [f ()] is not
+        interrupted: it continues in the background, and its result is ignored.
+        So do not use this function for a read, which would still take the next
+        bytes that arrive. Passing [infinity] waits without a timer, and [0.]
+        returns [`Timeout] at once. Raises [Invalid_argument] if [d] is [nan],
+        negative, or finite and [>= 1e9]. *)
 
     val timer : t -> float -> (unit -> unit) -> unit -> unit
     (** [timer u d f] calls [f ()] in [d] seconds, unless the function it
@@ -381,37 +442,48 @@ module type S = sig
         next : unit -> string option io;
         release : unit -> unit;
       }
-        (** [next] gives the body's pieces, then [None]. The server asks for
-            the next piece once the last one is written to the socket.
-            Without [length], the body is sent chunked over HTTP/1.1.
+        (** A body sent piece by piece. Use {!stream} to build one.
 
-            The server calls [release] once, however the stream ends: after
-            its last piece, when [next] fails, when the client leaves or the
-            connection closes, or when the body is not sent at all (a
-            response to [HEAD], a bodiless status, a [304] from a
-            middleware). That is where to close a file or a database cursor
-            that the stream reads. [release] may come while a call to [next]
-            is still waiting, when the client has left: it should then make
-            [next] return, as the server no longer waits for it. An exception
-            from [release] goes to [on_error]. Build one with {!stream}. *)
+            [next] returns the next piece, and [None] at the end. The server
+            calls it once the previous piece is written to the socket. Over
+            HTTP/1.1, a body without [length] is sent in chunks.
+
+            The server calls [release] exactly once, when it no longer needs
+            the stream. Use it to close what the stream reads from, such as a
+            file or a database cursor. The server calls it:
+
+            - after the last piece;
+            - when [next] fails;
+            - when the client leaves or the connection closes;
+            - when the body is not sent at all: in the response to a [HEAD], for
+              a status without a body, or when a middleware replaces the
+              response with a [304].
+
+            When the client leaves, the server may call [release] while a call
+            to [next] is still waiting. The server no longer waits for that
+            call, so [release] should make it return. If [release] raises an
+            exception, it goes to [on_error]. *)
     | Upgrade of (Upgraded.t -> unit io)
-        (** HTTP/1.1 only, with status [101] (see {!upgrade}). Once the [101
-            Switching Protocols] response is handed to the socket, the
-            callback receives the raw connection; the connection closes when
-            the callback returns or raises. *)
+        (** Switches the connection to another protocol. Use {!upgrade} to build
+            one. HTTP/1.1 only, with status [101]. The function receives the
+            connection once the response is written to the socket. The
+            connection closes when the function returns or raises an
+            exception. *)
 
   type request = {
     meth : Navette_kit.Method.t;
     target : string;
-        (** The path and the query, as the client sent them; [*] for an
-            [OPTIONS] request about the server itself, and the host and the
-            port for [CONNECT] (over HTTP/2, its [:authority]). A target in
-            absolute form, as a client sends it to a proxy, comes as its path
-            and query, and its host replaces [Host] (RFC 9112 §3.2.2). *)
+        (** The path and the query, as the client sent them. There are two
+            special cases: [*], for an [OPTIONS] request about the server
+            itself, and a host and a port, for [CONNECT].
+
+            A client may send a whole URL instead, as it does to a proxy. The
+            target is then the URL's path and query, and the URL's host
+            replaces the [Host] header (RFC 9112 §3.2.2). *)
     headers : (string * string) list;
-        (** As the client sent them: HTTP/1.1 preserves the case, while
-            HTTP/2 lowercases names. Use {!Navette_kit.Headers.get} to look
-            up headers without regard to case. *)
+        (** The headers, as the client sent them. Over HTTP/2, names are always
+            in lowercase. Over HTTP/1.1, they can be in any case: use
+            {!Navette_kit.Headers.get} to find a header whatever its case. *)
     body : Body.t;
     protocol : protocol;
     https : bool;  (** Whether the connection is over TLS. *)
@@ -420,15 +492,14 @@ module type S = sig
   type response = {
     status : int;
     headers : (string * string) list;
-        (** Sent as they are, but for [Content-Length] and
-            [Transfer-Encoding], which the server sets from the body. *)
+        (** Sent as they are, except [Content-Length] and [Transfer-Encoding],
+            which the server sets from the body. *)
     body : body;
     trailers : unit -> (string * string) list io;
-        (** Called once a body has been sent: headers sent after the body,
-            such as gRPC's [grpc-status]. Sent as trailing [HEADERS] over
-            HTTP/2 and as a chunked trailer section over HTTP/1.1 (which
-            switches the response to [Transfer-Encoding: chunked]); not
-            called for [HEAD], bodiless statuses, or HTTP/1.0. *)
+        (** Returns the trailers, the headers to send after the body, such as
+            gRPC's [grpc-status]. The server calls it once the body has been
+            sent. It does not call it for a [HEAD] request, for a status without
+            a body, or over HTTP/1.0. *)
   }
 
   val response :
@@ -437,7 +508,8 @@ module type S = sig
     int ->
     body ->
     response
-  (** [response status body], without trailers by default. *)
+  (** [response status body] is a response, by default without headers or
+      trailers. *)
 
   val stream :
     ?length:int64 ->
@@ -452,14 +524,15 @@ module type S = sig
     protocol:string ->
     (Upgraded.t -> unit io) ->
     response
-  (** [upgrade ?headers ~protocol f] builds a [101 Switching Protocols]
-      response that switches an HTTP/1.1 connection to [protocol] (for
-      example ["websocket"]) and runs [f] on the upgraded connection.
-      [Connection: Upgrade] and [Upgrade: <protocol>] are set, replacing any
-      existing [Connection] or [Upgrade] headers in [headers]. The request
-      must be HTTP/1.1, and any request body must have been read to its end
-      before upgrading. Raises [Invalid_argument] if [protocol] is not a
-      valid RFC 9110 protocol token ([name] or [name/version]). *)
+  (** [upgrade ~protocol f] is a [101 Switching Protocols] response, which
+      switches the connection to [protocol], such as ["websocket"]. The server
+      then calls [f] with the connection. The response has the [Connection] and
+      [Upgrade] headers that the switch requires, and they replace those in
+      [headers].
+
+      The request must use HTTP/1.1, and its body, if any, must have been read
+      to its end. Raises [Invalid_argument] if [protocol] is not of the form
+      [name] or [name/version]. *)
 
   type handler = request -> response io
 
@@ -470,51 +543,63 @@ module type S = sig
     request ->
     response ->
     response
-  (** [compress_response ?level ?min_size ?encoders req resp] compresses
-      [resp] with the best encoding accepted by [req]'s [Accept-Encoding]
-      header — preferring any custom [encoders] (such as [zstd] from
-      [navette-zstd]) in list order, then built-in [gzip], then [deflate] on
-      equal quality — updating [Content-Encoding], merging
-      [Vary: Accept-Encoding], and weakening any strong [ETag] to [W/...].
+  (** [compress_response req resp] compresses the body of [resp], if the client
+      accepts it. It uses the encoding that the request's [Accept-Encoding]
+      header prefers. If the header prefers several equally, it uses the first
+      of [encoders] among them, then gzip, then deflate.
 
-      Responses with [Empty] or [Upgrade] bodies, [1xx]/[204]/[206]/[304]
-      statuses,
-      an existing [Content-Encoding] or [Content-Range] header,
-      [Cache-Control: no-transform], or bodies shorter than [min_size] bytes
-      (256 by default) are returned unchanged. Eligible responses whose
-      client did not accept any offered encoding keep their body and receive
-      [Vary: Accept-Encoding]. [Stream] responses are compressed
-      incrementally without buffering the whole body, and each piece is
-      flushed, so that the client gets it at once. This costs a few bytes for
-      each: give pieces of some kilobytes when nothing waits for them. [level] defaults to 6
-      (for built-in gzip/deflate; must be in [1..9], and [min_size] must be
-      non-negative, or [Invalid_argument] is raised). *)
+      It sets [Content-Encoding], adds [Accept-Encoding] to the [Vary] header,
+      and makes a strong [ETag] weak ([W/...]), since the bytes are no longer
+      the same.
+
+      The response is returned unchanged if:
+
+      - its body is [Empty] or [Upgrade], or is shorter than [min_size] bytes
+        (256 by default);
+      - its status is [1xx], [204], [206] or [304];
+      - it has a [Content-Encoding] or a [Content-Range] header, or
+        [Cache-Control: no-transform].
+
+      If the client accepts none of the encodings, only the [Vary] header is
+      added.
+
+      A [Stream] body is compressed piece by piece, and the client gets each
+      piece at once. This adds a few bytes to each piece, so use pieces of
+      several kilobytes unless the client needs small ones quickly.
+
+      [level] is the level of gzip and deflate, from 1 to 9 (6 by default).
+      Raises [Invalid_argument] if [level] is out of this range, or if
+      [min_size] is negative. *)
 
   val compress :
     ?level:int -> ?min_size:int -> ?encoders:encoder list -> handler -> handler
-  (** [compress ?level ?min_size ?encoders handler] wraps [handler] with
+  (** [compress handler] is [handler], with its responses compressed by
       {!compress_response}. *)
 
   val connections : t -> int
   (** The connections being served. *)
 
   val drain : ?timeout:float -> t -> unit io
-  (** Stops accepting new connections and waits for active requests to
-      finish. Idle connections close immediately; over HTTP/2, active
-      connections send [GOAWAY(NO_ERROR)], refuse new streams with
-      [REFUSED_STREAM], and close once active streams finish; over HTTP/1.1,
-      active responses that have not yet started include [Connection: close]
-      and connections close once the current response finishes. If
-      connections remain after [timeout] seconds (30 by default; [infinity]
-      waits without limit; [0.] closes immediately), calls {!val-close}. Raises
+  (** Stops the server, but lets the requests in progress finish. The server
+      accepts no more connections, and closes the idle ones at once. The others
+      close when their requests are complete, and take no new request:
+
+      - over HTTP/1.1, the responses that have not started yet contain
+        [Connection: close];
+      - over HTTP/2, the server sends a [GOAWAY] frame without an error, and
+        refuses new streams with [REFUSED_STREAM].
+
+      If connections remain after [timeout] seconds, [drain] calls
+      {!val-close}. The default is 30. With [infinity], [drain] waits without
+      limit, and with [0.], it closes the connections at once. Raises
       [Invalid_argument] if [timeout] is negative or [nan]. *)
 
   val close : t -> unit
-  (** Closes the connections at once, and those that come after. The
-      requests in progress end, as if their clients had left. *)
+  (** Closes all the connections at once, and any that arrives later. The
+      requests in progress end as if their clients had left. *)
 
-  (** Concurrency primitives of this driver, for higher-level layers such as
-      [Httpd_router]. *)
+  (** The driver's basic concurrency operations. They are for libraries that
+      work with any driver, such as [Httpd_router]. *)
   module Io : sig
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
@@ -524,16 +609,18 @@ module type S = sig
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
 
     val now : unit -> float
-    (** Monotonic clock in seconds. *)
+    (** The time in seconds, from a clock that never goes back. It is not the
+        date. *)
   end
 end
 
 (** {1 Writing your own driver} *)
 
 module type RUNNER = Navette_wire.Runner.S
-(** Promises, tasks, timers and sockets, as httpc's drivers give them. *)
+(** What a driver provides to the server: promises, tasks, timers and sockets.
+    httpc's drivers provide the same. *)
 
-(** The server, over a driver's runner. *)
+(** The server, built from what a driver provides. *)
 module Make (R : RUNNER) : sig
   include S with type 'a io = 'a R.io
 
@@ -544,28 +631,38 @@ module Make (R : RUNNER) : sig
     R.scope ->
     handler ->
     t
-  (** A server that runs [handler] for each request, in [scope]. With
-      [tls], its connections are over TLS: list ["h2"] in its
-      [alpn_protocols] for HTTP/2. [on_error], if given, is called when a
-      handler or response stream raises. Raises [Invalid_argument] if
-      [config.protocols] is empty, [config.max_concurrent_streams] is
-      negative or exceeds [Int32.max_int], [config.stream_window] or
-      [config.connection_window] is less than 65535 or exceeds
-      [Int32.max_int], [config.max_connections] is
-      less than 1, or any timeout is non-positive or [nan]. *)
+  (** A server that calls [handler] for each request, in [scope].
+
+      - With [tls], the connections use TLS. For HTTP/2, list ["h2"] in its
+        [alpn_protocols].
+      - [on_error] is called when a handler or the stream of a response raises
+        an exception.
+
+      Raises [Invalid_argument] if:
+
+      - [protocols] is empty;
+      - [max_concurrent_streams] is negative or larger than [Int32.max_int];
+      - [stream_window] or [connection_window] is smaller than 65535 or larger
+        than [Int32.max_int];
+      - [max_connections] is smaller than 1;
+      - a timeout is [nan], zero or negative. *)
 
   val serve : t -> R.socket -> unit R.io
-  (** Serves a connection that the driver accepted, until it closes, and
-      then closes the socket. It does not fail. *)
+  (** Serves a connection that the driver accepted, until it closes, then closes
+      the socket. It never fails. *)
 
   val serve_tls :
     ?started:float -> t -> protocol:protocol -> R.socket -> unit R.io
-  (** Serves a connection whose TLS handshake was already performed by the
-      driver (such as with OpenSSL), with the negotiated [protocol]. The
-      socket reads and writes bytes in clear, and {!S.request}'s [https] is
-      [true]. [started] is when the handshake started, by [R.now]: the
-      handshake and the first request's head then share [header_timeout],
-      which the driver gives the handshake alone too. By default, the head
-      has it all. Raises [Invalid_argument] if [t] was created with [~tls],
-      or if [protocol] is not in [config.protocols]. *)
+  (** Like {!serve}, for a driver with its own TLS, such as OpenSSL. The driver
+      has already done the handshake, which chose [protocol]. The socket reads
+      and writes decrypted bytes, and {!S.request}'s [https] is [true].
+
+      [started] is the time when the handshake started, given by [R.now]. The
+      handshake and the headers of the first request then share
+      [header_timeout], as they do with ocaml-tls. The driver must also apply
+      [header_timeout] to the handshake itself. Without [started], the headers
+      have all of [header_timeout].
+
+      Raises [Invalid_argument] if [t] was created with [~tls], or if
+      [protocol] is not in [config.protocols]. *)
 end

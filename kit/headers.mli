@@ -1,8 +1,9 @@
-(** Headers, as a list of names and values, in the order they go or came.
+(** Headers, as a list of names and values, in the order in which they are sent
+    or received.
 
-    Names are compared in any case, as HTTP wants, but kept as they are
-    given: a function changes the headers it is asked to change, and leaves
-    the others where they are, in their case. *)
+    These functions ignore the case of names when they compare them, as HTTP
+    requires. They do not change the case, the value or the place of the headers
+    that you did not ask to change. *)
 
 type t = (string * string) list
 
@@ -15,27 +16,26 @@ val get_all : t -> string -> string list
 val mem : t -> string -> bool
 
 val set : t -> string -> string -> t
-(** [set h name value]: the first header of this name takes this name and
-    value, in its place, and the others of this name go; without one, the
-    header goes last. *)
+(** [set h name value] replaces the first header of this name, at the same
+    place, and removes the others of this name. If there is none, it adds the
+    header at the end. *)
 
 val add : t -> string -> string -> t
-(** A header after the others, whether or not one of this name is there. *)
+(** Adds a header at the end, even if there is already one of this name. *)
 
 val remove : t -> string -> t
-(** Without the headers of this name. *)
+(** Removes all the headers of this name. *)
 
 val with_defaults : defaults:t -> t -> t
-(** [with_defaults ~defaults h] appends any header from [defaults] whose
-    name is not already present in [h] (comparing names case-insensitively),
-    keeping [h] in its original order and case. *)
+(** [with_defaults ~defaults h] adds to [h], at the end, the headers of
+    [defaults] whose names are not in [h]. *)
 
 val is_name : string -> bool
-(** A token (RFC 9110, section 5.1): what a header's name, or a method, may
-    be. *)
+(** Whether a string can be the name of a header, or a method (a token, in RFC
+    9110, section 5.1). *)
 
 val is_value : string -> bool
-(** What a header's value may hold (RFC 9110, section 5.5): visible
-    characters, spaces, tabs, and bytes from 0x80, but no other control
-    character. A CR or a LF would end the header's line, and so add lines of
-    someone else's choosing to the message. *)
+(** Whether a string can be the value of a header (RFC 9110, section 5.5). It
+    may contain visible characters, spaces, tabs, and bytes from 0x80, but no
+    other control character. In particular, a line break would end the header,
+    and what follows would become another header. *)

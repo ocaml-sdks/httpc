@@ -1,11 +1,11 @@
-(** One connection to a server, without I/O: TLS ([Tls.Engine]) under
-    HTTP/1.1 ([Httpun.Client_connection]) or HTTP/2
-    ([H2.Client_connection]), or either in clear.
+(** One connection to a server, without I/O: TLS ([Tls.Engine]) under HTTP/1.1
+    ([Httpun.Client_connection]) or HTTP/2 ([H2.Client_connection]), or either
+    without TLS.
 
     Over TLS, the protocol is the one ALPN chose: HTTP/2 if the TLS
-    configuration offers ["h2"] and the server takes it, else HTTP/1.1. In
-    clear, it is given to {!create}, or later to {!choose} (for a socket
-    secured by the driver).
+    configuration offers ["h2"] and the server takes it, else HTTP/1.1. Without
+    TLS here, it is given to {!create}, or later to {!choose} if the driver does
+    the TLS.
 
     A driver moves bytes between a socket and the connection with two
     loops. The reading loop asks {!next_read} what to do: read into the
@@ -38,16 +38,15 @@ val create :
   ?protocol:[ protocol | `Chosen_later ] ->
   unit ->
   t
-(** A connection, over TLS with [tls], or in clear. [tls] gives the
-    server's name for SNI and for checking its certificate, and the
-    protocols that ALPN offers. In clear, [protocol] is the protocol
-    (HTTP/1.1 by default), or [`Chosen_later] with {!choose}. Without
-    [http1] (true by default), a TLS handshake whose ALPN does not choose
-    [h2] fails the connection, with {!not_http2}'s message. [https] (by
-    default, whether there is [tls]) is the scheme of HTTP/2's requests.
-    Over HTTP/2, the headers whose name, in lowercase, is [sensitive] are
-    never indexed by HPACK: by default, [authorization] and
-    [proxy-authorization]. *)
+(** A connection, with TLS if [tls] is given. [tls] gives the server's name for
+    SNI and for checking its certificate, and the protocols that ALPN offers.
+    Without [tls], [protocol] is the protocol (HTTP/1.1 by default), or
+    [`Chosen_later] with {!choose}. Without [http1] (true by default), a TLS
+    handshake whose ALPN does not choose [h2] fails the connection, with
+    {!not_http2}'s message. [https] (by default, whether there is [tls]) is the
+    scheme of HTTP/2's requests. Over HTTP/2, the headers whose name, in
+    lowercase, is [sensitive] are never indexed by HPACK: by default,
+    [authorization] and [proxy-authorization]. *)
 
 val set_proxy_tls : t -> Tls.Engine.state -> unit
 (** TLS to an https:// proxy, under the connection, before its loops
@@ -62,7 +61,8 @@ val not_http2 : string option -> string
     chose. *)
 
 val choose : t -> protocol -> unit
-(** The protocol of a connection in clear made without one. *)
+(** Sets the protocol of a connection without TLS that was made with
+    [`Chosen_later]. *)
 
 (** {1 The loops} *)
 
@@ -260,14 +260,14 @@ val request :
   on_response:(response -> unit) ->
   on_error:(error -> unit) ->
   request
-(** [request t ~meth ~target ~headers ~length ~on_response ~on_error]
-    starts a request, if {!can_take}. [target] is the path and the query;
-    [headers] must include [Host]. [length] is that of the body, written
-    with {!write}; [`None] is an empty body without a [Content-Length]. [on_response] is called once the status and the headers
-    are known; [on_error] if the request fails, before or after. At most
-    one of the two is called, unless the response's body fails after
-    [on_response], which calls [on_error]. Raises [Invalid_argument] if
-    not {!can_take}.
+(** [request t ~meth ~target ~headers ~length ~on_response ~on_error] starts a
+    request, if {!can_take}. [target] is the path and the query; [headers] must
+    include [Host]. [length] is that of the body, written with {!write}; [`None]
+    is an empty body without a [Content-Length]. [on_response] is called once
+    the status and the headers are known; [on_error] if the request fails,
+    before or after. At most one of the two is called, unless the response's
+    body fails after [on_response], which calls [on_error]. Raises
+    [Invalid_argument] if not {!can_take}.
 
     With [upgrade], over HTTP/1.1 only, the request asks to switch
     protocols: [headers] says to which, with [Connection: upgrade] and

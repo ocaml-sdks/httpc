@@ -1,8 +1,7 @@
-(** Zstandard ([Content-Encoding: zstd], RFC 8878) streaming compression and
-    decompression for {!Httpc} and {!Httpd}, backed by [libzstd], version
-    1.4.0 or later.
+(** Zstandard compression ([Content-Encoding: zstd], RFC 8878) for {!Httpc} and
+    {!Httpd}, with the C library libzstd, version 1.4.0 or later.
 
-    Client usage (with any driver):
+    For a client, add the decoder to the configuration:
 
     {[
       let config =
@@ -13,7 +12,7 @@
         }
     ]}
 
-    Server usage (with any driver or [Httpd_router]):
+    For a server, give the encoder to [compress], here with Eio:
 
     {[
       let handler =
@@ -21,42 +20,43 @@
     ]} *)
 
 val version : unit -> int * int * int
-(** Returns the linked [libzstd] version as [(major, minor, patch)]. *)
+(** The version of libzstd that the program uses: [(major, minor, patch)]. *)
 
 val min_level : unit -> int
-(** Minimum compression level accepted by the linked [libzstd]. *)
+(** The lowest compression level that libzstd accepts. *)
 
 val max_level : unit -> int
-(** Maximum compression level accepted by the linked [libzstd]. *)
+(** The highest compression level that libzstd accepts. *)
 
 val decoder :
   ?window_log_max:int -> ?buffer_size:int -> unit -> Httpc.Client.decoder
-(** [decoder ?window_log_max ?buffer_size ()] returns a pluggable ["zstd"]
-    decoder for {!Httpc.Client.config.decoders}.
+(** The decoder, for {!Httpc.Client.config.decoders}.
 
-    - [window_log_max]: caps the window that a frame may ask for, which
-      the decoder holds while it decodes the frame, at [2^window_log_max]
-      bytes (default [23], 8 MiB, the most that RFC 9659 lets an encoder
-      use for [Content-Encoding: zstd]; must be in [10..31]). A frame that
-      asks for more is refused.
-    - [buffer_size]: output slice size in bytes (default [16384]).
+    - [window_log_max] limits the memory that a body can make the decoder use.
+      To decompress a body, the decoder has to keep its most recent bytes,
+      called the window, whose size the sender chooses. A body that asks for a
+      window larger than [2^window_log_max] bytes is refused. The default is
+      [23], or 8 MiB, the largest window that RFC 9659 allows for
+      [Content-Encoding: zstd]. The value must be from [10] to [31].
+    - [buffer_size] is the size in bytes of the pieces of output, [16384] by
+      default.
 
-    Supports multi-frame concatenated zstd streams (RFC 8878 §3.1.1) and
-    rejects truncated frames and trailing non-frame bytes. *)
+    A body may consist of several zstd frames, one after the other (RFC 8878
+    §3.1.1). It is an error if the last frame is cut short, or if anything else
+    follows it. *)
 
 val encoder : ?level:int -> unit -> Httpd.Server.encoder
-(** [encoder ?level ()] returns a pluggable ["zstd"] encoder for
-    {!Httpd.Server.S.compress} / {!Httpd.Server.S.compress_response} (and
-    [Httpd_router.Make(S).Middleware.compress]).
+(** The encoder, for {!Httpd.Server.S.compress},
+    {!Httpd.Server.S.compress_response}, and the [compress] middleware of
+    [Httpd_router].
 
-    [level] defaults to [3] (zstd's default) and must be between
-    {!min_level} and {!max_level}. *)
+    [level] is [3] by default, as in zstd, and must be from {!min_level} to
+    {!max_level}. *)
 
 val compress_string : ?level:int -> string -> string
-(** One-shot zstd compression of a string (default [level = 3]). *)
+(** Compresses a string. [level] is [3] by default. *)
 
 val decompress_string :
   ?window_log_max:int -> ?max:int -> string -> (string, string) result
-(** Streaming zstd decompression of a string, enforcing [window_log_max]
-    (default [23], as for {!decoder}) and an optional maximum output length
-    [max] in bytes. *)
+(** Decompresses a string. [window_log_max] is as for {!decoder}. With [max], it
+    fails if the result is longer than [max] bytes. *)

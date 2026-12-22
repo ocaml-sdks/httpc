@@ -251,30 +251,30 @@ type decoder_instance = {
   next :
     unit ->
     [ `Output of Bigstringaf.t * int * int | `Await | `End | `Error of string ];
-      (** - [`Output (buf, off, len)]: [len] bytes of decoded output (at least
+      (** - [`Output (buf, off, len)]: [len] bytes of decompressed data (at least
             one), valid until the next call to [next] or [close];
-          - [`Await]: all input supplied so far has been consumed; call
-            [input] with the next slice or [finish] at EOF;
-          - [`End]: the stream ended cleanly;
-          - [`Error m]: malformed or truncated compressed data. *)
+          - [`Await]: the decoder has used all its input. Call [input] with the
+            next piece, or [finish] if there is none;
+          - [`End]: the body is complete;
+          - [`Error m]: the compressed data is not valid, or is cut short. *)
   input : Bigstringaf.t -> off:int -> len:int -> unit;
-      (** Supplies the next compressed slice after [`Await]. The bytes remain
-          valid until [next] returns [`Await] again. *)
-  finish : unit -> unit;  (** Signals EOF after [`Await]. *)
-  close : unit -> unit;  (** Frees underlying resources. Must be idempotent. *)
+      (** Gives the next piece of compressed data, after [`Await]. The bytes
+          stay valid until [next] returns [`Await] again. *)
+  finish : unit -> unit;  (** Says that the data is complete, after [`Await]. *)
+  close : unit -> unit;
+      (** Frees the decoder's resources. It may be called several times. *)
 }
-(** A running incremental content-encoding decoder, taking compressed slices
-    as they arrive and yielding decompressed slices of at most a fixed buffer
-    size. Used by {!decoder} for pluggable encodings such as [zstd]
-    ([navette-zstd]). *)
+(** The decompression of one body, piece by piece. *)
 
 type decoder = {
   encoding : string;
-      (** HTTP content-coding token (case-insensitive), e.g. ["zstd"]. Must
-          be a valid HTTP token and neither ["identity"] nor ["*"]. *)
+      (** The name of the encoding in HTTP headers, such as ["zstd"], in any
+          case. It must be a valid HTTP token, other than ["identity"] and
+          ["*"]. *)
   create : unit -> decoder_instance;
 }
-(** A pluggable [Content-Encoding] decoder registered in {!config.decoders}. *)
+(** A compression format to add to gzip, in {!config.decoders}. [navette-zstd]
+    provides one for Zstandard. *)
 
 type config = {
   max_connections : int;
@@ -397,19 +397,16 @@ type config = {
           in which case the caller gets the body as the server sent it, nor
           when it has a [Range] header, nor for HEAD.
 
-          By default httpc advertises [Accept-Encoding: gzip] and decodes
-          [gzip] / [x-gzip]. Additional encodings registered in {!decoders}
-          (such as [zstd] from [navette-zstd]) are advertised ahead of [gzip]
-          and decoded the same way. A response whose single [Content-Encoding]
-          matches a supported coding is decompressed as its body is read, and
-          its [Content-Encoding] and [Content-Length] headers are removed. A
-          response with an unsupported or stacked coding (such as
-          [gzip, gzip]) comes as it is, and so do 204 and 304 responses. *)
+          httpc asks for gzip, and for the formats in [decoders], if any. If the
+          response uses one of them, its body is decompressed as you read it,
+          and the [Content-Encoding] and [Content-Length] headers are removed.
+          Other responses are left as they are: those in another format, those
+          compressed several times (such as [gzip, gzip]), and 204 and 304
+          responses. *)
   decoders : decoder list;
-      (** Additional pluggable [Content-Encoding] decoders (empty by default).
-          When [decompress] is enabled, their coding names are advertised in
-          [Accept-Encoding] ahead of the built-in [gzip] decoder, and matching
-          responses are decompressed subject to {!max_decompressed}. *)
+      (** Compression formats to support besides gzip, when [decompress] is on.
+          None by default. In [Accept-Encoding], they come before gzip.
+          [max_decompressed] applies to them too. *)
   max_decompressed : int;
       (** The most bytes that a decompressed body may give. Past that, the
           body fails with [`Too_large], and the request ends, as with
@@ -568,11 +565,10 @@ type error = {
 val error_to_string : error -> string
 
 val is_retryable_unsent : error -> bool
-(** [is_retryable_unsent e] is [true] iff [e.sent] is [false] and retrying
-    the request is meaningful — i.e., excluding permanent local validation
-    errors ([`Url _] and [`Invalid_request _]). A request that failed this
-    way was never processed by the server and may safely be retried regardless
-    of HTTP method. *)
+(** Whether it makes sense to send the request again, whatever its method. This
+    is [true] if the server did not process the request ([e.sent] is [false]),
+    unless the request itself is not valid ([`Url _] and [`Invalid_request _]),
+    in which case it would fail again. *)
 
 (** {1 Counters} *)
 
@@ -652,18 +648,17 @@ module type S = sig
     (** [len] bytes of [buf], from [off]. *)
 
     val next_slice : t -> (slice option, error) result io
-    (** As {!val-next}, without copying the piece. The slice stays valid until
+    (** Like {!val-next}, without copying the piece. The slice stays valid until
         the next call on this body ({!val-next}, {!next_slice}, {!iter_slices},
-        {!abort} or {!to_string}), even if a timeout ends the body before. A decompressed body gives slices of at most
-        16 KiB. *)
+        {!abort} or {!to_string}), even if a timeout ends the body before. A
+        decompressed body gives slices of at most 16 KiB. *)
 
     val iter_slices : t -> (slice -> unit) -> (unit, error) result io
-    (** Reads the rest of the body to its end, calling [f] synchronously with
-        each slice in place. Each slice is valid only until [f] returns. Over
-        HTTP/2 and fixed-length HTTP/1.1, multiple frames arriving in the same
-        socket read are delivered directly without intermediate copies or task
-        switches. If [f] raises, the body is aborted and the exception
-        propagates. *)
+    (** [iter_slices b f] reads the rest of the body, and calls [f] on each
+        slice. A slice is valid only until [f] returns, and [f] cannot wait.
+        This is the fastest way to read a large body. If [f] raises an
+        exception, the body is aborted, and [iter_slices] raises the same
+        exception. *)
 
     val abort : t -> unit
     (** Stops the body at once. Over HTTP/1.1, that closes the connection.
@@ -671,18 +666,16 @@ module type S = sig
         carries on. A body already read to its end is not affected. *)
 
     val is_aborted : t -> bool
-    (** [is_aborted b] is [true] iff {!abort} ended [b] before it finished
-        cleanly. Useful to distinguish a locally aborted transfer from a
-        complete EOF when {!val-next} returns [Ok None]. *)
+    (** Whether {!abort} ended the body before it was complete. When {!val-next}
+        returns [Ok None], this tells an aborted body from a complete one. *)
 
     val set_idle_timeout : t -> float -> unit
-    (** [set_idle_timeout b d] arms an inactivity timeout of [d] seconds on
-        [b] that counts time both while waiting for bytes and while paused
-        between reads (including when [b] is left unread). Each delivered
-        chunk resets the timer; if [d] seconds elapse without a chunk, [b] is
-        aborted immediately and subsequent reads fail with [`Timeout]. Passing
-        [infinity] cancels any active idle timeout. Raises [Invalid_argument]
-        if [d] is [nan] or [<= 0.]. *)
+    (** [set_idle_timeout b d] aborts the body if it gives no piece for [d]
+        seconds. Later reads then fail with [`Timeout]. Unlike [read_timeout],
+        this also counts the time when nobody is reading. So it frees the
+        connection if the program forgets the body. The time starts again with
+        each piece. [infinity] turns the limit off. Raises [Invalid_argument] if
+        [d] is [nan] or [<= 0.]. *)
 
     val to_string : ?max:int -> t -> (string, error) result io
     (** The rest of the body. With [max], a body longer than [max] bytes
@@ -691,12 +684,10 @@ module type S = sig
         without reading all that a server sends. *)
 
     val to_string_prefix : max:int -> t -> (string * bool, error) result io
-    (** [to_string_prefix ~max b] reads at most [max] bytes of [b] and returns
-        [(prefix, truncated)]. When the body fits within [max] bytes,
-        [truncated] is [false] and the connection returns to the pool. When
-        more than [max] bytes arrive, the first [max] bytes are returned with
-        [truncated = true] and the rest of the body is aborted as with
-        {!abort}. Raises [Invalid_argument] if [max < 0]. *)
+    (** [to_string_prefix ~max b] is [(s, truncated)], where [s] is the rest of
+        the body, up to [max] bytes. If the body is longer, [truncated] is
+        [true], and what follows is dropped, as with {!abort}. Raises
+        [Invalid_argument] if [max < 0]. *)
 
     val trailers : t -> (string * string) list
     (** The response's trailers: headers that the server sends after the
@@ -746,14 +737,14 @@ module type S = sig
       unread closes an HTTP/1.1 connection, and resets the request's
       stream on an HTTP/2 connection.
 
-      [timeout] limits the whole wait, in seconds, from the moment [r] gets
-      a connection to the end of its response's headers.
-      [response_timeout] and [read_timeout] replace the configuration's
-      for this request: they limit the time without progress, not the
-      total. [deadline], when given (in seconds from the call), caps the
-      entire transfer — pool queueing, connection, response headers, and
-      reading the body — failing with [`Timeout] once it expires. Raises
-      [Invalid_argument] if [deadline] is negative or [nan].
+      [timeout] limits the whole wait, in seconds, from the moment [r] gets a
+      connection to the end of its response's headers. [response_timeout] and
+      [read_timeout] replace the configuration's for this request: they limit
+      the time without progress, not the total. [deadline] limits the total
+      time, in seconds from the call: the wait for a connection, its opening,
+      the response's headers and the reading of the body. Past that, the request
+      fails with [`Timeout]. Raises [Invalid_argument] if [deadline] is negative
+      or [nan].
 
       [idempotent] says whether [r] may be sent twice. By default it is
       [true] for GET, HEAD, PUT, DELETE, OPTIONS and TRACE. A request that
@@ -812,7 +803,8 @@ module type S = sig
         bytes it was waiting for go to the next read. *)
 
     val read_slice : t -> (Body.slice option, error) result io
-    (** As {!val-read}, without a copy, as {!Body.next_slice}. *)
+    (** Like {!val-read}, but does not copy the bytes, like
+        {!Body.next_slice}. *)
 
     val write : t -> string -> (unit, error) result io
     (** Sends bytes, and returns once they are handed to the socket. Writes
@@ -827,14 +819,13 @@ module type S = sig
 
     (** {2 Time}
 
-        For a protocol over the connection that needs timers, such as a
-        WebSocket's closing handshake and its pings. They run on the
-        client's clock and in its scope, as {!Io}'s do. *)
+        Timers and background tasks, for protocols that need them. For instance,
+        a WebSocket sends pings, and limits how long closing may take. *)
 
     val with_timeout :
       t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
-    (** [with_timeout u d f] runs [f ()] for at most [d] seconds, then
-        cancels it and returns [`Timeout]. As {!Io.with_timeout}. *)
+    (** [with_timeout u d f] runs [f ()] for at most [d] seconds, then cancels
+        it and returns [`Timeout], like {!Io.with_timeout}. *)
 
     val timer : t -> float -> (unit -> unit) -> unit -> unit
     (** [timer u d f] calls [f ()] in [d] seconds, unless the function it
@@ -889,8 +880,8 @@ module type S = sig
       when they end. Nothing waits for them, but with Eio, the end of the
       switch closes them all. *)
 
-  (** Concurrency primitives of this driver, for higher-level layers such as
-      [Httpc_session] and SDK runners. *)
+  (** The driver's basic concurrency operations. They are for libraries that
+      work with any driver, such as [Httpc_session]. *)
   module Io : sig
     val return : 'a -> 'a io
     val bind : 'a io -> ('a -> 'b io) -> 'b io
@@ -900,33 +891,32 @@ module type S = sig
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
 
     val now : unit -> float
-    (** Monotonic clock in seconds (for measuring durations and deadlines, not
-        Unix epoch wall-clock time). *)
+    (** The time in seconds, from a clock that never goes back. Use it to
+        measure durations. It is not the date. *)
 
     val sleep : t -> float -> unit io
-    (** [sleep t d] waits [d] seconds on [t]'s clock (returning at once if
-        [d <= 0.]). Raises [Invalid_argument] if [d] is non-finite or
-        [>= 1e9]. *)
+    (** [sleep t d] waits [d] seconds, or not at all if [d <= 0.]. Raises
+        [Invalid_argument] if [d] is infinite, [nan], or [1e9] or more. *)
 
     val with_timeout :
       t -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
-    (** [with_timeout t d f] runs [f ()] for at most [d] seconds on [t]'s
-        clock, cancelling/interrupting it and returning [`Timeout] if [d]
-        elapses first. Passing [infinity] runs [f ()] without a timer; passing
-        [0.] returns [`Timeout] immediately. Raises [Invalid_argument] if [d]
-        is [nan], negative, or finite and [>= 1e9]. *)
+    (** [with_timeout t d f] runs [f ()] for at most [d] seconds, then cancels
+        it and returns [`Timeout]. [infinity] sets no limit, and [0.] returns
+        [`Timeout] at once. Raises [Invalid_argument] if [d] is [nan], negative,
+        or finite and [>= 1e9]. *)
 
-    (** Counting semaphore for bounded concurrency across any driver. *)
+    (** A semaphore, to limit how many tasks do something at the same time. *)
     module Semaphore : sig
       type t
 
       val create : int -> t
-      (** [create n] creates a semaphore with [n] permits. Raises
+      (** [create n] is a semaphore that lets [n] tasks through at once. Raises
           [Invalid_argument] if [n <= 0]. *)
 
       val use : t -> (unit -> 'a io) -> 'a io
-      (** Acquires a permit, runs [f ()], and releases the permit when [f ()]
-          returns, raises, or is cancelled. *)
+      (** [use s f] runs [f ()], after waiting for its turn if too many tasks
+          are running. The next task can start when [f ()] returns, raises or is
+          cancelled. *)
     end
   end
 end
@@ -948,12 +938,12 @@ exception Handshake_refused of string
     since the server did not process it. *)
 
 exception Input_cut
-(** For a driver with its own TLS: a read fails with it at the end of the TCP
-    connection, when the server has not sent TLS's closing message
-    (close_notify). Anyone on the path can end the connection so. A response
-    whose body has neither a length nor chunks, and so lasts until the
-    connection's end, then fails, as it may be cut short. For the others, this
-    is the end of the input. *)
+(** For a driver with its own TLS. A read fails with this exception when the TCP
+    connection ends, but the server has not sent TLS's closing message
+    (close_notify). Anyone between the client and the server can cause this. If
+    the response's body has neither a length nor chunks, only the end of the
+    connection marks its end. It may then be cut short, so the request fails.
+    For other responses, this is an ordinary end of the connection. *)
 
 (** What a driver gives the client: concurrency, a clock, sockets and,
     optionally, its own TLS. This signature may gain functions in any 0.x

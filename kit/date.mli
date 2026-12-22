@@ -1,7 +1,7 @@
 (** HTTP dates (RFC 9110 §5.6.7) and [Retry-After] (RFC 9110 §10.2.3).
 
     Timestamps are seconds since the Unix epoch (1970-01-01T00:00:00Z). All
-    calendar arithmetic is pure UTC without relying on system timezone state. *)
+    dates are in UTC, whatever the system's time zone. *)
 
 val parse : string -> float option
 (** Parses an HTTP-date in any of the three RFC 9110 §5.6.7 formats:

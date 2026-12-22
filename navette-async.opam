@@ -2,7 +2,7 @@
 opam-version: "2.0"
 synopsis: "The HTTP client httpc and server httpd on Async"
 description:
-  "The libraries navette-async.httpc (Httpc_async) and navette-async.httpd (Httpd_async) run httpc and httpd with Async on Async's sockets and clock, with TLS through ocaml-tls."
+  "The HTTP client httpc and the HTTP server httpd for programs that use Async, with ocaml-tls for TLS. The libraries are navette-async.httpc (Httpc_async) and navette-async.httpd (Httpd_async)."
 maintainer: ["Jérôme Vouillon <jerome.vouillon@gmail.com>"]
 authors: ["Jérôme Vouillon"]
 license: "ISC"

@@ -30,8 +30,8 @@
       let () = Lwt_main.run (main ())
     ]}
 
-    Pass [~context] for OpenSSL, [~tls] for ocaml-tls, or neither for
-    cleartext HTTP. *)
+    Give {!create} a [~context] to use OpenSSL, or [~tls] to use ocaml-tls. With
+    neither, the server uses http, without encryption. *)
 
 val configure : ?protocols:Httpd.Server.protocol list -> Ssl.context -> unit
 (** Gives a server context that you made yourself the settings that
@@ -41,8 +41,9 @@ val configure : ?protocols:Httpd.Server.protocol list -> Ssl.context -> unit
     - OpenSSL's security level 2, whatever the system's configuration says:
       RSA keys of at least 2048 bits, and no SHA-1 signatures;
     - no finite-field Diffie-Hellman key exchange before TLS 1.3;
-    - ALPN selection matching [protocols] ([Httpd.Server.default_config.protocols]
-      by default, preferring ["h2"] over ["http/1.1"] when both are listed).
+    - the protocols that the server offers to clients: [protocols], by default
+      those of [Httpd.Server.default_config]. If both are possible, the server
+      chooses HTTP/2.
 
     Raises [Invalid_argument] if [protocols] is empty. *)
 
@@ -53,12 +54,11 @@ val context :
   ?key_file:string ->
   unit ->
   Ssl.context
-(** An OpenSSL context set up for a server with {!configure} and a
-    certificate: pass either [~certificate:(chain, key)] or both
-    [~cert_file] and [~key_file] (PEM files, loaded with
-    [Ssl.use_certificate]). Raises [Invalid_argument] if neither or both are
-    given, or if only one of [cert_file] and [key_file] is given; raises
-    [Failure] if OpenSSL rejects the certificate or key.
+(** An OpenSSL context for a server, with the settings of {!configure} and a
+    certificate. Give either [certificate], a certificate chain and its private
+    key, or [cert_file] and [key_file], the names of two PEM files. Any other
+    combination raises [Invalid_argument]. Raises [Failure] if OpenSSL refuses
+    the certificate or the key.
 
     To do more (such as loading a password-protected key with
     [Ssl.set_password_callback] or requiring client certificates), make a
@@ -74,7 +74,7 @@ val ssl_flow : Lwt_unix.file_descr -> Ssl.socket -> Httpd_lwt.flow
 (**/**)
 
 type t
-(** A server: a handler, its connections, and any active {!listen} loops. *)
+(** A server: a handler, and its connections. *)
 
 include Httpd.Server.S with type 'a io = 'a Lwt.t and type t := t
 
@@ -87,10 +87,10 @@ val create :
   t
 (** [create handler] makes a server that runs [handler] for each request.
 
-    - [context] secures connections with OpenSSL (e.g. from {!context}).
-    - [tls] secures connections with ocaml-tls (and seeds
-      Mirage_crypto_rng).
-    - Neither serves cleartext HTTP.
+    - [context] secures the connections with OpenSSL. {!context} makes one.
+    - [tls] secures the connections with ocaml-tls. {!create} then seeds its
+      random number generator.
+    - With neither, the connections are not encrypted.
     - [config] defaults to {!Httpd.Server.default_config}.
     - [on_error], if given, is called when [handler] or a response stream
       raises, or when {!listen} fails to accept a connection.

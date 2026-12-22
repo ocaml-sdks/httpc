@@ -11,8 +11,9 @@ val bearer : string -> string
     control characters. *)
 
 val constant_time_equal : string -> string -> bool
-(** Compares two strings in time independent of where they differ (for
-    equal-length secrets). *)
+(** Whether two strings are equal. Use it to compare a password or a token with
+    the right one. If the two have the same length, the time taken does not
+    depend on where they differ, so it does not help to guess the secret. *)
 
 val parse_basic : string -> (string * string) option
 (** Parses a [Basic ...] [Authorization] header value into [(user, password)].
@@ -26,13 +27,15 @@ val parse_bearer : string -> string option
 type challenge = {
   scheme : string;  (** Lowercase authentication scheme, e.g. ["bearer"]. *)
   params : (string * string) list;
-      (** Lowercase parameter names and unquoted values; a bare [token68]
-          challenge is represented as [("", token)]. *)
+      (** The parameters, with names in lowercase and values without quotes. If
+          the challenge has a single token instead of parameters, this is [[("",
+          token)]]. *)
 }
 
 val challenges : string -> challenge list
-(** Parses a [WWW-Authenticate] or [Proxy-Authenticate] header value
-    (RFC 9110 §11.6.1) into its challenges. *)
+(** The challenges in the value of a [WWW-Authenticate] or [Proxy-Authenticate]
+    header (RFC 9110 §11.6.1): the ways in which a server accepts
+    credentials. *)
 
 val challenge_to_string : challenge -> string
 (** Formats a challenge for a [WWW-Authenticate] response header. *)

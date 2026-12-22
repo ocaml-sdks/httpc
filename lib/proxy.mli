@@ -2,8 +2,8 @@
     the environment, the bytes of a CONNECT exchange, and those of SOCKS5.
     The client ({!Httpc.Client}) uses them; they do no I/O.
 
-    The client speaks to http:// proxies in clear, to https:// ones over
-    TLS, and to SOCKS5 ones (socks5:// and socks5h://) in clear. *)
+    The client uses TLS to talk to https:// proxies, but not to http://,
+    socks5:// and socks5h:// ones. *)
 
 (** Where the proxies come from. *)
 type config =
@@ -21,14 +21,14 @@ type config =
 
 (** The kinds of proxies, by the scheme of their URL. *)
 type kind =
-  | Http  (** [http://]: in clear; CONNECT for tunnels. *)
+  | Http  (** [http://]: without TLS; CONNECT for tunnels. *)
   | Https
       (** [https://]: over TLS, whose certificate is checked as a server's,
           for the proxy's name, with ALPN [http/1.1] only; then as [Http]
           inside it. *)
   | Socks5
-      (** [socks5://]: SOCKS5 in clear, the host's name resolved by the
-          client. *)
+      (** [socks5://]: SOCKS5 without TLS. The client resolves the host's
+          name. *)
   | Socks5h  (** [socks5h://]: the same, the name resolved by the proxy. *)
 
 type t = private {

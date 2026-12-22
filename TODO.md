@@ -35,11 +35,11 @@ is not worth it.
   find more that the client needs.
 - **A release**, after which openapi-gen's `httpc` branch can be merged.
   httpc carries its copies of httpun and h2 (`vendor/README.md`).
-  `navette-eio-ssl` waits for eio-ssl's next release (Eio 1.4 and later).
-  At the release: take out "httpc is not on opam yet" from README.md and
-  `doc/index.mld`; give `httpd` and the `navette-*` packages index pages
-  of their own, since `doc/` belongs to `httpc` only; and replace
-  `doc/index.mld`'s relative links to other packages
+  `navette-eio-ssl` waits for eio-ssl's next release (Eio 1.4 and
+  later). At the release: take out "The packages are not on opam yet"
+  from README.md and `doc/index.mld`; give `httpd` and the `navette-*`
+  packages index pages of their own, since `doc/` belongs to `httpc`
+  only; and replace `doc/index.mld`'s relative links to other packages
   (`../navette-eio/...`), which work on the project's site but not on
   ocaml.org, where each package's pages are under its version. Run
   opam-repository's lower-bounds check: only OCaml 4.14 has been tried

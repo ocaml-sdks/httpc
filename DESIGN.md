@@ -1,32 +1,45 @@
 # The design of httpc
 
-httpc is an HTTP client for OCaml, with HTTP/1.1 and HTTP/2, a pool of
-connections, and drivers for Eio, Lwt and Async. Its repository also
-holds httpd, a server built the same way, a vocabulary of HTTP that
-both use, and a session over httpc for programs that call an API by
-hand. Its first users are the
-runners of [openapi-gen](https://github.com/ocaml-sdks/openapi-gen),
-which send the requests of the ocaml-sdks SDKs. Today they send them
-through libcurl, or through cohttp, which opens a connection for each
-request. This document says what those runners need from a client, and
-how httpc is built to give it.
+httpc is an HTTP client for OCaml. It supports HTTP/1.1 and HTTP/2,
+keeps a pool of connections, and runs with Eio, Lwt and Async. This
+repository also contains httpd, a server built the same way, and
+packages built on the two.
+
+The first users of httpc are the runners of
+[openapi-gen](https://github.com/ocaml-sdks/openapi-gen): the code that
+sends the requests of the ocaml-sdks SDKs. Today the runners use
+libcurl, or cohttp, which opens a connection for each request. This
+document says what they need from a client, and how httpc provides it.
+
+Some terms are used throughout:
+
+- a **driver** is the package that runs httpc or httpd with one
+  concurrency library, such as `navette-eio`;
+- the driver gives the client or the server a **runner**, a module with
+  the operations it needs, such as tasks, timers and sockets (the
+  runners of openapi-gen are something else);
+- **without I/O** describes code that never touches a socket: it takes
+  the bytes that were read, and returns the bytes to write;
+- the **virtual runner** is the one used by tests. Its clock is
+  simulated and its sockets are in memory;
+- **h2c** is HTTP/2 without TLS.
 
 ## What the runners need
 
-The Lwt runner's backend signature, `Openapi_http` in openapi-gen, says
-most of it. The libcurl worker shared by the Lwt and Async runners, and
-the TODO's section "Connections that each host gets right", add the
-rest.
+This list comes from three places in openapi-gen: the signature that the
+Lwt runner requires of its HTTP library (`Openapi_http`), the libcurl
+code that the Lwt and Async runners share, and the section "Connections
+that each host gets right" of its TODO.
 
 - **Two ways to send.** A request whose response comes back whole, and a
   request whose response body comes back as a stream, as soon as the
-  status and headers are known. A streamed response can be aborted, which
-  frees its connection, or its HTTP/2 stream, at once.
+  status and headers are known. A streamed response can be aborted,
+  which frees its connection, or its HTTP/2 stream, at once.
 - **Streamed request bodies**, with their length when it is known, sent
   chunked otherwise.
-- **Back-pressure both ways.** A reader that does not take the response
-  body stops the transfer once a window is full; a request body is pulled
-  one chunk at a time.
+- **The faster side waits for the slower one.** If the program does not
+  read the response's body, the server has to stop sending once a buffer
+  is full. A request's body is asked for one chunk at a time.
 - **Errors that say whether the request left.** libcurl sends a request
   again, on a new connection, when a reused one turns out to be closed,
   so the runners send a request that must not be sent twice on a new
@@ -46,8 +59,9 @@ rest.
 
 What stays in the runners: redirects, retries, rate limits and pacing.
 httpc follows no redirect, so it never sends a request's credentials to
-another host on its own. The rules that decide what a redirect may keep
-are in the vocabulary, below, which the runners and the session share.
+another host on its own. The rules that say what a redirect may keep are
+in `navette-kit`, described below, which the runners and the session
+share.
 
 Two other users need more, which httpc also gives:
 
@@ -58,37 +72,39 @@ Two other users need more, which httpc also gives:
 
 ## Layers
 
-### The vocabulary
+### The shared functions, `navette-kit`
 
-httpc is a transport. It sends the URL, the method and the headers that
-it is given, as they are, and gives back the status, the headers and a
-stream of the body. That is what a signed request needs, such as AWS's
-SigV4, and what openapi-gen's runners need, since they compute every
-header and every query parameter of a request from an operation of the
-spec. A program that calls an API by hand needs more: a query built
-from parameters, a header looked up in any case, a form or JSON body,
-redirects followed without leaking credentials, retries, cookies.
+httpc only carries requests and responses. It sends the URL, the method
+and the headers that it is given, as they are, and returns the status,
+the headers and a stream of the body. That is what a signed request
+needs, such as AWS's SigV4, and what openapi-gen's runners need, since
+they compute every header and every query parameter of a request from an
+operation of the spec. A program that calls an API by hand needs more: a
+query built from parameters, a header looked up in any case, a form or
+JSON body, redirects followed without leaking credentials, retries,
+cookies.
 
-That code comes in two layers above httpc, so that a runner can use
-what it wants of it without giving up control of its requests:
+That code is in two packages, so that a runner can use a part of it and
+still control its requests:
 
-1. `navette-kit`, a vocabulary of HTTP: functions over plain strings and
-   lists that build, parse and decide, with no I/O. httpc and httpd use
-   it too.
+1. `navette-kit` has functions that work on plain strings and lists,
+   with no I/O. They read and write headers, URLs and bodies, and make
+   decisions such as what to do with a redirect. httpc and httpd use it
+   too.
 2. `httpc-session`, a session over httpc's client: a base URL, default
    headers, credentials, a cookie jar, a redirect policy and retries. It
-   is opinionated, and built from the vocabulary (see
-   [The session](#the-session)).
+   uses `navette-kit`, and makes choices that do not suit every program
+   (see [The session](#the-session)).
 
-The runners are to use the first and never the second. Their own
-policies are richer than a session's: pacing, deadlines, a log line for
-each redirect and retry, GitHub's rate-limit rules, a cache. But the
-rules that decide what is safe, such as which headers a redirect drops,
-are then written once, for both. The vocabulary can serve all of the
-runners' backends, curl, cohttp and fetch in a browser as well as httpc,
-because it does no I/O and knows nothing of httpc: it depends on the
-standard library alone, builds with OCaml 4.14, and CI runs its tests
-under js_of_ocaml too, where an `int` has 32 bits.
+The runners use the first and never the second. Their own rules are more
+complex than a session's: pacing, deadlines, a log line for each
+redirect and retry, GitHub's rate-limit rules, a cache. But the rules
+that decide what is safe, such as which headers a redirect drops, are
+then written once, for both. `navette-kit` does no I/O and does not know
+httpc, so the runners can also use it with curl, cohttp, or `fetch` in a
+browser. It depends on the standard library alone, and builds with OCaml
+4.14. CI also runs its tests with js_of_ocaml, where an `int` has 32
+bits.
 
 Three rules give the caller precise control:
 
@@ -96,11 +112,11 @@ Three rules give the caller precise control:
   strings. There is no abstract map of headers, and no URL type that is
   parsed and printed again: that round trip is what made the `uri`
   package rewrite `a|b` into `a%7Cb`, which breaks a signature.
-- **Nothing normalized behind the caller's back.** A function changes
-  what it is asked to change and nothing else. `Headers.set` replaces
-  the headers of one name and leaves the others in their order and case;
-  `Query.append` adds parameters after a URL's query without decoding or
-  re-encoding what is there.
+- **No hidden changes.** A function changes what it is asked to change
+  and nothing else. `Headers.set` replaces the headers of one name and
+  leaves the others in their order and case; `Query.append` adds
+  parameters after a URL's query without decoding or re-encoding what is
+  there.
 - **Explicit encodings.** Percent-encoding takes the set of characters
   that stay as they are (`Pct`): RFC 3986's unreserved characters, those
   of a path segment, of a query value, of a form. The caller chooses
@@ -125,35 +141,37 @@ The modules fall in four groups:
 
 `Redirect.next` takes a policy, the request and the response's status
 and headers, and gives the next request, if any. A request is a record
-generic in its body, so that the runners' and the session's both fit.
-A redirect from https to http is always refused: dropping the
-credentials would still leave the URL, the body and the response in
-clear, and a program that must follow one can read the `Location`
-itself. The default policy follows five redirects. Across origins, it drops the headers whose name holds one of the
-words of `Redirect.default_credentials`: `auth`, `cookie`, `key`,
-`token`, `secret`, `password`, `session` and `signature`, the words of httpc's
-`sensitive_headers`, so that one list says what a credential is. A 303
-becomes a GET without a body and without the headers that describe it.
-Any other redirect keeps the method and the body, a 301 or 302 after a
-POST too, which browsers and curl turn into a GET: GitHub's API asks
-that the request be sent again as it was, and for an API, a POST that
-became a GET may succeed without doing what was asked. But a body does
-not go to another origin: a redirect that would carry one there is
-refused, unless the policy's `cross_origin_body` allows it. A body often
-holds a secret, an OAuth client secret or a password in a form, and
-dropping the credential headers does not protect it: a token request to
-a wrong host name, which redirects elsewhere, would post the secret to
-whoever the `Location` names. Browsers and curl do send the body again
-on a 307 or 308 to another origin; an API client has little reason to.
+generic in its body, so that the runners' and the session's both fit. A
+redirect from https to http is always refused: dropping the credentials
+would still leave the URL, the body and the response unencrypted, and a
+program that must follow one can read the `Location` itself. The default
+policy follows five redirects. Across origins, it drops the headers
+whose name holds one of the words of `Redirect.default_credentials`:
+`auth`, `cookie`, `key`, `token`, `secret`, `password`, `session` and
+`signature`, the words of httpc's `sensitive_headers`, so that one list
+says what a credential is. A 303 becomes a GET without a body and
+without the headers that describe it. Any other redirect keeps the
+method and the body, a 301 or 302 after a POST too, which browsers and
+curl turn into a GET: GitHub's API asks that the request be sent again
+as it was, and for an API, a POST that became a GET may succeed without
+doing what was asked. But a body does not go to another origin: a
+redirect that would carry one there is refused, unless the policy's
+`cross_origin_body` allows it. A body often holds a secret, an OAuth
+client secret or a password in a form, and dropping the credential
+headers does not protect it: a token request to a wrong host name, which
+redirects elsewhere, would post the secret to whoever the `Location`
+names. Browsers and curl do send the body again on a 307 or 308 to
+another origin; an API client has little reason to.
 
-`Retry` computes when, not whether: whether a method may be sent twice,
-what `Retry-After` and `retry-after-ms` ask for, and the runners'
-backoff: the first retry waits a given delay, each one after twice as
-long, up to a maximum, less up to a quarter at random, drawn from a
-generator seeded from the system so that clients that fail together do
-not retry together. What decides a retry stays with the caller, since the runners'
-rules know GitHub's rate limits and GraphQL's error codes, which a
-general library should not.
+`Retry` says whether a method may be sent twice, and how long to wait
+before a retry. The wait is what `Retry-After` or `retry-after-ms` asks
+for. Without them, the first retry waits a given delay, and each one
+after waits twice as long, up to a maximum. Up to a quarter of the delay
+is then removed at random, so that clients that fail together do not
+retry together. The random generator is seeded from the system. The
+caller decides whether to retry, since the runners' rules know GitHub's
+rate limits and GraphQL's error codes, which a general library should
+not.
 
 `Cookie` is RFC 6265, in memory. Without a list of public suffixes, a
 server could set a cookie for a whole suffix such as `co.uk`, so a jar
@@ -165,9 +183,9 @@ or replace a `Secure` cookie, and the jar bounds its size, the paths
 of its cookies included. It can be
 shared by threads and domains: its state is an `Atomic`.
 
-Nothing in the vocabulary parses a value to print it back: headers stay
-in their order and case, and a URL's target stays as written, since a
-change of a byte breaks a signature made over the request. httpc's own
+No function of `navette-kit` parses a value and prints it back: headers
+stay in their order and case, and a URL's target stays as written, since
+a change of a byte breaks a signature made over the request. httpc's own
 names stay too: `Client.meth` is the same type as
 `Navette_kit.Method.t`.
 
@@ -187,18 +205,17 @@ A connection has two parts:
   (below).
 - **The protocol**, chosen by ALPN once the handshake is done: HTTP/1.1
   over httpun, or HTTP/2 over h2. A client that does not speak HTTP/1.1
-  fails the connection when ALPN chooses anything else than `h2`. A
-  connection in clear speaks HTTP/1.1, or HTTP/2 from the first byte
-  (h2c, "prior knowledge").
+  fails the connection when ALPN chooses anything else than `h2`.
+  Without TLS, the client uses HTTP/1.1, or HTTP/2 from the first byte
+  (h2c), which RFC 9113 calls "prior knowledge".
 
 The protocols that a client speaks are a list (`config.protocols`):
-HTTP/1.1, HTTP/2 over TLS, and HTTP/2 in clear, as Go's
-`Transport.Protocols` has them. The default speaks HTTP/1.1 and HTTP/2
-over TLS. A gRPC client speaks HTTP/2 only, in clear too, for the local
-emulators of Google's services. Through an http:// or https:// proxy, an
-http request in HTTP/2 goes through a tunnel, as an upgrade does, since
-a proxy forwards HTTP/1.1. HTTP/3 would be one more protocol in the
-list.
+HTTP/1.1, HTTP/2 over TLS, and h2c, as in Go's `Transport.Protocols`.
+The default speaks HTTP/1.1 and HTTP/2 over TLS. A gRPC client uses only
+HTTP/2. It also needs h2c, for the local emulators of Google's services.
+Through an http:// or https:// proxy, an http request in HTTP/2 goes
+through a tunnel, as an upgrade does, since a proxy forwards HTTP/1.1.
+HTTP/3 would be one more protocol in the list.
 
 httpun's and h2's client connections take care of the wire format. The
 connection adds what the pool needs to know: whether it can take one
@@ -207,22 +224,22 @@ server has closed it.
 
 httpun and h2 come from forks,
 [ocaml-sdks/httpun](https://github.com/ocaml-sdks/httpun) and
-[ocaml-sdks/ocaml-h2](https://github.com/ocaml-sdks/ocaml-h2), whose fixes
-are on their way upstream. httpc uses copies of them, under other names,
-so that a program can use httpc together with the released httpun and h2
-(`vendor/README.md`). The copies are a package of their own,
+[ocaml-sdks/ocaml-h2](https://github.com/ocaml-sdks/ocaml-h2), whose
+fixes are on their way upstream. httpc uses copies of them, under other
+names, so that a program can use httpc together with the released httpun
+and h2 (`vendor/README.md`). The copies are a package of their own,
 `navette-wire`, which httpd uses too.
 
 ### The pool and the client, over a runner
 
 The pool and the client are written once, in a functor over a small
-`RUNNER` signature: a monad, a way to wait for a callback, a clock,
-a way to let other tasks run, timers, background tasks, and TCP sockets. gcloud's gRPC client has the
-same signature. Each driver gives its runner: Eio, Lwt or Async. Tests
-give a runner with a virtual clock, whose sockets are connected in
-memory to servers that are also state machines (httpun's and h2's
-server connections). Every test is then deterministic, including those
-about timeouts.
+`RUNNER` signature: a monad, a way to wait for a callback, a clock, a
+way to let other tasks run, timers, background tasks, and TCP sockets.
+gcloud's gRPC client has the same signature. Each driver gives its
+runner: Eio, Lwt or Async. Tests give a runner with a virtual clock,
+whose sockets are connected in memory to servers that are also state
+machines (httpun's and h2's server connections). Every test is then
+deterministic, including those about timeouts.
 
 **The pool** keys connections by scheme, host and port, and by proxy
 (see "Proxies" below). Each connection
@@ -240,9 +257,9 @@ An HTTP/2 connection whose server sends `GOAWAY` leaves the pool: its
 requests in progress go on, it closes once they are done, and it no
 longer counts against the cap, so a new connection can open at once. So
 does a connection whose writes fail, while its reads go on, since the
-server may have answered before it stopped reading; and one over HTTP/1.1
-whose response ended before its request's body, as the server would take
-the rest for another request.
+server may have answered before it stopped reading; and one over
+HTTP/1.1 whose response ended before its request's body, as the server
+would take the rest for another request.
 
 The pool reads from idle connections too, so it sees at once a
 connection that the server closes. Idle connections close after a
@@ -298,8 +315,8 @@ its limit:
 - `read_timeout` (60 s), for the time without a byte while the caller
   waits for the body's next chunk.
 
-A language model may think for longer before it answers, and a stream
-of events may stay quiet for longer, so a request may give its own limits,
+A language model may think for longer before it answers, and a stream of
+events may stay quiet for longer, so a request may give its own limits,
 as well as a total one (`timeout`). openapi-gen's runners time requests
 themselves, and turn the last two off. An error says what happened, and
 whether the request left:
@@ -310,24 +327,28 @@ whether the request left:
 - some was written: the connection closed, timed out, or broke the
   protocol.
 
-An error that says that the request was not sent is a promise: the server
-will not process it, even later. When a request ends, its bytes may still
-wait behind a write that the socket has not taken. Over HTTP/1.1, the
-request ends with its connection, which drops them, so it was not sent.
-Over HTTP/2, the connection goes on, and the request's `HEADERS` frame has
-to go, since HPACK's state counts it: the request was sent, though nothing
-of it had left when it ended, unless the connection fails with it.
+When an error says that the request was not sent, the server will not
+process it, even later. This needs care, because a request may end while
+its bytes still wait for the socket:
+
+- Over HTTP/1.1, the connection ends with the request and drops these
+  bytes, so the request was not sent.
+- Over HTTP/2, the connection continues. It must still send the
+  request's `HEADERS` frame, because HPACK, the header compression, has
+  already counted it in its state. So the error says that the request
+  was sent, even if no byte of it had left yet. The exception is when
+  the connection fails at the same time.
 
 Two of those failures say little about the server, and the client sends
 the request again at once, a single time, before it reports anything: a
-refused stream, and a connection that had carried requests and closes, or
-is reset, before any byte of the response. Servers close idle
+refused stream, and a connection that had carried requests and closes,
+or is reset, before any byte of the response. Servers close idle
 connections, and one may do so just as a request goes: the request then
-meets the closed socket, which resets the connection. The other idle connections are
-likely closed too, so over HTTP/1.1 the second time goes on a connection
-that has carried no request. A request that may not be sent twice, and
-was written, is not sent again, nor one whose body is streamed. A runner
-retries after this, with its own delays.
+meets the closed socket, which resets the connection. The other idle
+connections are likely closed too, so over HTTP/1.1 the second time goes
+on a connection that has carried no request. A request that may not be
+sent twice, and was written, is not sent again, nor one whose body is
+streamed. A runner retries after this, with its own delays.
 
 `test/test_random.ml` runs the client against servers drawn at random:
 late answers, closed connections, silent servers, `GOAWAY`, refused or
@@ -335,14 +356,15 @@ hanging connects, with cancellations and timeouts on the client's side.
 For each of a thousand seeds, it checks that every request ends, gets
 its own response, is never said not sent when the server saw it, and is
 never processed twice if it is a POST; that the cap holds; and that once
-idle, the client has no connection or timer left. The sockets' writes also
-wait for a while, or fail while their reads go on: a request said not sent
-must not come out once they resume. Requests have streams for bodies, some
-of which fail, and which must not be pulled once nothing takes them.
-Responses are read by slices held for a while, which must not change,
-whatever timer ends the body meanwhile. A few requests switch protocols,
-and must get all that the server sent. Some of the seeds draw their events
-around one connection, for the faults that take several events in a row.
+idle, the client has no connection or timer left. The sockets' writes
+also wait for a while, or fail while their reads go on: a request said
+not sent must not come out once they resume. Requests have streams for
+bodies, some of which fail, and which must not be pulled once nothing
+takes them. Responses are read by slices held for a while, which must
+not change, whatever timer ends the body meanwhile. A few requests
+switch protocols, and must get all that the server sent. Some of the
+seeds draw their events around one connection, for the faults that take
+several events in a row.
 
 **Freeing the connection.** A response's body holds its connection,
 or its HTTP/2 stream, until it has been read to its end or aborted.
@@ -374,35 +396,46 @@ the HTTP/2 headers that servers receive.
 before as a reference to its table. An attacker who can add text to the
 requests and see their size could then guess a secret a byte at a time,
 as CRIME did with TLS compression. A header whose lowercase name
-contains one of the strings of `sensitive_headers` (by default
-authorization, cookie, key, token, secret, password and session, which
-catch `X-Api-Key` or `X-Shopify-Access-Token`) is sent in full, as never
-indexed, so that intermediaries do not index it either.
+contains one of the strings of `sensitive_headers` (by default `auth`,
+`cookie`, `key`, `token`, `secret`, `password`, `session` and
+`signature`, which match `X-Api-Key` or `X-Shopify-Access-Token`) is
+sent in full, as never indexed, so that intermediaries do not index it
+either.
 
-A server may also send what no request should wait on. Over HTTP/1.1,
-the connection holds a response's head back from httpun until its empty
-line arrives (CRLF only, as httpun reads lines): a head larger
-than 256 KiB fails the request, and interim responses (`100 Continue`,
-`103 Early Hints`) are dropped, up to 16 of them; httpun would take the
-first for the response. Over HTTP/2, the fork of h2 drops interim
-responses, and the frame tap counts the bytes of each block of headers,
-`CONTINUATION` frames included: a block larger than 256 KiB fails the
-connection before h2 reads it. Decoded headers have the same limit,
-since a small block may repeat entries of HPACK's table. A body that
-never ends, and frames that carry nothing (`PING`, `SETTINGS`, empty
-`DATA` or `CONTINUATION`) sent for ever, are left to the caller's
-timeout or cancellation, but for what they would make the client
-store: h2 queues an acknowledgement for each `PING` and `SETTINGS`, so a
-connection that receives more than 10,000 of them between two writes
-that end, as Go's limit, fails. A server that reads the
-acknowledgements may send as many as it likes. If h2 or httpun raises on what the server sent,
-as httpun does on a response that no request waits for, the connection
-reads no more and leaves the pool: its requests fail, except those whose
-response had come whole. `test/test_hostile.ml`
-runs the client against such servers: heads that never end, bad
-lengths, floods of frames, frames h2 must refuse, TLS handshakes that
-never end, bodies that stop, and valid responses damaged at random. Each request must end with a response or an error,
-leaving no connection or timer behind. It also checks what a client takes from a
+**Hostile servers.** A server may send data that never ends, or that
+makes the client use more and more memory. The client limits these:
+
+- **Headers over HTTP/1.1.** The connection does not give a response's
+  headers to httpun until the empty line that ends them has arrived
+  (CRLF only, as httpun reads lines). Headers larger than 256 KiB fail
+  the request. Interim responses (`100 Continue`, `103 Early Hints`) are
+  dropped, up to 16 of them, because httpun would take the first one for
+  the response.
+- **Headers over HTTP/2.** The fork of h2 drops interim responses.
+  `H2_tap`, which reads the frames before h2 does, counts the bytes of
+  each block of headers, `CONTINUATION` frames included. A block larger
+  than 256 KiB fails the connection before h2 reads it. The limit also
+  applies to the decoded headers, since a small block may repeat entries
+  of HPACK's table many times.
+- **Acknowledgements.** h2 queues an answer for each `PING` and
+  `SETTINGS` frame. If more than 10,000 of them arrive before a write
+  completes, the connection fails. Go has the same limit. A server that
+  reads the answers may send as many frames as it likes.
+
+Other endless data does not use memory: a body that never ends, or empty
+`DATA` and `CONTINUATION` frames. The caller's timeout or cancellation
+stops it.
+
+If h2 or httpun raises an exception because of what the server sent, as
+httpun does for a response that no request waits for, the connection
+stops reading and leaves the pool. Its requests fail, except those whose
+response is already complete.
+
+`test/test_hostile.ml` runs the client against such servers: heads that
+never end, bad lengths, floods of frames, frames h2 must refuse, TLS
+handshakes that never end, bodies that stop, and valid responses damaged
+at random. Each request must end with a response or an error, leaving no
+connection or timer behind. It also checks what a client takes from a
 server sending a body that nobody reads: over HTTP/1.1, one read, as
 httpun stops asking for bytes; over HTTP/2, a stream's window, after
 which h2 resets the stream of a server that sends beyond it.
@@ -456,24 +489,25 @@ taken as 10, as grpc-go's clients do; gcloud has no floor.
 
 **Trailers.** A response's trailers, the fields that come after its
 body, are given once the body has ended (`Body.trailers`), over both
-protocols. Over HTTP/1.1, they are the trailer section of a chunked body:
-httpun reads it with its header parser, so that a trailer field follows
-the rules of a header field (obs-fold unfolded, a bare CR or LF or a NUL
-an error), within 64 KiB, and gives it once the body has ended
+protocols. Over HTTP/1.1, they are the trailer section of a chunked
+body: httpun reads it with its header parser, so that a trailer field
+follows the rules of a header field (obs-fold unfolded, a bare CR or LF
+or a NUL an error), within 64 KiB, and gives it once the body has ended
 (`Body.Reader.trailers`, from our fork of httpun). h2 hands the trailers
 over as soon as their HEADERS frame is read, which may be before the
-caller has read the body's last bytes, so the connection keeps them until
-the body's end. A body aborted, or failed, has none. Trailers are checked
-as headers are. h2 refuses pseudo-headers, upper-case names, and names or
-values with bytes that a field may not hold (RFC 9113 §8.1 and §8.2.1);
-httpc checks them again as it checks headers, which also refuses a
-`Content-Length` that is not a number; the frame tap caps their block on
-the wire, and their decoded size is capped too, at the same 256 KiB as a
-head. A malformed block of trailers fails the body; over HTTP/1.1, the
-connection closes too, as it does after malformed headers. A client says
-that it takes trailers with `TE: trailers`, which gRPC asks for: that is
-the only `TE` that HTTP/2 allows, and the only one that httpc passes on
-over HTTP/2; over HTTP/1.1, a request's `TE` goes as the caller gives it.
+caller has read the body's last bytes, so the connection keeps them
+until the body's end. A body aborted, or failed, has none. Trailers are
+checked as headers are. h2 refuses pseudo-headers, upper-case names, and
+names or values with bytes that a field may not hold (RFC 9113 §8.1 and
+§8.2.1); httpc checks them again as it checks headers, which also
+refuses a `Content-Length` that is not a number; the frame tap caps
+their block on the wire, and their decoded size is capped too, at the
+same 256 KiB as a head. A malformed block of trailers fails the body;
+over HTTP/1.1, the connection closes too, as it does after malformed
+headers. A client says that it takes trailers with `TE: trailers`, which
+gRPC asks for: that is the only `TE` that HTTP/2 allows, and the only
+one that httpc passes on over HTTP/2; over HTTP/1.1, a request's `TE`
+goes as the caller gives it.
 
 **Decompression** is asked for in the configuration (`decompress`), or
 for one request (`send ~decompress`). The request then has
@@ -498,14 +532,14 @@ libcurl:
 The body may hold several gzip members, one after the other, as RFC 1952
 allows and as Go's client and gzip(1) accept. Bytes after them that do
 not start a member, a member that the end of the body cuts short, and a
-CRC-32 or a length that does not match, fail the body
-(`` `Decompression ``), as other bytes after a member do with Go's client
-(gzip(1) ignores them with a warning). libcurl 8.20 fails on a second
-member, and takes a member whose trailer is cut short. A decompressed
-body fails with `` `Too_large `` past `max_decompressed` bytes, 64 MiB by
-default: deflate can compress a run of bytes about a thousand times, so a
-megabyte of gzip can make a gigabyte. `Body.to_string ~max` puts the same
-kind of limit on any body, such as an error's body that a runner keeps.
+CRC-32 or a length that does not match, fail the body (`` `Decompression
+``), as other bytes after a member do with Go's client (gzip(1) ignores
+them with a warning). libcurl 8.20 fails on a second member, and takes a
+member whose trailer is cut short. A decompressed body fails with ``
+`Too_large `` past `max_decompressed` bytes, 64 MiB by default: deflate
+can compress a run of bytes about a thousand times, so a megabyte of
+gzip can make a gigabyte. `Body.to_string ~max` puts the same kind of
+limit on any body, such as an error's body that a runner keeps.
 
 The decoder takes the body's chunks as they come, with an output buffer
 of 16 KiB and a window of 32 KiB. It reads the headers and trailers of
@@ -518,8 +552,8 @@ each output is copied out, which costs little next to inflating. When
 zlib fills the output buffer, it may hold more output back: the decoder
 asks for it before asking for more input. httpc used `decompress`, in
 OCaml, before; zlib decodes JSON in a fifth of its instructions.
-`test/test_gunzip.ml` checks that the decoder's output does not depend on
-how its input is cut.
+`test/test_gunzip.ml` checks that the decoder's output does not depend
+on how its input is cut.
 
 ### Two kinds of TLS
 
@@ -535,13 +569,13 @@ certificates, or OpenSSL for the `-ssl` drivers. TLS is not in the
 configuration record, so that `{ default_config with ... }`, the way to
 change one setting, is right with every driver.
 
-With OpenSSL, a context of one's own is used as it is, but every
-connection checks, after the handshake, that the server gave a
+With OpenSSL, the caller can provide the context. It is used as it is,
+but every connection checks, after the handshake, that the server gave a
 certificate and that OpenSSL's verification of it passed, the chain and
 the host's name or address: OpenSSL verifies and keeps the result even
 when the context does not ask it to fail the handshake. A context made
-without CA certificates, or without `Ssl.set_verify`, thus fails closed.
-`configure` gives such a context httpc's settings.
+without CA certificates, or without `Ssl.set_verify`, thus refuses every
+server. `configure` gives such a context httpc's settings.
 
 ocaml-tls keeps TLS inside the tests on a virtual clock. OpenSSL is
 there for its speed and its maturity. A driver's OpenSSL support is a
@@ -576,11 +610,11 @@ one run gave:
 | small requests, 50 at once, HTTP/2 | 30 000 /s | 30 600 /s |
 
 OpenSSL moves bytes 1.7 to 2.8 times as fast, and opens connections 1.9
-to 2.7 times as fast. For small requests, TLS is not what costs: the rates are
-about the same, except 50 at once over HTTP/1.1, where ocaml-tls was
-faster. Most API calls are small requests on a reused connection,
-so ocaml-tls stays the default, and OpenSSL is for large transfers and
-for programs that open many connections.
+to 2.7 times as fast. For small requests, TLS is not what costs: the
+rates are about the same, except 50 at once over HTTP/1.1, where
+ocaml-tls was faster. Most API calls are small requests on a reused
+connection, so ocaml-tls stays the default, and OpenSSL is for large
+transfers and for programs that open many connections.
 
 With ocaml-tls, a client resumes its TLS 1.3 sessions: the server gives
 tickets on each connection, and the next connection to the same host
@@ -592,25 +626,25 @@ which do not resume, varied by up to a third from one run to the next,
 two runs gave 2.0 and 3.8 times as many connections a second as without
 resumption over HTTP/1.1, and 1.4 and 1.6 times over HTTP/2.
 
-With OpenSSL, the drivers do not resume sessions yet: the functions
-that it takes (`Ssl.set_session_callback`, `Ssl.set_session`) are merged
-in ocaml-ssl but not released. The branch `openssl-unreleased` has the
-code, which worked as follows. Each connection gives its new sessions as they come: with
-TLS 1.3, one for each ticket the server sends, and a server may send
-several. A new connection to the same host and port offers the newest
-one that OpenSSL still deems resumable (it no longer does once its
-connection ended badly). A TLS 1.3 session is offered once, as with
-ocaml-tls; a TLS 1.2 session, which a resumption does not replace, is
-kept for the next connection. lighttpd gives two tickets after a full
-handshake and none after a resumption, so in the bench two connections
-out of three resume. OpenSSL's full handshake is already cheap, and on
-the busy machine the gain was within the noise.
+With OpenSSL, the drivers do not resume sessions yet: the functions that
+it takes (`Ssl.set_session_callback`, `Ssl.set_session`) are merged in
+ocaml-ssl but not released. The branch `openssl-unreleased` has the
+code, which worked as follows. Each connection gives its new sessions as
+they come: with TLS 1.3, one for each ticket the server sends, and a
+server may send several. A new connection to the same host and port
+offers the newest one that OpenSSL still deems resumable (it no longer
+does once its connection ended badly). A TLS 1.3 session is offered
+once, as with ocaml-tls; a TLS 1.2 session, which a resumption does not
+replace, is kept for the next connection. lighttpd gives two tickets
+after a full handshake and none after a resumption, so in the bench two
+connections out of three resume. OpenSSL's full handshake is already
+cheap, and on the busy machine the gain was within the noise.
 
 The first measures found something else: HTTP/2 lost about 40 ms at a
-time, for at most 1 200 small requests and 20 new connections a second. Nagle's
-algorithm held a write back until the server acknowledged the one
-before, which servers delay. `Httpc_eio` now sets `TCP_NODELAY` on every
-connection, as libcurl does.
+time, for at most 1 200 small requests and 20 new connections a second.
+Nagle's algorithm held a write back until the server acknowledged the
+one before, which servers delay. `Httpc_eio` now sets `TCP_NODELAY` on
+every connection, as libcurl does.
 
 ### Proxies
 
@@ -630,8 +664,8 @@ The rules are those of libcurl 8.20.0, as its sources give them:
 
 - an http URL goes through `http_proxy`, in lowercase only: in a CGI
   program, `HTTP_PROXY` may come from the `Proxy` header of the request
-  being served ("httpoxy"). An https URL goes through `https_proxy`, else
-  `HTTPS_PROXY`. Both fall back on `all_proxy`, else `ALL_PROXY`;
+  being served ("httpoxy"). An https URL goes through `https_proxy`,
+  else `HTTPS_PROXY`. Both fall back on `all_proxy`, else `ALL_PROXY`;
 - an empty variable counts as unset;
 - `no_proxy`, else `NO_PROXY`, lists the hosts to reach directly. It is
   checked first: a host in it goes directly even when the proxy's URL is
@@ -645,17 +679,17 @@ The rules are those of libcurl 8.20.0, as its sources give them:
   addresses, nor addresses names. Entries have no port. A blank followed
   by anything but a comma ends the list;
 - the proxy's URL is `[scheme://][user[:password]@]host[:port]`, where
-  the scheme is http (when there is none), https, socks5 or socks5h, with
-  1080 as the port by default, 443 for https
+  the scheme is http (when there is none), https, socks5 or socks5h,
+  with 1080 as the port by default, 443 for https
   (`CURL_DEFAULT_HTTPS_PROXY_PORT`); the user and the password are
   percent-decoded.
 
 httpc departs from libcurl here:
 
 - it supports http://, https://, socks5:// and socks5h:// proxies:
-  libcurl also speaks SOCKS 4 (socks4://, socks4a://, and socks://, which
-  is SOCKS 4 for libcurl). httpc fails the requests that would go through
-  one, as libcurl fails the schemes it does not know;
+  libcurl also speaks SOCKS 4 (socks4://, socks4a://, and socks://,
+  which is SOCKS 4 for libcurl). httpc fails the requests that would go
+  through one, as libcurl fails the schemes it does not know;
 - a proxy's URL without a scheme is an http:// one. libcurl guesses the
   scheme from the name, such as ftp:// for a name that starts with
   `ftp.`, and then refuses it;
@@ -715,15 +749,15 @@ authenticator or CA certificates, for the proxy's name. ALPN offers
 `http/1.1` only: CONNECT over HTTP/2 (RFC 9113 §8.5) would carry tunnels
 as streams of one connection, which h2 does not do for a client. The
 client's certificate does not go to the proxy, which is not the host it
-was meant for; nor do the host's TLS tickets, and the proxy's sessions are
-not resumed. libcurl has options of their own for the proxy's TLS
+was meant for; nor do the host's TLS tickets, and the proxy's sessions
+are not resumed. libcurl has options of their own for the proxy's TLS
 (`CURLOPT_PROXY_SSLCERT` and the like); httpc has none.
 
 With ocaml-tls, the client runs the proxy's handshake, and the CONNECT
 exchange over it, with `Tls.Engine` on the socket, before the loops
-start, as for CONNECT in clear. It then hands the TLS state to the
+start, as for CONNECT without TLS. It then hands the TLS state to the
 connection (`Connection.set_proxy_tls`), which puts it under everything
-it writes and reads: its own TLS's records to the host, or HTTP in clear.
+it writes and reads: the encrypted records for the host, or plain HTTP.
 The connection's single writer thus sends the records of both TLS states
 in the order they were made, those that answer the proxy's (a key
 update, say) included, without a lock; the proxy's close_notify follows
@@ -734,37 +768,37 @@ the proxy. A failure of the proxy's TLS once the loops run fails the
 connection, with a message that starts with "TLS to the proxy".
 
 With OpenSSL (`Runner_tls`), the runner's `start_tls` runs the proxy's
-TLS, on the proxy's name, and then http requests and tunnels in clear (a
-WebSocket's) work as with an http:// proxy. TLS with the host inside it
-would need OpenSSL to run over the first SSL object instead of a socket,
-with a BIO of memory or of its own, which ocaml-ssl does not expose:
-eio-ssl and lwt_ssl embed a file descriptor (`Ssl.embed_socket`). So an
-https URL through an https:// proxy fails with `Runner_tls`
-(`` `Connect ``, not sent, before any connection), and says to use
-ocaml-tls. A socket pair, with a task that moves the bytes between its
-far end and the proxy's TLS, would work around it, at the cost of a
-copy and a task for each connection.
+TLS, on the proxy's name, and then http requests, and tunnels without
+TLS (for a ws:// WebSocket), work as with an http:// proxy. TLS with the
+host inside it would need OpenSSL to run over the first SSL object
+instead of a socket, with a BIO of memory or of its own, which ocaml-ssl
+does not expose: eio-ssl and lwt_ssl embed a file descriptor
+(`Ssl.embed_socket`). So an https URL through an https:// proxy fails
+with `Runner_tls` (`` `Connect ``, not sent, before any connection), and
+says to use ocaml-tls. A socket pair, with a task that moves the bytes
+between its far end and the proxy's TLS, would work around it, at the
+cost of a copy and a task for each connection.
 
 **SOCKS5 proxies** (RFC 1928). Every request, http or https, goes
-through a tunnel to its host, keyed by the host and by proxy as CONNECT's
-tunnels are; then TLS with the host for https, as for a direct
-connection, with either TLS. The exchange is a state machine in
-`Proxy`, without I/O, that the client drives before the loops start, as
-CONNECT: the client offers no authentication, and also a user and a
-password (RFC 1929) when the URL gives them, and takes the proxy's
-choice; another choice fails. With socks5h://, the host goes to the
-proxy as a name, or as an address if it is one; with socks5://, the
-client resolves the name with the runner's `resolve`, and gives the
-proxy the first address, IPv6 before IPv4, as libcurl does; there is no
-racing of addresses through a proxy. A reply other than success fails the
-request, with the reply's code and its meaning in RFC 1928; so do an
-answer that is not SOCKS5, an address of unknown type, and bytes after an
-answer, which the proxy may not send before the client's next message.
-Each answer is decided from its first bytes when they show a failure,
-and once whole otherwise, so that the outcome does not depend on how the
-bytes come (the tests cut each answer at every byte, and
-`fuzz/fuzz_proxy.ml` fuzzes it). A name longer than 255 bytes, which
-SOCKS5 cannot carry, fails before any connection.
+through a tunnel to its host, keyed by the host and by proxy as
+CONNECT's tunnels are; then TLS with the host for https, as for a direct
+connection, with either TLS. The exchange is a state machine in `Proxy`,
+without I/O, that the client drives before the loops start, as CONNECT:
+the client offers no authentication, and also a user and a password (RFC
+1929) when the URL gives them, and takes the proxy's choice; another
+choice fails. With socks5h://, the host goes to the proxy as a name, or
+as an address if it is one; with socks5://, the client resolves the name
+with the runner's `resolve`, and gives the proxy the first address, IPv6
+before IPv4, as libcurl does; there is no racing of addresses through a
+proxy. A reply other than success fails the request, with the reply's
+code and its meaning in RFC 1928; so do an answer that is not SOCKS5, an
+address of unknown type, and bytes after an answer, which the proxy may
+not send before the client's next message. Each answer is decided from
+its first bytes when they show a failure, and once whole otherwise, so
+that the outcome does not depend on how the bytes come (the tests cut
+each answer at every byte, and `fuzz/fuzz_proxy.ml` fuzzes it). A name
+longer than 255 bytes, which SOCKS5 cannot carry, fails before any
+connection.
 
 The pool keys the proxy by its kind too (`Proxy.t`'s `key`: the scheme,
 the host, the port and the credentials), so that connections through two
@@ -782,28 +816,28 @@ as ocaml-tls does, that the key is the certificate's, so that a wrong
 pair fails when the client is configured, not at its first request.
 Their messages never quote the key. With ocaml-tls, the connection gives
 the certificate to `Tls.Config.client`, which checks it again: one that
-it refuses, in a record made by hand, fails the requests (`` `Connect ``,
-not sent) before any connection. Until then, a TLS configuration that
-ocaml-tls refused, which a certificate makes possible, gave a connection
-in clear.
+it refuses, in a record made by hand, fails the requests (`` `Connect
+``, not sent) before any connection. An earlier version had a bug here:
+if ocaml-tls refused the configuration, the connection was opened
+without TLS.
 
 With OpenSSL, the certificate goes into the driver's context: the
 OpenSSL drivers' `context` takes one, and `create` makes its context at
-once with the client's, so that OpenSSL's refusal comes from
-`create`. A context of one's own can hold what httpc's record cannot,
+once with the client's, so that OpenSSL's refusal comes from `create`. A
+context that the caller provides can hold what httpc's record cannot,
 such as an encrypted key, with `Ssl.set_password_callback` and
-`Ssl.use_certificate` (libcurl's `CURLOPT_KEYPASSWD`). Since httpc cannot
-see that context's certificate, `create` refuses a context of one's own
-together with a certificate. Async's driver has no
-OpenSSL yet; with ocaml-tls, all drivers take the certificate.
+`Ssl.use_certificate` (libcurl's `CURLOPT_KEYPASSWD`). Since httpc
+cannot see that context's certificate, `create` refuses to be given both
+a context and a certificate. Async's driver has no OpenSSL yet; with
+ocaml-tls, all drivers take the certificate.
 
 The certificate belongs to the client, not to a host or a request. The
 pool belongs to the client too, as do the TLS sessions it resumes
-(ocaml-tls's tickets, OpenSSL's sessions), so a connection, or a session,
-made with one certificate never serves a request meant for another, or
-for none. A certificate goes to every server that asks for one, and
-tells it who the client is: a certificate meant for one service thus
-needs a client of its own, as with reqwest, whose builder takes one
+(ocaml-tls's tickets, OpenSSL's sessions), so a connection, or a
+session, made with one certificate never serves a request meant for
+another, or for none. A certificate goes to every server that asks for
+one, and tells it who the client is: a certificate meant for one service
+thus needs a client of its own, as with reqwest, whose builder takes one
 identity for each client. libcurl sets a certificate on each handle, and
 its pool compares the TLS settings of a connection, the certificate
 included, before it reuses it (`match_ssl_primary_config` in
@@ -824,13 +858,13 @@ data before the client's Finished. So a fatal alert about the handshake
 and the like), before any data from the server, fails the requests as a
 failure to connect: `` `Connect ``, not sent, counted among
 `connect_failures`. With ocaml-tls, the connection sees the alert, and
-names those that ocaml-tls 2.1.5 calls unknown, such as `unknown_ca`
-and `certificate_required`. With OpenSSL, the driver's reads raise
+names those that ocaml-tls 2.1.5 calls unknown, such as `unknown_ca` and
+`certificate_required`. With OpenSSL, the driver's reads raise
 `Handshake_refused`, from OpenSSL's reason for the error (the alert's
 number plus 1000) and the protocol's version. A server that closes the
-connection at once, without reading the request, makes TCP reset it,
-and the client may read the reset rather than the alert: the request
-then fails with `` `Failed ``, sent, which is true of its bytes, but says
+connection at once, without reading the request, makes TCP reset it, and
+the client may read the reset rather than the alert: the request then
+fails with `` `Failed ``, sent, which is true of its bytes, but says
 less. Against an OpenSSL server that did so on loopback, OpenSSL's
 client read the reset each time, and ocaml-tls's the alert.
 
@@ -846,21 +880,20 @@ OpenSSL against ocaml-tls.
 
 ### Drivers
 
-There is a package per concurrency library, `navette-eio`,
-`navette-lwt` and `navette-async`, whose library `httpc` gives a runner:
-sockets, timers, DNS. Their library `httpd` gives the server's driver,
-which shares the sockets and TLS with httpc.
-`navette-eio-ssl` and `navette-lwt-ssl` add OpenSSL, through eio-ssl and
-lwt_ssl. `Httpc_eio` makes its runner with a functor over a TLS, which
-`Httpc_eio_ssl` applies to eio-ssl, and `Httpc_lwt` the same, for
-lwt_ssl. `Httpc_async` has the same functor, but no
-`navette-async-ssl` applies it yet: async_ssl does not build with
-OpenSSL 4. eio-ssl's release needs Eio before
-1.4, so httpc pins its development version until the next release.
-`Httpc_lwt` works with OCaml 4.14, and ignores `SIGPIPE`, which Eio
-ignores itself: a write to a connection that the server closed must fail,
-not kill the program. `Httpc_async` works with OCaml 4.14 too, with
-Async v0.16, and with v0.17 on OCaml 5; Async's scheduler handles
+There is a package per concurrency library, `navette-eio`, `navette-lwt`
+and `navette-async`, whose library `httpc` gives a runner: sockets,
+timers, DNS. Their library `httpd` gives the server's driver, which
+shares the sockets and TLS with httpc. `navette-eio-ssl` and
+`navette-lwt-ssl` add OpenSSL, through eio-ssl and lwt_ssl. `Httpc_eio`
+makes its runner with a functor over a TLS, which `Httpc_eio_ssl`
+applies to eio-ssl, and `Httpc_lwt` the same, for lwt_ssl. `Httpc_async`
+has the same functor, but no `navette-async-ssl` applies it yet:
+async_ssl does not build with OpenSSL 4. eio-ssl's release needs Eio
+before 1.4, so httpc pins its development version until the next
+release. `Httpc_lwt` works with OCaml 4.14, and ignores `SIGPIPE`, which
+Eio ignores itself: a write to a connection that the server closed must
+fail, not kill the program. `Httpc_async` works with OCaml 4.14 too,
+with Async v0.16, and with v0.17 on OCaml 5; Async's scheduler handles
 `SIGPIPE` itself. JavaScript keeps `fetch`, which openapi-gen's JS
 backend already uses.
 
@@ -880,22 +913,22 @@ A caller's function, such as a handler or a body's `next`, may fail with
 a cancellation that is not its task's: it waited for a promise, or a
 fiber, that something else cancelled. In a background task, which nobody
 cancels, that is a failure as any other, for `on_error` or the request's
-error, and the runner's `catch_all` gives it to its handler. Let through,
-it would end the program with Lwt, by `Lwt.async_exception_hook`, and the
-whole switch with Eio. Eio can tell the two apart (`Fiber.check` fails
-only if the fiber itself is cancelled), so there `catch` does the same.
-Lwt cannot, so `catch` lets `Lwt.Canceled` through, for the callers'
-promises, and `catch_all` nothing. With Async, both are the same: a wait
-that `with_interrupt` stops never ends, so no handler sees the
-interrupt.
+error, and the runner's `catch_all` gives it to its handler. Let
+through, it would end the program with Lwt, by
+`Lwt.async_exception_hook`, and the whole switch with Eio. Eio can tell
+the two apart (`Fiber.check` fails only if the fiber itself is
+cancelled), so there `catch` does the same. Lwt cannot, so `catch` lets
+`Lwt.Canceled` through, for the callers' promises, and `catch_all`
+nothing. With Async, both are the same: a wait that `with_interrupt`
+stops never ends, so no handler sees the interrupt.
 
-eio-ssl waits for the socket's descriptor, then has OpenSSL read or write
-it by its number. If the connection closed meanwhile, that number could
-be another file's, whose bytes OpenSSL would take. So `Httpc_eio` and
-`Httpd_eio` hold the descriptor (`Eio_unix.Fd.use`) during a TLS's reads,
-writes and handshake: closing shuts the socket down, which wakes them,
-and the descriptor closes after the last. `Lwt_unix` and Async's `Fd`
-wake what waits for a descriptor when it closes.
+eio-ssl waits for the socket's descriptor, then has OpenSSL read or
+write it by its number. If the connection closed meanwhile, that number
+could be another file's, whose bytes OpenSSL would take. So `Httpc_eio`
+and `Httpd_eio` hold the descriptor (`Eio_unix.Fd.use`) during a TLS's
+reads, writes and handshake: closing shuts the socket down, which wakes
+them, and the descriptor closes after the last. `Lwt_unix` and Async's
+`Fd` wake what waits for a descriptor when it closes.
 
 The drivers resolve a host and connect to its addresses as RFC 8305 asks
 ("happy eyeballs"), with `Happy_eyeballs` in httpc, written once over
@@ -910,41 +943,41 @@ fails, and the first connection wins. An IPv6 address that does not
 answer thus costs a quarter of a second, not the connect timeout, and a
 slow answer for one family does not hold up the other. One difference
 with the RFC: IPv6 goes first, whatever the system's preference
-(`gai.conf`), which the two queries apart no longer give. The opam package
-happy-eyeballs does the same, but its versions since 2.0 are under the
-AGPL, which would bind the programs that use httpc.
+(`gai.conf`), which the two queries apart no longer give. The opam
+package happy-eyeballs does the same, but its versions since 2.0 are
+under the AGPL, which would bind the programs that use httpc.
 
-http URLs go in cleartext only to local addresses by default
-(`config.cleartext`): loopback and link-local ones, so that a URL
-written `http://` by mistake does not send an API key over the network
-in the clear, while a cloud's metadata server
+By default, http URLs only work for local addresses, that is, loopback
+and link-local ones (`config.cleartext`). This way, a URL written
+`http://` by mistake does not send an API key unencrypted over the
+network, while a cloud's metadata server
 (`http://metadata.google.internal`, 169.254.169.254), local servers and
 test servers stay reachable. The driver checks the addresses it
 resolved, so that a name cannot get around it, and leaves the others
 out. Through a proxy, the proxy must be local too, and the host, which
 the proxy resolves, local by its name: `localhost`, or a local address;
-https requests go through any proxy, in a tunnel. SOCKS5 follows the same
-rule, but for socks5://, whose host the client resolves: the address it
-gives the proxy must be local, as a direct connection's. An https://
-proxy need not be local, since the bytes go to it encrypted; the host
-still must be, by its name, as the proxy sends the request on in the
-clear. libcurl, Go and
-reqwest allow cleartext anywhere by default (reqwest has an
-`https_only` option); Android and iOS refuse it unless the application
-allows it. `Cleartext_anywhere` gives libcurl's behaviour, and
-`No_cleartext` refuses every http URL.
+https requests go through any proxy, in a tunnel. SOCKS5 follows the
+same rule, but for socks5://, whose host the client resolves: the
+address it gives the proxy must be local, as a direct connection's. An
+https:// proxy need not be local, since the bytes go to it encrypted;
+the host still must be, by its name, as the proxy sends the request on
+in the clear. libcurl, Go and reqwest allow cleartext anywhere by
+default (reqwest has an `https_only` option); Android and iOS refuse it
+unless the application allows it. `Cleartext_anywhere` gives libcurl's
+behaviour, and `No_cleartext` refuses every http URL.
 
-A TCP connection may end without TLS's closing message, and anyone on the
-path can end it so. A body with a length or chunks shows that it is cut, but
-one that lasts until the connection's end does not: that response fails.
-The other requests take it for the usual end, since many servers close idle
-connections so, and a request on one of them is still retried. ocaml-tls
-lets httpc see the two apart; eio-ssl gives the same end for both, so
-`Httpc_eio_ssl` asks OpenSSL again, and reports a cut (`Input_cut`).
+A TCP connection may end without TLS's closing message, and anyone on
+the path can end it so. A body with a length or chunks shows that it is
+cut, but one that lasts until the connection's end does not: that
+response fails. The other requests take it for the usual end, since many
+servers close idle connections so, and a request on one of them is still
+retried. ocaml-tls lets httpc see the two apart; eio-ssl gives the same
+end for both, so `Httpc_eio_ssl` asks OpenSSL again, and reports a cut
+(`Input_cut`).
 
 A server's `listen` ends when its socket is no longer a listening one
-(`EBADF`, `EINVAL`, `ENOTSOCK`). Any other error of `accept` may pass: no
-descriptor left (`EMFILE`), no memory, or a network error of the new
+(`EBADF`, `EINVAL`, `ENOTSOCK`). Any other error of `accept` may pass:
+no descriptor left (`EMFILE`), no memory, or a network error of the new
 connection, which Linux reports there. It goes to `on_error`, and the
 loop goes on 50 ms later, so that an error that stays does not keep the
 processor busy. A connection that its client gave up before `accept` is
@@ -956,14 +989,14 @@ if the peer reads nothing, and then TCP's end.
 
 ### The server
 
-httpd is built as httpc is. `Httpd.Connection`, private, is a
-connection without I/O, with the same two loops as httpc's: TLS from
-`Tls.Engine`, then httpun's or h2's server connection. Over TLS, ALPN
-chooses the protocol; in clear, the first bytes do: HTTP/2's preface
-(`PRI * HTTP/2.0`) means HTTP/2 by prior knowledge, anything else
-HTTP/1.1. `Httpd.Server.Make` runs it over a runner, whose signature,
-`Navette_wire.Runner.S`, httpc's `RUNNER` includes: httpd needs no way
-to connect, since the driver accepts the connections.
+httpd is built as httpc is. `Httpd.Connection`, private, is a connection
+without I/O, with the same two loops as httpc's: TLS from `Tls.Engine`,
+then httpun's or h2's server connection. Over TLS, ALPN chooses the
+protocol. Without TLS, the first bytes do: `PRI * HTTP/2.0`, the text
+that starts every HTTP/2 connection, means HTTP/2, and anything else
+means HTTP/1.1. `Httpd.Server.Make` runs it over a runner, whose
+signature, `Navette_wire.Runner.S`, httpc's `RUNNER` includes: httpd
+needs no way to connect, since the driver accepts the connections.
 
 A handler gets the request's head, and its body as a reader; it returns
 a response whose body is a string or a stream. The server asks the
@@ -979,22 +1012,33 @@ socket buffers, or by HTTP/2's windows, 1 MiB for each stream and 4 MiB
 for the connection by default: the tests measure both, through pipes in
 memory with buffers of 64 KiB.
 
-The connection's window bounds what bodies that nobody reads hold, at
-4 MiB a connection, where the streams' windows alone allowed 100 MiB
-(100 streams). The cost is that such bodies can hold the window that a
-handler which reads waits for. The server does not end them for that
-alone: a handler that answers after a while without reading a small
-body is honest, and its stream would lose the response with it. It ends
-them when a read has waited `read_timeout`, the bodies that nobody has
-read for as long leave less than a stream's window free, and only as
-many as it takes to free it, the largest first; the read then waits
-again. h2 gives the connection's window back as handlers read, once
-half of it, up to 1 MiB, has been read, and when a stream ends, for what
-its body still held: the free part must be at least that much too, or
-the reader would read what comes and the window would never open. A
-request ended so gets a 500 if its handler has not answered yet, and
-loses its response otherwise. The random test's clients follow the
-connection's window, which it picks as small as 64 KiB.
+The connection's window limits the memory that unread bodies can use, to
+4 MiB for each connection. With only the limit of each stream, 100
+streams could use 100 MiB.
+
+The cost is that unread bodies can fill the window while another handler
+waits to read its own. The server does not end their requests just for
+that: a handler may answer after a while without reading a small body,
+and ending the request would lose its response. The server ends some of
+them only when all of these are true:
+
+- a read has waited for `read_timeout`;
+- these bodies have not been read for as long;
+- the free part of the window is smaller than a stream's window.
+
+It starts with the largest body, and ends only as many requests as it
+takes to free that much. The read then waits again. A request ended this
+way gets a 500 if its handler has not answered yet, and loses its
+response otherwise.
+
+There is one more condition on the free part, because of h2. h2 lets the
+client send more once handlers have read half of the window, up to 1
+MiB, and when a stream ends, for the bytes that its body still held. So
+the free part must be at least that large too. Otherwise, the reader
+would read what comes, and the window would never open again.
+
+The clients of the random test respect the connection's window, which
+the test makes as small as 64 KiB.
 
 Each runtime's package holds the server's driver next to the client's:
 `navette-eio.httpd` (`Httpd_eio`), `navette-lwt.httpd` and
@@ -1016,83 +1060,91 @@ closes the connection, which httpun would otherwise keep open, waiting
 for the rest of a body that nobody reads.
 
 A client that ends its side may be done sending, or gone, and the server
-cannot tell which short of writing to it. A response that goes on writing
-finds out, but one whose stream waits for its next piece, as one of
-server-sent events does between two events, would keep the connection,
-and its place among `max_connections`, until the next event, hours later
-perhaps. So once the client's side has ended, a stream that gives nothing
-for a second (from the end, or from the server's asking for the piece if
-the end came first) ends the request as if the client had left: the
-server stops waiting for it, calls its `release`, and closes the
-connection. The stream's `next` is called in a task of its own, so that
-its wait can end without it. Go's server goes further: the end of the
-client's side cancels the request's context at once. The second lets a
-stream that gives its pieces as it reads them, such as a file's, still
-reach a client that only ended its side. Over HTTP/2, the server always
-reads; over HTTP/1.1, it reads during a response for this, once the
-request's body has ended, and stops at the first byte of the next
-request, which waits in its buffer. A client that vanishes without a
-word, such as a laptop put to sleep, sends no end: a stream that may stay
-quiet should send something every few seconds, so that a write tells.
+cannot tell which short of writing to it. A response that goes on
+writing finds out, but one whose stream waits for its next piece, as one
+of server-sent events does between two events, would keep the
+connection, and its place among `max_connections`, until the next event,
+hours later perhaps. So once the client's side has ended, a stream that
+gives nothing for a second (from the end, or from the server's asking
+for the piece if the end came first) ends the request as if the client
+had left: the server stops waiting for it, calls its `release`, and
+closes the connection. The stream's `next` is called in a task of its
+own, so that its wait can end without it. Go's server goes further: the
+end of the client's side cancels the request's context at once. The
+second lets a stream that gives its pieces as it reads them, such as a
+file's, still reach a client that only ended its side. Over HTTP/2, the
+server always reads; over HTTP/1.1, it reads during a response for this,
+once the request's body has ended, and stops at the first byte of the
+next request, which waits in its buffer. A client that vanishes without
+a word, such as a laptop put to sleep, sends no end: a stream that may
+stay quiet should send something every few seconds, so that a write
+tells.
 
-A server faces clients that it does not trust, so each phase has a
-limit (`config`): the TLS handshake and a request's head, the wait for
-the next request, each read of a request's body, each write. With
-OpenSSL, the driver does the handshake, and tells the server when it
-started, so that the handshake and the first head share their time. These
-limits are for each step: a client that reads a few bytes now and then
-keeps a response going for long, and `server.mli` says what is left to a
-proxy in front, or to the handler. The server
-takes at most `max_connections` connections at once. Over HTTP/2, token
-buckets bound the resets and the control frames that a connection may
-send, as in the "rapid reset" and flood attacks; a client that goes over
-gets a GOAWAY with ENHANCE_YOUR_CALM, and is disconnected.
+A server faces clients that it does not trust, so each phase has a limit
+(`config`): the TLS handshake and a request's head, the wait for the
+next request, each read of a request's body, each write. With OpenSSL,
+the driver does the handshake, and tells the server when it started, so
+that the handshake and the first head share their time. These limits are
+for each step: a client that reads a few bytes now and then keeps a
+response going for long, and `server.mli` says what is left to a proxy
+in front, or to the handler. The server takes at most `max_connections`
+connections at once. Over HTTP/2, token buckets bound the resets and the
+control frames that a connection may send, as in the "rapid reset" and
+flood attacks; a client that goes over gets a GOAWAY with
+ENHANCE_YOUR_CALM, and is disconnected.
 
-What a client can make the server do is bounded too. A reset frees the
-stream's slot in h2 while the handler still runs, and a client can cause
-one without a RST_STREAM, with a wrong frame ("MadeYouReset"): these
-cost it the same, and the server runs at most `max_concurrent_streams`
-handlers at once for a connection, the other requests waiting for one to
-end. The server's own resets are not the client's errors: a handler that
-answers 413 without reading an upload has the stream reset, and the DATA
-frames that were on their way arrive after it. h2 remembers the last 1024
-streams that it reset while the client could still send, with what their
-window allowed: DATA within that only goes back to the connection's
-window, and only DATA past it, or on a stream that the client never
-opened, counts against the client. A small block of HPACK can stand for megabytes of headers, so the
-decoder has a limit, which the server advertises; past it, the request
-gets a 431 response, and the block is still decoded to its end, for the
-table to stay right. While a write waits, the server stops reading once
-the output that piles up behind it passes 256 KiB. And a client may keep
-its window shut: a response that it holds back has `write_timeout` to
-make progress. The deadlines of all the streams share the connection's
-one timer: those of a kind last the same time, so that a queue keeps them
-in order.
+The server also limits the work and the memory that a client can cost:
 
-httpun reads one request at a time (`stop_between_requests`), so that the
-server sees each head before httpun does, even one that comes in the same
-bytes as the end of a body, and applies the limits on its size and its
-time. The bytes of the next request wait in the server's buffer.
+- **Handlers.** When a stream is reset, h2 accepts a new one in its
+  place, but the handler of the first still runs. So the server runs at
+  most `max_concurrent_streams` handlers at once for a connection, and
+  the other requests wait for one to end. A client can also cause a
+  reset without sending `RST_STREAM`, with an invalid frame (the
+  "MadeYouReset" attack). These resets count in the same limit as the
+  client's own.
+- **Resets that are not the client's fault.** When a handler answers 413
+  without reading an upload, the server resets the stream, and `DATA`
+  frames that were on their way arrive after that. h2 remembers the last
+  1024 streams that it reset while the client could still send, and how
+  much their window allowed. `DATA` within that amount is only given
+  back to the connection's window. `DATA` past it, or on a stream that
+  the client never opened, counts against the client.
+- **Headers.** A small block of HPACK can stand for megabytes of
+  headers. The decoder has a limit, which the server announces to the
+  client. Past it, the request gets a 431 response. The block is still
+  decoded to its end, to keep HPACK's table correct.
+- **Output.** While a write waits, the server stops reading once 256 KiB
+  of output are waiting behind it. If the client keeps its window shut,
+  the response must make progress within `write_timeout`.
+
+All the streams of a connection share one timer for their time limits.
+Limits of the same kind have the same duration, so a queue keeps them in
+order.
+
+httpun reads one request at a time (`stop_between_requests`), so that
+the server sees each head before httpun does, even one that comes in the
+same bytes as the end of a body, and applies the limits on its size and
+its time. The bytes of the next request wait in the server's buffer.
 
 Over HTTP/2, a request whose `Host` is not its `:authority` gets a 400
-response: a proxy may have let it in by the one, and the handler would read
-the other. httpun and h2 refuse only what would break the framing (CR, LF,
-NUL), so the server checks the rest of RFC 9112 §3 and RFC 9113 §8.3.1:
-a method that is a token, a target in one of the four forms, in visible
-ASCII and without a fragment, a `Host` without a user, a path or a query.
-A handler may then build a log line, a redirect or a request to a backend
-from these strings. The absolute form, which a client sends to a proxy,
-reaches the handler as its path and query, with the URL's host as `Host`:
-the target's host wins (RFC 9112 §3.2.2), and a check of `Host` would
-otherwise pass for a request about another host.
+response: a proxy may have let it in by the one, and the handler would
+read the other. httpun and h2 refuse only what would break the framing
+(CR, LF, NUL), so the server checks the rest of RFC 9112 §3 and RFC 9113
+§8.3.1: a method that is a token, a target in one of the four forms, in
+visible ASCII and without a fragment, a `Host` without a user, a path or
+a query. A handler may then build a log line, a redirect or a request to
+a backend from these strings. The absolute form, which a client sends to
+a proxy, reaches the handler as its path and query, with the URL's host
+as `Host`: the target's host wins (RFC 9112 §3.2.2), and a check of
+`Host` would otherwise pass for a request about another host.
 
-A socket closed with bytes not read, or before those on their way, resets
-the connection, and the client may lose the end of the response. So when
-the client may still be sending, the server only ends its output
+A socket closed with bytes not read, or before those on their way,
+resets the connection, and the client may lose the end of the response.
+So when the client may still be sending, the server only ends its output
 (`shutdown_write`), and drops what comes until the client closes, for a
-limited time: after a response that comes before the end of the request's
-body, after a 400, and at the end of an HTTP/2 connection, where
-WINDOW_UPDATE frames are always on their way.
+limited time: after a response that comes before the end of the
+request's body, after a 400, and at the end of an HTTP/2 connection,
+where WINDOW_UPDATE frames are always on their way.
 
 `test/httpd/test_httpd_limits.ml` has each of these cases, and
 `test_httpd_random.ml` runs clients and handlers drawn at random, as
@@ -1112,9 +1164,9 @@ once decoded, so that `/%61dmin` does not get around the middleware of
 `/admin`, and a scope's middleware is applied once, when the routes are
 compiled, so that it can keep a state, such as a rate limiter's. A path
 under a scope that no route takes is not found through the scope's
-middleware: a scope with authentication then guards its whole prefix, and
-does not tell a client without credentials which of its paths exist; a
-rate limiter or a logger sees those requests too.
+middleware: a scope with authentication then guards its whole prefix,
+and does not tell a client without credentials which of its paths exist;
+a rate limiter or a logger sees those requests too.
 
 `navette-ws` checks the `Origin` of a handshake: by default, a page may
 open a WebSocket only to its own host. A browser lets any page open one
@@ -1147,10 +1199,11 @@ module Session = Httpc_session.Make (Httpc_eio)
 A program writes that line once. The drivers do not depend on the
 session, and stay small. Its choices:
 
-- **Scoped.** `request` takes the function that reads the response, as
-  `with_response` does, so that every body is released: those of the
-  redirects, which the session drops, and the last, whatever happens.
-  `send` returns the response instead, as httpc's `send` does.
+- **Connections are always freed.** `request` takes the function that
+reads the response, as `with_response` does, so that every body is
+released: those of the redirects, which the session drops, and the last,
+whatever happens. `send` returns the response instead, as httpc's `send`
+does.
 - **A status is not an error.** A 404 is a response; `get_string` gives
   the status with the body.
 - **Relative URLs** join `base_url`, with `Url.resolve`, and `query`
@@ -1197,28 +1250,28 @@ session, and stay small. Its choices:
 
 httpc and its layers support signers, and provide none. A signer, such
 as AWS's SigV4, belongs with the SDK that needs it, the Smithy runtime
-for AWS for instance. What it is owed is a request that goes on the wire
-as it was signed, and a place to sign.
+for AWS for instance. A signer needs two things from httpc: a place to
+sign, and a request that is then sent exactly as it was signed.
 
-SigV4 is the case to design for. It signs a canonical form of the
-request: the method, the path, the query, some headers and the hash of
-the body. The server rebuilds that form from the bytes it receives. Any
-byte that changes between the signer and the wire, a path normalized, a
-query re-encoded, a header trimmed, or added and signed, breaks the
-signature. So the signer runs last, on the request exactly as it will
-be sent, and nothing after it touches what it signed.
+SigV4 has the strictest requirements, so it guided the design. It signs
+a canonical form of the request: the method, the path, the query, some
+headers and the hash of the body. The server rebuilds that form from the
+bytes it receives. If any signed byte changes before the request is
+sent, the signature is not valid. This happens if the path is
+normalized, the query re-encoded, or a header trimmed. So the signer
+runs last, on the request exactly as it will be sent, and nothing after
+it touches what it signed.
 
 httpc sends a request as it is given, and lists the few headers that it
 adds or replaces (the section "What is sent" of `Client`'s
-documentation); the tests check the bytes on the wire, over HTTP/1.1
-and HTTP/2. A path keeps its `./`,
-`//` and `%2F`, which an S3 key may hold. (curl, by contrast, squashes
-`/./` and `/../` unless `CURLOPT_PATH_AS_IS` is set, which the runners'
-curl backend must then do.) The vocabulary gives a signer the same
-reading of a URL as httpc's, since `Url` is httpc's parser, and
-`Pct.unreserved`, which is SigV4's `UriEncode`, with `Query.decode` to
-put a query in its canonical form. Nothing in it knows a signature
-algorithm, and it stays free of crypto.
+documentation); the tests check the bytes on the wire, over HTTP/1.1 and
+HTTP/2. A path keeps its `./`, `//` and `%2F`, which an S3 key may hold.
+(curl, by contrast, squashes `/./` and `/../` unless
+`CURLOPT_PATH_AS_IS` is set, which the runners' curl backend must then
+do.) `navette-kit` gives a signer the same reading of a URL as httpc's,
+since `Url` is httpc's parser, and `Pct.unreserved`, which is SigV4's
+`UriEncode`, with `Query.decode` to put a query in its canonical form.
+Nothing in it knows a signature algorithm, and it stays free of crypto.
 
 A signature holds the time and the host, and expires. Signing is
 therefore a step of each attempt, not of the request: after a redirect,
@@ -1262,9 +1315,9 @@ every runner of openapi-gen passes, it has the outcomes of the others.
 It replaced the three backends, one per runner, that the first glue
 was. It is on openapi-gen's `httpc` branch, until httpc is released.
 
-httpc becomes the runners' default only once it has earned it: h2spec,
-an HTTP/1.1 conformance corpus, fuzzed parsers, and long runs of the
-SDKs' checks next to libcurl.
+httpc will become the runners' default only after enough testing:
+h2spec, a corpus of HTTP/1.1 conformance cases, fuzzing of the parsers,
+and long runs of the SDKs' checks, compared with libcurl.
 
 The runners' redirect rules, their reading of `Retry-After` and HTTP
 dates, and their reading of `Link` for pagination are `navette-kit`'s,

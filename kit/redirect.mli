@@ -1,8 +1,9 @@
 (** HTTP redirect rules (RFC 9110 §15.4).
 
-    Pure decision functions shared by sessions and custom runners: computes
-    the next request (method, resolved target URL, sanitized headers and
-    body) without doing any I/O. *)
+    {!next} says which request to send after a redirect, and removes from it
+    what the new server must not see. It sends nothing itself.
+
+    An origin is a scheme, a host and a port. *)
 
 type 'body request = {
   meth : Method.t;
@@ -14,16 +15,16 @@ type 'body request = {
 type policy = {
   max : int;  (** Maximum number of redirects to follow (default [5]). *)
   credentials : string list;
-      (** Lowercase substrings of header names stripped when redirecting
-          across origins. Defaults to {!default_credentials} (matching
-          httpc's [sensitive_headers]). *)
+      (** Which headers contain credentials: those whose name, in lowercase,
+          contains one of these strings. They are not sent to another origin.
+          The default is {!default_credentials}, the same as httpc's
+          [sensitive_headers]. *)
   cross_origin_body : bool;
-      (** Whether a redirect to another origin may carry the request's
-          body (default [false]). A body often holds a secret, such as an
-          OAuth client secret or a password in a form, and a redirect
-          names its target: a wrong host name, or a server that redirects
-          elsewhere, would get it. Browsers and curl send it again on
-          [307] and [308]; set this to do the same. *)
+      (** Whether a redirect may send the request's body to another origin.
+          [false] by default, because a body often contains a secret, such as a
+          password in a form, and any server that you reach by mistake could
+          redirect it elsewhere. Browsers and curl do send the body again after
+          a [307] or a [308]. Set this to [true] to do the same. *)
 }
 
 val default_credentials : string list
@@ -50,28 +51,30 @@ val next :
   ( 'b request option,
     [ `Downgrade | `Bad_location of string | `Cross_origin_body ] )
   result
-(** [next policy req ~status ~headers] decides the next request after a
-    response:
-    - Returns [Ok None] when [status] is not a redirect or has no [Location]
-      header.
-    - Returns [Error `Downgrade] when [req.url] is [https://] and the
-      resolved target is [http://]: always, since the request, the URL and
-      the response would then go in clear. A program that must follow one
-      reads the [Location] itself.
-    - Returns [Error (`Bad_location loc)] when [Location] cannot be resolved
-      to a valid [http] or [https] URL.
-    - On [303] (but after a [GET] or [HEAD]), switches method to [`GET],
-      drops [body] and body-describing headers ([Content-Length],
+(** [next policy req ~status ~headers] is the request to send after the response
+    to [req], given the status and the headers of this response.
+
+    It is [Ok None] if the response is not a redirect, or has no [Location]
+    header. Otherwise, the new request is made as follows:
+
+    - After a [303], unless the method was [GET] or [HEAD], it becomes [`GET].
+      The body is dropped, with the headers that describe it ([Content-Length],
       [Content-Type], [Content-Encoding], [Content-Language],
-      [Content-Location], [Content-Range], [Transfer-Encoding]).
-    - Otherwise, preserves method and body, after a [301] or [302] too.
-      Browsers turn a [POST] into a [GET] there, but for an API, a [POST]
-      that became a [GET] may succeed without doing what was asked, and
-      GitHub's API asks that the request be sent again as it was.
-    - Returns [Error `Cross_origin_body] when the next request would carry
-      a body ([body] is not [None]) to another origin, unless
-      [policy.cross_origin_body]. After a [303], which drops the body,
-      the redirect is followed.
-    - Across origins ({!Url.same_origin} is [false]), strips any header whose
-      lowercase name contains one of [policy.credentials], and strips [Host].
-    - Always strips [Host] when the target authority changes. *)
+      [Content-Location], [Content-Range] and [Transfer-Encoding]).
+    - After any other redirect, the method and the body stay the same. Browsers
+      change a [POST] into a [GET] after a [301] or a [302]. But with an API,
+      the [GET] could succeed without doing what the [POST] asked for, and
+      GitHub's API requires the same request to be sent again.
+    - To another origin ({!Url.same_origin}), the headers that contain
+      credentials are removed.
+    - [Host] is removed when the host or the port changes.
+
+    These redirects are refused:
+
+    - [Error `Downgrade]: from [https://] to [http://]. The request and the
+      response would no longer be encrypted. No setting allows it. A program
+      that must follow such a redirect can read [Location] itself.
+    - [Error (`Bad_location loc)]: [Location] does not give a valid [http] or
+      [https] URL.
+    - [Error `Cross_origin_body]: the request would send its body to another
+      origin, and [policy.cross_origin_body] is [false]. *)

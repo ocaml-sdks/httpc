@@ -2,7 +2,7 @@
 opam-version: "2.0"
 synopsis: "The HTTP client httpc and server httpd on Lwt"
 description:
-  "The libraries navette-lwt.httpc (Httpc_lwt) and navette-lwt.httpd (Httpd_lwt) run httpc and httpd with Lwt on Lwt_unix's sockets and clock, with TLS through ocaml-tls."
+  "The HTTP client httpc and the HTTP server httpd for programs that use Lwt, with ocaml-tls for TLS. The libraries are navette-lwt.httpc (Httpc_lwt) and navette-lwt.httpd (Httpd_lwt)."
 maintainer: ["Jérôme Vouillon <jerome.vouillon@gmail.com>"]
 authors: ["Jérôme Vouillon"]
 license: "ISC"

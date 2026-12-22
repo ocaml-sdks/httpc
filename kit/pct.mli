@@ -1,4 +1,5 @@
-(** Percent-encoding (RFC 3986 §2.1) with explicit character sets.
+(** Percent-encoding (RFC 3986 §2.1). Which characters to encode depends on the
+    part of the URL, so you choose a {!set} of characters to keep.
 
     Characters outside the chosen {!set} are encoded as uppercase [%XX]. *)
 
@@ -13,7 +14,8 @@ val unreserved : set
     Matches AWS SigV4's [UriEncode]. *)
 
 val path_segment : set
-(** RFC 3986 [pchar] (without ['%']): unreserved, sub-delims, [':'] and ['@']. *)
+(** RFC 3986 [pchar] (without ['%']): unreserved, sub-delims, [':'] and
+    ['@']. *)
 
 val query_value : set
 (** Characters safe unencoded in a query value: unreserved plus [':'], ['@'],

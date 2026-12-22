@@ -1,14 +1,15 @@
-(** Absolute http and https URLs, read to send a request, or to read the
-    target of one that came in absolute form. A URL is not printed back
-    from its parts: the target is kept as it was written.
+(** Absolute http and https URLs.
 
-    URLs are plain strings so that percent-encoding is never normalized behind
-    the caller's back (e.g. for signed requests) and {!Navette_kit} has no
-    external dependencies. Callers using the [uri] opam package can pass
-    [Uri.to_string u] (without [userinfo], which {!parse} refuses) and parse
-    results back with [Uri.of_string] (note that a server target starting with
-    ["//"] is treated as a scheme-relative host by [Uri.of_string]; use
-    {!Query} for server targets). *)
+    URLs are plain strings. {!parse} reads the parts of a URL, but nothing here
+    builds a URL back from its parts, because the result could be written
+    differently. A signed request, for instance, needs its URL to stay exactly
+    as it was.
+
+    If you use the [uri] package, pass [Uri.to_string u], without a user or a
+    password, which {!parse} refuses. Do not use [Uri.of_string] on the target
+    of a request that a server received: if it starts with ["//"], [Uri] takes
+    the first part of the path for a host. Use {!Query.split_target} and
+    {!Query.of_target} instead. *)
 
 type t = {
   https : bool;
@@ -45,29 +46,27 @@ val origin : string -> (string * string * int) option
     not a valid http or https URL. *)
 
 val same_origin : string -> string -> bool
-(** Whether two URLs share the same scheme, host and port. [false] if either
-    URL is invalid. *)
+(** Whether two URLs have the same scheme, host and port. [false] if one of them
+    is not valid. *)
 
 val resolve : base:string -> string -> string option
-(** [resolve ~base ref] resolves a URI reference [ref] (such as a [Location]
-    header or a relative path against a session's base URL) against an
-    absolute http or https [base] URL, following RFC 3986 §5.2. Returns
-    [None] if [base] is invalid or the resolved URL is not a valid http or
-    https URL. Preserves percent-encoding without re-encoding. *)
+(** [resolve ~base ref] is the absolute URL that [ref] means when it appears in
+    the page or the response at [base] (RFC 3986 §5.2). [ref] can be a relative
+    path or a whole URL, such as the value of a [Location] header.
+    Percent-encoding is left as it is. The result is [None] if [base] or the
+    result is not a valid http or https URL. *)
 
 val secret_params : string list
-(** Query parameters that commonly carry credentials: [key], [api_key],
-    [apikey], [access_token], [token], [upload_id], [signature], [sig],
-    AWS's and Google's signed-URL parameters ([x-amz-signature],
-    [x-amz-credential], [x-amz-security-token], [x-goog-signature],
-    [x-goog-credential]), [client_secret], [password], [secret],
-    [api-key], [auth], [jwt], and OAuth's [code], [refresh_token] and
-    [id_token]. *)
+(** The names of query parameters that often contain a secret: [key], [api_key],
+    [apikey], [access_token], [token], [upload_id], [signature], [sig], AWS's
+    and Google's signed-URL parameters ([x-amz-signature], [x-amz-credential],
+    [x-amz-security-token], [x-goog-signature], [x-goog-credential]),
+    [client_secret], [password], [secret], [api-key], [auth], [jwt], and OAuth's
+    [code], [refresh_token] and [id_token]. *)
 
 val redact : ?params:string list -> string -> string
-(** [redact url] is [url] for a log: the userinfo of its authority
-    ([user:password\@]) replaced by [REDACTED], and so are the values of the
-    parameters named in [params] (by default {!secret_params}), compared in
-    any case after percent-decoding, in the query and in the fragment,
-    separated by [&] or [;]. It works on the text, so
-    that a URL that does not parse is redacted too. *)
+(** [redact url] is [url] without its secrets, for a log. [REDACTED] replaces
+    the user and the password, and the values of the parameters named in
+    [params] ({!secret_params} by default), in the query and in the fragment.
+    The names are compared in any case, once percent-decoded. This also works on
+    a URL that is not valid. *)

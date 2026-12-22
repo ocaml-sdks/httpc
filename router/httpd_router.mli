@@ -1,20 +1,20 @@
-(** High-level HTTP routing, request/response helpers, and composable
-    middleware over any {!Httpd.Server.S} driver.
+(** Routes, middleware, and helpers for requests and responses, for httpd.
 
-    Instantiate once for your runtime:
+    The router works with any driver. Apply {!Make} once, to yours:
 
     {[
       module App = Httpd_router.Make (Httpd_eio)
     ]}
 
-    Server counterpart to [Httpc_session], built from {!Navette_kit}. *)
+    You give {!Make.to_handler} a list of routes, and it returns a handler for
+    the server. Each route has a method, a path, and a function that answers the
+    request. *)
 
 module Make (S : Httpd.Server.S) : sig
-  (** Request context and parsing helpers. *)
+  (** Functions that read a request. *)
   module Req : sig
     type t
-    (** A matched request carrying its raw {!S.request} and extracted path
-        parameters. *)
+    (** A request, with the parameters found in its path. *)
 
     val of_request : ?params:(string * string) list -> S.request -> t
     val raw : t -> S.request
@@ -22,11 +22,12 @@ module Make (S : Httpd.Server.S) : sig
     val target : t -> string
 
     val path : t -> string
-    (** The request path without its query string, nor the scheme and host of a
-        target in absolute form. *)
+    (** The path of the request, without the query. If the client sent a whole
+        URL, the scheme and the host are left out too. *)
 
     val params : t -> (string * string) list
-    (** Extracted path parameters ([:name] and [*wildcard]). *)
+    (** The parameters found in the path, from [:name] and [*wildcard] (see
+        {!val-route}). *)
 
     val param : t -> string -> string option
     val query_params : t -> (string * string) list
@@ -41,7 +42,8 @@ module Make (S : Httpd.Server.S) : sig
     val basic_auth : t -> (string * string) option
 
     val body_string : ?max:int -> t -> (string, Httpd.Server.error) result S.io
-    (** Reads the full request body up to [max] bytes (default 1 MiB). *)
+    (** The whole body. It fails if the body is larger than [max] bytes (1 MiB
+        by default). *)
 
     val body_form :
       ?max:int ->
@@ -50,8 +52,9 @@ module Make (S : Httpd.Server.S) : sig
         [ `Body of Httpd.Server.error | `Bad_media_type | `Malformed ] )
       result
       S.io
-    (** Checks that [Content-Type] is [application/x-www-form-urlencoded],
-        reads the body up to [max] bytes (default 1 MiB), and decodes it. *)
+    (** The fields of an HTML form. It fails if the [Content-Type] is not
+        [application/x-www-form-urlencoded], or if the body is larger than [max]
+        bytes (1 MiB by default). *)
 
     val body_multipart :
       ?max:int ->
@@ -61,12 +64,12 @@ module Make (S : Httpd.Server.S) : sig
       )
       result
       S.io
-    (** Checks that [Content-Type] is [multipart/*] with a valid boundary,
-        reads the body up to [max] bytes (default 10 MiB), and parses the
-        parts. *)
+    (** The parts of a multipart body, such as a form with files. It fails if
+        the [Content-Type] is not [multipart/*] with a valid boundary, or if the
+        body is larger than [max] bytes (10 MiB by default). *)
   end
 
-  (** Response builders and header helpers. *)
+  (** Functions that build and change responses. *)
   module Resp : sig
     val text :
       ?status:int -> ?headers:Navette_kit.Headers.t -> string -> S.response
@@ -89,9 +92,9 @@ module Make (S : Httpd.Server.S) : sig
 
     val redirect :
       ?status:int -> ?headers:Navette_kit.Headers.t -> string -> S.response
-    (** [redirect ?status location] returns a redirect response (default
-        status [302]) with a [Location] header. Raises [Invalid_argument] if
-        [location] is not a valid header value. *)
+    (** [redirect location] is a redirect to [location], with the status [302]
+        by default. Raises [Invalid_argument] if [location] is not a valid
+        header value. *)
 
     val not_found :
       ?headers:Navette_kit.Headers.t -> ?body:string -> unit -> S.response
@@ -103,11 +106,12 @@ module Make (S : Httpd.Server.S) : sig
       S.response
 
     val with_header : string -> string -> S.response -> S.response
-    (** Replaces any header of the same name (case-insensitively) or appends
-        it. *)
+    (** [with_header name value resp] sets a header. It replaces those of the
+        same name, in any case. *)
 
     val add_header : string -> string -> S.response -> S.response
-    (** Appends a header without removing existing ones of the same name. *)
+    (** [add_header name value resp] adds a header, and keeps those of the same
+        name. *)
 
     val with_cookie :
       ?max_age:int ->
@@ -131,30 +135,31 @@ module Make (S : Httpd.Server.S) : sig
       string ->
       S.response ->
       S.response
-    (** Expires [name] immediately with [Max-Age=0] and
-        [Expires=Thu, 01 Jan 1970 00:00:00 GMT]. Pass matching [domain],
-        [path], [secure], and [same_site] attributes when clearing cookies set
-        with those attributes (e.g. [__Host-]/[__Secure-] or
-        [SameSite=None]). *)
+    (** [clear_cookie name resp] asks the client to delete the cookie [name].
+        Give the same [domain], [path], [secure] and [same_site] as when the
+        cookie was set. Otherwise, the browser may keep it. *)
 
     val with_content_disposition : string -> S.response -> S.response
     val with_etag : string -> S.response -> S.response
     val with_links : Navette_kit.Link.t list -> S.response -> S.response
   end
 
-  (** Composable [S.handler -> S.handler] middleware. *)
+  (** Middleware: functions that take a handler and return another one, to add
+      something to it. *)
   module Middleware : sig
     type t = S.handler -> S.handler
 
     val apply : t list -> S.handler -> S.handler
-    (** [apply [m1; m2] h] is [m1 (m2 h)] ([m1] runs outermost). *)
+    (** [apply [m1; m2] h] is [m1 (m2 h)]: [m1] sees the request first, and the
+        response last. *)
 
     val compress :
       ?level:int -> ?min_size:int -> ?encoders:Httpd.Server.encoder list -> t
-    (** Wraps {!S.compress}. *)
+    (** Compresses the responses, with {!S.compress}. *)
 
     val default_headers : Navette_kit.Headers.t -> t
-    (** Appends default response headers not already set by the handler. *)
+    (** Adds these headers to each response, except those that the handler has
+        already set. *)
 
     val cors :
       ?origins:[ `Any | `List of string list ] ->
@@ -165,78 +170,90 @@ module Make (S : Httpd.Server.S) : sig
       ?max_age:int ->
       unit ->
       t
-    (** CORS middleware handling preflight [OPTIONS] requests and adding
-        [Access-Control-*] and [Vary] headers. Raises [Invalid_argument] if
-        [credentials] is [true] with [origins = `Any] (supply an explicit
-        [`List] allowlist instead). *)
+    (** Lets web pages from other origins use the server (CORS). It answers the
+        [OPTIONS] requests that browsers send first, and adds the
+        [Access-Control-*] and [Vary] headers. With [credentials], you must list
+        the origins: [cors] raises [Invalid_argument] if [credentials] is [true]
+        and [origins] is [`Any]. *)
 
     val basic_auth :
       realm:string -> check:(user:string -> password:string -> bool S.io) -> t
-    (** Requires valid HTTP Basic credentials; responds [401 Unauthorized]
-        with [WWW-Authenticate: Basic realm="..."] otherwise. Compare
-        passwords in [check] with {!Navette_kit.Auth.constant_time_equal}.
-        Raises [Invalid_argument] if [realm] is not a valid header value. *)
-
-    val bearer_auth : ?realm:string -> check:(string -> bool S.io) -> t
-    (** Requires a valid Bearer token; responds [401 Unauthorized] with
-        [WWW-Authenticate: Bearer ...] otherwise. Compare tokens in [check]
-        with {!Navette_kit.Auth.constant_time_equal}. Raises
+    (** Accepts only the requests whose user and password pass [check] (Basic
+        authentication). The others get a [401 Unauthorized]. In [check],
+        compare passwords with {!Navette_kit.Auth.constant_time_equal}, so that
+        the time taken does not reveal how much of a guess is right. Raises
         [Invalid_argument] if [realm] is not a valid header value. *)
 
+    val bearer_auth : ?realm:string -> check:(string -> bool S.io) -> t
+    (** Accepts only the requests whose Bearer token passes [check]. The others
+        get a [401 Unauthorized]. In [check], compare tokens with
+        {!Navette_kit.Auth.constant_time_equal}. Raises [Invalid_argument] if
+        [realm] is not a valid header value. *)
+
     val recover : (S.request -> exn -> S.response S.io) -> t
-    (** Catches exceptions raised by the inner handler and converts them
-        into a response. Fatal runtime exceptions ([Out_of_memory],
-        [Stack_overflow]) and driver cancellation exceptions are re-raised. *)
+    (** [recover f] calls [f] when the handler raises an exception, and sends
+        the response that [f] returns. It does not catch [Out_of_memory],
+        [Stack_overflow], or the exceptions that the driver uses for
+        cancellation. *)
 
     val max_body_size : int -> t
-    (** Rejects requests whose [Content-Length] exceeds the limit with
-        [413 Payload Too Large], and installs a byte limit on the request
-        body via {!S.Body.set_limit} so chunked and HTTP/2 bodies without
-        [Content-Length] also fail with [`Too_large] once exceeded. Raises
-        [Invalid_argument] if negative. *)
+    (** [max_body_size n] limits the bodies of requests to [n] bytes. A request
+        whose [Content-Length] is larger gets a [413 Payload Too Large]. If the
+        length is not known in advance, reading the body fails with [`Too_large]
+        past the limit (see {!S.Body.set_limit}). Raises [Invalid_argument] if
+        [n] is negative. *)
 
     val logger : (S.request -> S.response -> float -> unit) -> t
-    (** Calls [f req resp elapsed_seconds] after the inner handler returns.
-        Place outside {!recover} to also log error responses produced from
-        exceptions. *)
+    (** [logger f] calls [f req resp seconds] once the handler has returned
+        [resp], where [seconds] is the time it took. To also log the responses
+        that {!recover} makes, put [logger] before {!recover} in the list. *)
 
     val conditional : t
-    (** Evaluates [If-None-Match] (against response [ETag], using RFC 9110
-        weak comparison and supporting [*], multiple headers, and commas
-        inside quoted ETags) and [If-Modified-Since] (against
-        [Last-Modified]) on [GET]/[HEAD] [200] responses, returning
-        [304 Not Modified] when unchanged while omitting representation
-        payload headers; the [release] of a stream that the [304] replaces
-        is called. When combining with {!compress}, place [conditional]
-        outside {!compress} if ETags are weakened by compression, or inside
-        {!compress} to skip compressing 304 responses. *)
+    (** Answers [304 Not Modified], without a body, when the client already has
+        the current version of a response.
+
+        It applies to [GET] and [HEAD] requests whose response is a [200]. It
+        compares the [If-None-Match] header of the request with the [ETag] of
+        the response. If the request has no [If-None-Match], it compares
+        [If-Modified-Since] with [Last-Modified]. The handler still runs, and
+        must set [ETag] or [Last-Modified]. If the response is a stream, its
+        [release] function is called.
+
+        It works before or after {!compress} in the list. After {!compress}, the
+        responses that become a [304] are not compressed for nothing. *)
   end
 
   type route
   type route_handler = Req.t -> S.response S.io
 
   val route : Navette_kit.Method.t list -> string -> route_handler -> route
-  (** [route methods pattern handler] registers a route matching [methods]
-      and [pattern].
+  (** [route methods pattern handler] is a route for the requests whose method
+      is in [methods] and whose path matches [pattern].
 
-      Pattern segments are separated by ['/']:
-      - literal segment: ["users"] matches ["users"], and any
-        percent-encoding of it, such as ["%75sers"]
-      - parameter segment: [":id"] matches any single non-empty segment and
-        percent-decodes it (rejecting invalid [%] escapes and NUL bytes)
-      - wildcard segment (must be last): ["*path"] matches the rest of the
-        path (zero or more percent-decoded segments joined by ['/'],
-        rejecting invalid [%] escapes and NUL bytes)
+      A pattern is a path. Its segments, the parts between ['/'], can be:
 
-      A path matches with its segments as they are: [/users/], [//users]
-      and [/Users] do not match ["/users"]. Routes are matched in
-      registration order. Decoded parameters may still
-      contain ['/'] (from [%2F]); handlers that map parameters to filesystem
-      paths must validate them. A wildcard also takes paths such as
-      ["/admin%2Fkey"], ["//admin/key"] or ["/x/../admin/key"], which are not
-      in a scope ["/admin"]: when it serves what the scope protects, the
-      scope's middleware is not enough. Raises [Invalid_argument] if a [*wildcard]
-      segment is not last. *)
+      - plain text: ["users"] matches ["users"], even if the client has
+        percent-encoded some of it, as in ["%75sers"];
+      - a parameter: [":id"] matches any segment that is not empty;
+      - a wildcard: ["*path"] matches the rest of the path, which may be empty
+        or contain several segments. It must be the last segment.
+
+      The handler finds the values of the parameters and the wildcard with
+      {!Req.param}. They are percent-decoded. A path in which they contain an
+      invalid [%] escape or a NUL byte does not match.
+
+      The router tries the routes in the order of the list. It does not simplify
+      paths: [/users/], [//users] and [/Users] do not match ["/users"].
+
+      {b Security.} The value of a parameter can contain ['/'], which the client
+      writes [%2F]. Check it before you use it as the name of a file.
+
+      A wildcard also matches paths such as ["/admin%2Fkey"], ["//admin/key"]
+      and ["/x/../admin/key"]. These are not under a {!scope} ["/admin"], so
+      they do not go through its middleware. If a wildcard route can serve what
+      the scope protects, it needs its own protection.
+
+      Raises [Invalid_argument] if a wildcard is not the last segment. *)
 
   val get : string -> route_handler -> route
   val head : string -> route_handler -> route
@@ -247,35 +264,43 @@ module Make (S : Httpd.Server.S) : sig
   val options : string -> route_handler -> route
 
   val any : string -> route_handler -> route
-  (** Matches any HTTP method for [pattern]. *)
+  (** A route for any method. *)
 
   val scope : ?middlewares:Middleware.t list -> string -> route list -> route
-  (** Groups routes under a common path [prefix] and optional [middlewares].
-      {!to_handler} applies the middlewares once, not at each request, so
-      that what they keep between requests is shared by the scope's routes.
-      The route is matched again on the request that they pass on: one whose
-      target they moved out of the scope is not found.
+  (** [scope ~middlewares prefix routes] puts [routes] under the path [prefix],
+      and applies [middlewares] to them.
 
-      A path under the prefix that no route takes goes through the
-      middlewares too, around [not_found]: a scope guards its whole prefix,
-      and a client without credentials cannot tell the paths of
-      [scope ~middlewares:[auth] "/admin"] that exist from those that do not.
-      These are the middlewares of the scopes of one route: of those whose
-      prefixes hold the path, the route with most scopes, the first one if
-      several have as many. A scope without routes has none. *)
+      The middleware is applied once, when {!to_handler} is called, and not for
+      each request. If it keeps some state, such as a counter, all the routes of
+      the scope share it.
+
+      The middleware also runs for the paths under [prefix] that match no route,
+      before [not_found]. So with [scope ~middlewares:[auth] "/admin"], a client
+      without credentials cannot find out which paths exist under [/admin].
+
+      If the middleware changes the target of a request, the router searches for
+      the route again. If the new target is outside the scope, the result is
+      [not_found].
+
+      Scopes can be nested. If a path matches no route but is under several
+      scopes, it goes through the middleware of the most deeply nested one, and
+      of those around it. If two are nested as deeply, the first one in the list
+      is used. A scope without routes is ignored. *)
 
   val to_handler : ?not_found:route_handler -> route list -> S.handler
-  (** Compiles a route table into an {!S.handler}.
+  (** [to_handler routes] is a handler for the server, which calls the first
+      route that matches the request. If the client sent a whole URL
+      ([http://host/path]), the router uses its path.
 
-      - Falls back from [HEAD] to a matching [GET] route when no explicit
-        [HEAD] route is registered. An {!any} route takes [HEAD] only if it
-        comes before the [GET] route, as it would take [GET].
-      - Takes a target in absolute form ([http://host/path]) for its path and
-        query.
-      - Answers [OPTIONS] with [204 No Content] and an [Allow] header when
-        the path matches at least one route and no explicit [OPTIONS] route
-        is registered.
-      - Answers [405 Method Not Allowed] with an [Allow] header when the path
-        matches another method.
-      - Calls [not_found] (default [404 Not Found]) when no path matches. *)
+      If no route matches both the path and the method:
+
+      - a [HEAD] request uses the [GET] route for the path, if there is one. An
+        {!any} route also accepts [HEAD], but only if it comes before the [GET]
+        route;
+      - an [OPTIONS] request gets a [204 No Content], with the methods of the
+        path in the [Allow] header;
+      - other methods get a [405 Method Not Allowed], with the same header.
+
+      If no route matches the path, the router calls [not_found]. By default, it
+      sends a [404 Not Found]. *)
 end

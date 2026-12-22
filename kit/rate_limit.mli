@@ -1,9 +1,11 @@
-(** What a response says of the client's rate limit, in the headers that
-    APIs use: GitHub's [X-RateLimit-Remaining] and [X-RateLimit-Reset], the
-    same without [X-] of the IETF's early drafts, and the current draft's
-    [RateLimit] field (draft-ietf-httpapi-ratelimit-headers), such as
-    [RateLimit: "default";r=50;t=30], or the middle drafts' dictionary,
-    such as [RateLimit: limit=100, remaining=50, reset=30]. *)
+(** Rate limits: how many requests a client may still send, according to the
+    headers of a response. Servers use several forms, all supported here:
+
+    - [X-RateLimit-Remaining] and [X-RateLimit-Reset], as GitHub does;
+    - [RateLimit-Remaining] and [RateLimit-Reset], from early IETF drafts;
+    - [RateLimit: limit=100, remaining=50, reset=30], from later drafts;
+    - [RateLimit: "default";r=50;t=30], from the current draft
+      (draft-ietf-httpapi-ratelimit-headers). *)
 
 type t = {
   remaining : float option;
@@ -13,26 +15,30 @@ type t = {
 }
 
 val of_headers : now:float -> Headers.t -> t
-(** [of_headers ~now headers] reads [remaining] and [reset] from
-    [X-RateLimit-*], or else [RateLimit-*], or else the [RateLimit] field,
-    each independently. Values are decimal numbers. A reset in
-    [X-RateLimit-Reset] or [RateLimit-Reset] below 10{^9} (before 2001) is a
-    number of seconds from [now], as the drafts have it, from 10{^12} on a
-    time since the epoch in milliseconds, and otherwise in seconds, as
-    GitHub has it. The [RateLimit] field's [t] and its dictionary's
-    [reset] are always seconds from [now]; with several policies, the one
-    with the least [r] counts. *)
+(** [of_headers ~now headers] reads each field from the first of these that has
+    it: [X-RateLimit-*], [RateLimit-*], then [RateLimit].
+
+    [X-RateLimit-Reset] and [RateLimit-Reset] do not say what their number
+    means, so its size decides:
+
+    - below 10{^9}, it is a number of seconds from [now], as in the drafts;
+    - below 10{^12}, it is a time in seconds since the epoch, as with GitHub;
+    - from there on, it is a time in milliseconds since the epoch.
+
+    In [RateLimit], the time is always in seconds from [now]. If the header
+    lists several limits, the one with the fewest requests left is used. *)
 
 val exhausted : t -> bool
-(** Whether [remaining] is known and not positive. *)
+(** Whether no request is left: [remaining] is known, and is zero or
+    negative. *)
 
 val is_reported : string -> bool
-(** Whether a header, by its name, says how the client is rate limited or
-    identifies the request, which is worth logging: a name that contains
-    [ratelimit] or [rate-limit] (GitHub's, the IETF's, Anthropic's...),
-    [Retry-After] and [retry-after-ms], a request id ([request-id],
-    [x-github-request-id], [x-amzn-requestid]...), or Cloudflare's [cf-ray].
-    In any case. *)
+(** Whether a header with this name, in any case, is useful in a log, because it
+    is about rate limits or identifies the request: a name that contains
+    [ratelimit] or [rate-limit], [Retry-After] and [retry-after-ms], a request
+    id ([request-id], [x-github-request-id], [x-amzn-requestid]...), or
+    Cloudflare's [cf-ray]. *)
 
 val reported : Headers.t -> Headers.t
-(** The headers that {!is_reported} keeps, their names in lowercase. *)
+(** The headers for which {!is_reported} is [true], with their names in
+    lowercase. *)

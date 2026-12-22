@@ -1,13 +1,13 @@
 (** [multipart/form-data] encoding and parsing (RFC 7578).
 
-    The boundary is supplied by the caller so {!Navette_kit} needs no random
-    number generator. *)
+    The caller chooses the boundary, the text that separates the parts. It must
+    not appear in the data, so a random one is best. *)
 
 type part = {
   name : string;
   filename : string option;
-      (** As the peer sent it: see {!Content_disposition.basename} before
-          using it as a path. *)
+      (** In a parsed body, this is what the other side sent. Do not use it
+          directly as a path: see {!Content_disposition.basename}. *)
   content_type : string option;
   data : string;
 }

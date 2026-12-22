@@ -1,14 +1,14 @@
-(** HTTP's vocabulary, shared by httpc, httpd, sessions, routers and SDK
-    runners: methods, headers, URLs, percent-encoding, query strings, media
-    types, HTTP dates, [Link], authentication, [Content-Disposition], forms,
-    multipart bodies, cookies, redirects, retry timing, rate limits and
-    conditional requests.
+(** Functions for the parts of HTTP that httpc, httpd and the packages built on
+    them share: methods, headers, URLs, percent-encoding, query strings, media
+    types, dates, links, authentication, forms, multipart bodies, cookies,
+    redirects, retries, rate limits, conditional requests and Server-Sent
+    Events.
 
-    Depends on nothing but the standard library, builds on OCaml 4.14+, and
-    works with [js_of_ocaml] and [wasm_of_ocaml].
+    They do no I/O, and depend only on the standard library. They work with OCaml
+    4.14 and later, js_of_ocaml and wasm_of_ocaml.
 
-    Headers are a list of pairs and URLs are strings: nothing here parses a
-    value and prints it back behind the caller's back. *)
+    Headers are lists of pairs, and URLs are strings. A function changes only what
+    you ask it to change, and leaves the rest exactly as it was written. *)
 
 module Method = Method
 module Headers = Headers

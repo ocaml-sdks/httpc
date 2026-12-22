@@ -1,11 +1,7 @@
-(** RFC 6455 WebSocket client and server over {!Httpc} and {!Httpd}.
+(** WebSocket client and server (RFC 6455), for httpc and httpd.
 
-    [navette-ws] builds WebSocket framing, opening handshake validation,
-    subprotocol negotiation, fragmentation reassembly, UTF-8 validation,
-    automatic ping/pong, and close handshakes on top of {!Httpc.Client.S.upgrade}
-    and {!Httpd.Server.S.upgrade}. It is parameterized over any driver
-    ([Httpc_eio], [Httpc_lwt], [Httpc_async], OpenSSL drivers, and the
-    virtual test runner) with zero runtime-specific code.
+    They work with any driver. Apply {!Client.Make} or {!Server.Make} once, to
+    yours. This client sends a message and reads one:
 
     {[
       module Ws = Navette_ws.Client.Make (Httpc_eio)
@@ -23,48 +19,53 @@
             prerr_endline (Ws.error_to_string e)
     ]}
 
+    The module does the opening handshake, chooses the subprotocol, joins the
+    fragments of a message, checks that text is valid UTF-8, answers pings, and
+    does the closing handshake.
+
     {1:time Time limits}
 
-    What navette-ws limits in time:
-    - the closing handshake. Once a side has sent its Close frame, by
-      [send_close] or [close], the peer has [close_timeout] seconds (5 by
-      default) to answer with its own, after which the connection closes.
-      The Close frame itself, if the socket does not take it, has as long,
-      and so has the echo of a peer's Close, or the Close sent after a
-      protocol error.
-    - if asked, the peer's silence: with [ping_interval], a Ping goes out
-      after that many seconds without a byte from the peer, and if nothing
-      comes within [ping_timeout], the connection is dropped and
-      [receive] returns [Error `Timeout]. Only [receive] reads, and so sees
-      the Pong: the connection is dropped only if a [receive] has been
-      waiting since the Ping. Off by default.
+    Two things have a time limit:
 
-    What is the caller's: the time a message takes to come, and to go.
-    [receive] waits as long as the peer says nothing (the upgraded
-    connection has no read or idle timeout, on either side); [send] waits
-    as long as the peer does not read, on the client (the server has its
-    [write_timeout]), and so does the Pong that [receive] writes to answer
-    a Ping. To bound them, run them under the driver's own timeout, such as
-    {!Httpc.Client.S.Io.with_timeout}, and call [abort] when it passes. *)
+    - {b Closing.} To close a WebSocket, each side sends a Close frame. Once one
+      side has sent its own, the other has [close_timeout] seconds to answer
+      ([5.] by default). After that, the connection closes. The same limit
+      applies to writing a Close frame, when the other side does not read.
+    - {b Silence}, if you ask for it. With [ping_interval], a Ping is sent when
+      nothing has come from the other side for that many seconds. If nothing
+      comes in the next [ping_timeout] seconds, the connection closes and
+      [receive] returns [Error `Timeout]. This only works while a call to
+      [receive] is waiting, because nothing else reads the answer.
+
+    Other waits have no limit:
+
+    - [receive] waits as long as the other side sends nothing. Upgraded
+      connections have no read timeout and no idle timeout, on either side.
+    - On the client, [send] waits as long as the server does not read. So does
+      [receive], when it answers a Ping. On the server, the [write_timeout] of
+      httpd limits both.
+
+    To limit these waits, use your driver's own timeout, such as
+    {!Httpc.Client.S.Io.with_timeout}, and call [abort] when it expires. *)
 
 type message =
-  | Text of string  (** Valid UTF-8 text message. *)
-  | Binary of string  (** Arbitrary binary payload. *)
+  | Text of string  (** Text, in valid UTF-8. *)
+  | Binary of string  (** Any bytes. *)
 
 type protocol_error =
   [ `Protocol_error of string | `Invalid_utf8 | `Message_too_big ]
-(** Errors reported when a peer violates RFC 6455 framing, UTF-8, or message
-    size rules. *)
+(** What the other side can do wrong: break the rules of the protocol, send text
+    that is not valid UTF-8, or send a message that is too large. *)
 
 val default_close_timeout : float
 (** Default time for the closing handshake, in seconds: [5.]. *)
 
 val default_max_message : int
-(** Default maximum reassembled message size: 16 MiB ([16 * 1024 * 1024]).
-    A peer that declares a large message must send its bytes for the memory
-    to be taken: buffers grow as they come. *)
+(** The largest message accepted by default: 16 MiB ([16 * 1024 * 1024]). Memory
+    is only used for the bytes that have arrived, whatever length the other side
+    announces. *)
 
-(** Standard RFC 6455 and IANA WebSocket close status codes. *)
+(** The standard codes that say why a WebSocket closes. *)
 module Close_code : sig
   val normal : int
   (** [1000] Normal Closure. *)
@@ -103,31 +104,32 @@ module Close_code : sig
   (** [1014] Bad Gateway. *)
 
   val is_valid_wire : int -> bool
-  (** [is_valid_wire code] is [true] iff [code] may appear on the wire in a
-      WebSocket Close frame ([1000..1003], [1007..1014], or [3000..4999]).
-      Codes such as [1005], [1006], and [1015] are pseudo-codes that must
-      never be sent on the wire. *)
+  (** Whether a Close frame may contain this code: [1000] to [1003], [1007] to
+      [1014], or [3000] to [4999]. Other codes, such as [1005], [1006] and
+      [1015], are reserved for programs to use internally, and must not be
+      sent. *)
 end
 
-(** RFC 6455 opening handshake helpers. *)
+(** Functions for the opening handshake, for programs that do it themselves. *)
 module Handshake : sig
   val magic_guid : string
   (** ["258EAFA5-E914-47DA-95CA-C5AB0DC85B11"]. *)
 
   val accept_key : string -> string
-  (** [accept_key key] computes the RFC 6455 [Sec-WebSocket-Accept] value:
+  (** The value of [Sec-WebSocket-Accept] that answers this [Sec-WebSocket-Key]:
       [Base64(SHA-1(key ^ magic_guid))]. *)
 
   val is_valid_key : string -> bool
-  (** [is_valid_key s] is [true] iff [s] (trimmed of optional whitespace) is a
-      canonical RFC 4648 Base64 encoding of 16 bytes. *)
+  (** Whether this is a valid [Sec-WebSocket-Key]: 16 bytes in Base64, with or
+      without spaces around them. *)
 
   val parse_protocols : string list -> (string list, string) result
-  (** [parse_protocols values] parses one or more [Sec-WebSocket-Protocol]
-      header values into an ordered list of unique RFC 9110 tokens. *)
+  (** The subprotocols listed in the values of one or more
+      [Sec-WebSocket-Protocol] headers, in order. It fails if one is not a valid
+      token, or appears twice. *)
 end
 
-(** Low-level RFC 6455 frame representation, encoder, and incremental parser. *)
+(** WebSocket frames, for programs that read and write them directly. *)
 module Frame : sig
   type opcode = Continuation | Text | Binary | Close | Ping | Pong
 
@@ -137,33 +139,32 @@ module Frame : sig
   type frame = t
 
   val encode : mask:string option -> t -> string
-  (** [encode ~mask frame] serializes [frame] to wire bytes. Pass [Some key]
-      (a 4-byte string) for client-to-server frames and [None] for
-      server-to-client frames. Raises [Invalid_argument] if a control frame
-      has [fin = false] or payload longer than 125 bytes, or if [mask] is not
-      4 bytes. *)
+  (** The bytes of a frame. A client must give a [mask], [Some key], where [key]
+      is a string of 4 bytes. A server gives [None]. Raises [Invalid_argument]
+      if [key] does not have 4 bytes, or if a control frame has [fin = false] or
+      more than 125 bytes of payload. *)
 
   val encode_close :
     ?code:int -> ?reason:string -> mask:string option -> unit -> string
-  (** [encode_close ?code ?reason ~mask ()] serializes a Close control frame.
-      Raises [Invalid_argument] if [reason] is non-empty without [code], if
-      [code] fails {!Close_code.is_valid_wire}, if [reason] exceeds 123 bytes
-      or is not valid UTF-8, or if [mask] is not 4 bytes. *)
+  (** The bytes of a Close frame, with [mask] as for {!encode}. Raises
+      [Invalid_argument] if [code] is not allowed ({!Close_code.is_valid_wire}),
+      if there is a [reason] without a [code], or if [reason] is longer than 123
+      bytes or is not valid UTF-8. *)
 
   val decode_close_payload :
     string -> ((int * string) option, protocol_error) result
-  (** Decodes a Close frame's payload into [None] (empty payload) or
-      [Some (code, reason)], rejecting length 1, invalid wire status codes,
-      and non-UTF-8 reasons. *)
+  (** The code and the reason in the payload of a Close frame, or [None] if it
+      is empty. It fails if the payload has a single byte, if the code is not
+      allowed, or if the reason is not valid UTF-8. *)
 
-  (** Incremental zero-copy RFC 6455 frame parser. *)
+  (** A parser that takes its input piece by piece. *)
   module Parser : sig
     type t
 
     val create : mode:[ `Client | `Server ] -> t
-    (** [create ~mode] initializes a frame parser:
-        - [`Client]: expects unmasked server-to-client frames;
-        - [`Server]: expects masked client-to-server frames. *)
+    (** A new parser. With [`Client], it parses the frames that a client
+        receives, which have no mask. With [`Server], it parses those that a
+        server receives, which must have one. *)
 
     val step_bigstring :
       ?max_data_len:int ->
@@ -172,13 +173,20 @@ module Frame : sig
       off:int ->
       len:int ->
       int * [ `Need_input | `Frame of frame | `Error of protocol_error ]
-    (** Feeds up to [len] bytes starting at [off], returning
-        [(consumed, event)]. [max_data_len] caps data frame payloads,
-        checked on the frame's header (default {!default_max_message});
-        control frames are always capped at 125 bytes. The payload's buffer
-        grows as its bytes come, from 64 KiB, so that the memory held
-        follows the bytes received, not the length that a header declares.
-        Once [`Error] is returned, the parser remains in the failed state. *)
+    (** [step_bigstring p buf ~off ~len] gives [p] the next bytes, and returns
+        how many it has used, with one of these:
+
+        - [`Need_input]: the parser needs more bytes;
+        - [`Frame frame]: a whole frame. If some bytes are left, call the
+          function again with them;
+        - [`Error e]: the input is not valid. All later calls return the same
+          error.
+
+        A data frame may have at most [max_data_len] bytes of payload
+        ({!default_max_message} by default), and a control frame at most 125. A
+        larger frame is refused as soon as its header has arrived. Memory is
+        only used for the bytes received, whatever length the header
+        announces. *)
 
     val step_bytes :
       ?max_data_len:int ->
@@ -198,13 +206,12 @@ module Frame : sig
   end
 end
 
-(** WebSocket client over any {!Httpc.Client.S} driver. *)
+(** The client. *)
 module Client : sig
   module Make (C : Httpc.Client.S) : sig
     type t
-    (** An open client WebSocket connection. One fiber may call {!receive}
-        while other fibers call {!send}, {!ping}, {!pong}, {!send_close}, or
-        {!close}. *)
+    (** An open WebSocket. Only one fiber may call {!receive} at a time. Any
+        number of others may call the other functions meanwhile. *)
 
     type error =
       [ `Http of Httpc.Client.error
@@ -213,8 +220,9 @@ module Client : sig
       | `Invalid_utf8
       | `Message_too_big
       | `Timeout
-        (** The peer did not take a Close frame within [close_timeout], or
-              said nothing within [ping_timeout] of a keep-alive's Ping. *)
+        (** The server did not read a Close frame within [close_timeout], or
+            sent nothing within [ping_timeout] after a Ping (see
+            {{!section-time}Time limits}). *)
       | `Closed ]
 
     val error_to_string : error -> string
@@ -235,35 +243,43 @@ module Client : sig
       ?ping_timeout:float ->
       string ->
       ([ `Connected of t | `Rejected of C.response ], error) result C.io
-    (** [connect client url] performs an RFC 6455 opening handshake over
-        {!C.upgrade} (supporting [ws://], [wss://], [http://], [https://],
-        TLS, and proxy CONNECT tunnels).
+    (** [connect client url] opens a WebSocket. The URL starts with [ws://] or
+        [wss://], or with [http://] or [https://], which mean the same here. The
+        connection can go through a proxy.
 
-        - Returns [Ok (`Connected ws)] once the server answers [101] with a
-          valid [Sec-WebSocket-Accept], no unexpected extensions, and (if set)
-          an offered [Sec-WebSocket-Protocol].
-        - Returns [Ok (`Rejected resp)] if the server answered with a non-101
-          HTTP response (such as [401] or [403]). The caller owns [resp.body]
-          and should read or {!C.Body.abort} it.
-        - Returns [Error (`Handshake msg)] if the [101] response broke the
-          WebSocket handshake (the upgraded connection is closed before
-          returning).
+        - The result is [Ok (`Connected ws)] if the server accepts.
+        - The result is [Ok (`Rejected resp)] if the server sends another
+          response than a [101], such as a [401]. You must read its body to the
+          end, or call {!C.Body.abort}, to free the connection.
+        - The result is [Error (`Handshake msg)] if the server's [101] response
+          is not a valid WebSocket handshake. The connection is then closed.
 
-        [max_message] caps reassembled message sizes (default
-        {!default_max_message}, 16 MiB). [auto_pong] defaults to [true]
-        (incoming pings are answered automatically inside {!receive}).
-        [on_pong], if provided, is invoked with the payload of each incoming
-        pong frame. [rng] defaults to [Mirage_crypto_rng.generate], seeding
-        from the OS via [Mirage_crypto_rng_unix.use_default] if needed.
+        The optional arguments are:
 
-        [close_timeout] (default {!default_close_timeout}; [infinity] waits
-        without limit) bounds the closing handshake. [ping_interval], if
-        given, turns on the keep-alive, with [ping_timeout] (by default,
-        [ping_interval]) for the answer: see {{!section-time}Time limits}.
+        - [timeout], [response_timeout] and [read_timeout]: limits for the
+          opening, as in {!C.upgrade};
+        - [headers]: headers to add to the request;
+        - [protocols]: the subprotocols that the client accepts, the preferred
+          one first;
+        - [max_message]: the size in bytes of the largest message accepted
+          ({!default_max_message}, 16 MiB, by default);
+        - [auto_pong]: whether {!receive} answers pings ([true] by default);
+        - [on_pong]: a function called with the payload of each Pong received;
+        - [rng]: a function that returns the given number of random bytes. By
+          default, it is [Mirage_crypto_rng.generate], whose generator is seeded
+          from the system if needed;
+        - [close_timeout]: the limit for closing ({!default_close_timeout} by
+          default). [infinity] sets no limit;
+        - [ping_interval]: sends pings to detect a server that has gone. Off by
+          default;
+        - [ping_timeout]: the time that the server has to answer one of these
+          pings ([ping_interval] by default).
 
-        Raises [Invalid_argument] if [max_message < 0], [protocols] contains
-        an invalid or duplicate token, or a duration is not positive or is
-        [1e9] or more ([close_timeout] may be [infinity]). *)
+        See {{!section-time}Time limits} for the last three.
+
+        Raises [Invalid_argument] if [max_message] is negative, if [protocols]
+        contains the same name twice or an invalid one, or if a duration is not
+        positive or is [1e9] or more. Only [close_timeout] may be [infinity]. *)
 
     val of_upgraded :
       ?protocol:string ->
@@ -276,97 +292,105 @@ module Client : sig
       ?ping_timeout:float ->
       C.Upgraded.t ->
       t
-    (** Wraps an already-upgraded client connection in WebSocket framing
-        (client mode: outgoing frames masked, incoming frames unmasked). *)
+    (** A WebSocket over a connection that has already switched protocols, for
+        programs that do the opening handshake themselves. *)
 
     val protocol : t -> string option
-    (** The negotiated [Sec-WebSocket-Protocol], if any. *)
+    (** The subprotocol that both sides agreed on, if any. *)
 
     val headers : t -> (string * string) list
     (** The headers of the server's [101 Switching Protocols] response. *)
 
     val close_code : t -> int option
-    (** The status code from the server's Close frame once received, or [None]
-        before or if the server closed without a status code. *)
+    (** The code in the server's Close frame. [None] if the frame has not
+        arrived, or has no code. *)
 
     val close_reason : t -> string option
-    (** The UTF-8 reason text from the server's Close frame once received with
-        a status code, or [None] otherwise. *)
+    (** The reason in the server's Close frame. [None] if the frame has not
+        arrived, or has no code. *)
 
     val receive : t -> (message option, error) result C.io
-    (** Reads the next complete {!message}, reassembling fragmented frames and
-        handling control frames (automatic Pong replies when [auto_pong] is
-        [true], and Close echoing).
+    (** The next message. It waits as long as the server sends nothing (see
+        {{!section-time}Time limits}).
 
-        Returns [Ok None] on a clean close (peer sent a Close frame, or the
-        connection ended after {!send_close} / {!close}). Returns
-        [Error `Closed] if the peer dropped the connection without a WebSocket
-        Close frame, and [Error `Timeout] if the keep-alive gave up. On a
-        protocol error, invalid UTF-8, or oversized message, attempts to send
-        a matching Close frame ([1002], [1007], or [1009]), closes the
-        connection, and returns the error, then and at each later call.
+        - The result is [Ok None] when the WebSocket is closed normally: the
+          server sent a Close frame, or the connection ended after {!send_close}
+          or {!close}.
+        - The result is [Error `Closed] if the connection ended without a Close
+          frame from the server.
+        - The result is [Error `Timeout] if the server did not answer a Ping
+          sent because of [ping_interval].
+        - If the server breaks the protocol, or sends invalid UTF-8 or a message
+          that is too large, [receive] tries to send a Close frame that says so,
+          closes the connection, and returns the error. Later calls return the
+          same error.
 
-        It waits for as long as the peer sends nothing, without a time limit
-        of its own (see {{!section-time}Time limits}). While {!close} waits
-        for the peer's Close, it returns [Ok None].
+        [receive] also answers the pings of the server, unless [auto_pong] is
+        [false], and its Close frame.
 
-        Only one fiber may call {!receive} at a time; concurrent calls raise
-        [Invalid_argument]. *)
+        Raises [Invalid_argument] if another call to [receive] is in progress.
+        While a call to {!close} waits for the server's Close frame, it returns
+        [Ok None]. *)
 
     val send : t -> message -> (unit, error) result C.io
-    (** Sends a {!Text} or {!Binary} message. Returns [Error `Invalid_utf8] if
-        a {!Text} payload is not valid UTF-8, or [Error `Closed] once closing
-        or closed. Safe to call concurrently from multiple fibers and alongside
-        {!receive}. *)
+    (** Sends a message. The result is [Error `Invalid_utf8] if a {!Text} is not
+        valid UTF-8, and [Error `Closed] if the WebSocket is closing or closed.
+        Several fibers may call it at once. *)
 
     val send_text : t -> string -> (unit, error) result C.io
-    (** Shortcut for [send t (Text s)]. *)
+    (** [send_text t s] is [send t (Text s)]. *)
 
     val send_binary : t -> string -> (unit, error) result C.io
-    (** Shortcut for [send t (Binary s)]. *)
+    (** [send_binary t s] is [send t (Binary s)]. *)
 
     val ping : ?payload:string -> t -> (unit, error) result C.io
-    (** Sends a Ping control frame. Raises [Invalid_argument] if [payload]
-        exceeds 125 bytes. *)
+    (** Sends a Ping. Raises [Invalid_argument] if [payload] is longer than 125
+        bytes. *)
 
     val pong : ?payload:string -> t -> (unit, error) result C.io
-    (** Sends an unsolicited Pong control frame. Raises [Invalid_argument] if
-        [payload] exceeds 125 bytes. *)
+    (** Sends a Pong that does not answer a Ping. Raises [Invalid_argument] if
+        [payload] is longer than 125 bytes. *)
 
     val send_close :
       ?code:int -> ?reason:string -> t -> (unit, error) result C.io
-    (** Sends a Close frame (default code [1000]) and prevents further sends,
-        while leaving the read side open so {!receive} can read any in-flight
-        messages and the peer's Close frame. If that Close does not come
-        within [close_timeout], the connection closes, and {!receive} returns
-        [Ok None]. If the Close frame cannot be written within
-        [close_timeout], the connection closes, and the result is
-        [Error `Timeout]. Idempotent if already closing or closed. Raises
-        [Invalid_argument] on invalid [code] or [reason]. *)
+    (** Sends a Close frame, with the code [1000] by default, and returns. After
+        that, {!send} fails, but {!receive} still gives the messages that were
+        on their way, then [Ok None].
+
+        If the server's Close frame does not come within [close_timeout], the
+        connection closes, and {!receive} returns [Ok None]. If the Close frame
+        cannot be written within [close_timeout], the connection closes, and the
+        result is [Error `Timeout].
+
+        It does nothing if the WebSocket is already closing or closed. Raises
+        [Invalid_argument] if [code] or [reason] is not valid (see
+        {!Frame.encode_close}). *)
 
     val close : ?code:int -> ?reason:string -> t -> (unit, error) result C.io
-    (** Sends a Close frame (default code [1000]) if not already sent, waits
-        for the peer's Close, dropping the messages that come before it, and
-        closes the connection. The whole takes [close_timeout] at most, from
-        the first Close frame sent. If another fiber is in {!receive}, [close]
-        returns once its Close frame is written, and that {!receive} goes on
-        with the messages that come before the peer's Close, then returns
-        [Ok None]. Results are as
-        {!send_close}'s. Idempotent if already closed. Raises
-        [Invalid_argument] on invalid [code] or [reason]. *)
+    (** Closes the WebSocket: sends a Close frame as {!send_close} does, if none
+        was sent, waits for the server's, and closes the connection. The
+        messages that arrive in the meantime are lost. This takes at most
+        [close_timeout], counted from the first Close frame sent.
+
+        If another fiber is waiting in {!receive}, [close] returns as soon as
+        its Close frame is written. That {!receive} still gives the messages
+        that come before the server's Close frame, then [Ok None].
+
+        The errors and the exceptions are those of {!send_close}. It does
+        nothing if the WebSocket is already closed. *)
 
     val abort : t -> unit
-    (** Synchronously closes the underlying connection without sending a Close
-        frame. Idempotent. *)
+    (** Closes the connection at once, without a Close frame. It may be called
+        several times. *)
   end
 end
 
-(** WebSocket server over any {!Httpd.Server.S} driver (also plugs directly
-    into [Httpd_router] handlers). *)
+(** The server. It also works in the handlers of [Httpd_router]. *)
 module Server : sig
   module Make (S : Httpd.Server.S) : sig
     type t
-    (** An open server WebSocket connection. *)
+    (** An open WebSocket. The rules of {!Client.Make.t} about fibers apply here
+        too. *)
 
     type error =
       [ `Http of Httpd.Server.error
@@ -375,7 +399,7 @@ module Server : sig
       | `Message_too_big
       | `Timeout
       | `Closed ]
-    (** As {!Client.Make.error}. *)
+    (** The same errors as {!Client.Make.error}. *)
 
     val error_to_string : error -> string
 
@@ -392,35 +416,41 @@ module Server : sig
       S.request ->
       (t -> unit S.io) ->
       S.response
-    (** [upgrade req handler] validates [req] as an RFC 6455 opening handshake
-        and returns either:
-        - a [101 Switching Protocols] {!S.type-response} that runs [handler ws] on
-          the upgraded WebSocket connection; or
-        - an HTTP error response ([400], [405], or [426]) if [req] is not a
-          valid WebSocket upgrade request, or [403] if its [Origin] is not
-          allowed.
+    (** [upgrade req handler] is the response to a request that opens a
+        WebSocket. Your httpd handler should return it. If the request is valid,
+        the server accepts the WebSocket and calls [handler]. Otherwise, the
+        response is an error: [400], [405] or [426] if [req] is not a valid
+        WebSocket request, and [403] if its origin is not allowed.
 
-        [origins] says which web pages may connect. Browsers let any site open
-        a WebSocket to any server, and send the user's cookies with it: a
-        server that trusts them must check the [Origin] header (RFC 6455
-        section 10.2). [`Same_host], the default, wants the host and port of
-        the request's [Host]; behind a proxy that changes [Host], or for
-        pages of other sites, give their origins, such as
-        [`List ["https://example.com"]]. [`Any] checks nothing. A request
-        without [Origin], which does not come from a browser, is accepted.
+        [origins] says which web pages may open a WebSocket. A browser lets a
+        page of any site connect to any server, and sends the user's cookies
+        with the request. So a server that relies on cookies must check the
+        [Origin] header (RFC 6455 section 10.2):
 
-        If [select_protocol] is provided and the client offered subprotocols,
-        it is called with the offered list in preference order; returning
-        [Some proto] negotiates [proto] (raising [Invalid_argument] if [proto]
-        was not offered by the client). [headers] are extra headers included in
-        the [101] response. [close_timeout], [ping_interval] and
-        [ping_timeout] are as {!Client.Make.connect}'s.
+        - [`Same_host], the default, accepts the pages whose host and port are
+          those of the [Host] header;
+        - [`List] accepts the pages of the given origins, such as [`List
+          ["https://example.com"]]. Use it for the pages of other sites, or
+          behind a proxy that changes [Host];
+        - [`Any] accepts all pages.
 
-        When [handler] returns, the connection is closed as {!close} does,
-        with [1000], unless it was already; when it raises, with [1011], and
-        the exception goes on to the server's [on_error]. If it is cancelled,
-        the connection is dropped. Raises [Invalid_argument] as
-        {!Client.Make.connect}. *)
+        A request without an [Origin] is accepted, since it does not come from a
+        browser.
+
+        [select_protocol] chooses the subprotocol. It is called with those that
+        the client offers, the preferred one first, if there are any. It must
+        return one of them, or [None]. Otherwise, [upgrade] raises
+        [Invalid_argument].
+
+        [headers] are added to the [101] response. The other arguments are those
+        of {!Client.Make.connect}, which also says when [upgrade] raises
+        [Invalid_argument].
+
+        When [handler] returns, the WebSocket is closed as with {!close}, with
+        the code [1000], unless it is closed already. If [handler] raises an
+        exception, the code is [1011], and the exception goes to the server's
+        [on_error]. If [handler] is cancelled, the connection closes without a
+        Close frame. *)
 
     val of_upgraded :
       ?protocol:string ->
@@ -433,11 +463,11 @@ module Server : sig
       ?ping_timeout:float ->
       S.Upgraded.t ->
       t
-    (** Wraps an already-upgraded server connection in WebSocket framing
-        (server mode: outgoing frames unmasked, incoming frames masked). *)
+    (** A WebSocket over a connection that has already switched protocols, for
+        programs that do the opening handshake themselves. *)
 
     val protocol : t -> string option
-    (** The negotiated [Sec-WebSocket-Protocol], if any. *)
+    (** The subprotocol that both sides agreed on, if any. *)
 
     val headers : t -> (string * string) list
     (** The headers of the client's upgrade request. *)
@@ -446,10 +476,10 @@ module Server : sig
     val close_reason : t -> string option
 
     val receive : t -> (message option, error) result S.io
-    (** As {!Client.Make.receive}. *)
+    (** Like {!Client.Make.receive}. *)
 
     val send : t -> message -> (unit, error) result S.io
-    (** As {!Client.Make.send}. A write that the client does not take fails
+    (** Like {!Client.Make.send}, but if the client does not read, it fails
         after the server's [write_timeout]. *)
 
     val send_text : t -> string -> (unit, error) result S.io
@@ -459,12 +489,12 @@ module Server : sig
 
     val send_close :
       ?code:int -> ?reason:string -> t -> (unit, error) result S.io
-    (** As {!Client.Make.send_close}. *)
+    (** Like {!Client.Make.send_close}. *)
 
     val close : ?code:int -> ?reason:string -> t -> (unit, error) result S.io
-    (** As {!Client.Make.close}. *)
+    (** Like {!Client.Make.close}. *)
 
     val abort : t -> unit
-    (** As {!Client.Make.abort}. *)
+    (** Like {!Client.Make.abort}. *)
   end
 end

@@ -28,18 +28,17 @@
 
     {1 TLS}
 
-    Pass [~tls] (from [Tls.Config.server]) to {!create} for https with
-    ocaml-tls; list [["h2"; "http/1.1"]] in its [alpn_protocols] to speak
-    both HTTP/2 and HTTP/1.1. When [tls] has no [~ticket_cache], {!create}
-    attaches a default {!Httpd.Server.ticket_cache} so TLS 1.3 session
-    resumption works out of the box.
+    For https, give {!create} a TLS configuration, made with
+    [Tls.Config.server]. To support both HTTP/2 and HTTP/1.1, its
+    [alpn_protocols] must be [["h2"; "http/1.1"]]. Clients that come back can
+    open a connection faster, by resuming their TLS 1.3 session. For this,
+    {!create} adds a {!Httpd.Server.ticket_cache} if the configuration has none.
 
     {1 Shutdown}
 
-    Calling {!drain} stops any {!listen} loop and lets active requests
-    finish before closing; calling {!close} stops any {!listen} loop and
-    closes every open connection at once. Async's scheduler ignores
-    [SIGPIPE] once it runs. *)
+    To stop the server, call {!drain}, which lets the requests in progress
+    finish, or {!close}, which closes all the connections at once. Both make
+    {!listen} return. Async's scheduler ignores [SIGPIPE] once it runs. *)
 
 (**/**)
 
@@ -64,7 +63,7 @@ end
 (**/**)
 
 type t
-(** A server: a handler, its connections, and any active {!listen} loops. *)
+(** A server: a handler, and its connections. *)
 
 include
   Httpd.Server.S with type 'a io = 'a Async_kernel.Deferred.t and type t := t

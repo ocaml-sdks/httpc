@@ -19,20 +19,20 @@
 
     {1 TLS}
 
-    Pass [~tls] (from [Tls.Config.server]) to {!create} for https with
-    ocaml-tls; list [["h2"; "http/1.1"]] in its [alpn_protocols] to speak
-    both HTTP/2 and HTTP/1.1. When [tls] has no [~ticket_cache], {!create}
-    attaches a default {!Httpd.Server.ticket_cache} so TLS 1.3 session
-    resumption works out of the box. For OpenSSL, see
+    For https, give {!create} a TLS configuration, made with
+    [Tls.Config.server]. To support both HTTP/2 and HTTP/1.1, its
+    [alpn_protocols] must be [["h2"; "http/1.1"]]. Clients that come back can
+    open a connection faster, by resuming their TLS 1.3 session. For this,
+    {!create} adds a {!Httpd.Server.ticket_cache} if the configuration has none.
+    For OpenSSL, see
     {{:../../navette-eio-ssl/Httpd_eio_ssl/index.html}[Httpd_eio_ssl]}.
 
     {1 Switches and shutdown}
 
-    Each connection runs in a fibre of the switch given to {!create}, with
-    its socket owned by a sub-switch created by [Eio.Net.accept_fork] when
-    using {!listen}. Calling {!drain} stops any {!listen} loop and lets
-    active requests finish before closing; calling {!close} stops any
-    {!listen} loop and closes every open connection at once. *)
+    Each connection runs in a fiber of the switch given to {!create}. To stop
+    the server, call {!drain}, which lets the requests in progress finish, or
+    {!close}, which closes all the connections at once. Both make {!listen}
+    return. *)
 
 (**/**)
 
@@ -66,7 +66,7 @@ end
 (**/**)
 
 type t
-(** A server: a handler, its connections, and any active {!listen} loops.
+(** A server: a handler, and its connections.
     Not safe to use from several domains at once. *)
 
 include Httpd.Server.S with type 'a io = 'a and type t := t
@@ -86,7 +86,7 @@ val create :
       ocaml-tls's random number generator ({!seed_rng}).
     - [config] defaults to {!Httpd.Server.default_config}.
     - [on_error], if given, is called when [handler], a response stream, or
-      a connection fibre raises, or when {!listen} fails to accept a
+      a connection fiber raises, or when {!listen} fails to accept a
       connection. *)
 
 val serve : t -> _ Eio.Flow.two_way -> unit
@@ -95,7 +95,7 @@ val serve : t -> _ Eio.Flow.two_way -> unit
 
 val listen : t -> _ Eio.Net.listening_socket -> unit
 (** Accepts connections from a listening socket (such as one from
-    [Eio.Net.listen]) and serves each in its own fibre of the server's
+    [Eio.Net.listen]) and serves each in its own fiber of the server's
     switch, until {!drain} or {!close} is called or the listening socket
     closes. Does not close the listening socket. *)
 

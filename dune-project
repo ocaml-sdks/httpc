@@ -16,9 +16,9 @@
 (package
  (name navette-kit)
  (synopsis
-  "HTTP vocabulary: methods, headers, URLs, cookies, auth, dates, multipart, redirects, retry")
+  "Functions for HTTP headers, URLs, cookies, dates, forms, redirects and retries")
  (description
-  "Shared HTTP vocabulary for httpc, httpd, httpc-session, and httpd-router: methods, headers, URLs (including RFC 3986 resolution), percent-encoding, query strings, forms, media types, RFC 9110 dates and Retry-After, RFC 8288 links, Basic/Bearer auth and challenges, Content-Disposition (RFC 6266/8187), multipart/form-data, RFC 6265 cookies and jar, redirect rules, retry backoff, rate-limit headers, conditional requests, URL redaction for logs, and incremental Server-Sent Events. Depends only on the OCaml standard library and works with js_of_ocaml and wasm_of_ocaml.")
+  "The parts of HTTP that httpc, httpd, httpc-session and httpd-router share: methods, headers, URLs, percent-encoding, query strings, forms, multipart bodies, media types, dates, Retry-After, Link and Content-Disposition headers, Basic and Bearer credentials, cookies, the rules for redirects, the delays between retries, rate-limit headers, conditional requests, and Server-Sent Events. It does no I/O, depends only on the OCaml standard library, and works with js_of_ocaml and wasm_of_ocaml.")
  (depends
   (ocaml
    (>= 4.14))))
@@ -28,7 +28,7 @@
  (synopsis "Copies of httpun and h2, as httpc and httpd use them")
  (license ISC BSD-3-Clause)
  (description
-  "Copies of the forks ocaml-sdks/httpun and ocaml-sdks/ocaml-h2, with fixes not released upstream, under other names, so that a program can link them together with the released httpun and h2. For httpc and httpd only: it may change in any version.")
+  "Copies of httpun and h2 with changes that are not released yet, from the forks ocaml-sdks/httpun and ocaml-sdks/ocaml-h2. They have other names, so that a program can also use the released httpun and h2. This package is for httpc and httpd only, and may change in any version.")
  (depends
   (ocaml
    (>= 4.14))
@@ -44,9 +44,9 @@
 
 (package
  (name httpc)
- (synopsis "An HTTP client: HTTP/1.1 and HTTP/2, with a pool of connections")
+ (synopsis "An HTTP client for HTTP/1.1 and HTTP/2, which reuses its connections")
  (description
-  "The connections, the pool and the client, without I/O of their own: navette-eio, navette-lwt and navette-async run them with Eio, Lwt or Async. TLS through ocaml-tls, or OpenSSL with navette-eio-ssl and navette-lwt-ssl; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, through navette-wire.")
+  "The client itself, without I/O. To use it, install the package for your concurrency library: navette-eio, navette-lwt or navette-async, which use ocaml-tls, or navette-eio-ssl or navette-lwt-ssl, which use OpenSSL.")
  (depends
   (ocaml
    (>= 4.14))
@@ -90,9 +90,9 @@
 
 (package
  (name httpd)
- (synopsis "An HTTP server: HTTP/1.1 and HTTP/2, without I/O of its own")
+ (synopsis "An HTTP server for HTTP/1.1 and HTTP/2")
  (description
-  "The connections and the server, written once without I/O, to be run by the drivers of navette-eio, navette-lwt and navette-async. TLS through ocaml-tls; HTTP/1.1 over httpun, HTTP/2 over h2, chosen by ALPN, or in clear by the client's first bytes, through navette-wire.")
+  "The server itself, without I/O. To use it, install the package for your concurrency library: navette-eio, navette-lwt or navette-async, which use ocaml-tls, or navette-eio-ssl or navette-lwt-ssl, which use OpenSSL.")
  (depends
   (ocaml
    (>= 4.14))
@@ -123,7 +123,7 @@
  (name navette-eio)
  (synopsis "The HTTP client httpc and server httpd on Eio")
  (description
-  "The libraries navette-eio.httpc (Httpc_eio) and navette-eio.httpd (Httpd_eio) run httpc and httpd with Eio: sockets, timers and connections on Eio's switches and clock, with TLS through ocaml-tls.")
+  "The HTTP client httpc and the HTTP server httpd for programs that use Eio, with ocaml-tls for TLS. The libraries are navette-eio.httpc (Httpc_eio) and navette-eio.httpd (Httpd_eio).")
  (depends
   (mtime
    (>= 2.0.0))
@@ -173,7 +173,7 @@
  (name navette-lwt)
  (synopsis "The HTTP client httpc and server httpd on Lwt")
  (description
-  "The libraries navette-lwt.httpc (Httpc_lwt) and navette-lwt.httpd (Httpd_lwt) run httpc and httpd with Lwt on Lwt_unix's sockets and clock, with TLS through ocaml-tls.")
+  "The HTTP client httpc and the HTTP server httpd for programs that use Lwt, with ocaml-tls for TLS. The libraries are navette-lwt.httpc (Httpc_lwt) and navette-lwt.httpd (Httpd_lwt).")
  (depends
   (mtime
    (>= 2.0.0))
@@ -219,7 +219,7 @@
  (name navette-async)
  (synopsis "The HTTP client httpc and server httpd on Async")
  (description
-  "The libraries navette-async.httpc (Httpc_async) and navette-async.httpd (Httpd_async) run httpc and httpd with Async on Async's sockets and clock, with TLS through ocaml-tls.")
+  "The HTTP client httpc and the HTTP server httpd for programs that use Async, with ocaml-tls for TLS. The libraries are navette-async.httpc (Httpc_async) and navette-async.httpd (Httpd_async).")
  (depends
   (mtime
    (>= 2.0.0))
@@ -271,7 +271,7 @@
  (name navette-eio-ssl)
  (synopsis "The HTTP client httpc and server httpd on Eio with OpenSSL")
  (description
-  "The libraries navette-eio-ssl.httpc (Httpc_eio_ssl) and navette-eio-ssl.httpd (Httpd_eio_ssl): Httpc_eio and Httpd_eio with OpenSSL as their TLS, through ocaml-ssl and eio-ssl.")
+  "The HTTP client httpc and the HTTP server httpd for programs that use Eio, with OpenSSL for TLS, through ocaml-ssl and eio-ssl. The libraries are navette-eio-ssl.httpc (Httpc_eio_ssl) and navette-eio-ssl.httpd (Httpd_eio_ssl).")
  (depends
   (ocaml
    (>= 5.1))
@@ -306,7 +306,7 @@
  (name navette-lwt-ssl)
  (synopsis "The HTTP client httpc and server httpd on Lwt with OpenSSL")
  (description
-  "The libraries navette-lwt-ssl.httpc (Httpc_lwt_ssl) and navette-lwt-ssl.httpd (Httpd_lwt_ssl): Httpc_lwt and Httpd_lwt with OpenSSL as their TLS, through ocaml-ssl and lwt_ssl.")
+  "The HTTP client httpc and the HTTP server httpd for programs that use Lwt, with OpenSSL for TLS, through ocaml-ssl and lwt_ssl. The libraries are navette-lwt-ssl.httpc (Httpc_lwt_ssl) and navette-lwt-ssl.httpd (Httpd_lwt_ssl).")
  (depends
   (ocaml
    (>= 4.14))
@@ -338,9 +338,9 @@
 
 (package
  (name httpc-session)
- (synopsis "High-level HTTP client sessions over httpc")
+ (synopsis "Client sessions for httpc: credentials, cookies, redirects and retries")
  (description
-  "Opinionated HTTP client sessions built over any httpc driver (Eio, Lwt, Async, OpenSSL): base URLs, default headers, Basic/Bearer credentials, RFC 6265 cookies, safe redirects, idempotent retries with Retry-After, form/JSON/multipart bodies, and a per-attempt prepare hook for request signers such as AWS SigV4.")
+  "For programs that send many requests to the same API. A session adds these to httpc, with any driver: a base URL, default headers, credentials, cookies, redirects that do not give the credentials to another server, retries that respect Retry-After, form, JSON and multipart bodies, and a function called before each attempt, for instance to sign the request.")
  (depends
   (ocaml
    (>= 4.14))
@@ -368,9 +368,9 @@
 
 (package
  (name httpd-router)
- (synopsis "High-level HTTP routing, request/response helpers, and middleware over httpd")
+ (synopsis "Routes and middleware for the HTTP server httpd")
  (description
-  "Server counterpart to httpc-session, built over any httpd driver (Eio, Lwt, Async, OpenSSL): path routing with named parameters and wildcards, route groups, automatic 405 Allow and HEAD/OPTIONS handling, query/cookie/auth/form/multipart request helpers, typed response builders, and composable middleware (CORS, Basic/Bearer auth, error recovery, body limits, logging, conditional ETag/304, compression).")
+  "A router for httpd, with any driver. Paths can have parameters and wildcards, and routes can be grouped. The router answers HEAD and OPTIONS requests, and sends 405 Method Not Allowed. It also has functions to read requests and build responses, and middleware for CORS, Basic and Bearer authentication, exceptions, body size limits, logging, ETag and 304 Not Modified, and compression.")
  (depends
   (ocaml
    (>= 4.14))
@@ -401,9 +401,9 @@
 
 (package
  (name navette-zstd)
- (synopsis "Optional Zstandard (Content-Encoding: zstd) compression for httpc and httpd")
+ (synopsis "Zstandard compression (Content-Encoding: zstd) for httpc and httpd")
  (description
-  "Streaming Zstandard (RFC 8878) decoder and encoder for httpc and httpd backed directly by libzstd, 1.4.0 or later (the build fails with an older one): supports multi-frame streams, caps the window that a frame may ask for (8 MiB by default, as RFC 9659 says), and works across all Eio, Lwt, and Async drivers. It depends on both httpc and httpd, so a program that is only a client installs the server too.")
+  "Compresses and decompresses bodies with the C library libzstd, 1.4.0 or later (the build fails with an older one), with any driver. It limits the memory that a compressed body can make the decoder use, to 8 MiB by default, the limit of RFC 9659. It depends on both httpc and httpd, so a program that is only a client installs the server too.")
  (depends
   (ocaml
    (>= 4.14))
@@ -444,9 +444,9 @@
 
 (package
  (name navette-ws)
- (synopsis "RFC 6455 WebSocket client and server over httpc and httpd")
+ (synopsis "WebSocket client and server for httpc and httpd")
  (description
-  "Runtime-agnostic RFC 6455 WebSocket client and server built on top of httpc's and httpd's HTTP/1.1 Upgrade handover, working across Eio, Lwt, Async, and OpenSSL: opening handshake validation and subprotocol negotiation, incremental frame parsing and serialization, client masking, fragmentation reassembly with message size caps, UTF-8 validation, automatic ping/pong, an optional keep-alive, and close handshakes with a time limit. It depends on both httpc and httpd, so a program that is only a client installs the server too.")
+  "A WebSocket client and server (RFC 6455), with any driver. It does the opening and closing handshakes, chooses the subprotocol, joins the fragments of messages up to a size limit, checks that text is valid UTF-8, and answers pings. It can also send pings, to detect that the other side has gone. It depends on both httpc and httpd, so a program that is only a client installs the server too.")
  (depends
   (ocaml
    (>= 4.14))

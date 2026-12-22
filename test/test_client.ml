@@ -3234,3 +3234,92 @@ let () =
         (Client.connections client)
         first.closed;
       Vrun.return ())
+
+(* [queue_timeout] counts the wait for a busy connection, not the time to open
+   one. A connection takes 1 s to open here, and an answer 2 s. *)
+let () =
+  print "== queue_timeout, and connections that open slowly";
+  let run label ?(max_connections = 8) ?(requests = 1) ?timeout ?cancel_first
+      queue_timeout =
+    Vrun.reset ();
+    print " %s:" label;
+    (Vrun.hosts :=
+       fun _ ->
+         Vrun.Slow
+           ( 1.,
+             fun () ->
+               Server.create (fun reqd ->
+                   Vrun.after 2. (fun () -> respond reqd `OK "ok")) ));
+    Vrun.run (fun () ->
+        let client =
+          Client.create ~tls:C.No_tls
+            ~config:
+              {
+                C.default_config with
+                queue_timeout;
+                max_connections;
+                protocols = [ `Http1 ];
+                cleartext = C.Cleartext_anywhere;
+                proxy = C.No_proxy;
+              }
+            ()
+        in
+        let one i =
+          let t0 = Vrun.now () in
+          let* r = get ?timeout client "http://example.test/" in
+          match r with
+          | Error e ->
+              print "  %d: %s, after %gs" i (C.error_to_string e)
+                (Vrun.now () -. t0);
+              Vrun.return ()
+          | Ok resp ->
+              let* _ = Client.Body.to_string resp.body in
+              print "  %d: %d, after %gs" i resp.status (Vrun.now () -. t0);
+              Vrun.return ()
+        in
+        let all = List.init requests (fun i -> one (i + 1)) in
+        let* () =
+          match (cancel_first, all) with
+          | Some d, first :: _ ->
+              Vrun.after d (fun () -> first.Vrun.cancel ());
+              Vrun.catch
+                (fun () -> first)
+                (fun e ->
+                  print "  1: %s" (show_exn e);
+                  Vrun.return ())
+          | _ -> Vrun.return ()
+        in
+        let* () =
+          List.fold_left
+            (fun acc p ->
+              let* () = acc in
+              Vrun.catch (fun () -> p) (fun _ -> Vrun.return ()))
+            (Vrun.return ()) all
+        in
+        print "  opened: %d" (Client.opened client);
+        Client.close client;
+        Vrun.return ());
+    Vrun.settle ~d:10. ();
+    print "  timers left: %d" (List.length !Vrun.timers)
+  in
+  run "0.5 s, one request" 0.5;
+  run "0 s, one request" 0.;
+  run "0.5 s, one connection, two requests" 0.5 ~max_connections:1 ~requests:2;
+  run "0 s, one connection, two requests" 0. ~max_connections:1 ~requests:2;
+  (* The second one waits 3 s: the first one's connection, then its answer. *)
+  run "2.5 s, one connection, two requests" 2.5 ~max_connections:1 ~requests:2;
+  run "3.5 s, one connection, two requests" 3.5 ~max_connections:1 ~requests:2;
+  (* The connection opens for the second one once the first one leaves. *)
+  run "0.7 s, one connection, the first of two cancelled at 0.5 s" 0.7
+    ~max_connections:1 ~requests:2 ~cancel_first:0.5;
+  run "10 s, and a timeout of 0.3 s" 10. ~timeout:0.3;
+  List.iter
+    (fun queue_timeout ->
+      match
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with queue_timeout }
+          ()
+      with
+      | _ -> print " %g: accepted" queue_timeout
+      | exception Invalid_argument m -> print " %g: %s" queue_timeout m)
+    [ -1.; Float.nan ]

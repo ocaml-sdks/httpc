@@ -306,7 +306,9 @@ its limit:
 
 - `queue_timeout`, off by default, for the wait for a place, which never
   ends if an HTTP/2 server allows no stream; if the request is sent again,
-  both waits together, without the time in between;
+  both waits together, without the time in between. The clock of a waiting
+  request stops while a connection opens for it, so that each limit
+  counts its own time;
 - `connect_timeout` (20 s), for a new connection's TCP and TLS, and a
   proxy's tunnel;
 - `response_timeout` (60 s), for the time without progress until the

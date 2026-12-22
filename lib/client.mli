@@ -369,7 +369,11 @@ type config = {
       (** Seconds a request may wait for a connection. It then fails with
           [`Timeout], and [sent = false]. A request waits when its host has
           [max_connections] busy connections, or when an HTTP/2 server
-          takes no more requests at once. [infinity] sets no limit. *)
+          takes no more requests at once. The time to open a connection for
+          it does not count: see [connect_timeout]. [0.] never waits for a
+          busy connection, and [infinity] sets no limit. A
+          client cannot be made with a negative value or [nan]
+          ([Invalid_argument]). *)
   response_timeout : float;
       (** Seconds a request may go without progress before its response's
           status and headers arrive. It then fails with [`Timeout]. The

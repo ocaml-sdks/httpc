@@ -617,3 +617,43 @@ connections opened: 2, open: 1, requests: 2
 /b at 60.5s: 200 ok
 open: 1, the first's socket closed: true
 connections opened: 2, open: 1, requests: 3, reused: 1
+== queue_timeout, and connections that open slowly
+ 0.5 s, one request:
+  1: 200, after 3s
+  opened: 1
+  timers left: 0
+ 0 s, one request:
+  1: 200, after 3s
+  opened: 1
+  timers left: 0
+ 0.5 s, one connection, two requests:
+  2: timeout (the request was not sent), after 0.5s
+  1: 200, after 3s
+  opened: 1
+  timers left: 0
+ 0 s, one connection, two requests:
+  2: timeout (the request was not sent), after 0s
+  1: 200, after 3s
+  opened: 1
+  timers left: 0
+ 2.5 s, one connection, two requests:
+  2: timeout (the request was not sent), after 2.5s
+  1: 200, after 3s
+  opened: 1
+  timers left: 0
+ 3.5 s, one connection, two requests:
+  1: 200, after 3s
+  2: 200, after 5s
+  opened: 1
+  timers left: 0
+ 0.7 s, one connection, the first of two cancelled at 0.5 s:
+  1: cancelled
+  2: 200, after 3s
+  opened: 1
+  timers left: 0
+ 10 s, and a timeout of 0.3 s:
+  1: timeout, after 1.3s
+  opened: 1
+  timers left: 0
+ -1: Httpc.Client.create: queue_timeout must not be negative
+ nan: Httpc.Client.create: queue_timeout must not be negative

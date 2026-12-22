@@ -507,6 +507,10 @@ module Make (R : RUNNER) = struct
         (* sent again after a reused connection closed: over HTTP/1.1, only
            a connection that has carried no request *)
     mutable give : (conn, error) result -> unit;
+    mutable queue_left : float; (* of [queue_timeout] *)
+    mutable queued_since : float option;
+        (* while that time runs: not while a connection opens for it *)
+    mutable stop_clock : unit -> unit; (* cancels its timer *)
   }
 
   type channel = {
@@ -584,6 +588,8 @@ module Make (R : RUNNER) = struct
       invalid_arg "Httpc.Client.create: no protocol in config.protocols";
     if config.max_connections <= 0 then
       invalid_arg "Httpc.Client.create: max_connections must be positive";
+    if Float.is_nan config.queue_timeout || config.queue_timeout < 0. then
+      invalid_arg "Httpc.Client.create: queue_timeout must not be negative";
     if
       Float.is_finite config.http2_idle_ping_interval
       && config.http2_idle_ping_interval <= 0.
@@ -849,6 +855,16 @@ module Make (R : RUNNER) = struct
   let live_waiters h =
     Queue.fold (fun n w -> if w.done_ then n else n + 1) 0 h.waiters
 
+  let stop_queue_clock w =
+    match w.queued_since with
+    | None -> ()
+    | Some since ->
+        w.queued_since <- None;
+        w.queue_left <- Float.max 0. (w.queue_left -. (R.now () -. since));
+        let stop = w.stop_clock in
+        w.stop_clock <- ignore;
+        stop ()
+
   let compact_waiters h =
     let n = Queue.length h.waiters in
     if n > 64 && 2 * live_waiters h < n then (
@@ -920,7 +936,52 @@ module Make (R : RUNNER) = struct
         h.tickets <- List.filter (fun x -> x != ticket && valid x) h.tickets;
         Some ticket
 
-  let rec dispatch ?(may_open = true) t h =
+  let rec dispatch ?may_open t h =
+    place ?may_open t h;
+    queue_clocks t h
+
+  (* [queue_timeout] counts the time that a request waits while nothing is
+     being done for it: its clock stops while a connection opens for it,
+     which [connect_timeout] limits. Over HTTP/1.1, each connection being
+     opened is for one waiter, the first ones first; over HTTP/2, or before
+     the protocol is known, it is for them all. *)
+  and queue_clocks t h =
+    if Float.is_finite t.config.queue_timeout then (
+      let opening =
+        List.length (List.filter (fun conn -> not conn.ready_once) h.conns)
+      in
+      let position = ref 0 and late = ref [] in
+      Queue.iter
+        (fun w ->
+          if not w.done_ then (
+            let served =
+              match h.protocol with
+              | `Http1 -> !position < opening
+              | `Http2 | `Unknown -> opening > 0
+            in
+            incr position;
+            if served then stop_queue_clock w
+            else if w.queued_since = None then
+              if w.queue_left <= 0. then late := w :: !late
+              else (
+                w.queued_since <- Some (R.now ());
+                w.stop_clock <-
+                  R.timer t.scope w.queue_left (fun () ->
+                      w.queue_left <- 0.;
+                      queue_ended t h w))))
+        h.waiters;
+      List.iter (queue_ended t h) (List.rev !late))
+
+  and queue_ended t h w =
+    if not w.done_ then (
+      w.done_ <- true;
+      let give = w.give in
+      w.give <- ignore;
+      give (Error { sent = false; reused = false; reason = `Timeout });
+      compact_waiters h;
+      dispatch t h)
+
+  and place ?(may_open = true) t h =
     match first_waiter h with
     | None -> ()
     | Some _ -> (
@@ -975,7 +1036,7 @@ module Make (R : RUNNER) = struct
             let give = w.give in
             w.give <- ignore;
             give (Ok conn);
-            dispatch ~may_open t h
+            place ~may_open t h
         | None -> (
             (* A suspect connection counts as one opening: its PING's
                answer comes before a new connection would be ready. *)
@@ -993,7 +1054,7 @@ module Make (R : RUNNER) = struct
             if wanted && may_open then
               if List.length h.conns < t.config.max_connections then (
                 open_connection t h;
-                dispatch t h)
+                place t h)
               else
                 (* At the cap, an idle connection too old for this request
                    makes room. Not one without room itself, such as an
@@ -3022,8 +3083,7 @@ module Make (R : RUNNER) = struct
            ~decompress:(Option.value decompress ~default:t.config.decompress)
            req
     in
-    (* What is left of the wait for a place, for both attempts: the time
-       that the first one takes once it has its place does not count. *)
+    (* What is left of the wait for a place, for both attempts. *)
     let queue_left = ref t.config.queue_timeout in
     let* r =
       attempt t ?timeout ~response_timeout ~read_timeout ~deadline_at ~gzip
@@ -3123,30 +3183,45 @@ module Make (R : RUNNER) = struct
                     let not_placed =
                       { sent = false; reused = false; reason = `Timeout }
                     in
-                    let from = R.now () in
+                    (* Until the request's own deadline: [queue_timeout] is
+                       in [queue_clocks]. *)
                     let left =
                       match deadline_at with
-                      | Some at -> Float.min !queue_left (at -. from)
-                      | None -> !queue_left
+                      | Some at -> at -. R.now ()
+                      | None -> infinity
                     in
                     let* acquired =
                       if left < 0. then return (Error not_placed)
                       else
                         R.wait (fun k ->
                             let cancel_timer = ref ignore in
-                            let give v =
-                              !cancel_timer ();
-                              k v
-                            in
                             let w =
-                              { done_ = false; idempotent; unused_only; give }
+                              {
+                                done_ = false;
+                                idempotent;
+                                unused_only;
+                                give = ignore;
+                                queue_left = !queue_left;
+                                queued_since = None;
+                                stop_clock = ignore;
+                              }
                             in
+                            let stop_timers () =
+                              !cancel_timer ();
+                              stop_queue_clock w;
+                              queue_left := w.queue_left
+                            in
+                            w.give <-
+                              (fun v ->
+                                stop_timers ();
+                                k v);
                             Queue.push w h.waiters;
                             dispatch ~may_open:(left > 0.) t h;
                             if not w.done_ then
                               if left = 0. then (
                                 w.done_ <- true;
                                 w.give <- ignore;
+                                stop_timers ();
                                 k (Error not_placed);
                                 compact_waiters h)
                               else if Float.is_finite left then
@@ -3155,17 +3230,19 @@ module Make (R : RUNNER) = struct
                                       if not w.done_ then (
                                         w.done_ <- true;
                                         w.give <- ignore;
+                                        stop_timers ();
                                         k (Error not_placed);
                                         compact_waiters h;
                                         dispatch t h));
                             fun () ->
                               w.done_ <- true;
                               w.give <- ignore;
-                              !cancel_timer ();
-                              compact_waiters h)
+                              stop_timers ();
+                              compact_waiters h;
+                              (* The next one may now be the one that a
+                                 connection opens for. *)
+                              queue_clocks t h)
                     in
-                    queue_left :=
-                      Float.max 0. (!queue_left -. (R.now () -. from));
                     match acquired with
                     | Error e -> return (Error e)
                     | Ok conn ->

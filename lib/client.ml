@@ -167,13 +167,14 @@ let default_config =
     cleartext = Cleartext_local;
     sensitive_headers =
       [
-        "authorization";
+        "auth";
         "cookie";
         "key";
         "token";
         "secret";
         "password";
         "session";
+        "signature";
       ];
   }
 

@@ -27,8 +27,9 @@ type policy = {
 }
 
 val default_credentials : string list
-(** [["authorization"; "cookie"; "key"; "token"; "secret"; "password";
-    "session"]]. *)
+(** [["auth"; "cookie"; "key"; "token"; "secret"; "password"; "session";
+    "signature"]]: [auth] covers [Authorization], [Proxy-Authorization],
+    [X-Auth] and [Authentication]. *)
 
 val default : policy
 (** [{ max = 5; credentials = default_credentials; cross_origin_body =

@@ -8,7 +8,16 @@ type 'body request = {
 type policy = { max : int; credentials : string list; cross_origin_body : bool }
 
 let default_credentials =
-  [ "authorization"; "cookie"; "key"; "token"; "secret"; "password"; "session" ]
+  [
+    "auth";
+    "cookie";
+    "key";
+    "token";
+    "secret";
+    "password";
+    "session";
+    "signature";
+  ]
 
 let default =
   { max = 5; credentials = default_credentials; cross_origin_body = false }

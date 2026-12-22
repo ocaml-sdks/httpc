@@ -130,8 +130,8 @@ A redirect from https to http is always refused: dropping the
 credentials would still leave the URL, the body and the response in
 clear, and a program that must follow one can read the `Location`
 itself. The default policy follows five redirects. Across origins, it drops the headers whose name holds one of the
-words of `Redirect.default_credentials`: `authorization`, `cookie`,
-`key`, `token`, `secret`, `password` and `session`, the words of httpc's
+words of `Redirect.default_credentials`: `auth`, `cookie`, `key`,
+`token`, `secret`, `password`, `session` and `signature`, the words of httpc's
 `sensitive_headers`, so that one list says what a credential is. A 303
 becomes a GET without a body and without the headers that describe it.
 Any other redirect keeps the method and the body, a 301 or 302 after a

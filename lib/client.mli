@@ -502,8 +502,9 @@ val default_config : config
     - [max_decompressed]: 64 MiB
     - [proxy = From_env]
     - [cleartext = Cleartext_local]
-    - [sensitive_headers]: ["authorization"], ["cookie"], ["key"],
-      ["token"], ["secret"], ["password"] and ["session"] *)
+    - [sensitive_headers]: ["auth"] (for [Authorization], [X-Auth],
+      [Authentication]), ["cookie"], ["key"], ["token"], ["secret"],
+      ["password"], ["session"] and ["signature"] *)
 
 (** {1 Errors}
 

@@ -510,9 +510,9 @@ module Make (R : RUNNER) = struct
            a connection that has carried no request *)
     mutable give : (conn, error) result -> unit;
     mutable queue_left : float; (* of [queue_timeout] *)
-    mutable queued_since : float option;
-        (* while that time runs: not while a connection opens for it *)
-    mutable stop_clock : unit -> unit; (* cancels its timer *)
+    mutable due : float;
+        (* when that time ends; [infinity] while it does not run, as when a
+           connection opens for it *)
   }
 
   type channel = {
@@ -539,6 +539,8 @@ module Make (R : RUNNER) = struct
     route : route;
     mutable conns : conn list;
     waiters : waiter Queue.t;
+    mutable queue_timer : (float * (unit -> unit)) option;
+        (* one for all the waiters: when it goes off, and what cancels it *)
     mutable protocol : [ `Unknown | `Http1 | `Http2 ];
         (* that of the last connection ready *)
     mutable down : (float * string) option;
@@ -858,14 +860,9 @@ module Make (R : RUNNER) = struct
     Queue.fold (fun n w -> if w.done_ then n else n + 1) 0 h.waiters
 
   let stop_queue_clock w =
-    match w.queued_since with
-    | None -> ()
-    | Some since ->
-        w.queued_since <- None;
-        w.queue_left <- Float.max 0. (w.queue_left -. (R.now () -. since));
-        let stop = w.stop_clock in
-        w.stop_clock <- ignore;
-        stop ()
+    if w.due < infinity then (
+      w.queue_left <- Float.max 0. (w.due -. R.now ());
+      w.due <- infinity)
 
   let compact_waiters h =
     let n = Queue.length h.waiters in
@@ -946,13 +943,19 @@ module Make (R : RUNNER) = struct
      being done for it: its clock stops while a connection opens for it,
      which [connect_timeout] limits. Over HTTP/1.1, each connection being
      opened is for one waiter, the first ones first; over HTTP/2, or before
-     the protocol is known, it is for them all. *)
+     the protocol is known, it is for them all.
+
+     One timer serves all the waiters, for the first of them that is due, and
+     those due together end together: with a timer each, or a dispatch each,
+     many waiters would each go through the whole queue. *)
   and queue_clocks t h =
     if Float.is_finite t.config.queue_timeout then (
+      let now = R.now () in
+      let soon = now +. 1e-6 in
       let opening =
         List.length (List.filter (fun conn -> not conn.ready_once) h.conns)
       in
-      let position = ref 0 and late = ref [] in
+      let position = ref 0 and late = ref [] and first = ref infinity in
       Queue.iter
         (fun w ->
           if not w.done_ then (
@@ -963,34 +966,42 @@ module Make (R : RUNNER) = struct
             in
             incr position;
             if served then stop_queue_clock w
-            else if w.queued_since = None then
-              if w.queue_left <= 0. then late := w :: !late
-              else (
-                w.queued_since <- Some (R.now ());
-                w.stop_clock <-
-                  R.timer t.scope w.queue_left (fun () ->
-                      w.queue_left <- 0.;
-                      queue_ended t h w))))
+            else (
+              if w.due = infinity then w.due <- now +. w.queue_left;
+              (* A timer may come a little early, by rounding. *)
+              if w.due <= soon then late := w :: !late
+              else if w.due < !first then first := w.due)))
         h.waiters;
-      (* Protocol negotiation can leave a whole batch without a place.
-         Redispatching for each one would collect the rest over and over. *)
+      set_queue_timer t h ~now !first;
       if !late <> [] then (
-        List.iter expire_waiter (List.rev !late);
+        let late = List.rev !late in
+        (* All of them first: what a [give] runs may come back here. *)
+        List.iter (fun w -> w.done_ <- true) late;
+        List.iter
+          (fun w ->
+            stop_queue_clock w;
+            w.queue_left <- 0.;
+            let give = w.give in
+            w.give <- ignore;
+            give (Error { sent = false; reused = false; reason = `Timeout }))
+          late;
         compact_waiters h;
         dispatch t h))
 
-  and expire_waiter w =
-    if not w.done_ then (
-      w.done_ <- true;
-      let give = w.give in
-      w.give <- ignore;
-      give (Error { sent = false; reused = false; reason = `Timeout }))
-
-  and queue_ended t h w =
-    if not w.done_ then (
-      expire_waiter w;
-      compact_waiters h;
-      dispatch t h)
+  (* One that goes off before [due] stays: it sets the next one. *)
+  and set_queue_timer t h ~now due =
+    match h.queue_timer with
+    | Some (at, _) when at <= due && Float.is_finite due -> ()
+    | timer ->
+        h.queue_timer <- None;
+        Option.iter (fun (_, cancel) -> cancel ()) timer;
+        if Float.is_finite due then
+          h.queue_timer <-
+            Some
+              ( due,
+                R.timer t.scope (due -. now) (fun () ->
+                    h.queue_timer <- None;
+                    queue_clocks t h) )
 
   and place ?(may_open = true) t h =
     match first_waiter h with
@@ -1967,6 +1978,7 @@ module Make (R : RUNNER) = struct
                   route;
                   conns = [];
                   waiters = Queue.create ();
+                  queue_timer = None;
                   down = None;
                   tickets = [];
                   protocol =
@@ -3232,8 +3244,7 @@ module Make (R : RUNNER) = struct
                                 unused_only;
                                 give = ignore;
                                 queue_left = !queue_left;
-                                queued_since = None;
-                                stop_clock = ignore;
+                                due = infinity;
                               }
                             in
                             let stop_timers () =
@@ -3253,7 +3264,8 @@ module Make (R : RUNNER) = struct
                                 w.give <- ignore;
                                 stop_timers ();
                                 k (Error not_placed);
-                                compact_waiters h)
+                                compact_waiters h;
+                                queue_clocks t h)
                               else if Float.is_finite left then
                                 cancel_timer :=
                                   R.timer t.scope left (fun () ->

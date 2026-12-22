@@ -3396,3 +3396,78 @@ let () =
         (match r with Ok _ -> "answered" | Error e -> C.error_to_string e);
       Client.close client;
       Vrun.return ())
+
+(* The waiters share one timer, and each still ends in its own time. *)
+let () =
+  print "== queue_timeout, one timer for all";
+  Vrun.reset ();
+  (Vrun.hosts :=
+     fun _ ->
+       Vrun.Serve
+         (fun () ->
+           Server.create (fun reqd ->
+               Vrun.after 5. (fun () -> respond reqd `OK "ok"))));
+  Vrun.run (fun () ->
+      let client =
+        Client.create ~tls:C.No_tls
+          ~config:
+            {
+              C.default_config with
+              max_connections = 1;
+              queue_timeout = 0.5;
+              response_timeout = infinity;
+              protocols = [ `Http1 ];
+              cleartext = C.Cleartext_anywhere;
+              proxy = C.No_proxy;
+            }
+          ()
+      in
+      let url = "http://example.test/" in
+      let sleep d = Client.Io.sleep client d in
+      let first = get client url in
+      let* () = sleep 0.1 in
+      let timers () = List.length !Vrun.timers in
+      let before = timers () in
+      let ended = ref [] in
+      let batch label n =
+        List.init n (fun _ ->
+            Vrun.spawn () (fun () ->
+                Vrun.catch
+                  (fun () ->
+                    let* r = get client url in
+                    (match r with
+                    | Error { reason = `Timeout; sent = false; _ } -> (
+                        let at =
+                          Printf.sprintf "%s at %gs" label (Vrun.now ())
+                        in
+                        ended :=
+                          match !ended with
+                          | (at', n) :: l when at' = at -> (at, n + 1) :: l
+                          | l -> (at, 1) :: l)
+                    | _ -> print "expected an unsent timeout");
+                    Vrun.return ())
+                  (fun _ -> Vrun.return ())))
+        |> ignore
+      in
+      batch "a" 1000;
+      let* () = sleep 0.2 in
+      batch "b" 1000;
+      let* () = sleep 0.1 in
+      batch "c" 1000;
+      print "3000 wait: timers added: %d" (timers () - before);
+      let* () = sleep 1. in
+      List.iter (fun (at, n) -> print "%s: %d" at n) (List.rev !ended);
+      print "none waits: timers added: %d" (timers () - before);
+      (* One that leaves takes the timer with it. *)
+      let alone = get client url in
+      let* () = sleep 0.1 in
+      let waiting = timers () - before in
+      alone.Vrun.cancel ();
+      let* () = sleep 0.1 in
+      print "one waits: %d, cancelled: %d" waiting (timers () - before);
+      let* r = first in
+      print "first: %s"
+        (match r with Ok _ -> "answered" | Error e -> C.error_to_string e);
+      Client.close client;
+      Vrun.return ());
+  Vrun.settle ()

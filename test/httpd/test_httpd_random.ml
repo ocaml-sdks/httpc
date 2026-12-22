@@ -374,8 +374,16 @@ let check_response p ~status ~headers body =
         violation "request %d: a body of %d bytes instead of %d" p.id
           (String.length body) p.size
   | 500 ->
-      (* Or the request's body did not come. *)
-      if p.failure <> Fails_first && (Hashtbl.find conns p.conn).clean then
+      (* Or the request's body did not come. Over HTTP/2, a body that the
+         handler leaves unread for [read_timeout] ends when it holds the
+         connection's window that another handler's read waits for. *)
+      let conn = Hashtbl.find conns p.conn in
+      let held_window =
+        conn.h2 && p.read <> All
+        && String.length p.upload > 0
+        && p.delay >= !config.read_timeout
+      in
+      if p.failure <> Fails_first && conn.clean && not held_window then
         violation "request %d: 500" p.id
   | _ ->
       if (Hashtbl.find conns p.conn).clean then
@@ -735,6 +743,9 @@ let h2_client c =
     settings_frame [ (4, Int32.of_int w) ]
   in
   let conn_granted = ref 65535 and conn_received = ref 0 in
+  (* What the server's window for the connection still lets the client
+     send. *)
+  let server_window = ref 65535 in
   (* The server may have ended the connection because of an error. *)
   let goaway = ref false in
   let updates = if hostile then pick [ `Prompt; `Slow; `Never ] else `Prompt in
@@ -858,6 +869,10 @@ let h2_client c =
           Option.iter (fun w -> window := w) (Queue.take_opt not_acked)
         else send_now (settings_frame ~ack:true [])
     | 6, _ -> ()
+    | 8, _ when id = 0 && len = 4 ->
+        server_window :=
+          !server_window
+          + (Int32.to_int (String.get_int32_be payload 0) land 0x7fffffff)
     | 7, _ ->
         let code = Int32.to_int (String.get_int32_be payload 4) in
         trace "client %d: GOAWAY, %s" c.conn.n (error_code_name code);
@@ -995,13 +1010,24 @@ let h2_client c =
           (hpack_block headers)
       in
       let rec upload off =
-        (* The server's windows: 65535 at least for the stream, more for the
-           connection. A client that does nothing wrong stops when the server
-           needs no more. *)
+        (* The server's windows: 65535 at least for the stream, and what it
+           gives for the connection. A client that does nothing wrong stops
+           when the server needs no more. *)
         let left = String.length p.upload - off in
         if c.left || s.reset || !cut then return ()
+        else if !server_window <= 0 then
+          (* A client that does not read does not see the window open. *)
+          if c.ended || c.conn.stopped_reading then return ()
+          else
+            let* () =
+              Vrun.wait (fun k ->
+                  Vrun.after 0.01 k;
+                  ignore)
+            in
+            upload off
         else
-          let n = min left (1 + int 16384) in
+          let n = min (min left (1 + int 16384)) !server_window in
+          server_window := !server_window - n;
           let last = off + n = String.length p.upload in
           if last then p.upload_sent <- true;
           let* () =
@@ -1148,6 +1174,7 @@ let run_seed seed =
       Httpd.Server.default_config with
       max_concurrent_streams = pick [ 0; 1; 3; 10; 100 ];
       stream_window = pick [ 65535; 1024 * 1024 ];
+      connection_window = pick [ 65535; 2 * 65535; 4 * 1024 * 1024 ];
       max_connections = pick [ 1; 3; 100 ];
       header_timeout = seconds ();
       idle_timeout = seconds ();

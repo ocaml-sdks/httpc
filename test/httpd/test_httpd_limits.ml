@@ -1155,3 +1155,61 @@ let () =
       summary (received c);
       print "  connections: %d" (connections c);
       return ())
+
+(* {1 The connection's window}
+
+   What a client may send of all its bodies together, before handlers read
+   them: [connection_window], 4 MiB by default, past which it breaks flow
+   control. *)
+
+let () =
+  let started = ref 0 in
+  run "bodies that nobody reads, 1 MiB on each of 100 streams"
+    (fun _ ->
+      incr started;
+      (* Like an event stream that has nothing to say yet. *)
+      Vrun.wait (fun _ -> ignore))
+    (fun c ->
+      send c (start ());
+      let* () = sleep 0.1 in
+      let s = received c in
+      (* The window that the server gives the connection: HTTP/2's initial
+         one, and its WINDOW_UPDATE frames. *)
+      let rec granted pos acc =
+        if pos + 9 > String.length s then acc
+        else
+          let len =
+            (Int32.to_int (String.get_int32_be s pos) lsr 8) land 0xffffff
+          in
+          let stream = Int32.to_int (String.get_int32_be s (pos + 5)) in
+          let acc =
+            if Char.code s.[pos + 3] = 8 && stream = 0 then
+              acc + Int32.to_int (String.get_int32_be s (pos + 9))
+            else acc
+          in
+          granted (pos + 9 + len) acc
+      in
+      print "  the connection's window: %d bytes" (granted 0 65535);
+      (* One stream at a time, which the server takes before the next. *)
+      let out = Buffer.create 1024 in
+      let rec streams i =
+        if i = 100 then return ()
+        else
+          let stream = (2 * i) + 1 in
+          send c (headers_frame ~stream (h2_post ()));
+          for _ = 1 to 64 do
+            send c
+              (data_frame ~end_stream:false ~stream (String.make 16384 'x'))
+          done;
+          let* () = sleep 0.01 in
+          Buffer.add_string out (received c);
+          streams (i + 1)
+      in
+      let* () = streams 0 in
+      let* () = sleep 1. in
+      print "  handlers started: %d, bytes left unread by the server: %d"
+        !started (Buffer.length c.up.data);
+      Buffer.add_string out (received c);
+      summary (Buffer.contents out);
+      print "  connections: %d" (connections c);
+      return ())

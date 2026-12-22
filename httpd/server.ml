@@ -6,6 +6,7 @@ type config = {
   protocols : protocol list;
   max_concurrent_streams : int;
   stream_window : int;
+  connection_window : int;
   max_connections : int;
   header_timeout : float;
   idle_timeout : float;
@@ -18,6 +19,7 @@ let default_config =
     protocols = [ `Http1; `Http2 ];
     max_concurrent_streams = 100;
     stream_window = 1024 * 1024;
+    connection_window = 4 * 1024 * 1024;
     max_connections = 1024;
     header_timeout = 10.;
     idle_timeout = 60.;
@@ -298,6 +300,7 @@ module Make (R : RUNNER) = struct
     type t = {
       r : Connection.request;
       start_timer : (unit -> unit) -> unit -> unit;
+      read_timeout : float;
       mutable eof : bool;
       mutable reading : bool;
       mutable stash : slice option;
@@ -379,13 +382,22 @@ module Make (R : RUNNER) = struct
                         give v));
                   if b.waiter <> None then (
                     clear_timer ();
-                    b.cancel_timer <-
-                      b.start_timer (fun () ->
-                          if !active then (
-                            active := false;
-                            b.cancel_timer <- ignore;
-                            if b.waiter <> None then
-                              Connection.abort ~reason:"read timeout" b.r)));
+                    (* Over HTTP/2, the wait may be for the connection's
+                       window, held by bodies that nobody reads: once these
+                       end, it gets its time again. *)
+                    let rec on_timeout () =
+                      if !active then
+                        if
+                          b.waiter <> None
+                          && Connection.free_window b.r ~idle:b.read_timeout
+                        then b.cancel_timer <- b.start_timer on_timeout
+                        else (
+                          active := false;
+                          b.cancel_timer <- ignore;
+                          if b.waiter <> None then
+                            Connection.abort ~reason:"read timeout" b.r)
+                    in
+                    b.cancel_timer <- b.start_timer on_timeout);
                   fun () ->
                     active := false;
                     clear_timer ();
@@ -777,6 +789,8 @@ module Make (R : RUNNER) = struct
     then invalid_arg "Httpd.Server.create: invalid max_concurrent_streams";
     if config.stream_window < 65535 || config.stream_window > max_i32 then
       invalid_arg "Httpd.Server.create: stream_window must be >= 65535";
+    if config.connection_window < 65535 || config.connection_window > max_i32
+    then invalid_arg "Httpd.Server.create: connection_window must be >= 65535";
     if config.max_connections < 1 then
       invalid_arg "Httpd.Server.create: max_connections must be >= 1";
     let check_timeout name d =
@@ -1156,6 +1170,7 @@ module Make (R : RUNNER) = struct
           {
             Body.r;
             start_timer = start_read_timer;
+            read_timeout = t.config.read_timeout;
             eof = false;
             reading = false;
             stash = None;
@@ -1595,7 +1610,8 @@ module Make (R : RUNNER) = struct
       let c =
         Connection.create ?tls:t.tls ?external_tls ~protocols:t.config.protocols
           ~max_concurrent:t.config.max_concurrent_streams
-          ~window:t.config.stream_window ~now:R.now
+          ~window:t.config.stream_window
+          ~connection_window:t.config.connection_window ~now:R.now
           ~on_request:(fun r ->
             requests_seen := !requests_seen + 1;
             if

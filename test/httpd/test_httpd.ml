@@ -323,6 +323,143 @@ let () =
       in
       fetch client (request "http://example.test/2"))
 
+(* HTTP/2: the connection's window, [connection_window], bounds what a
+   client may send of all its bodies before the handlers read them. Bodies
+   far larger than it go through as the handlers read; bodies that nobody
+   reads hold their part of it, and end only when they hold most of it and
+   a read waits. *)
+let () =
+  let small =
+    {
+      Httpd.Server.default_config with
+      stream_window = 65535;
+      connection_window = 2 * 65535;
+      read_timeout = 5.;
+    }
+  in
+  let upload ?(size = 1024 * 1024) ~label client path =
+    fetch ~label client
+      (request ~meth:`POST
+         ~body:(Client.String (String.make size 'u'))
+         ("http://example.test" ^ path))
+  in
+  let rec uploads n client =
+    if n = 0 then return ()
+    else
+      let* () = upload ~label:(Printf.sprintf "upload %d: " n) client "/up" in
+      uploads (n - 1) client
+  in
+  test "uploads far larger than the connection's window, one after the other"
+    ~protocols:[ `Http2_cleartext ] ~config:small echo (fun client _ ->
+      uploads 4 client);
+  test "uploads of 10 MB, with the default windows"
+    ~protocols:[ `Http2_cleartext ] echo (fun client _ ->
+      let* () = upload ~size:10_000_000 ~label:"first: " client "/up" in
+      upload ~size:10_000_000 ~label:"second: " client "/up");
+  (* The handler of /unread answers after a while, without reading. *)
+  let unread (r : S.request) =
+    if r.target = "/unread" then
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 20. k;
+            ignore)
+      in
+      return (S.response 200 (String "answered without reading"))
+    else echo r
+  in
+  let elapsed name start = print "%s at %.0f s" name (Vrun.now () -. start) in
+  test "a small body that nobody reads, beside uploads"
+    ~protocols:[ `Http2_cleartext ] ~config:small unread (fun client _ ->
+      let start = Vrun.now () in
+      let p = upload ~size:1000 ~label:"unread: " client "/unread" in
+      let* () = uploads 4 client in
+      elapsed "uploads done" start;
+      let* () = p in
+      elapsed "unread done" start;
+      return ());
+  test "bodies that nobody reads and that hold the window, beside an upload"
+    ~protocols:[ `Http2_cleartext ] ~config:small unread (fun client _ ->
+      let start = Vrun.now () in
+      let p1 = upload ~size:65535 ~label:"unread 1: " client "/unread" in
+      let p2 = upload ~size:65535 ~label:"unread 2: " client "/unread" in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 1. k;
+            ignore)
+      in
+      let* () = uploads 1 client in
+      elapsed "upload done" start;
+      let* () = p1 in
+      let* () = p2 in
+      elapsed "unread done" start;
+      return ())
+
+(* Small streams' windows under the default connection's window: the
+   bodies that nobody reads leave less than h2's threshold for giving the
+   window back, 1 MiB. *)
+let () =
+  let config =
+    {
+      Httpd.Server.default_config with
+      stream_window = 65535;
+      read_timeout = 5.;
+    }
+  in
+  let unread (r : S.request) =
+    if r.target = "/unread" then
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 30. k;
+            ignore)
+      in
+      return (S.response 200 (String "answered without reading"))
+    else echo r
+  in
+  test "50 bodies of 64 KiB that nobody reads, beside an upload of 2 MiB"
+    ~protocols:[ `Http2_cleartext ] ~config unread (fun client _ ->
+      let start = Vrun.now () in
+      let answers = ref [] in
+      let ps =
+        List.init 50 (fun _ ->
+            let* res =
+              Client.send client
+                (request ~meth:`POST
+                   ~body:(Client.String (String.make 65535 'n'))
+                   "http://example.test/unread")
+            in
+            (match res with
+            | Ok resp ->
+                answers := string_of_int resp.status :: !answers;
+                Client.Body.abort resp.body
+            | Error e -> answers := kind e :: !answers);
+            return ())
+      in
+      let* () =
+        Vrun.wait (fun k ->
+            Vrun.after 1. k;
+            ignore)
+      in
+      let* () =
+        fetch ~label:"upload: " client
+          (request ~meth:`POST
+             ~body:(Client.String (String.make (2 * 1024 * 1024) 'u'))
+             "http://example.test/up")
+      in
+      print "upload done at %.0f s" (Vrun.now () -. start);
+      let* () =
+        List.fold_left (fun acc p -> Vrun.bind acc (fun () -> p)) (return ()) ps
+      in
+      let counts = Hashtbl.create 4 in
+      List.iter
+        (fun a ->
+          Hashtbl.replace counts a
+            (1 + Option.value ~default:0 (Hashtbl.find_opt counts a)))
+        !answers;
+      List.iter
+        (fun a -> print "unread: %s x %d" a (Hashtbl.find counts a))
+        (List.sort_uniq compare !answers);
+      return ())
+
 (* A handler that does not read the request's body yet: how much of a body
    of 10 MB the client could send meanwhile. *)
 let () =
@@ -485,6 +622,8 @@ let () =
         { Httpd.Server.default_config with max_concurrent_streams = -1 } );
       ( "small stream_window",
         { Httpd.Server.default_config with stream_window = 100 } );
+      ( "small connection_window",
+        { Httpd.Server.default_config with connection_window = 100 } );
     ]
 
 let () =

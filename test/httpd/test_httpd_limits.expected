@@ -344,3 +344,8 @@ at 10.1 s: connections 0
   RST_STREAM(STREAM_CLOSED) x 300
   GOAWAY(ENHANCE_YOUR_CALM) x 1
   connections: 0
+== bodies that nobody reads, 1 MiB on each of 100 streams
+  the connection's window: 4194304 bytes
+  handlers started: 100, bytes left unread by the server: 0
+  RST_STREAM(FLOW_CONTROL_ERROR) x 96
+  connections: 1

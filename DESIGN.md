@@ -975,9 +975,26 @@ as for HEAD. A handler closes there the file or the cursor that the
 stream reads; compression closes its encoder there, and the router's
 `conditional`, which turns a 200 into a 304, calls it. The other way, a
 handler that does not read leaves the client stopped by HTTP/1.1's
-socket buffers, or by HTTP/2's window, 1 MiB for each stream by
-default: the tests measure both, through pipes in memory with buffers
-of 64 KiB.
+socket buffers, or by HTTP/2's windows, 1 MiB for each stream and 4 MiB
+for the connection by default: the tests measure both, through pipes in
+memory with buffers of 64 KiB.
+
+The connection's window bounds what bodies that nobody reads hold, at
+4 MiB a connection, where the streams' windows alone allowed 100 MiB
+(100 streams). The cost is that such bodies can hold the window that a
+handler which reads waits for. The server does not end them for that
+alone: a handler that answers after a while without reading a small
+body is honest, and its stream would lose the response with it. It ends
+them when a read has waited `read_timeout`, the bodies that nobody has
+read for as long leave less than a stream's window free, and only as
+many as it takes to free it, the largest first; the read then waits
+again. h2 gives the connection's window back as handlers read, once
+half of it, up to 1 MiB, has been read, and when a stream ends, for what
+its body still held: the free part must be at least that much too, or
+the reader would read what comes and the window would never open. A
+request ended so gets a 500 if its handler has not answered yet, and
+loses its response otherwise. The random test's clients follow the
+connection's window, which it picks as small as 64 KiB.
 
 Each runtime's package holds the server's driver next to the client's:
 `navette-eio.httpd` (`Httpd_eio`), `navette-lwt.httpd` and

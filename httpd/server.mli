@@ -108,7 +108,11 @@
 
     A request's body has no limit by default: {!S.Body.to_string} without
     [max] reads all of it. Give [max], or {!S.Body.set_limit}, or use
-    [Httpd_router]'s [Middleware.max_body_size].
+    [Httpd_router]'s [Middleware.max_body_size]. What the server holds of
+    bodies that handlers have not read yet is bounded: over HTTP/1.1 by the
+    socket's buffers, and over HTTP/2 by [stream_window] for a request and
+    [connection_window] for a connection, 4 MiB by default, so 4 GiB over
+    [max_connections] connections.
 
     Some limits are for each step, not for the whole, and a client that
     means harm can stretch them. [write_timeout] is for each write, and over
@@ -164,6 +168,21 @@ type config = {
   stream_window : int;
       (** HTTP/2: the bytes of a request's body that a client may send
           before the handler reads them, 1 MiB by default. *)
+  connection_window : int;
+      (** HTTP/2: the bytes of the bodies of all the requests of a
+          connection together that a client may send before the handlers
+          read them, 4 MiB by default: four streams' windows, so that one
+          upload has the whole of its window even beside a few handlers that
+          do not read yet. This bounds what a connection makes the server
+          hold of bodies that nobody reads, and [max_connections] times
+          this, 4 GiB by default, what clients can make it hold in all.
+          When the bodies that nobody reads hold most of it, a handler that
+          reads can wait for bytes that the client cannot send: once that
+          read has waited [read_timeout], the requests whose handler has not
+          read its body for [read_timeout] end, the one that holds the most
+          first, until a stream's window is free and 1 MiB (or half the
+          connection's window, if less), and the read waits again.
+          With [read_timeout] at [infinity], they do not end. *)
   max_connections : int;
       (** The most connections served at once, 1024 by default. Extra
           connections are closed immediately on accept. *)
@@ -530,8 +549,9 @@ module Make (R : RUNNER) : sig
       [alpn_protocols] for HTTP/2. [on_error], if given, is called when a
       handler or response stream raises. Raises [Invalid_argument] if
       [config.protocols] is empty, [config.max_concurrent_streams] is
-      negative or exceeds [Int32.max_int], [config.stream_window] is less
-      than 65535 or exceeds [Int32.max_int], [config.max_connections] is
+      negative or exceeds [Int32.max_int], [config.stream_window] or
+      [config.connection_window] is less than 65535 or exceeds
+      [Int32.max_int], [config.max_connections] is
       less than 1, or any timeout is non-positive or [nan]. *)
 
   val serve : t -> R.socket -> unit R.io

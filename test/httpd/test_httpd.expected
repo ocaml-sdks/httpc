@@ -61,6 +61,38 @@ client connections: 1, server connections: 1
 200 no need for /1
 200 no need for /2
 client connections: 1, server connections: 1
+== uploads far larger than the connection's window, one after the other
+upload 4: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+upload 3: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+upload 2: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+upload 1: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+client connections: 1, server connections: 1
+== uploads of 10 MB, with the default windows
+first: 200 POST /up to example.test, 10000000 bytes over HTTP/2
+second: 200 POST /up to example.test, 10000000 bytes over HTTP/2
+client connections: 1, server connections: 1
+== a small body that nobody reads, beside uploads
+upload 4: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+upload 3: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+upload 2: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+upload 1: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+uploads done at 0 s
+unread: 200 answered without reading
+unread done at 20 s
+client connections: 1, server connections: 1
+== bodies that nobody reads and that hold the window, beside an upload
+unread 1: 500 
+upload 1: 200 POST /up to example.test, 1048576 bytes over HTTP/2
+upload done at 6 s
+unread 2: 200 answered without reading
+unread done at 20 s
+client connections: 1, server connections: 1
+== 50 bodies of 64 KiB that nobody reads, beside an upload of 2 MiB
+upload: 200 POST /up to example.test, 2097152 bytes over HTTP/2
+upload done at 6 s
+unread: 200 x 48
+unread: 500 x 2
+client connections: 1, server connections: 1
 == a slow reader of the request's body, over HTTP/1.1
 before the handler reads, the client gave 70 KB
 200 10000000 bytes
@@ -100,6 +132,7 @@ client connections: 0, server connections: 0
 empty protocols: Httpd.Server.create: no protocol
 negative max_concurrent_streams: Httpd.Server.create: invalid max_concurrent_streams
 small stream_window: Httpd.Server.create: stream_window must be >= 65535
+small connection_window: Httpd.Server.create: connection_window must be >= 65535
 == TLS enforces protocols = [Http2]
 closed before the response
 client connections: 0, server connections: 0

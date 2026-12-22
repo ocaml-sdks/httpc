@@ -103,6 +103,8 @@ type request = {
   mutable flushes : (unit -> unit) list;
   mutable watcher : (unit -> unit) option;
   (* told when the request ends, or the client's side *)
+  mutable last_read : float;
+  (* when the handler last asked for a piece of the body, or got one *)
   (* HTTP/2: in [unsent]; the bytes of the response that the client's window
      holds back, from the last time the writer was idle, or [max_int]; whether
      the time they may wait has passed; and what stops that time. *)
@@ -119,6 +121,8 @@ and t = {
   mutable tls : tls;
   protocols : protocol list; (* in clear: those the client may speak *)
   h2_config : H2.Config.t;
+  stream_window : int;
+  connection_window : int;
   now : unit -> float;
   rst_bucket : bucket;
   ctrl_bucket : bucket;
@@ -606,11 +610,13 @@ let read_body r ~on_chunk ~on_eof =
     if not !once then (
       once := true;
       r.pending_eof <- None;
+      r.last_read <- r.conn.now ();
       if r.finished then forget r;
       on_chunk buf ~off ~len)
   in
   if r.ended <> None || r.body_ended then on_eof ()
   else (
+    r.last_read <- r.conn.now ();
     maybe_send_continue r;
     if r.finished then add_active r;
     r.pending_eof <- Some eof;
@@ -1108,6 +1114,50 @@ let abort ?(reason = "the response was aborted") r =
           else shutdown r.conn
       | Q2 q -> after_codec r.conn (fun () -> H2.Reqd.report_exn q Aborted))
 
+(* HTTP/2: a read of a body has waited [idle] seconds. The bytes of bodies
+   that their handlers do not read may hold the connection's window, and the
+   client cannot send what the read waits for. If they hold most of it, the
+   requests whose body has not been read for [idle] end, the one that holds
+   the most first, until a stream's window is free, and what h2 waits for
+   before it gives the connection's window back: half of it, up to 1 MiB
+   (its [update_threshold]). Whether one ended. *)
+let free_window r ~idle =
+  let t = r.conn in
+  match r.q with
+  | Q1 _ -> false
+  | Q2 _ ->
+      let pending r =
+        match r.q with
+        | Q2 q when r.ended = None -> H2.Reqd.pending_request_body_bytes q
+        | Q1 _ | Q2 _ -> 0
+      in
+      let held = ref 0 in
+      iter_active (fun r -> held := !held + pending r) t;
+      let half = t.connection_window / 2 in
+      let bound =
+        t.connection_window
+        - max (min t.stream_window half) (min (1024 * 1024) half)
+      in
+      if !held <= bound then false
+      else
+        let now = t.now () in
+        let unread = ref [] in
+        iter_active
+          (fun r ->
+            let n = pending r in
+            if n > 0 && r.pending_eof = None && now -. r.last_read >= idle then
+              unread := (n, r) :: !unread)
+          t;
+        let rec go ended = function
+          | (n, r) :: l when !held > bound ->
+              held := !held - n;
+              abort
+                ~reason:"the request's body was not read, and held the window" r;
+              go true l
+          | _ -> ended
+        in
+        go false (List.sort (fun (a, _) (b, _) -> compare b a) !unread)
+
 (* {1 The codecs} *)
 
 (* Coalesce small iovec lists (<= 64 KiB) into a single string directly from
@@ -1307,6 +1357,7 @@ let request_of_h1 t q =
       ended = None;
       flushes = [];
       watcher = None;
+      last_read = t.now ();
       tracked = false;
       held_back = max_int;
       overdue = false;
@@ -1410,6 +1461,7 @@ let request_of_h2 t q =
       ended = None;
       flushes = [];
       watcher = None;
+      last_read = t.now ();
       tracked = false;
       held_back = max_int;
       overdue = false;
@@ -2160,8 +2212,9 @@ let on_writable t k =
     | _ -> ()
 
 let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
-    ?(max_concurrent = 100) ?(window = 1024 * 1024) ?(now = fun () -> 0.)
-    ~on_request () =
+    ?(max_concurrent = 100) ?(window = 1024 * 1024)
+    ?(connection_window = 4 * 1024 * 1024) ?(now = fun () -> 0.) ~on_request ()
+    =
   if tls <> None && external_tls <> None then
     invalid_arg "Httpd.Connection.create: both tls and external_tls";
   if protocols = [] then invalid_arg "Httpd.Connection.create: no protocol";
@@ -2176,6 +2229,8 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
     invalid_arg "Httpd.Connection.create: invalid max_concurrent_streams";
   if window < 65535 || window > max_i32 then
     invalid_arg "Httpd.Connection.create: stream_window must be >= 65535";
+  if connection_window < 65535 || connection_window > max_i32 then
+    invalid_arg "Httpd.Connection.create: connection_window must be >= 65535";
   let t =
     {
       tls =
@@ -2191,11 +2246,15 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
           H2.Config.default with
           max_concurrent_streams = Int32.of_int max_concurrent;
           initial_window_size = Int32.of_int window;
-          (* One unread stream must not stall the others on the connection. *)
-          initial_connection_window_size = Some Int32.max_int;
+          (* What the client may send of all the bodies together: the bound
+             on what a connection makes the server hold. h2 opens it as the
+             handlers read. *)
+          initial_connection_window_size = Some (Int32.of_int connection_window);
           enable_server_push = false;
           max_header_list_size = Some max_header_list;
         };
+      stream_window = window;
+      connection_window;
       now;
       rst_bucket = make_bucket ~now ~burst:200. ~rate:50.;
       ctrl_bucket = make_bucket ~now ~burst:100. ~rate:20.;

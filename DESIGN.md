@@ -137,7 +137,14 @@ becomes a GET without a body and without the headers that describe it.
 Any other redirect keeps the method and the body, a 301 or 302 after a
 POST too, which browsers and curl turn into a GET: GitHub's API asks
 that the request be sent again as it was, and for an API, a POST that
-became a GET may succeed without doing what was asked.
+became a GET may succeed without doing what was asked. But a body does
+not go to another origin: a redirect that would carry one there is
+refused, unless the policy's `cross_origin_body` allows it. A body often
+holds a secret, an OAuth client secret or a password in a form, and
+dropping the credential headers does not protect it: a token request to
+a wrong host name, which redirects elsewhere, would post the secret to
+whoever the `Location` names. Browsers and curl do send the body again
+on a 307 or 308 to another origin; an API client has little reason to.
 
 `Retry` computes when, not whether: whether a method may be sent twice,
 what `Retry-After` and `retry-after-ms` ask for, and the runners'

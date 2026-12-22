@@ -17,6 +17,13 @@ type policy = {
       (** Lowercase substrings of header names stripped when redirecting
           across origins. Defaults to {!default_credentials} (matching
           httpc's [sensitive_headers]). *)
+  cross_origin_body : bool;
+      (** Whether a redirect to another origin may carry the request's
+          body (default [false]). A body often holds a secret, such as an
+          OAuth client secret or a password in a form, and a redirect
+          names its target: a wrong host name, or a server that redirects
+          elsewhere, would get it. Browsers and curl send it again on
+          [307] and [308]; set this to do the same. *)
 }
 
 val default_credentials : string list
@@ -24,7 +31,8 @@ val default_credentials : string list
     "session"]]. *)
 
 val default : policy
-(** [{ max = 5; credentials = default_credentials }]. *)
+(** [{ max = 5; credentials = default_credentials; cross_origin_body =
+    false }]. *)
 
 val is_credential : policy -> string -> bool
 (** Whether a header of this name holds a credential, by the policy's
@@ -38,7 +46,9 @@ val next :
   'b request ->
   status:int ->
   headers:Headers.t ->
-  ('b request option, [ `Downgrade | `Bad_location of string ]) result
+  ( 'b request option,
+    [ `Downgrade | `Bad_location of string | `Cross_origin_body ] )
+  result
 (** [next policy req ~status ~headers] decides the next request after a
     response:
     - Returns [Ok None] when [status] is not a redirect or has no [Location]
@@ -57,6 +67,10 @@ val next :
       Browsers turn a [POST] into a [GET] there, but for an API, a [POST]
       that became a [GET] may succeed without doing what was asked, and
       GitHub's API asks that the request be sent again as it was.
+    - Returns [Error `Cross_origin_body] when the next request would carry
+      a body ([body] is not [None]) to another origin, unless
+      [policy.cross_origin_body]. After a [303], which drops the body,
+      the redirect is followed.
     - Across origins ({!Url.same_origin} is [false]), strips any header whose
       lowercase name contains one of [policy.credentials], and strips [Host].
     - Always strips [Host] when the target authority changes. *)

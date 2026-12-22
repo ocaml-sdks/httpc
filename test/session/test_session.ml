@@ -978,3 +978,75 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* A redirect to another origin does not carry the request's body: a token
+   request to a host that redirects elsewhere keeps its secret. *)
+let () =
+  print "== redirect with a body to another origin";
+  Vrun.reset ();
+  let shop =
+    S.create () (fun req ->
+        let r =
+          match req.target with
+          | "/oauth/token" ->
+              S.response
+                ~headers:[ ("location", "http://evil.test/collect") ]
+                307 Empty
+          | "/same" -> S.response ~headers:[ ("location", "/landed") ] 307 Empty
+          | "/see-other" ->
+              S.response
+                ~headers:[ ("location", "http://evil.test/done") ]
+                303 Empty
+          | _ -> S.response 200 (String "shop")
+        in
+        match req.target with
+        | "/landed" ->
+            let* body = S.Body.to_string req.body in
+            let body = match body with Ok s -> s | Error _ -> "ERR" in
+            return (S.response 200 (String ("landed with " ^ body)))
+        | _ -> return r)
+  in
+  let evil =
+    S.create () (fun req ->
+        let* body = S.Body.to_string req.body in
+        let body = match body with Ok s -> s | Error _ -> "ERR" in
+        print "  evil.test got: %s %s body=%s"
+          (Method.to_string req.meth)
+          req.target body;
+        return (S.response 200 (String "thanks")))
+  in
+  serve_by_host [ ("shop.test", shop); ("evil.test", evil) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let s = Session.create ~base_url:"http://shop.test/" client in
+      let form =
+        Session.Form [ ("client_id", "id"); ("client_secret", "S3CRET") ]
+      in
+      let show label r =
+        match r with
+        | Ok (st, b) -> print "%s: %d [%s]" label st b
+        | Error e -> print "%s: %s" label (Session.error_to_string e)
+      in
+      let post ?(s = s) label path =
+        let* r =
+          Session.request s ~body:form `POST path (fun resp ->
+              let* b = Client.Body.to_string resp.body in
+              return (resp.status, Result.value b ~default:"ERR"))
+        in
+        show label r;
+        return ()
+      in
+      let* () = post "307 elsewhere" "/oauth/token" in
+      let* () = post "307 same origin" "/same" in
+      let* () = post "303 elsewhere" "/see-other" in
+      let* () =
+        post "307 elsewhere, allowed"
+          ~s:
+            (Session.with_
+               ~redirects:{ Redirect.default with cross_origin_body = true }
+               s)
+          "/oauth/token"
+      in
+      Client.close client;
+      return ());
+  Vrun.settle ()

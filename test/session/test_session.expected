@@ -113,3 +113,10 @@ too large: 200 [body v2] (server said 200)
   server: /etag inm=- ims=- auth=Bearer alice
 too large again: 200 [body v2] (server said 200)
 size -1: Httpc_session.Cache.create: size < 0
+== redirect with a body to another origin
+307 elsewhere: redirect refused: a redirect to another origin would carry the request's body
+307 same origin: 200 [landed with client_id=id&client_secret=S3CRET]
+  evil.test got: GET /done body=
+303 elsewhere: 200 [thanks]
+  evil.test got: POST /collect body=client_id=id&client_secret=S3CRET
+307 elsewhere, allowed: 200 [thanks]

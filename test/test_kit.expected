@@ -163,6 +163,11 @@ set_cookie: sid=xyz; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax
 301 after POST: POST body=true hdrs=[Content-Range: bytes 0-1/2; Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1; Content-Type: application/json; Content-Length: 2]
 302 after POST: POST body=true hdrs=[Content-Range: bytes 0-1/2; Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1; Content-Type: application/json; Content-Length: 2]
 308 after POST: POST body=true hdrs=[Content-Range: bytes 0-1/2; Host: a.example.test; Authorization: Bearer s3cr3t; X-Api-Key: k; X-Trace: t1; Content-Type: application/json; Content-Length: 2]
+301 cross-origin with a body: refused true; if allowed: POST body=true hdrs=[X-Trace: t1; Content-Type: application/json; Content-Length: 2]
+302 cross-origin with a body: refused true; if allowed: POST body=true hdrs=[X-Trace: t1; Content-Type: application/json; Content-Length: 2]
+307 cross-origin with a body: refused true; if allowed: POST body=true hdrs=[X-Trace: t1; Content-Type: application/json; Content-Length: 2]
+308 cross-origin with a body: refused true; if allowed: POST body=true hdrs=[X-Trace: t1; Content-Type: application/json; Content-Length: 2]
+307 cross-origin, no body: POST https://b.example.test/collect
 downgrade refused: true
 retry backoff deterministic: 0.50 1.00 1.50 1.50
 retry backoff x1.5: 1.00 1.50 2.25

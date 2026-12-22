@@ -286,7 +286,8 @@ let check input =
         Redirect.next Redirect.default req ~status
           ~headers:[ ("Location", input) ]
       with
-      | Error (`Downgrade | `Bad_location _) | Ok None -> ()
+      | Error (`Downgrade | `Bad_location _ | `Cross_origin_body) | Ok None ->
+          ()
       | Ok (Some next) ->
           (match Url.origin next.url with
           | Some ("http", _, _) ->

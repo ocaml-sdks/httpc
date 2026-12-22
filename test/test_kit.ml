@@ -419,6 +419,35 @@ let () =
             (Method.to_string n.meth) (n.body <> None) (show n.headers)
       | _ -> print "%d unexpected" status)
     [ 301; 302; 308 ];
+  let elsewhere = [ ("Location", "https://b.example.test/collect") ] in
+  List.iter
+    (fun status ->
+      let refused =
+        Redirect.next Redirect.default rreq ~status ~headers:elsewhere
+        = Error `Cross_origin_body
+      in
+      let allowed =
+        match
+          Redirect.next
+            { Redirect.default with cross_origin_body = true }
+            rreq ~status ~headers:elsewhere
+        with
+        | Ok (Some n) ->
+            Printf.sprintf "%s body=%b hdrs=%s" (Method.to_string n.meth)
+              (n.body <> None) (show n.headers)
+        | _ -> "unexpected"
+      in
+      print "%d cross-origin with a body: refused %b; if allowed: %s" status
+        refused allowed)
+    [ 301; 302; 307; 308 ];
+  (match
+     Redirect.next Redirect.default
+       { rreq with meth = `POST; body = None }
+       ~status:307 ~headers:elsewhere
+   with
+  | Ok (Some n) ->
+      print "307 cross-origin, no body: %s %s" (Method.to_string n.meth) n.url
+  | _ -> print "307 cross-origin, no body: unexpected");
   print "downgrade refused: %b"
     (Redirect.next Redirect.default rreq ~status:302
        ~headers:[ ("Location", "http://a.example.test/insec") ]

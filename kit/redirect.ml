@@ -5,12 +5,14 @@ type 'body request = {
   body : 'body option;
 }
 
-type policy = { max : int; credentials : string list }
+type policy = { max : int; credentials : string list; cross_origin_body : bool }
 
 let default_credentials =
   [ "authorization"; "cookie"; "key"; "token"; "secret"; "password"; "session" ]
 
-let default = { max = 5; credentials = default_credentials }
+let default =
+  { max = 5; credentials = default_credentials; cross_origin_body = false }
+
 let is_redirect = function 301 | 302 | 303 | 307 | 308 -> true | _ -> false
 
 let contains_sub ~sub s =
@@ -72,15 +74,20 @@ let next policy req ~status ~headers =
                 in
                 let meth = if drop_body then `GET else req.meth in
                 let body = if drop_body then None else req.body in
-                let headers =
-                  List.filter
-                    (fun (name, _) ->
-                      let lc = String.lowercase_ascii name in
-                      if lc = "host" then same_authority
-                      else if drop_body && is_body_header name then false
-                      else if (not same_origin) && is_credential policy name
-                      then false
-                      else true)
-                    req.headers
-                in
-                Ok (Some { meth; url = target_url; headers; body }))
+                if
+                  Option.is_some body && (not same_origin)
+                  && not policy.cross_origin_body
+                then Error `Cross_origin_body
+                else
+                  let headers =
+                    List.filter
+                      (fun (name, _) ->
+                        let lc = String.lowercase_ascii name in
+                        if lc = "host" then same_authority
+                        else if drop_body && is_body_header name then false
+                        else if (not same_origin) && is_credential policy name
+                        then false
+                        else true)
+                      req.headers
+                  in
+                  Ok (Some { meth; url = target_url; headers; body }))

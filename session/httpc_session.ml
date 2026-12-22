@@ -478,6 +478,11 @@ module Make (C : Httpc.Client.S) = struct
         `Stop (Error (`Redirect_refused "https-to-http downgrade refused"))
     | Error (`Bad_location loc) ->
         `Stop (Error (`Redirect_refused ("bad Location header: " ^ loc)))
+    | Error `Cross_origin_body ->
+        `Stop
+          (Error
+             (`Redirect_refused
+                "a redirect to another origin would carry the request's body"))
     | Ok (Some next_req) ->
         if redirects_left <= 0 then
           `Stop (Error (`Too_many_redirects next_req.url))

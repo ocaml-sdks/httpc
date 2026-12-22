@@ -104,7 +104,9 @@ module Make (C : Httpc.Client.S) : sig
         requests.
       - [redirects]: redirect policy (defaults to {!Navette_kit.Redirect.default};
         pass [{ Navette_kit.Redirect.default with max = 0 }] to disable
-        redirects).
+        redirects). A redirect to another origin that would carry the
+        request's body is refused ([`Redirect_refused]) unless the
+        policy's [cross_origin_body] allows it.
       - [retries]: maximum number of retries on unsent errors and idempotent
         [429]/[503] responses (default [2]).
       - [retry_base] / [retry_cap]: exponential backoff parameters in seconds

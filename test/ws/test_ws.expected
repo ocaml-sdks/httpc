@@ -105,3 +105,11 @@ done
   unanswered: WebSocket peer did not answer in time after 15s, then WebSocket peer did not answer in time; send: WebSocket connection closed
   nobody reads: pings 5, send: ok
   server, client that does not read: WebSocket peer did not answer in time after 20s
+== after an error
+  on_pong raises: Failure("on_pong"), Text(1,"x"), Text(1,"y"), end
+  a write fails, a Close is there: send write: write: broken pipe, then WebSocket connection closed; receive end after 0s, code 1009
+  a write fails, a Ping and a Close are there: send write: write: broken pipe, then WebSocket connection closed; receive end after 0s, code 1009
+  a write fails, nothing comes: send write: write: broken pipe, then WebSocket connection closed; receive WebSocket connection closed after 5s, code none
+  a write fails, nobody reads for 10s: send write: write: broken pipe, then WebSocket connection closed; receive WebSocket connection closed after 0s, code none
+  a Close to answer, cancelled: connections 0
+  an error to report, cancelled: connections 0

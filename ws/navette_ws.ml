@@ -143,14 +143,34 @@ module Conn (T : TRANSPORT) = struct
     t.broken <- true;
     shut t
 
+  let stop_pings t =
+    let p = t.ping_timer in
+    t.ping_timer <- ignore;
+    p ()
+
+  (* The connection closes in [close_timeout], if nothing did before. *)
+  let limit_closing t =
+    if Float.is_finite t.close_timeout then
+      t.close_timer <-
+        T.timer t.u t.close_timeout (fun () ->
+            t.close_timer <- ignore;
+            if not t.closed then (
+              t.close_expired <- true;
+              t.closed <- true;
+              shut t))
+
+  (* After a write that fails, nothing more is written, but [receive] still
+     reads what the peer sent, for [close_timeout] at most: a peer that
+     refuses a message sends a Close that says why, then closes. *)
   let write_raw t wire =
     let* r = T.write t.u wire in
     match r with
     | Ok () -> T.return (Ok ())
     | Error e ->
+        if not (t.broken || t.closing || t.closed) then (
+          stop_pings t;
+          limit_closing t);
         t.broken <- true;
-        t.closed <- true;
-        shut t;
         T.return (Error (`Http e))
 
   let write_frame t frame =
@@ -184,17 +204,8 @@ module Conn (T : TRANSPORT) = struct
      own, after which the connection closes; the pings stop. *)
   let start_closing t =
     t.closing <- true;
-    let p = t.ping_timer in
-    t.ping_timer <- ignore;
-    p ();
-    if Float.is_finite t.close_timeout then
-      t.close_timer <-
-        T.timer t.u t.close_timeout (fun () ->
-            t.close_timer <- ignore;
-            if not t.closed then (
-              t.close_expired <- true;
-              t.closed <- true;
-              shut t))
+    stop_pings t;
+    limit_closing t
 
   (* The keep-alive: a Ping after [ping_interval] seconds without a byte
      from the peer. If nothing comes within [ping_timeout] while a read
@@ -332,6 +343,15 @@ module Conn (T : TRANSPORT) = struct
       start_closing t;
       write_close t wire)
 
+  (* The last Close, then the end of the connection, even if the [receive]
+     that writes it is cancelled. *)
+  let close_with t wire res =
+    T.protect
+      (fun () ->
+        let* _ = write_close t wire in
+        T.return res)
+      ~finally:(fun () -> shut t)
+
   let fail_protocol t (err : protocol_error) =
     let code =
       match err with
@@ -345,12 +365,10 @@ module Conn (T : TRANSPORT) = struct
     t.broken <- true;
     t.failure <- Some err;
     t.frag <- None;
-    if should_send then (
+    if should_send then
       let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
       let wire = Frame.encode_close ~code ~mask () in
-      let* _ = write_close t wire in
-      shut t;
-      T.return (Error (err :> error)))
+      close_with t wire (Error (err :> error))
     else (
       shut t;
       T.return (Error (err :> error)))
@@ -368,16 +386,14 @@ module Conn (T : TRANSPORT) = struct
         let should_echo = not (t.closing || t.broken) in
         t.closed <- true;
         t.closing <- true;
-        if should_echo then (
+        if should_echo then
           let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
           let wire =
             match decoded with
             | None -> Frame.encode_close ~mask ()
             | Some (code, _) -> Frame.encode_close ~code ~mask ()
           in
-          let* _ = write_close t wire in
-          shut t;
-          T.return (Ok None))
+          close_with t wire (Ok None)
         else (
           shut t;
           T.return (Ok None))
@@ -495,13 +511,14 @@ module Conn (T : TRANSPORT) = struct
             | `Message msg -> T.return (Ok (Some msg))
             | `Close payload -> handle_close_frame t payload
             | `Fail err -> fail_protocol t err
-            | `Send_pong payload -> (
+            | `Send_pong payload ->
                 let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
                 let wire =
                   Frame.encode ~mask { fin = true; opcode = Pong; payload }
                 in
-                let* r = write_raw t wire in
-                match r with Ok () -> from_buf () | Error _ as e -> T.return e)
+                (* After an error too: see [write_raw]. *)
+                let* _ = write_raw t wire in
+                from_buf ()
           and from_slice bs ~off ~len =
             let max_data_len = remaining_budget t in
             let consumed, ev =
@@ -512,6 +529,11 @@ module Conn (T : TRANSPORT) = struct
             match ev with
             | `Need_input -> read_more ()
             | `Error err -> fail_protocol t err
+            | `Frame ({ opcode = Pong; _ } as frame)
+              when Option.is_some t.on_pong ->
+                (* Kept first: [on_pong] may raise. *)
+                stash_bigstring t bs ~off:next_off ~len:next_len;
+                handle_after_buf frame
             | `Frame frame -> (
                 match dispatch_frame t frame with
                 | `Continue ->
@@ -523,16 +545,14 @@ module Conn (T : TRANSPORT) = struct
                     T.return (Ok (Some msg))
                 | `Close payload -> handle_close_frame t payload
                 | `Fail err -> fail_protocol t err
-                | `Send_pong payload -> (
+                | `Send_pong payload ->
                     stash_bigstring t bs ~off:next_off ~len:next_len;
                     let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
                     let wire =
                       Frame.encode ~mask { fin = true; opcode = Pong; payload }
                     in
-                    let* r = write_raw t wire in
-                    match r with
-                    | Ok () -> from_buf ()
-                    | Error _ as e -> T.return e))
+                    let* _ = write_raw t wire in
+                    from_buf ())
           and read_more () =
             if t.closed then T.return (ended t)
             else (

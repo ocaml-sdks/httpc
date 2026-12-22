@@ -335,7 +335,12 @@ module Client : sig
     val send : t -> message -> (unit, error) result C.io
     (** Sends a message. The result is [Error `Invalid_utf8] if a {!Text} is not
         valid UTF-8, and [Error `Closed] if the WebSocket is closing or closed.
-        Several fibers may call it at once. *)
+        Several fibers may call it at once.
+
+        If the connection fails, the result is [Error (`Http _)]. Call
+        {!receive} then: the server may have sent a Close frame that says why,
+        with {!close_code}, before it closed the connection. The connection
+        closes after [close_timeout] at most. *)
 
     val send_text : t -> string -> (unit, error) result C.io
     (** [send_text t s] is [send t (Text s)]. *)

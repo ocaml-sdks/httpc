@@ -1370,3 +1370,75 @@ let () =
       S.close srv;
       return ());
   check_vrun_clean "server keep-alive"
+
+(* What the peer sent is still read after an error: the socket of the client,
+   the only one here, is [List.hd !Vrun.sockets]. *)
+let () =
+  print "== after an error";
+  let socket () = List.hd !Vrun.sockets in
+  (* One packet: [on_pong] raises for the Pong, the messages stay. *)
+  Vrun.reset ();
+  raw_scripted_server ~response:ok_101
+    ~after:"\x8a\x01p\x81\x01x\x81\x01y\x88\x02\x03\xe8" ();
+  with_ws
+    ~on_pong:(fun _ -> failwith "on_pong")
+    "ws://err.test/ws"
+    (fun _ ws ->
+      let receive () =
+        Client.Io.catch
+          (fun () -> Client.Io.map show_recv (Ws_client.receive ws))
+          (fun e -> return (Printexc.to_string e))
+      in
+      let* a = receive () in
+      let* b = receive () in
+      let* c = receive () in
+      let* d = receive () in
+      print "  on_pong raises: %s, %s, %s, %s" a b c d;
+      return ());
+  check_vrun_clean "on_pong raises";
+  (* The server refuses a message, says why, and closes: the write fails, and
+     the reason comes with the next [receive]. *)
+  let refused label ~after ~wait =
+    Vrun.reset ();
+    raw_scripted_server ~response:ok_101 ();
+    with_ws "ws://err.test/ws" (fun client ws ->
+        Vrun.break (socket ());
+        let* s = Ws_client.send_text ws "too long" in
+        let* s' = Ws_client.send_text ws "another" in
+        let server = (socket ()).server in
+        Server.send server after;
+        let* () = if wait then Client.Io.sleep client 10. else return () in
+        let t0 = Vrun.now () in
+        let* r = Ws_client.receive ws in
+        print "  %s: send %s, then %s; receive %s after %gs, code %s" label
+          (show_unit s) (show_unit s') (show_recv r)
+          (Vrun.now () -. t0)
+          (show_code ws);
+        return ());
+    check_vrun_clean label
+  in
+  refused "a write fails, a Close is there" ~after:"\x88\x02\x03\xf1"
+    ~wait:false;
+  refused "a write fails, a Ping and a Close are there"
+    ~after:"\x89\x00\x88\x02\x03\xf1" ~wait:false;
+  refused "a write fails, nothing comes" ~after:"" ~wait:false;
+  refused "a write fails, nobody reads for 10s" ~after:"" ~wait:true;
+  (* The Close that answers the peer's cannot leave, and its [receive] is
+     cancelled: the connection does not stay. *)
+  let cancelled label bytes =
+    Vrun.reset ();
+    raw_scripted_server ~response:ok_101 ();
+    with_ws "ws://err.test/ws" (fun client ws ->
+        Vrun.stall (socket ());
+        Server.send (socket ()).server bytes;
+        let r = Ws_client.receive ws in
+        let* () = Client.Io.sleep client 1. in
+        r.Vrun.cancel ();
+        let* () = Client.Io.sleep client 10. in
+        print "  %s, cancelled: connections %d" label
+          (Client.connections client);
+        return ());
+    check_vrun_clean label
+  in
+  cancelled "a Close to answer" "\x88\x02\x03\xe8";
+  cancelled "an error to report" "\x83\x00"

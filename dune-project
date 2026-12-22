@@ -18,7 +18,7 @@
  (synopsis
   "HTTP vocabulary: methods, headers, URLs, cookies, auth, dates, multipart, redirects, retry")
  (description
-  "Shared HTTP vocabulary for httpc, httpd, httpc-session, and httpd-router: methods, headers, URLs (including RFC 3986 resolution), percent-encoding, query strings, forms, media types, RFC 9110 dates and Retry-After, RFC 8288 links, Basic/Bearer auth and challenges, Content-Disposition (RFC 6266/8187), multipart/form-data, RFC 6265 cookies and jar, redirect rules, and retry backoff. Depends only on the OCaml standard library and works with js_of_ocaml and wasm_of_ocaml.")
+  "Shared HTTP vocabulary for httpc, httpd, httpc-session, and httpd-router: methods, headers, URLs (including RFC 3986 resolution), percent-encoding, query strings, forms, media types, RFC 9110 dates and Retry-After, RFC 8288 links, Basic/Bearer auth and challenges, Content-Disposition (RFC 6266/8187), multipart/form-data, RFC 6265 cookies and jar, redirect rules, retry backoff, rate-limit headers, conditional requests, URL redaction for logs, and incremental Server-Sent Events. Depends only on the OCaml standard library and works with js_of_ocaml and wasm_of_ocaml.")
  (depends
   (ocaml
    (>= 4.14))))
@@ -404,7 +404,7 @@
  (name navette-zstd)
  (synopsis "Optional Zstandard (Content-Encoding: zstd) compression for httpc and httpd")
  (description
-  "Streaming Zstandard (RFC 8878) decoder and encoder for httpc and httpd backed directly by libzstd, 1.4.0 or later (the build fails with an older one): supports multi-frame streams, caps the window that a frame may ask for (8 MiB by default, as RFC 9659 says), and works across all Eio, Lwt, and Async drivers.")
+  "Streaming Zstandard (RFC 8878) decoder and encoder for httpc and httpd backed directly by libzstd, 1.4.0 or later (the build fails with an older one): supports multi-frame streams, caps the window that a frame may ask for (8 MiB by default, as RFC 9659 says), and works across all Eio, Lwt, and Async drivers. It depends on both httpc and httpd, so a program that is only a client installs the server too.")
  (depends
   (ocaml
    (>= 4.14))
@@ -447,7 +447,7 @@
  (name navette-ws)
  (synopsis "RFC 6455 WebSocket client and server over httpc and httpd")
  (description
-  "Runtime-agnostic RFC 6455 WebSocket client and server built on top of httpc's and httpd's HTTP/1.1 Upgrade handover, working across Eio, Lwt, Async, and OpenSSL: opening handshake validation and subprotocol negotiation, incremental frame parsing and serialization, client masking, fragmentation reassembly with message size caps, UTF-8 validation, automatic ping/pong, an optional keep-alive, and close handshakes with a time limit.")
+  "Runtime-agnostic RFC 6455 WebSocket client and server built on top of httpc's and httpd's HTTP/1.1 Upgrade handover, working across Eio, Lwt, Async, and OpenSSL: opening handshake validation and subprotocol negotiation, incremental frame parsing and serialization, client masking, fragmentation reassembly with message size caps, UTF-8 validation, automatic ping/pong, an optional keep-alive, and close handshakes with a time limit. It depends on both httpc and httpd, so a program that is only a client installs the server too.")
  (depends
   (ocaml
    (>= 4.14))

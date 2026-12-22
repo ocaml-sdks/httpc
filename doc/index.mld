@@ -42,7 +42,9 @@ vocabulary (stdlib-only, OCaml 4.14+ and js_of_ocaml/wasm_of_ocaml compatible):
 methods, headers, URLs and RFC 3986 resolution, percent-encoding, query
 strings, forms, media types, RFC 9110 dates and [Retry-After], RFC 8288 links,
 Basic/Bearer auth and challenges, [Content-Disposition], [multipart/form-data],
-RFC 6265 cookies and jar, redirect rules, and retry backoff. [navette-wire]
+RFC 6265 cookies and jar, redirect rules, retry backoff, rate-limit headers,
+conditional requests, URL redaction for logs, and Server-Sent Events.
+[navette-wire]
 holds httpc's copies of httpun and h2, and the signature of the drivers'
 runners.
 

@@ -41,6 +41,9 @@ val decoder :
     - [buffer_size] is the size in bytes of the pieces of output, [16384] by
       default.
 
+    The formats of zstd before version 0.8, which libzstd may still read, are
+    refused: they are not those of RFC 8878, and ignore [window_log_max].
+
     A body may consist of several zstd frames, one after the other (RFC 8878
     §3.1.1). It is an error if the last frame is cut short, or if anything else
     follows it. *)

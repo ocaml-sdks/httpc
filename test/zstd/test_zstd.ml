@@ -199,6 +199,21 @@ let () =
        (Navette_zstd.decompress_string ~window_log_max:24 (window_frame '\x70')));
   print "window 16 MiB, streamed: %s"
     (show (decode_chunked ~chunk_size:3 (window_frame '\x70')));
+  (* A frame of zstd v0.7, whose decoder, in libzstd, has its own limit for
+     the window: refused, however it comes. *)
+  let legacy =
+    "\x27\xb5\x2f\xfd\x00\x88"
+    ^ String.concat ""
+        (List.init 511 (fun _ -> "\x00\x00\x05\xf2\x00\x00\x78\x00"))
+    ^ "\xc0\x00\x00"
+  in
+  print "a frame of v0.7: %s, in pieces: %s, after another frame: %s"
+    (show (Navette_zstd.decompress_string legacy))
+    (String.concat " "
+       (List.map
+          (fun chunk_size -> show (decode_chunked ~chunk_size legacy))
+          [ 1; 3; 7 ]))
+    (show (Navette_zstd.decompress_string (z_sample ^ legacy)));
   (* The encoder keeps to 8 MiB at every level. *)
   let data = String.init 100_000 (fun i -> Char.chr (i * 7 mod 251)) in
   print "levels 19 to 22, decoded by default: %s"

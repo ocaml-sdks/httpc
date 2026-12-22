@@ -103,6 +103,23 @@ module Scan = struct
       t.got <- 0;
       Some v
 
+  (* Whether [len] bytes of [buf] from [off] may go to libzstd: at the start
+     of a frame, only those of a magic number of RFC 8878. libzstd may also
+     know the formats before it (v0.7 and earlier), whose decoders ignore the
+     limit on the window. *)
+  let may_start t buf ~off ~len =
+    t.stage <> Magic
+    ||
+    let n = min 4 (t.got + len) in
+    let v = ref t.acc in
+    for i = t.got to n - 1 do
+      let c = Char.code (Bigstringaf.get buf (off + i - t.got)) in
+      v := !v lor (c lsl (8 * i))
+    done;
+    let mask = (1 lsl (8 * n)) - 1 in
+    let skippable = mask land lnot 0xF in
+    !v = 0xFD2FB528 land mask || !v land skippable = 0x184D2A50 land skippable
+
   (* Follows [len] bytes of [buf] from [off]. [Error] for a compressed
      block of size 0. *)
   let feed t buf ~off ~len =
@@ -215,6 +232,9 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
         if !in_len > 0 then
           match !in_buf with
           | None -> fail "internal zstd decoder state error"
+          | Some buf
+            when not (Scan.may_start scan buf ~off:!in_off ~len:!in_len) ->
+              fail "Unknown frame descriptor"
           | Some buf -> (
               match dstream_decompress d buf !in_off !in_len out with
               | Error m -> fail m

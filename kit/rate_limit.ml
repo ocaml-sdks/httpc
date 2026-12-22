@@ -25,6 +25,25 @@ let split_unquoted sep s =
   done;
   List.rev (String.sub s !start (max 0 (n - !start)) :: !parts)
 
+(* The middle drafts' RateLimit field, a dictionary: [limit=100,
+   remaining=50, reset=30]. *)
+let dictionary headers =
+  let items =
+    List.concat_map (split_unquoted ',') (Headers.get_all headers "ratelimit")
+  in
+  let get k =
+    List.find_map
+      (fun item ->
+        match String.index_opt item '=' with
+        | Some e when String.trim (String.sub item 0 e) = k ->
+            number (String.sub item (e + 1) (String.length item - e - 1))
+        | _ -> None)
+      items
+  in
+  match get "remaining" with
+  | Some r -> Some (Some r, get "reset")
+  | None -> None
+
 (* The RateLimit field's items: (r, t) of each, when given. *)
 let field headers =
   List.concat_map
@@ -51,15 +70,20 @@ let of_headers ~now headers =
     | Some v -> Some v
     | None -> Headers.get headers ("ratelimit-" ^ name)
   in
-  (* The most constrained policy of the RateLimit field. *)
+  (* The most constrained policy of the RateLimit field, or its
+     dictionary. *)
   let policy =
-    List.fold_left
-      (fun acc (r, t) ->
-        match (acc, r) with
-        | None, Some _ -> Some (r, t)
-        | Some (Some r', _), Some r when r < r' -> Some (Some r, t)
-        | _ -> acc)
-      None (field headers)
+    match
+      List.fold_left
+        (fun acc (r, t) ->
+          match (acc, r) with
+          | None, Some _ -> Some (r, t)
+          | Some (Some r', _), Some r when r < r' -> Some (Some r, t)
+          | _ -> acc)
+        None (field headers)
+    with
+    | Some _ as p -> p
+    | None -> dictionary headers
   in
   let remaining =
     match named "remaining" with
@@ -68,7 +92,13 @@ let of_headers ~now headers =
   in
   let reset =
     match named "reset" with
-    | Some v -> Option.map (fun r -> if r < 1e9 then now +. r else r) (number v)
+    | Some v ->
+        Option.map
+          (fun r ->
+            if r < 1e9 then now +. r
+            else if r >= 1e12 then (* milliseconds *) r /. 1000.
+            else r)
+          (number v)
     | None ->
         Option.map (fun t -> now +. t) (Option.bind policy (fun (_, t) -> t))
   in

@@ -863,6 +863,12 @@ let () =
       ( "field, two policies",
         [ ("RateLimit", "\"day\";r=900;t=3600, \"minute\";r=0;t=20") ] );
       ("field, quoted ; and ,", [ ("RateLimit", "\"a;b,c\";r=5;t=1") ]);
+      ( "dictionary, the middle drafts",
+        [ ("RateLimit", "limit=100, remaining=50, reset=30") ] );
+      ( "reset in milliseconds",
+        [
+          ("X-RateLimit-Remaining", "0"); ("X-RateLimit-Reset", "1764670030000");
+        ] );
       ("not decimal", [ ("X-RateLimit-Remaining", "0x10") ]);
       ("none", [ ("Content-Type", "text/plain") ]);
     ];
@@ -989,3 +995,13 @@ let () =
       "attachment; filename=\"a/..\"";
       "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.txt";
     ]
+
+let () =
+  print "== Cookie names that are not tokens";
+  List.iter
+    (fun v ->
+      print "%S: %s" v
+        (match Cookie.parse ~now:0. ~url:"https://a.test/" v with
+        | Some c -> Printf.sprintf "%S=%S" (Cookie.name c) (Cookie.value c)
+        | None -> "refused"))
+    [ "a[b]=1"; "a:b=2"; "a b=3"; "a\001b=4"; "=5"; "c=6" ]

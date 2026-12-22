@@ -219,9 +219,11 @@ let parse ~now ~url header =
               let value =
                 String.trim (String.sub nv (eq + 1) (String.length nv - eq - 1))
               in
+              (* RFC 6265bis §5.6, as browsers read it: a name is any text
+                 without a control character, [a[b]] or [a:b] too. *)
               if
                 name = ""
-                || (not (Headers.is_name name))
+                || (not (Headers.is_value name))
                 || not (Headers.is_value value)
               then None
               else

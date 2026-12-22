@@ -776,7 +776,36 @@ module Make (C : Httpc.Client.S) = struct
         with
         | Error _ -> get_uncached t ?query ?headers ?max ?timeout url
         | Ok (url', headers', _, _, _, _) ->
-            let key = Cache.key ~url:url' headers' in
+            (* The jar's cookies tell users apart as credentials do. *)
+            let cookie =
+              match t.cookies with
+              | Some jar -> (
+                  match Cookie.Jar.header jar ~now:(t.now ()) ~url:url' with
+                  | Some c -> [ ("cookie", c) ]
+                  | None -> [])
+              | None -> []
+            in
+            let key = Cache.key ~url:url' (headers' @ cookie) in
+            (* A response worth keeping: not one from elsewhere after a
+               redirect, nor one that varies on anything ([Vary: *]). A
+               [prepare] hook may add credentials that the key cannot
+               hold, as a signer's change at each attempt: then only an
+               [ETag], which names a representation, says that a 304 is
+               about the same one, where [If-Modified-Since] would take
+               another user's version as unchanged. *)
+            let keep (resp : response) =
+              resp.url = url'
+              && Conditional.storable ~status:resp.status resp.headers
+              && (not
+                    (List.exists
+                       (fun v ->
+                         List.exists
+                           (fun s -> String.trim s = "*")
+                           (String.split_on_char ',' v))
+                       (Headers.get_all resp.headers "vary")))
+              && (Option.is_none t.prepare
+                 || Option.is_some (Headers.get resp.headers "etag"))
+            in
             let fits (e : Cache.entry) =
               String.length e.body <= Option.value max ~default:max_int
             in
@@ -794,7 +823,7 @@ module Make (C : Httpc.Client.S) = struct
               request t ?query ~headers:(own @ validators) ?timeout `GET url
                 (fun resp ->
                   match entry with
-                  | Some e when resp.status = 304 ->
+                  | Some e when resp.status = 304 && resp.url = url' ->
                       let e =
                         {
                           e with
@@ -807,9 +836,7 @@ module Make (C : Httpc.Client.S) = struct
                   | _ ->
                       let* body = C.Body.to_string ?max resp.body in
                       (match body with
-                      | Ok body
-                        when Conditional.storable ~status:resp.status
-                               resp.headers ->
+                      | Ok body when keep resp ->
                           Cache.add cache key
                             {
                               status = resp.status;

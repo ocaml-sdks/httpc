@@ -1050,3 +1050,100 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* The cache never gives one user's response to another: the jar's cookies
+   are in the key; with a [prepare] hook, only a response with an ETag is
+   kept; a response after a redirect elsewhere, or with Vary: *, is not
+   kept. The server answers 304 to any If-Modified-Since. *)
+let () =
+  print "== response cache, users apart";
+  Vrun.reset ();
+  let date = "Tue, 01 Dec 2026 10:00:00 GMT" in
+  let app host =
+    S.create () (fun req ->
+        let h = Headers.get req.headers in
+        let who =
+          match (h "authorization", h "cookie") with
+          | Some a, _ -> a
+          | None, Some c -> c
+          | None, None -> "nobody"
+        in
+        let ims = h "if-modified-since" and inm = h "if-none-match" in
+        print "  %s%s: ims=%s inm=%s who=%s" host req.target
+          (Option.value ims ~default:"-")
+          (Option.value inm ~default:"-")
+          who;
+        let page headers =
+          S.response ~headers 200 (String ("data of " ^ who))
+        in
+        let r =
+          match req.target with
+          | "/login?user=alice" | "/login?user=bob" ->
+              let user =
+                String.sub req.target 12 (String.length req.target - 12)
+              in
+              S.response ~headers:[ ("set-cookie", "user=" ^ user) ] 200 Empty
+          | "/away" ->
+              S.response
+                ~headers:[ ("location", "http://other.test/me") ]
+                302 Empty
+          | "/etag" when inm = Some ("\"" ^ who ^ "\"") -> S.response 304 Empty
+          | "/etag" -> page [ ("etag", "\"" ^ who ^ "\"") ]
+          | "/vary" when inm <> None -> S.response 304 Empty
+          | "/vary" -> page [ ("etag", "\"v\""); ("vary", "Accept, *") ]
+          | _ when ims <> None -> S.response 304 Empty
+          | _ -> page [ ("last-modified", date) ]
+        in
+        return r)
+  in
+  serve_by_host
+    [ ("app.test", app "app.test"); ("other.test", app "other.test") ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let cache = Httpc_session.Cache.create () in
+      let show label r =
+        match r with
+        | Ok (st, b) -> print "%s: %d [%s]" label st b
+        | Error e -> print "%s: %s" label (Session.error_to_string e)
+      in
+      let get s label url =
+        let* r = Session.get_string s url in
+        show label r;
+        return ()
+      in
+      let jar = Cookie.Jar.create () in
+      let s =
+        Session.create ~base_url:"http://app.test/" ~cookies:jar ~cache
+          ~now:Vrun.now client
+      in
+      let* () = get s "login alice" "/login?user=alice" in
+      let* () = get s "alice" "/me" in
+      let* () = get s "alice again" "/me" in
+      let* () = get s "login bob" "/login?user=bob" in
+      let* () = get s "bob" "/me" in
+      let hook token (r : Session.request) =
+        return
+          {
+            r with
+            headers =
+              ("Authorization", "Bearer " ^ token)
+              :: List.filter
+                   (fun (k, _) -> String.lowercase_ascii k <> "authorization")
+                   r.headers;
+          }
+      in
+      let base = Session.create ~base_url:"http://app.test/" ~cache client in
+      let alice = Session.with_ ~prepare:(hook "alice") base
+      and bob = Session.with_ ~prepare:(hook "bob") base in
+      let* () = get alice "alice (prepare)" "/mine" in
+      let* () = get bob "bob (prepare)" "/mine" in
+      let* () = get alice "alice (prepare), etag" "/etag" in
+      let* () = get alice "alice (prepare), etag again" "/etag" in
+      let* () = get bob "bob (prepare), etag" "/etag" in
+      let* () = get base "redirect elsewhere" "/away" in
+      let* () = get base "redirect elsewhere again" "/away" in
+      let* () = get base "vary *" "/vary" in
+      let* () = get base "vary * again" "/vary" in
+      Client.close client;
+      return ());
+  Vrun.settle ()

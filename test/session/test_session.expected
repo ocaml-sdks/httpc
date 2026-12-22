@@ -120,3 +120,34 @@ size -1: Httpc_session.Cache.create: size < 0
 303 elsewhere: 200 [thanks]
   evil.test got: POST /collect body=client_id=id&client_secret=S3CRET
 307 elsewhere, allowed: 200 [thanks]
+== response cache, users apart
+  app.test/login?user=alice: ims=- inm=- who=nobody
+login alice: 200 []
+  app.test/me: ims=- inm=- who=user=alice
+alice: 200 [data of user=alice]
+  app.test/me: ims=Tue, 01 Dec 2026 10:00:00 GMT inm=- who=user=alice
+alice again: 200 [data of user=alice]
+  app.test/login?user=bob: ims=- inm=- who=user=alice
+login bob: 200 []
+  app.test/me: ims=- inm=- who=user=bob
+bob: 200 [data of user=bob]
+  app.test/mine: ims=- inm=- who=Bearer alice
+alice (prepare): 200 [data of Bearer alice]
+  app.test/mine: ims=- inm=- who=Bearer bob
+bob (prepare): 200 [data of Bearer bob]
+  app.test/etag: ims=- inm=- who=Bearer alice
+alice (prepare), etag: 200 [data of Bearer alice]
+  app.test/etag: ims=- inm="Bearer alice" who=Bearer alice
+alice (prepare), etag again: 200 [data of Bearer alice]
+  app.test/etag: ims=- inm="Bearer alice" who=Bearer bob
+bob (prepare), etag: 200 [data of Bearer bob]
+  app.test/away: ims=- inm=- who=nobody
+  other.test/me: ims=- inm=- who=nobody
+redirect elsewhere: 200 [data of nobody]
+  app.test/away: ims=- inm=- who=nobody
+  other.test/me: ims=- inm=- who=nobody
+redirect elsewhere again: 200 [data of nobody]
+  app.test/vary: ims=- inm=- who=nobody
+vary *: 200 [data of nobody]
+  app.test/vary: ims=- inm=- who=nobody
+vary * again: 200 [data of nobody]

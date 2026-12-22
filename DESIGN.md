@@ -1100,7 +1100,14 @@ session, and stay small. Its choices:
   Serving a response as fresh, by `max-age`, would need the whole of
   RFC 9111 (ages, `Vary`, invalidation), and its mistakes are stale
   data. The key holds the URL and a digest of the request's headers,
-  credentials included, so that two users never share an entry. Only
+  credentials and the jar's cookies included, so that two users never
+  share an entry. What a `prepare` hook adds cannot be in the key, since
+  a signature changes at each attempt; with a hook, only a response with
+  an `ETag` is kept. An `ETag` names one representation, and a server
+  compares it; `If-Modified-Since` only asks whether something changed
+  since a date, and another user's version, as old, would pass. A
+  response that came from another URL after a redirect, or that says
+  `Vary: *`, is not kept either. Only
   `get_string` uses the cache: a cached response has no connection
   behind its body, which `request` and `send` give as a `C.Body.t`. The
   store is an immutable map in an `Atomic`, as the cookie jar is, and

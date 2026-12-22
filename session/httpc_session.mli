@@ -231,13 +231,16 @@ module Make (C : Httpc.Client.S) : sig
       statuses are returned as [Ok (status, body)], not errors.
 
       With a {!Cache}, a stored response to the same URL, with the same
-      headers and credentials, is revalidated, and a [304] gives it, its
-      headers refreshed: [on_response] sees the [304], and [get_string] the
-      stored status and body. A 2xx with an [ETag] or a [Last-Modified], and
-      without [Cache-Control: no-store], is stored. A request with its own
-      [If-None-Match] or [If-Modified-Since] is left alone. Cookies and the
-      changes of a [prepare] hook are not part of the key: the server, which
-      compares the validators, decides. *)
+      headers, credentials and cookies, is revalidated, and a [304] gives
+      it, its headers refreshed: [on_response] sees the [304], and
+      [get_string] the stored status and body. A 2xx with an [ETag] or a
+      [Last-Modified], and without [Cache-Control: no-store] or [Vary: *],
+      is stored, unless it came from another URL after a redirect. With a
+      [prepare] hook, whose changes the key cannot hold (a signature
+      differs at each attempt), only a response with an [ETag] is stored:
+      an [ETag] names one representation, while [If-Modified-Since] would
+      take another user's version, as old, for unchanged. A request with
+      its own [If-None-Match] or [If-Modified-Since] is left alone. *)
 
   val post_json :
     t ->

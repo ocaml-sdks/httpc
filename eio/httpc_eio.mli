@@ -112,6 +112,10 @@ module No_tls : TLS with type tag = [ `Generic ] and type config = unit
 module Runner : module type of Make_runner (No_tls)
 (** Without a TLS of its own: [Runner_tls] fails. *)
 
+val in_thread : (unit -> 'a) -> 'a
+(** Runs a function that blocks, as [getaddrinfo], in a thread of its own. The
+    wait for it can be cancelled: the thread then goes on alone. *)
+
 (**/**)
 
 type t
@@ -143,10 +147,9 @@ val create :
     not do. So a [net] that you implement yourself is not asked to resolve
     names.
 
-    [getaddrinfo] cannot be interrupted. A request that times out or is
-    cancelled while a name is being resolved ends at once, but the end of [sw]
-    waits for the resolver, which gives up by itself, after 5 to 30 seconds
-    with the usual settings of [resolv.conf]. *)
+    [getaddrinfo] cannot be interrupted. If a request times out or is
+    cancelled while a name is being resolved, neither the request nor the end
+    of [sw] waits for it: its thread ends later, by itself. *)
 
 include Httpc.Client.S with type 'a io = 'a and type t := t
 

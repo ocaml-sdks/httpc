@@ -578,4 +578,32 @@ let () =
       fetch client (Printf.sprintf "https://127.0.0.1:%d/" port);
       Httpc_eio.close client);
   print "the server saw %s" (Eio.Promise.await seen);
+  (* [getaddrinfo] may block for long: neither a timeout nor the end of a
+     switch waits for its thread. *)
+  print "== a call that blocks, in a thread";
+  let blocked () = Unix.sleepf 5. in
+  let quick label f =
+    let t0 = Unix.gettimeofday () in
+    let r = f () in
+    print "%s: %s, at once: %b" label r (Unix.gettimeofday () -. t0 < 2.)
+  in
+  quick "a result" (fun () -> Httpc_eio.in_thread (fun () -> "done"));
+  quick "a failure" (fun () ->
+      match Httpc_eio.in_thread (fun () -> failwith "no") with
+      | () -> "none"
+      | exception Failure m -> m);
+  quick "a timeout" (fun () ->
+      match
+        Eio.Time.with_timeout clock 0.05 (fun () ->
+            Ok (Httpc_eio.in_thread blocked))
+      with
+      | Ok () -> "none"
+      | Error `Timeout -> "timeout");
+  quick "the end of a switch" (fun () ->
+      Eio.Switch.run (fun sw ->
+          Eio.Fiber.fork_daemon ~sw (fun () ->
+              Httpc_eio.in_thread blocked;
+              `Stop_daemon);
+          Eio.Time.sleep clock 0.05);
+      "ended");
   exit 0

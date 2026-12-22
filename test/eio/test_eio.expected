@@ -119,3 +119,8 @@ the server saw the end
 == ending the switch right after close, with ocaml-tls
 200 ok
 the server saw TLS's close_notify
+== a call that blocks, in a thread
+a result: done, at once: true
+a failure: no, at once: true
+a timeout: timeout, at once: true
+the end of a switch: ended, at once: true

@@ -9,6 +9,7 @@
   eio.unix
   cstruct
   fmt
+  threads.posix
   unix
   mtime
   mtime.clock.os

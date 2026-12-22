@@ -937,6 +937,9 @@ The drivers resolve a host and connect to its addresses as RFC 8305 asks
 the runner's primitives and tested on the virtual clock. The IPv6 and
 the IPv4 addresses are asked for apart, with `getaddrinfo` for one
 family each, in a thread: Eio's own `getaddrinfo` asks for both at once.
+With Eio, the thread is one of httpc's: a wait for one of Eio's cannot be
+cancelled, and a name server that does not answer would hold back the end
+of the switch.
 The attempts start with the IPv6 answer, or with the IPv4 one if the
 IPv6 one has not come 50 ms later; an answer that comes later joins the
 addresses not tried yet, ahead of them. The addresses alternate between

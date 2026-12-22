@@ -19,6 +19,21 @@ module No_tls = struct
     failwith "Httpc_eio has no TLS of its own: use Ocaml_tls"
 end
 
+(* [f ()], which blocks, in a thread of its own. Unlike
+   [Eio_unix.run_in_systhread], which waits for the thread whatever happens,
+   the wait can be cancelled: the thread then goes on alone, and its result is
+   dropped. *)
+let in_thread f =
+  let result, set_result = Eio.Promise.create () in
+  ignore
+    (Thread.create
+       (fun () ->
+         Eio.Promise.resolve set_result
+           (match f () with v -> Ok v | exception e -> Error e))
+       ()
+      : Thread.t);
+  Eio.Promise.await_exn result
+
 module Make_runner (T : TLS) = struct
   type 'a io = 'a
 
@@ -209,12 +224,12 @@ module Make_runner (T : TLS) = struct
     | `Unix _ -> None
 
   (* The host's addresses of one family. Eio's [getaddrinfo] asks for both
-     at once: [Unix.getaddrinfo], in a thread as Eio's, asks for one. *)
+     at once: [Unix.getaddrinfo], in a thread, asks for one. *)
   let resolve ~host ~port family =
     let family =
       match family with `V6 -> Unix.PF_INET6 | `V4 -> Unix.PF_INET
     in
-    Eio_unix.run_in_systhread (fun () ->
+    in_thread (fun () ->
         Unix.getaddrinfo host (string_of_int port)
           [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ])
     |> List.map (fun a -> Eio_unix.Net.sockaddr_of_unix_stream a.Unix.ai_addr)

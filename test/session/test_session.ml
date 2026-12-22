@@ -575,7 +575,7 @@ let () =
                 in
                 return (Some "chunk2")
             in
-            return (S.response 200 (Stream { length = None; next }))
+            return (S.response 200 (S.stream next))
         | "/post-retry-ms" ->
             incr post_attempts;
             if !post_attempts = 1 then

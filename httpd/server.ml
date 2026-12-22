@@ -206,7 +206,11 @@ module type S = sig
   type body =
     | Empty
     | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
+    | Stream of {
+        length : int64 option;
+        next : unit -> string option io;
+        release : unit -> unit;
+      }
     | Upgrade of (Upgraded.t -> unit io)
 
   type request = {
@@ -231,6 +235,12 @@ module type S = sig
     int ->
     body ->
     response
+
+  val stream :
+    ?length:int64 ->
+    ?release:(unit -> unit) ->
+    (unit -> string option io) ->
+    body
 
   val upgrade :
     ?headers:(string * string) list ->
@@ -569,7 +579,11 @@ module Make (R : RUNNER) = struct
   type body =
     | Empty
     | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
+    | Stream of {
+        length : int64 option;
+        next : unit -> string option io;
+        release : unit -> unit;
+      }
     | Upgrade of (Upgraded.t -> unit io)
 
   type request = {
@@ -592,6 +606,8 @@ module Make (R : RUNNER) = struct
 
   let response ?(headers = []) ?(trailers = no_trailers) status body =
     { status; headers; body; trailers }
+
+  let stream ?length ?(release = ignore) next = Stream { length; next; release }
 
   let upgrade ?(headers = []) ~protocol f =
     if not (is_protocol protocol) then
@@ -649,7 +665,7 @@ module Make (R : RUNNER) = struct
           | String s ->
               let body = String (enc.compress_string s) in
               { resp with headers; body }
-          | Stream { length; next } ->
+          | Stream { length; next; release } ->
               let state = ref None in
               let done_ = ref false in
               let written = ref 0L in
@@ -661,8 +677,14 @@ module Make (R : RUNNER) = struct
                     state := Some st;
                     st
               in
+              (* The encoder's [finish] has released it, or [close]. *)
               let cleanup () =
-                match !state with Some st -> st.close () | None -> ()
+                match !state with
+                | Some st ->
+                    state := None;
+                    done_ := true;
+                    st.close ()
+                | None -> ()
               in
               let rec compressed_next () =
                 if !done_ then return None
@@ -672,6 +694,9 @@ module Make (R : RUNNER) = struct
                     (fun () ->
                       let* piece = next () in
                       match piece with
+                      | _ when !done_ ->
+                          (* Released meanwhile. *)
+                          return None
                       | None -> (
                           match length with
                           | Some n when !written < n ->
@@ -683,6 +708,7 @@ module Make (R : RUNNER) = struct
                                    !written n)
                           | _ ->
                               done_ := true;
+                              state := None;
                               return (st.finish ()))
                       | Some "" -> return (Some "")
                       | Some s -> (
@@ -707,10 +733,11 @@ module Make (R : RUNNER) = struct
                       cleanup ();
                       R.fail e)
               in
+              let release () = Fun.protect ~finally:release cleanup in
               {
                 resp with
                 headers;
-                body = Stream { length = None; next = compressed_next };
+                body = Stream { length = None; next = compressed_next; release };
               })
 
   let compress ?(level = 6) ?(min_size = 256) ?(encoders = []) handler =
@@ -942,7 +969,7 @@ module Make (R : RUNNER) = struct
     | Stream _ when suppress ->
         return (Connection.respond_string r ~status ~headers "")
     | Upgrade _ -> invalid_arg "Httpd.Server: unexpected Upgrade in send"
-    | Stream { next; length } ->
+    | Stream { next; length; _ } ->
         Connection.respond r ~status ~headers;
         let written = ref 0L in
         let rec loop () =
@@ -990,6 +1017,16 @@ module Make (R : RUNNER) = struct
                     loop ())
         in
         loop ()
+
+  (* The [release] of a response's stream, to call once, whatever happens. *)
+  let release_once t = function
+    | Stream { release; _ } ->
+        let called = ref false in
+        fun () ->
+          if not !called then (
+            called := true;
+            try release () with e -> ( try t.on_error e with _ -> ()))
+    | Empty | String _ | Upgrade _ -> ignore
 
   let handle t ~start_read_timer r =
     match Connection.expect r with
@@ -1104,39 +1141,41 @@ module Make (R : RUNNER) = struct
                         (try t.on_error e with _ -> ());
                         return ()))
             | Empty | String _ | Stream _ ->
-                let head = meth = `HEAD in
-                let suppress = head || is_bodiless resp.status in
-                let sync_send =
-                  match resp.body with
-                  | Empty | String _ ->
-                      suppress
-                      || resp.trailers == no_trailers
-                      || not (Connection.supports_trailers r)
-                  | Stream _ -> suppress
-                  | Upgrade _ -> assert false
-                in
-                if sync_send then (
-                  (try
-                     let headers = head_of r ~has_trailers:false resp in
-                     let body =
-                       match resp.body with
-                       | String s when not suppress -> s
-                       | Empty | String _ | Stream _ | Upgrade _ -> ""
-                     in
-                     Connection.respond_string r ~status:resp.status ~headers
-                       body
-                   with e ->
-                     (try t.on_error e with _ -> ());
-                     Connection.abort r);
-                  return ())
-                else
-                  R.catch_all
-                    (fun () -> send r ~head resp)
-                    (fun e ->
-                      (try t.on_error e with _ -> ());
-                      (* The body failed: the client cannot take it for whole. *)
-                      Connection.abort r;
-                      return ())))
+                R.protect ~finally:(release_once t resp.body) (fun () ->
+                    let head = meth = `HEAD in
+                    let suppress = head || is_bodiless resp.status in
+                    let sync_send =
+                      match resp.body with
+                      | Empty | String _ ->
+                          suppress
+                          || resp.trailers == no_trailers
+                          || not (Connection.supports_trailers r)
+                      | Stream _ -> suppress
+                      | Upgrade _ -> assert false
+                    in
+                    if sync_send then (
+                      (try
+                         let headers = head_of r ~has_trailers:false resp in
+                         let body =
+                           match resp.body with
+                           | String s when not suppress -> s
+                           | Empty | String _ | Stream _ | Upgrade _ -> ""
+                         in
+                         Connection.respond_string r ~status:resp.status
+                           ~headers body
+                       with e ->
+                         (try t.on_error e with _ -> ());
+                         Connection.abort r);
+                      return ())
+                    else
+                      R.catch_all
+                        (fun () -> send r ~head resp)
+                        (fun e ->
+                          (try t.on_error e with _ -> ());
+                          (* The body failed: the client cannot take it for
+                             whole. *)
+                          Connection.abort r;
+                          return ()))))
 
   (* Reads and drops what the client still sends, until its end, or until
      [close] ends the read. *)

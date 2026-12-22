@@ -206,7 +206,8 @@ module Make (S : Httpd.Server.S) : sig
         inside quoted ETags) and [If-Modified-Since] (against
         [Last-Modified]) on [GET]/[HEAD] [200] responses, returning
         [304 Not Modified] when unchanged while omitting representation
-        payload headers. When combining with {!compress}, place [conditional]
+        payload headers; the [release] of a stream that the [304] replaces
+        is called. When combining with {!compress}, place [conditional]
         outside {!compress} if ETags are weakened by compression, or inside
         {!compress} to skip compressing 304 responses. *)
   end

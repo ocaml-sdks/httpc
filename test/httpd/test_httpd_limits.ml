@@ -243,7 +243,7 @@ let () =
   zero "a string" (fun ~on_end:_ -> S.String (String.make 1000 'x'));
   zero "a stream" (fun ~on_end:_ ->
       let next () = return (Some (String.make 1000 'x')) in
-      S.Stream { length = None; next })
+      S.stream next)
 
 (* A client that reads slowly, but reads, has all the time. *)
 let () =
@@ -288,14 +288,9 @@ let () =
   run "a stream reset while the response waits for its window"
     (fun _ ->
       S.response 200
-        (Stream
-           {
-             length = None;
-             next =
-               (fun () ->
-                 incr next;
-                 return (Some (String.make 1000 'x')));
-           })
+        (S.stream (fun () ->
+             incr next;
+             return (Some (String.make 1000 'x'))))
       |> return)
     (fun c ->
       send c (start ~settings:[ (4, 0l) ] () ^ get_frame 1);
@@ -362,7 +357,7 @@ let stream_of ?length pieces =
         pieces := l;
         return (Some p)
   in
-  S.Stream { length; next }
+  S.stream ?length next
 
 let h1 name ?config ?(wait = 1.) handler input =
   run name ?config handler (fun c ->
@@ -701,13 +696,11 @@ let () =
   let cancelled () = Vrun.fail Vrun.Cancelled in
   h1 "a handler cancelled" (fun _ -> cancelled ()) (get "/" ^ get "/");
   h1 "a stream cancelled"
-    (fun _ ->
-      return (S.response 200 (Stream { length = None; next = cancelled })))
+    (fun _ -> return (S.response 200 (S.stream cancelled)))
     (get "/");
   h1 "a stream cancelled, compressed"
     (fun r ->
-      S.response 200 (Stream { length = None; next = cancelled })
-      |> S.compress_response r |> return)
+      S.response 200 (S.stream cancelled) |> S.compress_response r |> return)
     "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n";
   h1 "a stream that fails after its first piece, compressed"
     (fun r ->
@@ -716,8 +709,7 @@ let () =
         incr n;
         if !n = 1 then return (Some "hello") else failwith "midway"
       in
-      S.response 200 (Stream { length = None; next })
-      |> S.compress_response r |> return)
+      S.response 200 (S.stream next) |> S.compress_response r |> return)
     "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: deflate\r\n\r\n";
   h1 "trailers cancelled"
     (fun _ -> return (S.response 200 ~trailers:cancelled (String "ok")))
@@ -809,3 +801,91 @@ let () =
           in
           go 0 pieces)
   | _ -> print "not a stream"
+
+(* {1 The release of a response's stream}
+
+   Called once, however the stream ends, and only then. *)
+
+let counted ?(fail_at = 0) ?(raise_on_release = false) pieces =
+  let asked = ref 0 and released = ref 0 in
+  let pieces = ref pieces in
+  let next () =
+    incr asked;
+    if !asked = fail_at then failwith "the stream failed"
+    else
+      match !pieces with
+      | [] -> return None
+      | [ "..." ] -> return (Some (String.make 1000 'x'))
+      | p :: l ->
+          pieces := l;
+          return (Some p)
+  in
+  let release () =
+    incr released;
+    if raise_on_release then failwith "the release failed"
+  in
+  let report () = print "next: %d, released: %d" !asked !released in
+  (S.stream ~release next, report)
+
+let () =
+  let case name ?(status = 200) ?fail_at ?raise_on_release ?(pieces = [])
+      ?(compress = false) input =
+    let body, report = counted ?fail_at ?raise_on_release pieces in
+    run name
+      (fun r ->
+        let resp = S.response status body in
+        return (if compress then S.compress_response r resp else resp))
+      (fun c ->
+        send c input;
+        let* () = sleep 1. in
+        ignore (received c);
+        report ();
+        return ())
+  in
+  case "release: a stream to its end" ~pieces:[ "a"; "b" ] (get "/");
+  case "release: HEAD" ~pieces:[ "a" ] "HEAD / HTTP/1.1\r\nHost: a\r\n\r\n";
+  case "release: a 204" ~status:204 ~pieces:[ "a" ] (get "/");
+  case "release: a stream that fails" ~fail_at:2 ~pieces:[ "a"; "b" ] (get "/");
+  case "release: a release that fails" ~raise_on_release:true ~pieces:[ "a" ]
+    (get "/");
+  case "release: compressed, to its end" ~compress:true ~pieces:[ "a"; "b" ]
+    "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n";
+  case "release: over HTTP/2" ~pieces:[ "a"; "b" ] (start () ^ get_frame 1)
+
+(* The client leaves while the stream goes on: the writes fail. *)
+let () =
+  let closed = ref 0 in
+  let encoder =
+    {
+      Httpd.Server.encoding = "x";
+      compress_string = Fun.id;
+      create_stream =
+        (fun () ->
+          {
+            feed = Option.some;
+            finish = (fun () -> None);
+            close = (fun () -> incr closed);
+          });
+    }
+  in
+  let leave name ?(compress = false) () =
+    let body, report = counted [ "..." ] in
+    closed := 0;
+    run name
+      (fun r ->
+        let resp = S.response 200 body in
+        return
+          (if compress then S.compress_response ~encoders:[ encoder ] r resp
+           else resp))
+      (fun c ->
+        send c "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: x\r\n\r\n";
+        let* () = sleep 0.1 in
+        c.down.gone <- true;
+        c.up.eof <- true;
+        let* () = sleep 1. in
+        report ();
+        if compress then print "encoder closed: %d" !closed;
+        return ())
+  in
+  leave "release: the client leaves" ();
+  leave "release: the client leaves, compressed" ~compress:true ()

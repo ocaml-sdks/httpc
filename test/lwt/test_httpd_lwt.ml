@@ -40,7 +40,7 @@ let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_lwt.request) =
             pieces := rest;
             Lwt.return (Some x)
       in
-      Lwt.return (Httpd_lwt.response 200 (Stream { length = None; next }))
+      Lwt.return (Httpd_lwt.response 200 (Httpd_lwt.stream next))
   | "/ws" ->
       Lwt.return
         (Httpd_lwt.upgrade ~protocol:"websocket"
@@ -664,8 +664,7 @@ let test_cancelled () =
         | "/handler" -> cancelled ()
         | "/body" ->
             Lwt.return
-              (Httpd_lwt.response 200
-                 (Stream { length = Some 5L; next = cancelled }))
+              (Httpd_lwt.response 200 (Httpd_lwt.stream ~length:5L cancelled))
         | _ -> Lwt.return (Httpd_lwt.response 200 (String "ok")))
   in
   let s, p = tcp_socket () in

@@ -659,3 +659,51 @@ let () =
           (`GET, "http://app.example.test/admin/k");
         ]);
   Vrun.settle ()
+
+(* A 304 replaces the response: its stream is released, without a call to
+   [next]. *)
+let () =
+  print "== router: conditional, the stream of a response that it drops";
+  Vrun.reset ();
+  let asked = ref 0 and released = ref 0 in
+  let app =
+    App.to_handler
+      ~not_found:(fun _ -> return (App.Resp.not_found ()))
+      [
+        App.scope
+          ~middlewares:[ App.Middleware.conditional ]
+          ""
+          [
+            App.get "/" (fun _ ->
+                let next () =
+                  incr asked;
+                  return None
+                in
+                return
+                  (S.response
+                     ~headers:[ ("etag", "\"v1\"") ]
+                     200
+                     (S.stream ~release:(fun () -> incr released) next)));
+          ];
+      ]
+  in
+  serve_single (S.create () app);
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let* r =
+        Client.with_response client
+          {
+            meth = `GET;
+            url = "http://app.example.test/";
+            headers = [ ("if-none-match", "\"v1\"") ];
+            body = Empty;
+          }
+          (fun resp -> return resp.status)
+      in
+      (match r with
+      | Ok status ->
+          print "status %d, next: %d, released: %d" status !asked !released
+      | Error e -> print "%s" (C.error_to_string e));
+      Client.close client;
+      return ());
+  Vrun.settle ()

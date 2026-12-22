@@ -264,7 +264,7 @@ let stream p =
   let length =
     if p.shape = Pieces_of_length then Some (Int64.of_int p.size) else None
   in
-  S.Stream { length; next }
+  S.stream ?length next
 
 let handler (r : S.request) =
   match

@@ -37,7 +37,7 @@ let handler ~clock ~on_slow ~on_hold ~release_hold ~on_big
             pieces := rest;
             Some x
       in
-      Httpd_eio.response 200 (Stream { length = None; next })
+      Httpd_eio.response 200 (Httpd_eio.stream next)
   | "/ws" ->
       Httpd_eio.upgrade ~protocol:"websocket"
         ~headers:[ ("Sec-WebSocket-Accept", "eio-ok") ]

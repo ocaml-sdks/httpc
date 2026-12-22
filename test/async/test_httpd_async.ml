@@ -45,7 +45,7 @@ let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_async.request)
             pieces := rest;
             return (Some x)
       in
-      return (Httpd_async.response 200 (Stream { length = None; next }))
+      return (Httpd_async.response 200 (Httpd_async.stream next))
   | "/ws" ->
       return
         (Httpd_async.upgrade ~protocol:"websocket"

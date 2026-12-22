@@ -72,8 +72,7 @@ let run ~protocols ~close_mid ~chunks =
         return
           (S.response
              ~trailers:(fun () -> return [ ("x-trailer", "1") ])
-             200
-             (Stream { length = None; next }))
+             200 (S.stream next))
     | "/small" -> (
         let* b = S.Body.to_string ~max:8 req.body in
         match b with

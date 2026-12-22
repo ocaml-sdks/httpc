@@ -184,7 +184,7 @@ let make_handler () =
             off := !off + len;
             Some s
         in
-        Httpd_eio_ssl.response 200 (Stream { length = None; next })
+        Httpd_eio_ssl.response 200 (Httpd_eio_ssl.stream next)
     | `GET, "/compress-small" -> Httpd_eio_ssl.response 200 (String "tiny")
     | `GET, "/no-transform" ->
         Httpd_eio_ssl.response
@@ -209,7 +209,7 @@ let make_handler () =
           ~headers:[ ("trailer", "X-Stream-Trailer") ]
           ~trailers:(fun () -> [ ("X-Stream-Trailer", "done") ])
           200
-          (Stream { length = None; next })
+          (Httpd_eio_ssl.stream next)
     | `POST, "/echo" -> (
         match Httpd_eio_ssl.Body.to_string req.body with
         | Ok body -> Httpd_eio_ssl.response 200 (String body)

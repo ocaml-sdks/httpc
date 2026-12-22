@@ -239,3 +239,24 @@ changed: false
 Httpd.Server.compress: invalid encoder encoding "*"
 == compression, each piece of a stream can be read at once
 late: 0, the end: true
+== release: a stream to its end
+next: 3, released: 1
+== release: HEAD
+next: 0, released: 1
+== release: a 204
+next: 0, released: 1
+== release: a stream that fails
+on_error: Failure("the stream failed")
+next: 2, released: 1
+== release: a release that fails
+on_error: Failure("the release failed")
+next: 2, released: 1
+== release: compressed, to its end
+next: 3, released: 1
+== release: over HTTP/2
+next: 3, released: 1
+== release: the client leaves
+next: 66, released: 1
+== release: the client leaves, compressed
+next: 65, released: 1
+encoder closed: 1

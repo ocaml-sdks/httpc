@@ -435,6 +435,10 @@ module Make (S : Httpd.Server.S) = struct
           let headers =
             List.filter (fun (n, _) -> not (is_304_omitted n)) resp.headers
           in
+          (* The body is not sent: its stream will not be asked for more. *)
+          (match resp.body with
+          | Stream { release; _ } -> release ()
+          | Empty | String _ | Upgrade _ -> ());
           return (S.response ~headers 304 Empty)
   end
 

@@ -968,7 +968,12 @@ to connect, since the driver accepts the connections.
 A handler gets the request's head, and its body as a reader; it returns
 a response whose body is a string or a stream. The server asks the
 stream for its next piece once the last one is written to the socket,
-so a client that does not read stops the handler. The other way, a
+so a client that does not read stops the handler. A stream also has a
+`release`, which the server calls once, however the stream ends: at its
+end, on a failure, when the client leaves, or when its body is not sent,
+as for HEAD. A handler closes there the file or the cursor that the
+stream reads; compression closes its encoder there, and the router's
+`conditional`, which turns a 200 into a 304, calls it. The other way, a
 handler that does not read leaves the client stopped by HTTP/1.1's
 socket buffers, or by HTTP/2's window, 1 MiB for each stream by
 default: the tests measure both, through pipes in memory with buffers

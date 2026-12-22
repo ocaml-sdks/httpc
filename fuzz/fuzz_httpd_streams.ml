@@ -631,9 +631,7 @@ let run input =
         let sc = { chunks = Queue.create (); waiter = None; ended = false } in
         stream_ctrls := sc :: !stream_ctrls;
         let trailers () = return [ ("x-tr", "ok") ] in
-        return
-          (S.response ~trailers 200
-             (Stream { length = None; next = next_stream_ctrl sc }))
+        return (S.response ~trailers 200 (S.stream (next_stream_ctrl sc)))
     | "/early" -> return (S.response 200 (String "early"))
     | "/abort" ->
         S.Body.abort req.body;

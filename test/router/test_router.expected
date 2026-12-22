@@ -53,3 +53,5 @@ HEAD /late: 299 ""
 GET http://app.example.test/page?q=1: 200 "page"
 GET HTTP://app.example.test/other?q=1: 200 "any:other:/other"
 GET http://app.example.test/admin/k: 401 "denied"
+== router: conditional, the stream of a response that it drops
+status 304, next: 0, released: 1

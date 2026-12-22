@@ -164,7 +164,7 @@ let () =
       | Ok p -> return p
       | Error e -> failwith (Httpd.Server.error_to_string e)
     in
-    return (S.response 200 (Stream { length = None; next }))
+    return (S.response 200 (S.stream next))
   in
   let send client =
     let* res =
@@ -212,8 +212,7 @@ let () =
     return
       (S.response
          ~trailers:(fun () -> return [ ("grpc-status", "0") ])
-         200
-         (Stream { length = None; next }))
+         200 (S.stream next))
   in
   test "a stream with trailers, over HTTP/1.1" streamed (fun client _ ->
       fetch client (request "http://example.test/"));
@@ -223,16 +222,11 @@ let () =
     let sent = ref false in
     return
       (S.response 200
-         (Stream
-            {
-              length = Some 5L;
-              next =
-                (fun () ->
-                  if !sent then return None
-                  else (
-                    sent := true;
-                    return (Some "fixed")));
-            }))
+         (S.stream ~length:5L (fun () ->
+              if !sent then return None
+              else (
+                sent := true;
+                return (Some "fixed")))))
   in
   test "a stream of a known length" sized (fun client _ ->
       let* () = fetch client (request "http://example.test/") in
@@ -245,15 +239,10 @@ let () =
       let n = ref 0 in
       return
         (S.response 200
-           (Stream
-              {
-                length = None;
-                next =
-                  (fun () ->
-                    incr n;
-                    if !n > 2 then failwith "the body failed"
-                    else return (Some "some "));
-              }))
+           (S.stream (fun () ->
+                incr n;
+                if !n > 2 then failwith "the body failed"
+                else return (Some "some "))))
   in
   let both client =
     let* () =
@@ -293,15 +282,10 @@ let () =
     else
       return
         (S.response 200
-           (Stream
-              {
-                length = None;
-                next =
-                  (fun () ->
-                    incr asked;
-                    let* () = tick () in
-                    return (Some (String.make 1000 'x')));
-              }))
+           (S.stream (fun () ->
+                incr asked;
+                let* () = tick () in
+                return (Some (String.make 1000 'x')))))
   in
   let leave client =
     asked := 0;
@@ -383,14 +367,9 @@ let () =
     produced := 0;
     return
       (S.response 200
-         (Stream
-            {
-              length = None;
-              next =
-                (fun () ->
-                  produced := !produced + 10_000;
-                  return (Some (String.make 10_000 'r')));
-            }))
+         (S.stream (fun () ->
+              produced := !produced + 10_000;
+              return (Some (String.make 10_000 'r')))))
   in
   let slow client =
     let* res = Client.send client (request "http://example.test/") in
@@ -539,16 +518,11 @@ let () =
       let sent = ref false in
       return
         (S.response 200
-           (Stream
-              {
-                length = Some 10L;
-                next =
-                  (fun () ->
-                    if !sent then return None
-                    else (
-                      sent := true;
-                      return (Some "short")));
-              })))
+           (S.stream ~length:10L (fun () ->
+                if !sent then return None
+                else (
+                  sent := true;
+                  return (Some "short"))))))
     (fun client _ -> fetch client (request "http://example.test/"));
   test "HTTP/1.1 GET with client half-close still gets response"
     (fun _ ->
@@ -790,16 +764,11 @@ let () =
         let sent = ref false in
         return
           (S.response 413
-             (Stream
-                {
-                  length = Some 9L;
-                  next =
-                    (fun () ->
-                      if !sent then return None
-                      else (
-                        sent := true;
-                        return (Some "too large")));
-                }))
+             (S.stream ~length:9L (fun () ->
+                  if !sent then return None
+                  else (
+                    sent := true;
+                    return (Some "too large")))))
       else return (S.response 413 (String "too large")))
     (fun client _ ->
       let check label path =
@@ -2860,7 +2829,7 @@ let () =
               chunks := rest;
               return (Some x)
         in
-        return (S.response ~trailers:tr 200 (Stream { length = Some 4L; next }))
+        return (S.response ~trailers:tr 200 (S.stream ~length:4L next))
     | _ -> return (S.response 404 Empty)
   in
   test "HTTP/1.1 response trailers (String, Empty, sized Stream, HEAD)"
@@ -2958,7 +2927,7 @@ let () =
               if !n <= 4 then return (Some (String.make 200 'a'))
               else return None
             in
-            return (S.response 200 (Stream { length = None; next }))
+            return (S.response 200 (S.stream next))
         | "/small" -> return (S.response 200 (String "short"))
         | "/empty" -> return (S.response 200 Empty)
         | "/204" -> return (S.response 204 Empty)

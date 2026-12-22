@@ -290,8 +290,7 @@ let () =
             return
               (S.response
                  ~headers:[ ("content-type", "text/plain") ]
-                 200
-                 (Stream { length = None; next })));
+                 200 (S.stream next)));
         App.get "/bomb" (fun _ ->
             return (App.Resp.text (String.make 20_000 'B')));
       ]

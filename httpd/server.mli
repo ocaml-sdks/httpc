@@ -306,10 +306,24 @@ module type S = sig
   type body =
     | Empty
     | String of string
-    | Stream of { length : int64 option; next : unit -> string option io }
+    | Stream of {
+        length : int64 option;
+        next : unit -> string option io;
+        release : unit -> unit;
+      }
         (** [next] gives the body's pieces, then [None]. The server asks for
             the next piece once the last one is written to the socket.
-            Without [length], the body is sent chunked over HTTP/1.1. *)
+            Without [length], the body is sent chunked over HTTP/1.1.
+
+            The server calls [release] once, however the stream ends: after
+            its last piece, when [next] fails, when the client leaves or the
+            connection closes, or when the body is not sent at all (a
+            response to [HEAD], a bodiless status, a [304] from a
+            middleware). That is where to close a file or a database cursor
+            that the stream reads. [release] may come while a call to [next]
+            is still waiting, when the client has left: it should then make
+            [next] return, as the server no longer waits for it. An exception
+            from [release] goes to [on_error]. Build one with {!stream}. *)
     | Upgrade of (Upgraded.t -> unit io)
         (** HTTP/1.1 only, with status [101] (see {!upgrade}). Once the [101
             Switching Protocols] response is handed to the socket, the
@@ -349,6 +363,14 @@ module type S = sig
     body ->
     response
   (** [response status body], without trailers by default. *)
+
+  val stream :
+    ?length:int64 ->
+    ?release:(unit -> unit) ->
+    (unit -> string option io) ->
+    body
+  (** [stream ?length ?release next] is [Stream { length; next; release }].
+      By default, the length is unknown and [release] does nothing. *)
 
   val upgrade :
     ?headers:(string * string) list ->

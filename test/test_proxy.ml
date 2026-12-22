@@ -324,6 +324,15 @@ let () =
        nope!";
       "HTTP/1.1 502 Bad Gateway\r\n\r\n";
       "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+      "HTTP/1.1 103 Early Hints\r\n\
+       Link: </>\r\n\
+       \r\n\
+       HTTP/1.1 100\r\n\
+       \r\n\
+       HTTP/1.1 407 No\r\n\
+       \r\n";
+      "HTTP/1.1 100 Continue\r\n\r\n";
+      "HTTP/1.1 101 Switching Protocols\r\n\r\n";
       "HTTP/1.1 2000 OK\r\n\r\n";
       "HTTP/2 200\r\n\r\n";
       "SSH-2.0-OpenSSH_9.6\r\n\r\n";
@@ -339,7 +348,14 @@ let () =
     | res -> Printf.sprintf "%s, after %d lines" (show_feed res) n
   in
   ignore (P.feed r "HTTP/1.1 200 OK\r\n");
-  print "  lines without end: %s" (flood 1)
+  print "  lines without end: %s" (flood 1);
+  let r = P.reader () in
+  let rec interim n =
+    match P.feed r "HTTP/1.1 100 Continue\r\n\r\n" with
+    | `More when n < 100_000 -> interim (n + 1)
+    | res -> show_feed res
+  in
+  print "  interim answers without end: %s" (interim 1)
 
 (* {1 SOCKS5's exchange} *)
 

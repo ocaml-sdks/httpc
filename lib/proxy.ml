@@ -411,9 +411,13 @@ let connect_request p ~host ~port =
       | None -> [])
     @ [ "\r\n" ])
 
-type reader = { buf : Buffer.t; mutable scanned : int }
+type reader = {
+  buf : Buffer.t;
+  mutable start : int; (* of the answer: after the interim ones *)
+  mutable scanned : int;
+}
 
-let reader () = { buf = Buffer.create 256; scanned = 0 }
+let reader () = { buf = Buffer.create 256; start = 0; scanned = 0 }
 
 (* As Connection's limit on a response's head. *)
 let max_head = 256 * 1024
@@ -441,7 +445,7 @@ let status line =
 
 (* The head ends with an empty line: lines end with LF, with a CR before it
    or not, as libcurl reads them. *)
-let feed r s =
+let rec feed r s =
   Buffer.add_string r.buf s;
   let b = r.buf in
   let n = Buffer.length b in
@@ -459,7 +463,7 @@ let feed r s =
     `Malformed
       (Printf.sprintf "an answer to CONNECT larger than %d KiB" (max_head / 1024))
   in
-  match find (max 0 (r.scanned - 2)) with
+  match find (max r.start (r.scanned - 2)) with
   | None ->
       r.scanned <- n;
       if n > max_head then too_large () else `More
@@ -468,7 +472,13 @@ let feed r s =
       let rec line_end i =
         if i < n && at i <> '\n' then line_end (i + 1) else i
       in
-      match status (Buffer.sub b 0 (line_end 0)) with
+      let line = Buffer.sub b r.start (line_end r.start - r.start) in
+      match status line with
+      | Some s when s >= 100 && s < 200 && s <> 101 ->
+          (* An interim answer: the next one follows. *)
+          r.start <- e;
+          r.scanned <- e;
+          feed r ""
       | None -> `Malformed "the answer to CONNECT is not HTTP/1"
       | Some s when s >= 200 && s < 300 -> `Established (Buffer.sub b e (n - e))
       | Some s -> `Refused s)

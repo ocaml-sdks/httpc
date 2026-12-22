@@ -109,7 +109,9 @@ val feed :
         host. *)
   | `Refused of int  (** Another status; what follows its head is not read. *)
   | `Malformed of string
-    (** Not an HTTP/1 status line, or a head larger than {!max_head}. *) ]
+    (** Not an HTTP/1 status line, or a head larger than {!max_head}, with
+        the interim answers (1xx) before it, which are skipped. *)
+  ]
 (** Adds bytes from the proxy. A 2xx's [Content-Length] and
     [Transfer-Encoding] are ignored, as RFC 9110 asks: the tunnel starts
     after its head. *)

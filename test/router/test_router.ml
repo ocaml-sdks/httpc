@@ -707,3 +707,92 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* A path that no route takes goes through the middleware of the scopes that
+   it is under. *)
+let () =
+  print "== router: not found, under a scope";
+  Vrun.reset ();
+  let text s _ = return (App.Resp.text s) in
+  let deny _ _ = return (App.Resp.text ~status:401 "denied") in
+  let trace name handler req =
+    let* resp = handler req in
+    return (App.Resp.add_header "x-trace" name resp)
+  in
+  let app =
+    App.to_handler
+      [
+        App.scope ~middlewares:[ deny ] "/admin" [ App.get "/keys" (text "k") ];
+        App.scope
+          ~middlewares:[ trace "outer" ]
+          "/t"
+          [
+            App.scope
+              ~middlewares:[ trace "inner" ]
+              "/:id"
+              [ App.get "/x" (text "x") ];
+          ];
+        App.scope
+          ~middlewares:[ trace "first" ]
+          "/same"
+          [ App.get "/1" (text "1") ];
+        App.scope
+          ~middlewares:[ trace "second" ]
+          "/same"
+          [ App.get "/2" (text "2") ];
+        App.scope ~middlewares:[ trace "none" ] "/empty" [];
+        App.get "/users" (text "users");
+      ]
+  in
+  serve_single (S.create () app);
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let call target =
+        let* r =
+          Client.with_response client
+            {
+              meth = `GET;
+              url = "http://app.example.test" ^ target;
+              headers = [];
+              body = Empty;
+            }
+            (fun resp ->
+              return
+                ( resp.status,
+                  String.concat ">" (Headers.get_all resp.headers "x-trace") ))
+        in
+        (match r with
+        | Ok (status, trace) ->
+            print "GET %s: %d%s" target status
+              (if trace = "" then "" else " trace=" ^ trace)
+        | Error e -> print "%s: %s" target (C.error_to_string e));
+        return ()
+      in
+      let* () =
+        List.fold_left
+          (fun acc target ->
+            let* () = acc in
+            call target)
+          (return ())
+          [
+            "/admin/keys";
+            "/admin/nope";
+            "/admin";
+            "/admin/";
+            "/%61dmin/nope";
+            "/adminx";
+            "/t/7/x";
+            "/t/7/nope";
+            "/t/7";
+            "/t";
+            "/same/3";
+            "/empty/1";
+            "/users";
+            "/users/";
+            "//users";
+            "/Users";
+          ]
+      in
+      Client.close client;
+      return ());
+  Vrun.settle ()

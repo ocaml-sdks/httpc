@@ -228,7 +228,9 @@ module Make (S : Httpd.Server.S) : sig
         path (zero or more percent-decoded segments joined by ['/'],
         rejecting invalid [%] escapes and NUL bytes)
 
-      Routes are matched in registration order. Decoded parameters may still
+      A path matches with its segments as they are: [/users/], [//users]
+      and [/Users] do not match ["/users"]. Routes are matched in
+      registration order. Decoded parameters may still
       contain ['/'] (from [%2F]); handlers that map parameters to filesystem
       paths must validate them. A wildcard also takes paths such as
       ["/admin%2Fkey"], ["//admin/key"] or ["/x/../admin/key"], which are not
@@ -252,7 +254,15 @@ module Make (S : Httpd.Server.S) : sig
       {!to_handler} applies the middlewares once, not at each request, so
       that what they keep between requests is shared by the scope's routes.
       The route is matched again on the request that they pass on: one whose
-      target they moved out of the scope is not found. *)
+      target they moved out of the scope is not found.
+
+      A path under the prefix that no route takes goes through the
+      middlewares too, around [not_found]: a scope guards its whole prefix,
+      and a client without credentials cannot tell the paths of
+      [scope ~middlewares:[auth] "/admin"] that exist from those that do not.
+      These are the middlewares of the scopes of one route: of those whose
+      prefixes hold the path, the route with most scopes, the first one if
+      several have as many. A scope without routes has none. *)
 
   val to_handler : ?not_found:route_handler -> route list -> S.handler
   (** Compiles a route table into an {!S.handler}.

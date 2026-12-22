@@ -454,6 +454,8 @@ module Make (S : Httpd.Server.S) = struct
     pattern : segment list;
     handler : route_handler;
     scopes : scope_mw list; (* the outermost first *)
+    depths : int list;
+        (* for each scope, the segments of [pattern] that are its prefix *)
   }
 
   type route = leaf list
@@ -497,6 +499,7 @@ module Make (S : Httpd.Server.S) = struct
         pattern = parse_pattern pattern;
         handler;
         scopes = [];
+        depths = [];
       };
     ]
 
@@ -509,7 +512,15 @@ module Make (S : Httpd.Server.S) = struct
   let options p h = route [ `OPTIONS ] p h
 
   let any p h =
-    [ { methods = None; pattern = parse_pattern p; handler = h; scopes = [] } ]
+    [
+      {
+        methods = None;
+        pattern = parse_pattern p;
+        handler = h;
+        scopes = [];
+        depths = [];
+      };
+    ]
 
   let trim_trailing_slashes s =
     let rec go n = if n > 0 && s.[n - 1] = '/' then go (n - 1) else n in
@@ -520,10 +531,11 @@ module Make (S : Httpd.Server.S) = struct
     let prefix_segs = parse_pattern (trim_trailing_slashes prefix) in
     if List.exists (function Wildcard _ -> true | _ -> false) prefix_segs then
       invalid_arg "Httpd_router.scope: prefix cannot contain a wildcard segment";
-    let outer =
+    let n = List.length prefix_segs in
+    let outer, depth =
       match middlewares with
-      | [] -> []
-      | mws -> [ { wrap = Middleware.apply mws } ]
+      | [] -> ([], [])
+      | mws -> ([ { wrap = Middleware.apply mws } ], [ n ])
     in
     List.map
       (fun leaf ->
@@ -531,6 +543,7 @@ module Make (S : Httpd.Server.S) = struct
           leaf with
           pattern = prefix_segs @ leaf.pattern;
           scopes = outer @ leaf.scopes;
+          depths = depth @ List.map (fun d -> d + n) leaf.depths;
         })
       (List.concat routes)
 
@@ -588,9 +601,35 @@ module Make (S : Httpd.Server.S) = struct
       return (Resp.empty ~status:204 ~headers:[ ("allow", allow_val) ] ())
     else return (Resp.method_not_allowed ~allow ())
 
-  (* What answers a request: the scopes to go through, then the handler.
-     [None] if no path matches. *)
-  let find leaves (req : S.request) =
+  (* Whether the first segments of [segs] match [prefix], a scope's. *)
+  let rec match_prefix prefix segs =
+    match (prefix, segs) with
+    | [], _ -> true
+    | Literal l :: pr, s :: sr when l = s || decode_segment s = Some l ->
+        match_prefix pr sr
+    | Param _ :: pr, s :: sr when s <> "" && decode_segment s <> None ->
+        match_prefix pr sr
+    | _ -> false
+
+  (* The scopes whose prefix the path is under, those of the route that has
+     most of them, the first if several do: they wrap [not_found]. *)
+  let enclosing leaves segs =
+    let rec chain pattern acc scopes depths =
+      match (scopes, depths) with
+      | s :: scopes, d :: depths
+        when match_prefix (List.filteri (fun i _ -> i < d) pattern) segs ->
+          chain pattern (s :: acc) scopes depths
+      | _ -> List.rev acc
+    in
+    List.fold_left
+      (fun best leaf ->
+        let c = chain leaf.pattern [] leaf.scopes leaf.depths in
+        if List.compare_lengths c best > 0 then c else best)
+      [] leaves
+
+  (* What answers a request: the scopes to go through, then the handler, or
+     [not_found] if no path matches. *)
+  let find ~not_found leaves (req : S.request) =
     let path, _ = Query.split_target (origin_form req.target) in
     let segs = split_path path in
     let found = ref None in
@@ -623,9 +662,10 @@ module Make (S : Httpd.Server.S) = struct
             ))
       leaves;
     match (!found, !head_fallback, !first_scopes) with
-    | (Some _ as r), _, _ | None, (Some _ as r), _ -> r
-    | None, None, Some scopes -> Some (scopes, no_method ~allowed:!allowed)
-    | None, None, None -> None
+    | Some r, _, _ | None, Some r, _ -> r
+    | None, None, Some scopes -> (scopes, no_method ~allowed:!allowed)
+    | None, None, None ->
+        (enclosing leaves segs, fun r -> not_found (Req.of_request r))
 
   let to_handler ?not_found routes =
     let leaves = List.concat routes in
@@ -649,14 +689,12 @@ module Make (S : Httpd.Server.S) = struct
         | [] -> None
         | s :: rest -> if s == scope then Some rest else after rest
       in
-      match find leaves req with
-      | None -> not_found (Req.of_request req)
-      | Some (scopes, last) -> (
-          match after scopes with
-          | Some rest -> go rest last req
-          | None ->
-              (* The middleware sent it out of the scope. *)
-              not_found (Req.of_request req))
+      let scopes, last = find ~not_found leaves req in
+      match after scopes with
+      | Some rest -> go rest last req
+      | None ->
+          (* The middleware sent it out of the scope. *)
+          not_found (Req.of_request req)
     in
     List.iter
       (fun leaf ->
@@ -667,7 +705,6 @@ module Make (S : Httpd.Server.S) = struct
           leaf.scopes)
       leaves;
     fun req ->
-      match find leaves req with
-      | None -> not_found (Req.of_request req)
-      | Some (scopes, last) -> go scopes last req
+      let scopes, last = find ~not_found leaves req in
+      go scopes last req
 end

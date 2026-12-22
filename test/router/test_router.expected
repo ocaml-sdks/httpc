@@ -55,3 +55,20 @@ GET HTTP://app.example.test/other?q=1: 200 "any:other:/other"
 GET http://app.example.test/admin/k: 401 "denied"
 == router: conditional, the stream of a response that it drops
 status 304, next: 0, released: 1
+== router: not found, under a scope
+GET /admin/keys: 401
+GET /admin/nope: 401
+GET /admin: 401
+GET /admin/: 401
+GET /%61dmin/nope: 401
+GET /adminx: 404
+GET /t/7/x: 200 trace=inner>outer
+GET /t/7/nope: 404 trace=inner>outer
+GET /t/7: 404 trace=inner>outer
+GET /t: 404 trace=outer
+GET /same/3: 404 trace=first
+GET /empty/1: 404
+GET /users: 200
+GET /users/: 404
+GET //users: 404
+GET /Users: 404

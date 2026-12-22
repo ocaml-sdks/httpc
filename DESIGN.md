@@ -1082,7 +1082,11 @@ session: routes with parameters, middleware, and helpers for requests
 and responses, over any driver. A path's literal segments are compared
 once decoded, so that `/%61dmin` does not get around the middleware of
 `/admin`, and a scope's middleware is applied once, when the routes are
-compiled, so that it can keep a state, such as a rate limiter's.
+compiled, so that it can keep a state, such as a rate limiter's. A path
+under a scope that no route takes is not found through the scope's
+middleware: a scope with authentication then guards its whole prefix, and
+does not tell a client without credentials which of its paths exist; a
+rate limiter or a logger sees those requests too.
 
 `navette-ws` checks the `Origin` of a handshake: by default, a page may
 open a WebSocket only to its own host. A browser lets any page open one

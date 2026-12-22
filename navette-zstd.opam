@@ -3,7 +3,7 @@ opam-version: "2.0"
 synopsis:
   "Optional Zstandard (Content-Encoding: zstd) compression for httpc and httpd"
 description:
-  "Streaming Zstandard (RFC 8878) decoder and encoder for httpc and httpd backed directly by libzstd (conf-zstd): supports multi-frame streams, window-size DoS caps (ZSTD_d_windowLogMax), and works across all Eio, Lwt, and Async drivers."
+  "Streaming Zstandard (RFC 8878) decoder and encoder for httpc and httpd backed directly by libzstd, 1.4.0 or later (the build fails with an older one): supports multi-frame streams, caps the window that a frame may ask for (8 MiB by default, as RFC 9659 says), and works across all Eio, Lwt, and Async drivers."
 maintainer: ["Jérôme Vouillon <jerome.vouillon@gmail.com>"]
 authors: ["Jérôme Vouillon"]
 license: "ISC"

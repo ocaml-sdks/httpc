@@ -266,7 +266,7 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
   let finish () = finished := true in
   { Httpc.Client.next; input; finish; close }
 
-let decoder ?(window_log_max = 25) ?(buffer_size = 16384) () :
+let decoder ?(window_log_max = 23) ?(buffer_size = 16384) () :
     Httpc.Client.decoder =
   validate_window_log window_log_max;
   if buffer_size <= 0 then
@@ -353,7 +353,7 @@ let encoder ?(level = 3) () : Httpd.Server.encoder =
     create_stream = (fun () -> make_encoder_stream ~level ());
   }
 
-let decompress_string ?(window_log_max = 25) ?max s =
+let decompress_string ?(window_log_max = 23) ?max s =
   validate_window_log window_log_max;
   match max with
   | Some m when m < 0 -> Error "maximum decompressed size exceeded"

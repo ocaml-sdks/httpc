@@ -10,6 +10,22 @@
 #include <string.h>
 #include <zstd.h>
 
+/* ZSTD_d_windowLogMax, which bounds the memory that a frame makes a decoder
+   take, came with 1.4.0: before, libzstd allows a window of 128 MiB for
+   each stream, and window_log_max would do nothing. */
+#if ZSTD_VERSION_NUMBER < 10400
+#error "navette-zstd needs libzstd 1.4.0 or later"
+#endif
+
+/* RFC 9659: an encoder for Content-Encoding: zstd uses a window of 8 MiB
+   (2^23) at most, and decoders, ours by default, refuse more. libzstd's
+   levels up to 19 keep to it; 20 to 22 take 32 to 128 MiB. */
+static size_t limit_window(ZSTD_CCtx *c, int level) {
+  if (level > 19)
+    return ZSTD_CCtx_setParameter(c, ZSTD_c_windowLog, 23);
+  return 0;
+}
+
 /* Custom block wrappers for ZSTD_DStream and ZSTD_CStream. */
 
 #define DStream_val(v) (*((ZSTD_DStream **)Data_custom_val(v)))
@@ -77,11 +93,7 @@ CAMLprim value navette_zstd_version_number(value v_unit) {
 
 CAMLprim value navette_zstd_min_level(value v_unit) {
   (void)v_unit;
-#if ZSTD_VERSION_NUMBER >= 10400
   return Val_int(ZSTD_minCLevel());
-#else
-  return Val_int(1);
-#endif
 }
 
 CAMLprim value navette_zstd_max_level(value v_unit) {
@@ -103,7 +115,6 @@ CAMLprim value navette_zstd_dstream_create(value v_window_log_max) {
     ZSTD_freeDStream(d);
     caml_failwith(msg);
   }
-#if ZSTD_VERSION_NUMBER >= 10400
   if (wlog > 0) {
     r = ZSTD_DCtx_setParameter(d, ZSTD_d_windowLogMax, wlog);
     if (ZSTD_isError(r)) {
@@ -112,9 +123,11 @@ CAMLprim value navette_zstd_dstream_create(value v_window_log_max) {
       caml_invalid_argument(msg);
     }
   }
-#else
-  (void)wlog;
-#endif
+  /* What a decoder holds before its first frame. One that decodes takes up
+     to its window more, which is not declared here: most frames have small
+     windows, and declaring the largest would make each response decoded
+     push the major GC. The decoder frees its memory at the end of the
+     stream or on an error; the finaliser is for decoders dropped before. */
   v = caml_alloc_custom_mem(&dstream_ops, sizeof(ZSTD_DStream *), 131072);
   DStream_val(v) = d;
   CAMLreturn(v);
@@ -194,6 +207,8 @@ CAMLprim value navette_zstd_cstream_create(value v_level) {
     caml_raise_out_of_memory();
   }
   size_t r = ZSTD_initCStream(c, level);
+  if (!ZSTD_isError(r))
+    r = limit_window(c, level);
   if (ZSTD_isError(r)) {
     const char *msg = ZSTD_getErrorName(r);
     ZSTD_freeCStream(c);
@@ -317,11 +332,21 @@ CAMLprim value navette_zstd_compress_string(value v_level, value v_src) {
   if (ZSTD_isError(bound)) {
     caml_failwith(ZSTD_getErrorName(bound));
   }
-  void *tmp = malloc(bound > 0 ? bound : 1);
-  if (tmp == NULL) {
+  ZSTD_CCtx *c = ZSTD_createCCtx();
+  if (c == NULL) {
     caml_raise_out_of_memory();
   }
-  size_t r = ZSTD_compress(tmp, bound, String_val(v_src), src_len, level);
+  void *tmp = malloc(bound > 0 ? bound : 1);
+  if (tmp == NULL) {
+    ZSTD_freeCCtx(c);
+    caml_raise_out_of_memory();
+  }
+  size_t r = ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, level);
+  if (!ZSTD_isError(r))
+    r = limit_window(c, level);
+  if (!ZSTD_isError(r))
+    r = ZSTD_compress2(c, tmp, bound, String_val(v_src), src_len);
+  ZSTD_freeCCtx(c);
   if (ZSTD_isError(r)) {
     const char *msg = ZSTD_getErrorName(r);
     free(tmp);

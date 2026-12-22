@@ -1,5 +1,6 @@
 (** Zstandard ([Content-Encoding: zstd], RFC 8878) streaming compression and
-    decompression for {!Httpc} and {!Httpd}, backed by [libzstd].
+    decompression for {!Httpc} and {!Httpd}, backed by [libzstd], version
+    1.4.0 or later.
 
     Client usage (with any driver):
 
@@ -33,9 +34,11 @@ val decoder :
 (** [decoder ?window_log_max ?buffer_size ()] returns a pluggable ["zstd"]
     decoder for {!Httpc.Client.config.decoders}.
 
-    - [window_log_max]: caps the maximum sliding window size a frame may
-      request to [2^window_log_max] bytes to prevent memory-exhaustion DoS
-      (default [25], i.e. 32 MiB; must be in [10..31]).
+    - [window_log_max]: caps the window that a frame may ask for, which
+      the decoder holds while it decodes the frame, at [2^window_log_max]
+      bytes (default [23], 8 MiB, the most that RFC 9659 lets an encoder
+      use for [Content-Encoding: zstd]; must be in [10..31]). A frame that
+      asks for more is refused.
     - [buffer_size]: output slice size in bytes (default [16384]).
 
     Supports multi-frame concatenated zstd streams (RFC 8878 §3.1.1) and
@@ -55,4 +58,5 @@ val compress_string : ?level:int -> string -> string
 val decompress_string :
   ?window_log_max:int -> ?max:int -> string -> (string, string) result
 (** Streaming zstd decompression of a string, enforcing [window_log_max]
-    (default [25]) and an optional maximum output length [max] in bytes. *)
+    (default [23], as for {!decoder}) and an optional maximum output length
+    [max] in bytes. *)

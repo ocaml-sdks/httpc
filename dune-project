@@ -403,7 +403,7 @@
  (name navette-zstd)
  (synopsis "Optional Zstandard (Content-Encoding: zstd) compression for httpc and httpd")
  (description
-  "Streaming Zstandard (RFC 8878) decoder and encoder for httpc and httpd backed directly by libzstd (conf-zstd): supports multi-frame streams, window-size DoS caps (ZSTD_d_windowLogMax), and works across all Eio, Lwt, and Async drivers.")
+  "Streaming Zstandard (RFC 8878) decoder and encoder for httpc and httpd backed directly by libzstd, 1.4.0 or later (the build fails with an older one): supports multi-frame streams, caps the window that a frame may ask for (8 MiB by default, as RFC 9659 says), and works across all Eio, Lwt, and Async drivers.")
  (depends
   (ocaml
    (>= 4.14))
@@ -414,6 +414,7 @@
    (= :version))
   (httpd
    (= :version))
+  ; conf-zstd checks libzstd 1.3.8; the stubs refuse to build below 1.4.0.
   (conf-zstd
    (>= 1.3.8))
   (navette-kit

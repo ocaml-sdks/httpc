@@ -17,6 +17,9 @@ empty raw blocks: true, in pieces true
 frames of each kind, in pieces: true
 max cap enforced=true
 window_log_max cap enforced=true default_ok=true
+window 8 MiB: Ok "x", 9 MiB: Error, 16 MiB: Error, 16 MiB with a limit of 24: Ok "x"
+window 16 MiB, streamed: Error
+levels 19 to 22, decoded by default: true true true true
 pieces flushed: true true true true true
 invalid args level=true wlog=true buf=true
 == e2e HTTP/1.1

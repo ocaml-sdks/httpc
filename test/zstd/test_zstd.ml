@@ -185,6 +185,35 @@ let () =
   print "window_log_max cap enforced=%b default_ok=%b"
     (Result.is_error (Navette_zstd.decompress_string ~window_log_max:10 wide))
     (Navette_zstd.decompress_string wide = Ok (String.make 65_536 'W'));
+  (* Frames that ask for a window, with one raw block of one byte: RFC 9659
+     allows 8 MiB, which is the default limit, and no more. *)
+  let window_frame descriptor =
+    "\x28\xb5\x2f\xfd\x00" ^ String.make 1 descriptor ^ "\x09\x00\x00x"
+  in
+  let show = function Ok s -> Printf.sprintf "Ok %S" s | Error _ -> "Error" in
+  print "window 8 MiB: %s, 9 MiB: %s, 16 MiB: %s, 16 MiB with a limit of 24: %s"
+    (show (Navette_zstd.decompress_string (window_frame '\x68')))
+    (show (Navette_zstd.decompress_string (window_frame '\x69')))
+    (show (Navette_zstd.decompress_string (window_frame '\x70')))
+    (show
+       (Navette_zstd.decompress_string ~window_log_max:24 (window_frame '\x70')));
+  print "window 16 MiB, streamed: %s"
+    (show (decode_chunked ~chunk_size:3 (window_frame '\x70')));
+  (* The encoder keeps to 8 MiB at every level. *)
+  let data = String.init 100_000 (fun i -> Char.chr (i * 7 mod 251)) in
+  print "levels 19 to 22, decoded by default: %s"
+    (String.concat " "
+       (List.map
+          (fun level ->
+            let e = (Navette_zstd.encoder ~level ()).create_stream () in
+            let a = Option.value (e.feed data) ~default:"" in
+            let z = a ^ Option.value (e.finish ()) ~default:"" in
+            string_of_bool
+              (Navette_zstd.decompress_string z = Ok data
+              && Navette_zstd.decompress_string
+                   (Navette_zstd.compress_string ~level data)
+                 = Ok data))
+          [ 19; 20; 21; 22 ]));
 
   (* Each piece fed can be decompressed at once, a large one too, which takes
      several outputs. *)

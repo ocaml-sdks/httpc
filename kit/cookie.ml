@@ -379,12 +379,18 @@ module Jar = struct
             else None
           else Some c
 
+  (* The oldest ones, but a [Secure] cookie only once no other is left: a
+     response over http, which anyone on the network can write, must not
+     push it out (RFC 6265bis, §5.7). *)
   let drop_oldest pred excess entries =
     if excess <= 0 then entries
     else
       let matching =
         List.sort
-          (fun a b -> Int.compare a.created b.created)
+          (fun a b ->
+            match Bool.compare a.cookie.secure b.cookie.secure with
+            | 0 -> Int.compare a.created b.created
+            | c -> c)
           (List.filter pred entries)
       in
       let rec take n acc = function

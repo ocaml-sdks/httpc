@@ -299,12 +299,21 @@ let secret_params =
     "id_token";
   ]
 
-(* The userinfo of the authority, between "://" and the last '@' before the
-   path, the query or the fragment. *)
+(* The userinfo of the authority, between "://", or "//" in a reference
+   without a scheme, and the last '@' before the path, the query or the
+   fragment. *)
 let redact_userinfo url =
-  match String.index_opt url ':' with
-  | Some i when i + 2 < String.length url && String.sub url i 3 = "://" -> (
-      let start = i + 3 and n = String.length url in
+  let authority =
+    if String.starts_with ~prefix:"//" url then Some 2
+    else
+      match String.index_opt url ':' with
+      | Some i when i + 2 < String.length url && String.sub url i 3 = "://" ->
+          Some (i + 3)
+      | _ -> None
+  in
+  match authority with
+  | Some start -> (
+      let n = String.length url in
       let rec stop k =
         if k >= n || url.[k] = '/' || url.[k] = '?' || url.[k] = '#' then k
         else stop (k + 1)
@@ -313,7 +322,7 @@ let redact_userinfo url =
       | Some a when a >= start ->
           String.sub url 0 start ^ "REDACTED" ^ String.sub url a (n - a)
       | _ -> url)
-  | _ -> url
+  | None -> url
 
 let redact ?(params = secret_params) url =
   let url = redact_userinfo url in

@@ -47,7 +47,8 @@ module Jar : sig
 
       {b Limits.} A cookie may have 4096 bytes for its name and value, and 1024
       for its path. The jar holds at most 50 cookies for a domain, and 3000 in
-      total.
+      total. Past a limit, the oldest one goes, and a [Secure] cookie only when
+      no other is left.
 
       The jar does not use the [SameSite] attribute, which only makes sense in a
       browser. {!val-same_site} returns it. *)

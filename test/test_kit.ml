@@ -930,9 +930,40 @@ let () =
       "https://h.test/cb?code=c1;state=s&refresh_token=r1&id_token=i1";
       "https://h.test/cb#access_token=abc&token_type=bearer";
       "https://h.test/a?secret=s&api-key=k&auth=a&jwt=j#section";
+      "//u:p@h.test/a@b?x=1";
+      "//h.test/a@b";
     ];
   print "custom params: %s"
     (Url.redact ~params:[ "x" ] "https://h.test/a?x=1&key=k")
+
+(* A full jar: cookies from http, however many, push no Secure one out. *)
+let () =
+  print "== Cookie jar, Secure cookies in a full jar";
+  let jar = Cookie.Jar.create () in
+  let set url v = Cookie.Jar.store jar ~now:1000. ~url [ ("Set-Cookie", v) ] in
+  let count url =
+    match Cookie.Jar.header jar ~now:1001. ~url with
+    | None -> 0
+    | Some h -> List.length (String.split_on_char ';' h)
+  in
+  let sid url =
+    match Cookie.Jar.header jar ~now:1001. ~url with
+    | None -> false
+    | Some h ->
+        List.exists
+          (fun c -> String.trim c = "sid=s")
+          (String.split_on_char ';' h)
+  in
+  set "https://a.test/" "sid=s; Secure";
+  for i = 1 to 60 do
+    set "http://a.test/" (Printf.sprintf "c%d=x" i)
+  done;
+  print "one domain: %d cookies, sid kept: %b" (count "https://a.test/")
+    (sid "https://a.test/");
+  for i = 1 to 3100 do
+    set (Printf.sprintf "http://h%d.test/" i) "c=x"
+  done;
+  print "the whole jar: sid kept: %b" (sid "https://a.test/")
 
 (* The jar: no cookie from http in front of a Secure one; the __Secure- and
    __Host- prefixes; no Domain with a final dot. *)

@@ -195,7 +195,10 @@ let run_mode ~mode ~cut ~size data =
       let o1, o2 = run_pair ps1 ps2 in
       if not (same_outcome r1 o1) then
         abort "conn1 %s: %s; at once: %s" name (show o1) (show r1);
-      if r1.established = o1.established && not (same_outcome r2 o2) then
+      (* A first connection that fails may have given a ticket before, or not:
+         the engine reads the headers of all the records it is given before it
+         handles any. The second one then resumes a session, or cannot. *)
+      if r1.failure = None && o1.failure = None && not (same_outcome r2 o2) then
         abort "conn2 %s: %s; at once: %s" name (show o2) (show r2)
     in
     check_pair "in two"

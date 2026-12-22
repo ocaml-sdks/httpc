@@ -49,7 +49,7 @@ jobs:
           # The same input should run the same code each time. If it seldom
           # does, one input changes what the next ones do, or they are not
           # read as they should be: finding nothing then means nothing.
-          if ! awk '/^stability/ { sub("%", "", $3); ok = $3 >= 80 } END { exit !ok }' out/default/fuzzer_stats; then
+          if ! awk '/^stability/ { sub("%", "", $3); ok = $3 + 0 >= 80 } END { exit !ok }' out/default/fuzzer_stats; then
             echo "::error::fuzz_$TARGET does not run the same way twice"
             exit 1
           fi

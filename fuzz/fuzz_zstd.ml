@@ -47,6 +47,35 @@ let decode_split ~chunk_size ~max s =
   in
   Fun.protect ~finally:dec.close loop
 
+(* Whether a frame of the input may declare that it holds nothing. libzstd
+   (1.5.7) takes such a frame with an RLE block of size 0 when it comes whole,
+   but not when it comes in pieces. No encoder writes an empty frame that
+   way. *)
+let declares_empty s =
+  let n = String.length s in
+  let frame i =
+    i + 5 <= n
+    && String.sub s i 4 = "\x28\xb5\x2f\xfd"
+    &&
+    let d = Char.code s.[i + 4] in
+    let single_segment = d land 0x20 <> 0 in
+    let dictionary = [| 0; 1; 2; 4 |].(d land 3) in
+    (* A size on 2 bytes is 256 at least. *)
+    let size =
+      match d lsr 6 with
+      | 0 -> if single_segment then 1 else 0
+      | 1 -> 0
+      | 2 -> 4
+      | _ -> 8
+    in
+    let at = i + 5 + (if single_segment then 0 else 1) + dictionary in
+    size > 0
+    && at + size <= n
+    && String.for_all (Char.equal '\000') (String.sub s at size)
+  in
+  let rec any i = i < n && (frame i || any (i + 1)) in
+  any 0
+
 let check input =
   let max = 65536 in
   let r_whole =
@@ -63,6 +92,7 @@ let check input =
      pieces gives what it has decoded before it finds a fault at the end of
      a frame, so it may reach [max] first. *)
   | Error _, Error _ -> ()
+  | Ok _, Error (`Err _) when declares_empty input -> ()
   | _ ->
       let show = function
         | Ok s -> Printf.sprintf "%d bytes" (String.length s)

@@ -11,10 +11,13 @@ The first version.
   percent-encoding (`Pct`), query strings (`Query`), media types
   (`Media_type`), HTTP dates and `Retry-After` (`Date`, `retry_after`),
   `Link` headers, Basic/Bearer authentication, challenges &
-  `constant_time_equal` (`Auth`), `Content-Disposition`, `Form`, `Multipart`,
-  RFC 6265 `Cookie` & `Jar`, `Redirect` policy, `Retry` backoff (including
-  `retry-after-ms`), rate-limit headers (`Rate_limit`: GitHub's, and the
-  IETF drafts' including the structured `RateLimit` field), a client
+  `constant_time_equal` (`Auth`), `Content-Disposition` (with `basename`,
+  a file name safe to join to a directory), `Form`, `Multipart`,
+  RFC 6265 `Cookie` & `Jar` (with RFC 6265bis's rules for Secure cookies
+  and the `__Secure-` and `__Host-` prefixes), `Redirect` policy (which
+  refuses to carry a body to another origin unless asked), `Retry`
+  backoff (including `retry-after-ms`), rate-limit headers (`Rate_limit`:
+  GitHub's, and the IETF drafts' in both their forms), a client
   cache's conditional requests (`Conditional`), and incremental
   Server-Sent Events (`Sse`). Depends
   on nothing but the standard library, and works with OCaml 4.14+,
@@ -27,9 +30,11 @@ The first version.
   retries with `Retry-After`/`retry-after-ms` and `max_elapsed`,
   `on_response`/`on_retry` hooks, non-scoped streaming `send`,
   JSON/form/multipart bodies, a per-attempt `~prepare` signing hook
-  (verified with AWS SigV4 vectors and end-to-end tests), and an optional
-  response cache (`Cache`) through which `get_string` revalidates the
-  responses it has stored.
+  (verified with AWS SigV4 vectors and end-to-end tests), told whether the
+  request goes where the session's credentials may (`trusted`), and an
+  optional response cache (`Cache`) through which `get_string`
+  revalidates the responses it has stored, keyed by the request's cookies
+  too so that users of one cache stay apart. URLs in errors are redacted.
 - `httpd-router`, `Httpd_router`: high-level server counterpart over any
   `Httpd.Server.S` driver (`Make`), with path routing (`:param`, `*wildcard`,
   `scope`, automatic `HEAD`/`OPTIONS`/`405 Allow`), `Req` and `Resp`
@@ -39,7 +44,8 @@ The first version.
 - `navette-zstd`, `Navette_zstd`: optional streaming Zstandard
   (`Content-Encoding: zstd`, RFC 8878) decoder and encoder backed directly
   by `libzstd` (`conf-zstd`), with multi-frame support and
-  `ZSTD_d_windowLogMax` DoS capping; plugs into `Httpc.Client.config.decoders`
+  `ZSTD_d_windowLogMax` DoS capping (8 MiB by default, as RFC 9659 says;
+  libzstd 1.4.0 or later); plugs into `Httpc.Client.config.decoders`
   and `Httpd.Server.S.compress ~encoders` across all drivers.
 - `navette-ws`, `Navette_ws`: optional RFC 6455 WebSocket client and server
   (`Client.Make`, `Server.Make`) built on top of `httpc` and `httpd`'s
@@ -47,8 +53,9 @@ The first version.
   opening handshake validation, the page's `Origin` checked (`origins`, its
   own host by default), subprotocol negotiation, incremental frame
   parsing and serialization, client masking, fragmentation reassembly with
-  message size caps, UTF-8 validation, automatic ping/pong, and graceful
-  close handshakes.
+  message size caps, UTF-8 validation, automatic ping/pong, an optional
+  keep-alive (`ping_interval`), and close handshakes with a time limit
+  (`close_timeout`).
 - `navette-wire`: httpc's copies of httpun and h2, from forks with fixes
   not released upstream, under other names, the signature of the
   drivers' runners (`Runner.S`), and a reader of the HTTP/2 frames that
@@ -57,7 +64,8 @@ The first version.
 - `httpd`, `Httpd.Server`: an HTTP server for HTTP/1.1 and HTTP/2, over
   TLS (ALPN) or in clear (HTTP/2 by prior knowledge), written without
   I/O in a functor over the runner. A handler returns a response for a
-  request; both bodies stream with back-pressure; response and request
+  request; both bodies stream with back-pressure, and a streamed
+  response is told when it ends (`S.stream ~release`); response and request
   trailers over HTTP/1.1 (chunked) and HTTP/2; `Expect: 100-continue`
   handling; HTTP/1.1 `101 Switching Protocols` upgrades (`upgrade`);
   optional gzip/deflate response compression (`compress` /
@@ -65,8 +73,12 @@ The first version.
   ETag weakening); per-body cumulative byte caps (`Body.set_limit`); default
   TLS 1.3 session resumption (`ticket_cache`);
   bounds on what a client can make it hold or run (headers uncompressed,
-  handlers, output not read, windows kept shut), HTTP/2 control/reset rate
-  limiting; graceful `drain` and `close`, without losing the last response; a
+  handlers, output not read, windows kept shut, the HTTP/2 connection's
+  window, `connection_window`), HTTP/2 control/reset rate limiting that a
+  client's DATA in flight to a stream the server reset does not trip;
+  methods, targets and hosts that the RFCs refuse answered with a 400;
+  one time limit for the TLS handshake and the first request's head;
+  graceful `drain` and `close`, without losing the last response; a
   handler that fails gets a 500, and a body that fails ends its response.
 - `httpc`: the connections, the pool and the client, written once
   without I/O and run by the drivers below.
@@ -102,7 +114,7 @@ The first version.
   - Over HTTP/2, credentials never indexed by HPACK, so that the size of
     the compressed headers tells nothing about them: `Authorization`,
     cookies, and headers whose name says key, token, secret, password or
-    session (`sensitive_headers`).
+    session, auth or signature (`sensitive_headers`).
   - Hostile servers: limits on the response's head, on header blocks
     and on decompressed bodies, and on the PING and SETTINGS frames
     whose acknowledgements a server does not read.
@@ -115,7 +127,8 @@ The first version.
   - Happy eyeballs (RFC 8305): IPv6 and IPv4 resolved apart, attempts a
     short delay apart, the first connection winning.
   - Connections handed over after `101 Switching Protocols`, for a
-    WebSocket for instance (`upgrade`).
+    WebSocket for instance (`upgrade`), with timers and tasks of the
+    driver's (`Upgraded.with_timeout`, `timer`, `spawn`).
 - Each driver package below provides both client (`httpc`, implementing
   `Httpc.Client.S`) and server (`httpd`, implementing `Httpd.Server.S`)
   libraries for its concurrency runtime:

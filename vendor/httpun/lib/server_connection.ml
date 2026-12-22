@@ -328,16 +328,14 @@ let rec _next_write_operation t =
     | No_error ->
       if Reader.next t.reader = `Close then shutdown t;
       Writer.next t.writer
-    | Error { request; response_state } ->
+    | Error { request = _; response_state } ->
       (match
-         let request_method =
-           Option.value
-             ~default:`GET
-             (Option.map (fun (t : Request.t) -> t.meth) request)
-         in
+         (* An error response opens no tunnel: it is complete once written, even
+            if the request was a CONNECT, for which [output_state] would wait
+            forever. *)
          Response_state.output_state
            response_state
-           ~request_method
+           ~request_method:`GET
            ~writer:t.writer
        with
       | Wait -> `Yield

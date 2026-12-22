@@ -308,6 +308,31 @@ let () =
       print "idle: connections: %d" (connections c);
       return ())
 
+(* A CONNECT opens a tunnel, for which httpun waits, but not one it refuses:
+   the server must not wait for its end, nor ask for it again and again. *)
+let () =
+  let refused name ?(config = config) f =
+    run ("a CONNECT without a Host, " ^ name) ~config ok (fun c ->
+        send c "CONNECT a:80 HTTP/1.1\r\n\r\n";
+        let* () = sleep 0.1 in
+        print "%s" (List.hd (String.split_on_char '\r' (received c)));
+        let* () = f c in
+        print "connections: %d" (connections c);
+        return ())
+  in
+  refused "then nothing" (fun _ -> sleep 65.);
+  refused "then more" (fun c ->
+      send c (get "/");
+      let* () = sleep 65. in
+      print "%S" (received c);
+      return ());
+  refused "then the client's end" (fun c ->
+      c.up.eof <- true;
+      sleep 1.);
+  refused "then the server closes" (fun c ->
+      S.close c.server;
+      sleep 2.)
+
 (* {1 5: the client's GOAWAY} *)
 
 let () =

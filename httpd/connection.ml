@@ -1804,6 +1804,24 @@ let encrypt t strings =
   | No_tls | External_tls -> strings
   | Tls_closed -> []
 
+(* The codec has written all it had: with TLS, the closing message is left. *)
+let close_writing t =
+  match t.tls with
+  | Tls tls when not t.tls_close_sent ->
+      let _, alert = Tls.Engine.send_close_notify tls.st in
+      t.tls <- Tls_closed;
+      t.tls_close_sent <- true;
+      t.codec_bytes <- 0;
+      t.writer_at_yield <- false;
+      `Write [ alert ]
+  | Tls _ | No_tls | External_tls | Tls_closed ->
+      t.tls <-
+        (match t.tls with
+        | (No_tls | External_tls) as tls -> tls
+        | _ -> Tls_closed);
+      end_writing t;
+      `Close
+
 let rec next_write_ t =
   if t.writing_ended then `Close
   else if t.tls_out <> [] then (
@@ -1863,9 +1881,13 @@ let rec next_write_ t =
               t.writer_at_yield <- false;
               `Write out)
         | `Yield
-          when changed || t.writing_ended || t.shut || t.tls = Tls_closed
+          when changed || t.writing_ended || t.tls = Tls_closed
                || t.tls_out <> [] ->
             next_write_ t
+        | `Yield when t.shut ->
+            (* The codec was shut down, and has nothing more to write: waiting
+               for it, or asking it again, would never end. *)
+            close_writing t
         | `Yield
           when t.pass = None
                && (t.eof || t.close_when_done)
@@ -1881,22 +1903,7 @@ let rec next_write_ t =
         | `Yield ->
             t.writer_at_yield <- true;
             `Yield
-        | `Close -> (
-            match t.tls with
-            | Tls tls when not t.tls_close_sent ->
-                let _, alert = Tls.Engine.send_close_notify tls.st in
-                t.tls <- Tls_closed;
-                t.tls_close_sent <- true;
-                t.codec_bytes <- 0;
-                t.writer_at_yield <- false;
-                `Write [ alert ]
-            | Tls _ | No_tls | External_tls | Tls_closed ->
-                t.tls <-
-                  (match t.tls with
-                  | (No_tls | External_tls) as tls -> tls
-                  | _ -> Tls_closed);
-                end_writing t;
-                `Close))
+        | `Close -> close_writing t)
 
 let next_write t =
   let op = next_write_ t in

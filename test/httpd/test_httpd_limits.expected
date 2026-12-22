@@ -81,6 +81,19 @@ handler: the client reset the request's stream
   RST_STREAM 1: PROTOCOL_ERROR
 pieces: 1
 idle: connections: 0
+== a CONNECT without a Host, then nothing
+HTTP/1.1 400 Bad Request
+connections: 0
+== a CONNECT without a Host, then more
+HTTP/1.1 400 Bad Request
+""
+connections: 0
+== a CONNECT without a Host, then the client's end
+HTTP/1.1 400 Bad Request
+connections: 0
+== a CONNECT without a Host, then the server closes
+HTTP/1.1 400 Bad Request
+connections: 0
 == GOAWAY(NO_ERROR) from the client with a request in progress
 handler: the whole body, "after it"
   GOAWAY: NO_ERROR

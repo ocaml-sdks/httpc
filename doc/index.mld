@@ -1,4 +1,4 @@
-{0 httpc and httpd}
+{0 navette}
 
 HTTP for OCaml: a client, httpc, and a server, httpd. Both support
 HTTP/1.1 and HTTP/2, with or without TLS, and run with Eio, Lwt or
@@ -7,8 +7,9 @@ for each concurrency library, called a driver, reads and writes the
 sockets.
 
 Other packages add client sessions with cookies and retries, a router
-for the server, WebSockets, and Zstandard compression. Many of the
-packages have names that start with [navette], French for a shuttle.
+for the server, WebSockets, and Zstandard compression. The project is
+called navette, French for a shuttle, and many of its packages have
+names that start with it.
 
 {1 Getting started}
 
@@ -17,7 +18,7 @@ install the driver for your concurrency library. With [-n], [opam pin]
 does not install every package:
 
 {[
-opam pin add -n git+https://github.com/ocaml-sdks/httpc.git
+opam pin add -n git+https://github.com/ocaml-sdks/navette.git
 opam install navette-eio
 ]}
 
@@ -162,5 +163,5 @@ equivalent one, would break requests that are signed, such as those to
 AWS.
 
 The README and DESIGN.md, on
-{{:https://github.com/ocaml-sdks/httpc}GitHub}, explain how the packages
+{{:https://github.com/ocaml-sdks/navette}GitHub}, explain how the packages
 work and how they are tested.

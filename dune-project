@@ -5,7 +5,7 @@
 (generate_opam_files true)
 
 (source
- (github ocaml-sdks/httpc))
+ (github ocaml-sdks/navette))
 
 (license ISC)
 

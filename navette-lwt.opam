@@ -6,8 +6,8 @@ description:
 maintainer: ["Jérôme Vouillon <jerome.vouillon@gmail.com>"]
 authors: ["Jérôme Vouillon"]
 license: "ISC"
-homepage: "https://github.com/ocaml-sdks/httpc"
-bug-reports: "https://github.com/ocaml-sdks/httpc/issues"
+homepage: "https://github.com/ocaml-sdks/navette"
+bug-reports: "https://github.com/ocaml-sdks/navette/issues"
 depends: [
   "dune" {>= "3.18"}
   "mtime" {>= "2.0.0"}
@@ -43,5 +43,5 @@ build: [
     "@doc" {with-doc}
   ]
 ]
-dev-repo: "git+https://github.com/ocaml-sdks/httpc.git"
+dev-repo: "git+https://github.com/ocaml-sdks/navette.git"
 x-maintenance-intent: ["(latest)"]

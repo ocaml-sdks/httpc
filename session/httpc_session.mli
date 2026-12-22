@@ -66,6 +66,14 @@ module Make (C : Httpc.Client.S) : sig
             [Content-Length] set so a [prepare] signer sees every header that
             will go on the wire. *)
     body : prepared_body;
+    trusted : bool;
+        (** Whether the session sends its own credentials ([auth], and the
+            default headers that hold one) with this request: the URL is
+            on the origin of [base_url], if there is one, and no redirect
+            has led to another origin. A hook that adds a credential, such
+            as a refreshed token, should add it only if [trusted]; a
+            signer, whose signature is for the request's own host, may
+            sign every request. Changing it has no effect. *)
   }
   (** The final request passed to [~prepare] on every attempt (including
       after redirects and before retries). *)
@@ -126,7 +134,9 @@ module Make (C : Httpc.Client.S) : sig
       - [on_retry]: callback invoked before sleeping for a retry, with the
         1-based attempt number that failed and the delay in seconds.
       - [prepare]: hook run last on every attempt, after redirect and retry
-        decisions, for request signing or token refresh.
+        decisions, for request signing or token refresh. It runs for every
+        URL, after a redirect to another origin too: a hook that adds a
+        credential should look at the request's [trusted].
       - [cache]: a store of responses that {!get_string} revalidates (none by
         default). *)
 

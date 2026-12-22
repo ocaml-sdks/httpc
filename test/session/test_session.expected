@@ -151,3 +151,20 @@ redirect elsewhere again: 200 [data of nobody]
 vary *: 200 [data of nobody]
   app.test/vary: ims=- inm=- who=nobody
 vary * again: 200 [data of nobody]
+== prepare hook, trusted
+  prepare http://api.test/here trusted=true
+  api.test/here auth=Bearer fresh
+base_url: 200
+  prepare http://api.test/away trusted=true
+  api.test/away auth=Bearer fresh
+  prepare http://other.test/x trusted=false
+  other.test/x auth=-
+redirect elsewhere: 200
+  prepare http://other.test/direct trusted=false
+  other.test/direct auth=-
+absolute elsewhere: 200
+  prepare http://other.test/back trusted=true
+  other.test/back auth=Bearer fresh
+  prepare http://api.test/y trusted=false
+  api.test/y auth=-
+no base_url, elsewhere then back: 200

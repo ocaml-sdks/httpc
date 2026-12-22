@@ -1147,3 +1147,57 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* The prepare hook knows where the session's own credentials go: a hook
+   that adds a token only when [trusted] sends none past a redirect to
+   another origin, nor to an absolute URL outside [base_url]. *)
+let () =
+  print "== prepare hook, trusted";
+  Vrun.reset ();
+  let server host =
+    S.create () (fun req ->
+        print "  %s%s auth=%s" host req.target
+          (Option.value (Headers.get req.headers "authorization") ~default:"-");
+        return
+          (match req.target with
+          | "/away" ->
+              S.response
+                ~headers:[ ("location", "http://other.test/x") ]
+                302 Empty
+          | "/back" ->
+              S.response
+                ~headers:[ ("location", "http://api.test/y") ]
+                302 Empty
+          | _ -> S.response 200 (String "ok")))
+  in
+  serve_by_host
+    [ ("api.test", server "api.test"); ("other.test", server "other.test") ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let hook (r : Session.request) =
+        print "  prepare %s trusted=%b" r.url r.trusted;
+        return
+          (if r.trusted then
+             { r with headers = ("Authorization", "Bearer fresh") :: r.headers }
+           else r)
+      in
+      let s =
+        Session.create ~base_url:"http://api.test/" ~prepare:hook client
+      in
+      let get s label url =
+        let* r = Session.get_string s url in
+        (match r with
+        | Ok (st, _) -> print "%s: %d" label st
+        | Error e -> print "%s: %s" label (Session.error_to_string e));
+        return ()
+      in
+      let* () = get s "base_url" "/here" in
+      let* () = get s "redirect elsewhere" "/away" in
+      let* () = get s "absolute elsewhere" "http://other.test/direct" in
+      let no_base = Session.with_ ~base_url:None s in
+      let* () =
+        get no_base "no base_url, elsewhere then back" "http://other.test/back"
+      in
+      Client.close client;
+      return ());
+  Vrun.settle ()

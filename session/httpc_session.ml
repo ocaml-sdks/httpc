@@ -87,6 +87,7 @@ module Make (C : Httpc.Client.S) = struct
     url : string;
     headers : (string * string) list;
     body : prepared_body;
+    trusted : bool;
   }
 
   type t = {
@@ -542,7 +543,7 @@ module Make (C : Httpc.Client.S) = struct
       in
       if within_budget then Some wait else None
 
-  let prepare_attempt t ~meth ~url ~headers ~body =
+  let prepare_attempt t ~initial_url ~meth ~url ~headers ~body =
     let hdrs_with_cookies =
       match t.cookies with
       | None -> headers
@@ -560,6 +561,9 @@ module Make (C : Httpc.Client.S) = struct
         headers =
           finalize_headers_for_prepare ~meth ~url ~body hdrs_with_cookies;
         body;
+        (* Where the session sends its own credentials: the origin of
+           [base_url], and not past a redirect to another origin. *)
+        trusted = trusted t initial_url && Url.same_origin initial_url url;
       }
     in
     match t.prepare with Some p -> p pre | None -> return pre
@@ -583,7 +587,9 @@ module Make (C : Httpc.Client.S) = struct
           match remaining_head_timeout () with
           | Some rem when rem <= 0. -> return timeout_error
           | _ -> (
-              let* prepared = prepare_attempt t ~meth ~url ~headers ~body in
+              let* prepared =
+                prepare_attempt t ~initial_url ~meth ~url ~headers ~body
+              in
               let eff_idem =
                 match idempotent with
                 | Some b -> b
@@ -669,7 +675,9 @@ module Make (C : Httpc.Client.S) = struct
           match remaining_head_timeout () with
           | Some rem when rem <= 0. -> return timeout_error
           | _ -> (
-              let* prepared = prepare_attempt t ~meth ~url ~headers ~body in
+              let* prepared =
+                prepare_attempt t ~initial_url ~meth ~url ~headers ~body
+              in
               let eff_idem =
                 match idempotent with
                 | Some b -> b

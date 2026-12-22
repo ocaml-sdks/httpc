@@ -197,7 +197,10 @@ let validate_and_build_accept_encoding decoders =
   List.iter
     (fun (d : decoder) ->
       let lc = String.lowercase_ascii d.encoding in
-      if (not (Navette_kit.Headers.is_name d.encoding)) || lc = "identity" then
+      if
+        (not (Navette_kit.Headers.is_name d.encoding))
+        || lc = "identity" || lc = "*"
+      then
         invalid_arg
           (Printf.sprintf "Httpc.Client.create: invalid decoder encoding %S"
              d.encoding))
@@ -1973,6 +1976,10 @@ module Make (R : RUNNER) = struct
 
     let abort b =
       stop ~keep_slice:false b;
+      (* The compressed body has all come, but not all its decompressed
+         bytes have gone to the caller: the rest is dropped too. *)
+      if b.decoder <> None && b.error = None && not b.complete then
+        b.aborted <- true;
       let_go b
 
     let failed b e =

@@ -556,3 +556,46 @@ let () =
         (if h2 then " (HTTP/2)" else "")
         !runs !wrong)
     [ (false, true); (false, false); (true, true) ]
+
+(* A prefix of a decompressed body whose compressed bytes have all come:
+   the rest is dropped, the body aborted, its decoder closed. And a decoder
+   named "*" is refused. *)
+let () =
+  List.iter
+    (fun h2 ->
+      test ~h2 "a prefix, the compressed body all come" (fun client ->
+          serve ~h2 (fun () -> answer [ gzip (text 100_000) ]);
+          let* r =
+            Client.send client
+              { meth = `GET; url = url ~h2; headers = []; body = Client.Empty }
+          in
+          match r with
+          | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ]
+          | Ok resp -> (
+              (* Let every compressed byte come. *)
+              let* () =
+                Vrun.wait (fun k ->
+                    Vrun.after 1. k;
+                    ignore)
+              in
+              let* p = Client.Body.to_string_prefix ~max:10 resp.body in
+              match p with
+              | Ok (s, truncated) ->
+                  Vrun.return
+                    [
+                      Printf.sprintf "%S truncated %b, aborted %b" s truncated
+                        (Client.Body.is_aborted resp.body);
+                    ]
+              | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ])))
+    [ false; true ];
+  match
+    Client.create ~tls:C.No_tls
+      ~config:
+        {
+          C.default_config with
+          decoders = [ { C.encoding = "*"; create = (fun () -> assert false) } ];
+        }
+      ()
+  with
+  | _ -> print "a decoder named *: accepted?!"
+  | exception Invalid_argument m -> print "a decoder named *: %s" m

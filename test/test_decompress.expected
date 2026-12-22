@@ -216,3 +216,12 @@
 == cut in pieces, with a Content-Length: 56 runs, 0 wrong
 == cut in pieces, chunked: 56 runs, 0 wrong
 == cut in pieces, with a Content-Length (HTTP/2): 56 runs, 0 wrong
+== a prefix, the compressed body all come
+  asked: GET, Accept-Encoding: gzip
+  "the body o" truncated true, aborted true
+  connections opened: 1, open: 0
+== a prefix, the compressed body all come (HTTP/2)
+  asked: GET, Accept-Encoding: gzip
+  "the body o" truncated true, aborted true
+  connections opened: 1, open: 0
+a decoder named *: Httpc.Client.create: invalid decoder encoding "*"

@@ -251,11 +251,16 @@ let () =
                     (Printf.sprintf "%s auth=%s cookie=%s body=%s"
                        (Method.to_string req.meth)
                        auth ck b)))
-        | "/loop" ->
-            return (S.response ~headers:[ ("location", "/loop") ] 302 Empty)
+        | "/loop" | "/loop?token=SECRET" ->
+            return
+              (S.response
+                 ~headers:[ ("location", "/loop?token=SECRET") ]
+                 302 Empty)
         | "/bad-loc" ->
             return
-              (S.response ~headers:[ ("location", "ftp://bad/x") ] 302 Empty)
+              (S.response
+                 ~headers:[ ("location", "ftp://u:pw@bad/x?token=S2") ]
+                 302 Empty)
         | _ -> return (S.response 404 Empty))
   in
   let host_b =

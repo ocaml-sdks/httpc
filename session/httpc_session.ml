@@ -266,7 +266,8 @@ module Make (C : Httpc.Client.S) = struct
 
   let error_to_string = function
     | `Http e -> Httpc.Client.error_to_string e
-    | `Too_many_redirects url -> "too many redirects (last target: " ^ url ^ ")"
+    | `Too_many_redirects url ->
+        "too many redirects (last target: " ^ Url.redact url ^ ")"
     | `Redirect_refused m -> "redirect refused: " ^ m
 
   let encode_multipart t parts =
@@ -478,7 +479,8 @@ module Make (C : Httpc.Client.S) = struct
     | Error `Downgrade ->
         `Stop (Error (`Redirect_refused "https-to-http downgrade refused"))
     | Error (`Bad_location loc) ->
-        `Stop (Error (`Redirect_refused ("bad Location header: " ^ loc)))
+        `Stop
+          (Error (`Redirect_refused ("bad Location header: " ^ Url.redact loc)))
     | Error `Cross_origin_body ->
         `Stop
           (Error

@@ -233,6 +233,9 @@ https://u:p@h.test/a?key=s1&x=1&API%5FKEY=s2&Token=s3#f -> https://REDACTED@h.te
 https://h.test/a?x=1 -> https://h.test/a?x=1
 https://u@h.test -> https://REDACTED@h.test
 not a url?password=p -> not a url?password=REDACTED
+https://h.test/cb?code=c1;state=s&refresh_token=r1&id_token=i1 -> https://h.test/cb?code=REDACTED;state=s&refresh_token=REDACTED&id_token=REDACTED
+https://h.test/cb#access_token=abc&token_type=bearer -> https://h.test/cb#access_token=REDACTED&token_type=bearer
+https://h.test/a?secret=s&api-key=k&auth=a&jwt=j#section -> https://h.test/a?secret=REDACTED&api-key=REDACTED&auth=REDACTED&jwt=REDACTED#section
 custom params: https://h.test/a?x=REDACTED&key=k
 == Cookie jar, secure cookies and prefixes
 http in front of a Secure cookie: other=fine; sid=secure

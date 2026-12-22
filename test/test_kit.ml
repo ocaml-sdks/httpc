@@ -918,6 +918,9 @@ let () =
       "https://h.test/a?x=1";
       "https://u@h.test";
       "not a url?password=p";
+      "https://h.test/cb?code=c1;state=s&refresh_token=r1&id_token=i1";
+      "https://h.test/cb#access_token=abc&token_type=bearer";
+      "https://h.test/a?secret=s&api-key=k&auth=a&jwt=j#section";
     ];
   print "custom params: %s"
     (Url.redact ~params:[ "x" ] "https://h.test/a?x=1&key=k")

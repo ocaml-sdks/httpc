@@ -60,11 +60,14 @@ val secret_params : string list
     [apikey], [access_token], [token], [upload_id], [signature], [sig],
     AWS's and Google's signed-URL parameters ([x-amz-signature],
     [x-amz-credential], [x-amz-security-token], [x-goog-signature],
-    [x-goog-credential]), [client_secret] and [password]. *)
+    [x-goog-credential]), [client_secret], [password], [secret],
+    [api-key], [auth], [jwt], and OAuth's [code], [refresh_token] and
+    [id_token]. *)
 
 val redact : ?params:string list -> string -> string
 (** [redact url] is [url] for a log: the userinfo of its authority
     ([user:password\@]) replaced by [REDACTED], and so are the values of the
-    query parameters named in [params] (by default {!secret_params}),
-    compared in any case after percent-decoding. It works on the text, so
+    parameters named in [params] (by default {!secret_params}), compared in
+    any case after percent-decoding, in the query and in the fragment,
+    separated by [&] or [;]. It works on the text, so
     that a URL that does not parse is redacted too. *)

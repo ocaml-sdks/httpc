@@ -20,8 +20,8 @@ multipart: 200 "POST /v1/upload auth=Bearer my-tok ua=navette-test ct=multipart/
 == redirects & cookies
 303 cross: url=http://b.example.test/final GET /final auth=- key=- ck=- trace=ok
 307 same: url=http://a.example.test/target POST auth=Bearer tok cookie=from_a=1; sid=keep body={"a":1}
-loop: too many redirects (last target: http://a.example.test/loop)
-bad-loc: redirect refused: bad Location header: ftp://bad/x
+loop: too many redirects (last target: http://a.example.test/loop?token=REDACTED)
+bad-loc: redirect refused: bad Location header: ftp://REDACTED@bad/x?token=REDACTED
 stream-307: redirect refused: cannot redirect a streamed request body
 == retries & prepare hook
 flaky-get: 200 ok attempt=3 (dt=4.0s)

@@ -191,6 +191,9 @@ module Make (C : Httpc.Client.S) : sig
     | `Redirect_refused of string ]
 
   val error_to_string : error -> string
+  (** A message for a log, with the URL of [`Too_many_redirects] redacted
+      ({!Navette_kit.Url.redact}). The variant holds the URL as it was; a
+      [`Redirect_refused] message quotes a [Location] redacted. *)
 
   val request :
     t ->

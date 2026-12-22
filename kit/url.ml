@@ -290,6 +290,13 @@ let secret_params =
     "x-goog-credential";
     "client_secret";
     "password";
+    "secret";
+    "api-key";
+    "auth";
+    "jwt";
+    "code";
+    "refresh_token";
+    "id_token";
   ]
 
 (* The userinfo of the authority, between "://" and the last '@' before the
@@ -316,24 +323,39 @@ let redact ?(params = secret_params) url =
     | Some h -> (String.sub url 0 h, String.sub url h (String.length url - h))
     | None -> (url, "")
   in
+  let params = List.map String.lowercase_ascii params in
+  let decode s = Option.value (Pct.decode ~plus_as_space:true s) ~default:s in
+  (* Parameters separated by '&' or ';', each separator kept. *)
+  let pairs s =
+    let b = Buffer.create (String.length s) and start = ref 0 in
+    let param p =
+      match String.index_opt p '=' with
+      | Some e
+        when List.mem
+               (String.lowercase_ascii (decode (String.sub p 0 e)))
+               params ->
+          String.sub p 0 e ^ "=REDACTED"
+      | _ -> p
+    in
+    String.iteri
+      (fun i c ->
+        if c = '&' || c = ';' then (
+          Buffer.add_string b (param (String.sub s !start (i - !start)));
+          Buffer.add_char b c;
+          start := i + 1))
+      s;
+    Buffer.add_string b (param (String.sub s !start (String.length s - !start)));
+    Buffer.contents b
+  in
+  (* A fragment may hold parameters too: OAuth's implicit flow gives its
+     access token there. *)
+  let fragment =
+    if fragment = "" then ""
+    else "#" ^ pairs (String.sub fragment 1 (String.length fragment - 1))
+  in
   match String.index_opt url '?' with
   | None -> url ^ fragment
-  | Some _ when params = [] -> url ^ fragment
   | Some q ->
-      let params = List.map String.lowercase_ascii params in
-      let query = String.sub url (q + 1) (String.length url - q - 1) in
-      let decode s =
-        Option.value (Pct.decode ~plus_as_space:true s) ~default:s
-      in
-      let param p =
-        match String.index_opt p '=' with
-        | Some e
-          when List.mem
-                 (String.lowercase_ascii (decode (String.sub p 0 e)))
-                 params ->
-            String.sub p 0 e ^ "=REDACTED"
-        | _ -> p
-      in
       String.sub url 0 (q + 1)
-      ^ String.concat "&" (List.map param (String.split_on_char '&' query))
+      ^ pairs (String.sub url (q + 1) (String.length url - q - 1))
       ^ fragment

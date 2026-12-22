@@ -167,7 +167,8 @@ module Make (C : Httpc.Client.S) : sig
       - [prepare]: called last before each attempt, to change the request, for
         instance to sign it or to add a fresh token. It is also called after a
         redirect to another origin, so check [trusted] before you add a
-        credential. *)
+        credential. With a cache, changing the resource can cause a second
+        call to [prepare] before sending the request (see {!get_string}). *)
 
   val with_ :
     ?base_url:string option ->
@@ -244,8 +245,9 @@ module Make (C : Httpc.Client.S) : sig
 
       [query] is added after the query that [url] may already have. [timeout]
       limits the time, in seconds, until the headers of the final response
-      arrive, including the retries and the redirects. [deadline] limits the
-      total time, including the reading of the body. [idempotent] says whether
+      arrive. It covers [prepare], waiting for a connection, opening it,
+      retries and redirects. [deadline] limits the total time, including
+      the reading of the body. [idempotent] says whether
       the request is safe to send twice. By default, it depends on the method
       ({!Navette_kit.Method.is_idempotent}). Set it to [true] for a [POST] with
       an [Idempotency-Key] header, for instance. *)
@@ -301,8 +303,11 @@ module Make (C : Httpc.Client.S) : sig
       date, it could answer that nothing has changed, and one user would get
       the response of another.
 
-      The cache is not used for a request that has its own [If-None-Match] or
-      [If-Modified-Since] header. *)
+      The session bypasses the cache if the request has its own [If-None-Match]
+      or [If-Modified-Since] header, or if [prepare] changes the method, URL,
+      [Host] or either conditional header. If [prepare] changes the method,
+      URL or [Host] of a request with a cache validator, the session calls
+      it again without that validator so it can sign the new request. *)
 
   val post_json :
     t ->

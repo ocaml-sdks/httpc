@@ -569,6 +569,7 @@ let () =
             let next () =
               incr n;
               if !n = 1 then return (Some "chunk1-")
+              else if !n > 2 then return None
               else
                 let* () =
                   Vrun.wait (fun k -> Vrun.timer () 2. (fun () -> k ()))
@@ -667,6 +668,21 @@ let () =
       in
       print "deadline during body: %s"
         (match r_dl with
+        | Ok (Error { reason = `Timeout; _ }) -> "timeout"
+        | _ -> "other");
+
+      let s = Session.create ~base_url:"http://api.example.test" client in
+      let* slow = Session.get_string s ~timeout:0.1 "/slow-body" in
+      print "body after session timeout: %s"
+        (match slow with
+        | Ok (_, b) -> b
+        | Error e -> Session.error_to_string e);
+      let* slow =
+        Session.request s ~timeout:0.1 ~deadline:0.5 `GET "/slow-body"
+          (fun resp -> Client.Body.to_string resp.body)
+      in
+      print "body with separate deadline: %s"
+        (match slow with
         | Ok (Error { reason = `Timeout; _ }) -> "timeout"
         | _ -> "other");
 
@@ -1294,6 +1310,131 @@ let () =
       let* () =
         get no_base "no base_url, elsewhere then back" "http://other.test/back"
       in
+      Client.close client;
+      return ());
+  Vrun.settle ()
+
+(* A session's budget includes preparation, queueing and connecting. Only
+   the whole-transfer deadline still runs while the body is read. *)
+let () =
+  print "== session deadlines";
+  let url = "http://api.test/save" in
+  let check label ~connect ~reply ?timeout ?max_elapsed ?(prepare_delay = 0.)
+      ?(queued = false) ~send () =
+    Vrun.reset ();
+    let hits = ref 0 in
+    (Vrun.hosts :=
+       fun _ ->
+         Vrun.Slow
+           ( connect,
+             fun () ->
+               Server.create (fun reqd ->
+                   incr hits;
+                   Vrun.after reply (fun () ->
+                       let headers =
+                         Httpun.Headers.of_list [ ("content-length", "0") ]
+                       in
+                       Httpun.Reqd.respond_with_string reqd
+                         (Httpun.Response.create ~headers `OK)
+                         "")) ));
+    Vrun.run (fun () ->
+        let client =
+          Client.create ~tls:C.No_tls
+            ~config:
+              {
+                C.default_config with
+                max_connections = 1;
+                cleartext = C.Cleartext_anywhere;
+                proxy = C.No_proxy;
+              }
+            ()
+        in
+        let prepare =
+          if prepare_delay = 0. then None
+          else
+            Some
+              (fun req ->
+                let* () = Client.Io.sleep client prepare_delay in
+                return req)
+        in
+        let s = Session.create ?max_elapsed ?prepare client in
+        let first =
+          if queued then Session.get_string s url else return (Ok (200, ""))
+        in
+        let* r =
+          if send then
+            let* r = Session.send s ?timeout ~body:(Json "{}") `POST url in
+            return
+              (Result.map
+                 (fun (resp : Session.response) ->
+                   Client.Body.abort resp.body;
+                   resp.status)
+                 r)
+          else
+            let* r = Session.post_json s ?timeout url "{}" in
+            return (Result.map fst r)
+        in
+        print "%s: %s after %gs" label
+          (match r with
+          | Ok n -> string_of_int n
+          | Error (`Http { reason = `Timeout; sent; _ }) ->
+              Printf.sprintf "timeout sent=%b" sent
+          | Error e -> Session.error_to_string e)
+          (Vrun.now ());
+        let* _ = first in
+        let* () = Client.Io.sleep client 2. in
+        print "  requests received: %d" !hits;
+        Client.close client;
+        return ());
+    Vrun.settle ()
+  in
+  check "connect, timeout" ~connect:1. ~reply:0. ~timeout:0.1 ~send:false ();
+  check "connect, max_elapsed" ~connect:1. ~reply:0. ~max_elapsed:0.1 ~send:true
+    ();
+  check "queue" ~connect:0. ~reply:1. ~timeout:0.1 ~queued:true ~send:true ();
+  check "connect then wait for headers" ~connect:0.2 ~reply:0.2 ~timeout:0.3
+    ~send:false ();
+  check "prepare" ~connect:0. ~reply:0. ~prepare_delay:1. ~timeout:0.1
+    ~send:false ()
+
+(* Different resources can have the same ETag. Even if the original URL
+   already has a cached response, a rewritten request gets no validator. *)
+let () =
+  print "== cache, prepare changes the resource";
+  Vrun.reset ();
+  let app =
+    S.create () (fun req ->
+        let inm = Headers.get req.headers "if-none-match" in
+        print "  %s validator=%s" req.target (Option.value inm ~default:"-");
+        let headers = [ ("etag", "\"1\"") ] in
+        return
+          (if inm = Some "\"1\"" then S.response ~headers 304 Empty
+           else S.response ~headers 200 (String req.target)))
+  in
+  serve_by_host [ ("api.test", app) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let base =
+        Session.create
+          ~cache:(Httpc_session.Cache.create ())
+          ~base_url:"http://api.test/" client
+      in
+      let as_user user =
+        Session.with_
+          ~prepare:(fun r -> return { r with url = r.url ^ user })
+          base
+      in
+      let get s =
+        let* r = Session.get_string s "/user/" in
+        print "  got %s"
+          (match r with Ok (_, b) -> b | Error e -> Session.error_to_string e);
+        return ()
+      in
+      let* () = get (as_user "alice") in
+      let* () = get (as_user "bob") in
+      let* () = get base in
+      let* () = get (as_user "bob") in
+      let* () = get base in
       Client.close client;
       return ());
   Vrun.settle ()

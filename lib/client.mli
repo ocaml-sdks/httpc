@@ -741,6 +741,7 @@ module type S = sig
   val with_response :
     t ->
     ?timeout:float ->
+    ?head_deadline:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
     ?deadline:float ->
@@ -765,11 +766,13 @@ module type S = sig
       [timeout] limits the whole wait, in seconds, from the moment [r] gets a
       connection to the end of its response's headers. [response_timeout] and
       [read_timeout] replace the configuration's for this request: they limit
-      the time without progress, not the total. [deadline] limits the total
-      time, in seconds from the call: the wait for a connection, its opening,
-      the response's headers and the reading of the body. Past that, the request
-      fails with [`Timeout]. Raises [Invalid_argument] if [deadline] is negative
-      or [nan].
+      the time without progress.
+
+      [head_deadline] limits the time in seconds from the call until the
+      response's headers arrive, including the wait for a connection, its
+      opening and any second attempt. [deadline] also covers reading the body.
+      The first limit reached ends the request with [`Timeout]. Raises
+      [Invalid_argument] if either deadline is negative or [nan].
 
       [idempotent] says whether [r] may be sent twice. By default it is
       [true] for GET, HEAD, PUT, DELETE, OPTIONS and TRACE. A request that
@@ -788,6 +791,7 @@ module type S = sig
   val send :
     t ->
     ?timeout:float ->
+    ?head_deadline:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
     ?deadline:float ->

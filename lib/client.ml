@@ -346,6 +346,7 @@ module type S = sig
   val with_response :
     t ->
     ?timeout:float ->
+    ?head_deadline:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
     ?deadline:float ->
@@ -358,6 +359,7 @@ module type S = sig
   val send :
     t ->
     ?timeout:float ->
+    ?head_deadline:float ->
     ?response_timeout:float ->
     ?read_timeout:float ->
     ?deadline:float ->
@@ -970,14 +972,23 @@ module Make (R : RUNNER) = struct
                       w.queue_left <- 0.;
                       queue_ended t h w))))
         h.waiters;
-      List.iter (queue_ended t h) (List.rev !late))
+      (* Protocol negotiation can leave a whole batch without a place.
+         Redispatching for each one would collect the rest over and over. *)
+      if !late <> [] then (
+        List.iter expire_waiter (List.rev !late);
+        compact_waiters h;
+        dispatch t h))
 
-  and queue_ended t h w =
+  and expire_waiter w =
     if not w.done_ then (
       w.done_ <- true;
       let give = w.give in
       w.give <- ignore;
-      give (Error { sent = false; reused = false; reason = `Timeout });
+      give (Error { sent = false; reused = false; reason = `Timeout }))
+
+  and queue_ended t h w =
+    if not w.done_ then (
+      expire_waiter w;
       compact_waiters h;
       dispatch t h)
 
@@ -2646,11 +2657,37 @@ module Make (R : RUNNER) = struct
               | _ -> false)
             req.headers)
 
-  let perform t h conn ?timeout ~response_timeout ~read_timeout ~deadline_at
-      ~gzip ~upgrade (u : Url.t) (req : request) =
+  (* Both limits run from the call, including any wait for a connection
+     and a second attempt. Only the body's limit survives the headers. *)
+  type request_deadlines = { head_at : float option; body_at : float option }
+
+  let deadlines ~head_deadline ~deadline =
+    let check name = function
+      | Some d when Float.is_nan d || d < 0. ->
+          invalid_arg ("Httpc.Client: " ^ name ^ " must be non-negative")
+      | Some d when Float.is_finite d -> Some d
+      | _ -> None
+    in
+    let head = check "head_deadline" head_deadline in
+    let body = check "deadline" deadline in
+    match (head, body) with
+    | None, None -> { head_at = None; body_at = None }
+    | _ ->
+        let now = R.now () in
+        let body_at = Option.map (( +. ) now) body in
+        let head_at =
+          match (head, body_at) with
+          | None, _ -> body_at
+          | Some d, None -> Some (now +. d)
+          | Some d, Some at -> Some (Float.min (now +. d) at)
+        in
+        { head_at; body_at }
+
+  let perform t h conn ?timeout ~response_timeout ~read_timeout ~deadlines ~gzip
+      ~upgrade (u : Url.t) (req : request) =
     let reused = conn.served > 0 in
     let effective_head_timeout =
-      match (timeout, deadline_at) with
+      match (timeout, deadlines.head_at) with
       | None, None -> None
       | Some d, None -> Some d
       | None, Some at -> Some (Float.max 0. (at -. R.now ()))
@@ -2760,7 +2797,7 @@ module Make (R : RUNNER) = struct
                   complete = false;
                   reused;
                   read_timeout;
-                  deadline_at;
+                  deadline_at = deadlines.body_at;
                   cancel_deadline = ignore;
                   idle_timeout = infinity;
                   cancel_idle = ignore;
@@ -3056,16 +3093,9 @@ module Make (R : RUNNER) = struct
              ^ ": not a local host: refused in cleartext (http://) through a \
                 proxy")
 
-  let rec send_ ~upgrade t ?timeout ?response_timeout ?read_timeout ?deadline
-      ?idempotent ?decompress (req : request) =
-    let deadline_at =
-      match deadline with
-      | None -> None
-      | Some d ->
-          if Float.is_nan d || d < 0. then
-            invalid_arg "Httpc.Client: deadline must be non-negative";
-          if Float.is_finite d then Some (R.now () +. d) else None
-    in
+  let rec send_ ~upgrade t ?timeout ?head_deadline ?response_timeout
+      ?read_timeout ?deadline ?idempotent ?decompress (req : request) =
+    let deadlines = deadlines ~head_deadline ~deadline in
     let idempotent =
       match idempotent with
       | Some i -> i
@@ -3086,14 +3116,14 @@ module Make (R : RUNNER) = struct
     (* What is left of the wait for a place, for both attempts. *)
     let queue_left = ref t.config.queue_timeout in
     let* r =
-      attempt t ?timeout ~response_timeout ~read_timeout ~deadline_at ~gzip
+      attempt t ?timeout ~response_timeout ~read_timeout ~deadlines ~gzip
         ~upgrade ~queue_left ~idempotent ~unused_only:false req
     in
     match r with
     | Error e when send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
-          attempt t ?timeout ~response_timeout ~read_timeout ~deadline_at ~gzip
+          attempt t ?timeout ~response_timeout ~read_timeout ~deadlines ~gzip
             ~upgrade ~queue_left ~idempotent ~unused_only:true req
         in
         match r with
@@ -3104,7 +3134,7 @@ module Make (R : RUNNER) = struct
     | r -> return r
 
   and attempt ?(check_down = true) t ?timeout ~response_timeout ~read_timeout
-      ~deadline_at ~gzip ~upgrade ~queue_left ~idempotent ~unused_only
+      ~deadlines ~gzip ~upgrade ~queue_left ~idempotent ~unused_only
       (req : request) =
     match Url.parse req.url with
     | Error m ->
@@ -3186,7 +3216,7 @@ module Make (R : RUNNER) = struct
                     (* Until the request's own deadline: [queue_timeout] is
                        in [queue_clocks]. *)
                     let left =
-                      match deadline_at with
+                      match deadlines.head_at with
                       | Some at -> at -. R.now ()
                       | None -> infinity
                     in
@@ -3249,7 +3279,7 @@ module Make (R : RUNNER) = struct
                         conn.reserved <- conn.reserved - 1;
                         if Connection.can_take conn.c then
                           perform t h conn ?timeout ~response_timeout
-                            ~read_timeout ~deadline_at ~gzip ~upgrade u req
+                            ~read_timeout ~deadlines ~gzip ~upgrade u req
                         else (
                           (* It went away, filled up, or closed since it was
                              given. If it is still open (e.g. HTTP/2
@@ -3268,11 +3298,11 @@ module Make (R : RUNNER) = struct
                           in
                           if not unusable then
                             attempt ~check_down:false t ?timeout
-                              ~response_timeout ~read_timeout ~deadline_at ~gzip
+                              ~response_timeout ~read_timeout ~deadlines ~gzip
                               ~upgrade ~queue_left ~idempotent ~unused_only req
                           else if conn.served > 0 && not unused_only then
                             attempt ~check_down:false t ?timeout
-                              ~response_timeout ~read_timeout ~deadline_at ~gzip
+                              ~response_timeout ~read_timeout ~deadlines ~gzip
                               ~upgrade ~queue_left ~idempotent ~unused_only:true
                               req
                           else
@@ -3300,11 +3330,11 @@ module Make (R : RUNNER) = struct
 
   let send t = send_ ~upgrade:None t
 
-  let with_response t ?timeout ?response_timeout ?read_timeout ?deadline
-      ?idempotent ?decompress req f =
+  let with_response t ?timeout ?head_deadline ?response_timeout ?read_timeout
+      ?deadline ?idempotent ?decompress req f =
     let* r =
-      send t ?timeout ?response_timeout ?read_timeout ?deadline ?idempotent
-        ?decompress req
+      send t ?timeout ?head_deadline ?response_timeout ?read_timeout ?deadline
+        ?idempotent ?decompress req
     in
     match r with
     | Error e -> return (Error e)

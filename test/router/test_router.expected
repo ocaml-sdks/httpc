@@ -41,6 +41,9 @@ GET /admin/k: 401 "denied"
 GET /%61dmin/k: 401 "denied"
 GET /a%20b: 200 "space"
 GET /100%: 200 "percent"
+GET /%2541: 200 "literal %41"
+GET /%41: 200 "letter A"
+GET /A: 200 "letter A"
 GET /limited/a: 200 "a"
 GET /limited/b: 200 "b"
 GET /limited/a: 429 "limited"
@@ -62,6 +65,8 @@ GET /admin: 401
 GET /admin/: 401
 GET /%61dmin/nope: 401
 GET /adminx: 404
+GET /%2541/nope: 404 trace=percent
+GET /%41/nope: 404 trace=letter
 GET /t/7/x: 200 trace=inner>outer
 GET /t/7/nope: 404 trace=inner>outer
 GET /t/7: 404 trace=inner>outer
@@ -116,3 +121,9 @@ header [wss, ws]: 403 HTTPS required
 header, HTTP/2 [https]: 200 https=true
 header, HTTP/2 [http]: 403 HTTPS required
 invalid header name: Httpd.Server.create: tls_proxy: invalid header name
+== router: a failed logger
+  Failure("log failed")
+/fail: 500, next: 0, released: 1
+  Failure("log failed")
+/both: 500, next: 0, released: 2
+/ok: 200, next: 1, released: 3

@@ -320,8 +320,13 @@ its limit:
 
 A language model may think for longer before it answers, and a stream of
 events may stay quiet for longer, so a request may give its own limits,
-as well as a total one (`timeout`). openapi-gen's runners time requests
-themselves, and turn the last two off. An error says what happened, and
+as well as a limit from connection acquisition to the response headers
+(`timeout`). From the start of the call, `head_deadline` covers the wait
+through the headers and `deadline` also covers reading the body. A
+session passes the time left in its budget as `head_deadline` on each
+attempt, so queueing and connecting count towards that budget.
+openapi-gen's runners time requests themselves and turn off
+`response_timeout` and `read_timeout`. An error says what happened and
 whether the request left:
 
 - nothing was written: the connection or TLS failed, or HTTP/2 refused
@@ -1286,7 +1291,9 @@ does.
   changed the cookies, is not kept, as it may be another user's than the
   key's; one that says `Vary: *` is not either. The validators go only
   with the request that the key describes: followed through a redirect,
-  they could bring a 304 for another page. Only
+  they could bring a 304 for another page. A hook that changes the method,
+  URL or Host also bypasses the cache. If a validator was supplied, the
+  session runs the hook again without it, keeping signatures valid. Only
   `get_string` uses the cache: a cached response has no connection
   behind its body, which `request` and `send` give as a `C.Body.t`. The
   store is an immutable map in an `Atomic`, as the cookie jar is, and

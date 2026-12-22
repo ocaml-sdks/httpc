@@ -261,8 +261,10 @@ module Make (S : Httpd.Server.S) : sig
 
     val logger : (S.request -> S.response -> float -> unit) -> t
     (** [logger f] calls [f req resp seconds] once the handler has returned
-        [resp], where [seconds] is the time it took. To also log the responses
-        that {!recover} makes, put [logger] before {!recover} in the list. *)
+        [resp], where [seconds] is the time it took. If [f] raises, the
+        middleware releases any response stream and propagates the logging
+        exception. To log the responses that {!recover} makes too, put
+        [logger] before {!recover} in the list. *)
 
     val conditional : t
     (** Answers [304 Not Modified], without a body, when the client already has
@@ -289,7 +291,8 @@ module Make (S : Httpd.Server.S) : sig
       A pattern is a path. Its segments, the parts between ['/'], can be:
 
       - plain text: ["users"] matches ["users"], even if the client has
-        percent-encoded some of it, as in ["%75sers"];
+        percent-encoded some of it, as in ["%75sers"]. The router decodes
+        each literal and each request segment once before comparing them;
       - a parameter: [":id"] matches any segment that is not empty;
       - a wildcard: ["*path"] matches the rest of the path, which may be empty
         or contain several segments. It must be the last segment.

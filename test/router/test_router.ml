@@ -598,6 +598,8 @@ let () =
         App.get "/page" (text "page");
         App.get "/a%20b" (text "space");
         App.get "/100%" (text "percent");
+        App.get "/%2541" (text "literal %41");
+        App.get "/A" (text "letter A");
         App.get "/late" (text "late");
         App.any "/*p" show;
         App.head "/late" (fun _ -> return (App.Resp.empty ~status:299 ()));
@@ -646,6 +648,9 @@ let () =
           (`GET, "/%61dmin/k");
           (`GET, "/a%20b");
           (`GET, "/100%");
+          (`GET, "/%2541");
+          (`GET, "/%41");
+          (`GET, "/A");
           (* The scope's middleware is applied once, for all its routes. *)
           (`GET, "/limited/a");
           (`GET, "/limited/b");
@@ -746,6 +751,14 @@ let () =
           "/same"
           [ App.get "/2" (text "2") ];
         App.scope ~middlewares:[ trace "none" ] "/empty" [];
+        App.scope
+          ~middlewares:[ trace "percent" ]
+          "/%2541"
+          [ App.get "/x" (text "x") ];
+        App.scope
+          ~middlewares:[ trace "letter" ]
+          "/A"
+          [ App.get "/x" (text "x") ];
         App.get "/users" (text "users");
       ]
   in
@@ -786,6 +799,8 @@ let () =
             "/admin/";
             "/%61dmin/nope";
             "/adminx";
+            "/%2541/nope";
+            "/%41/nope";
             "/t/7/x";
             "/t/7/nope";
             "/t/7";
@@ -994,3 +1009,44 @@ let () =
      with
     | _ -> "accepted"
     | exception Invalid_argument m -> m)
+
+(* A failed logger discards the handler's response. Its stream is released
+   before the error reaches the server, even if release itself raises. *)
+let () =
+  print "== router: a failed logger";
+  Vrun.reset ();
+  let released = ref 0 and asked = ref 0 in
+  let logger =
+    App.Middleware.logger (fun req _ _ ->
+        if req.target <> "/ok" then failwith "log failed")
+  in
+  let app =
+    logger (fun req ->
+        let release () =
+          incr released;
+          if req.target = "/both" then failwith "release failed"
+        in
+        let next () =
+          incr asked;
+          return None
+        in
+        return (S.response 200 (S.stream ~release next)))
+  in
+  serve_single
+    (S.create ~on_error:(fun e -> print "  %s" (Printexc.to_string e)) () app);
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let s = Session.create ~base_url:"http://app.test/" client in
+      let call path =
+        let* r = Session.get_string s path in
+        print "%s: %d, next: %d, released: %d" path
+          (fst (Result.get_ok r))
+          !asked !released;
+        return ()
+      in
+      let* () = call "/fail" in
+      let* () = call "/both" in
+      let* () = call "/ok" in
+      Client.close client;
+      return ());
+  Vrun.settle ()

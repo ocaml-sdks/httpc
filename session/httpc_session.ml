@@ -383,7 +383,6 @@ module Make (C : Httpc.Client.S) = struct
       | None -> None
       | Some d -> Some (Float.max 0. (d -. (C.Io.now () -. start_mono)))
     in
-    let remaining_head_timeout = remaining_budget in
     let remaining_deadline () =
       match deadline with
       | None -> None
@@ -442,7 +441,6 @@ module Make (C : Httpc.Client.S) = struct
           ( initial_url,
             initial_headers,
             initial_body,
-            remaining_head_timeout,
             remaining_deadline,
             remaining_budget )
 
@@ -558,28 +556,24 @@ module Make (C : Httpc.Client.S) = struct
     Option.bind t.cookies (fun jar ->
         Cookie.Jar.header jar ~now:(t.now ()) ~url)
 
-  let prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~cookie ~body =
+  let before_prepare t ~initial_url ~via ~meth ~url ~headers ~cookie ~body =
     let hdrs_with_cookies =
       match cookie with
       | Some c when not (Headers.mem headers "cookie") ->
           Headers.add headers "Cookie" c
       | _ -> headers
     in
-    let pre =
-      {
-        meth;
-        url;
-        headers =
-          finalize_headers_for_prepare ~meth ~url ~body hdrs_with_cookies;
-        body;
-        (* Where the session sends its own credentials: the origin of
+    {
+      meth;
+      url;
+      headers = finalize_headers_for_prepare ~meth ~url ~body hdrs_with_cookies;
+      body;
+      (* Where the session sends its own credentials: the origin of
            [base_url], and not past a redirect to another origin. *)
-        trusted =
-          trusted t initial_url && via <> Crossed
-          && Url.same_origin initial_url url;
-      }
-    in
-    match t.prepare with Some p -> p pre | None -> return pre
+      trusted =
+        trusted t initial_url && via <> Crossed
+        && Url.same_origin initial_url url;
+    }
 
   let timeout_error =
     Error
@@ -594,45 +588,75 @@ module Make (C : Httpc.Client.S) = struct
     validators : (string * string) list;
   }
 
+  let prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~body ~conditional
+      ~remaining_budget =
+    let cookie = jar_cookie t ~url in
+    let described, validators =
+      match conditional with
+      | Some c when via = Call && c.for_cookie = cookie -> (true, c.validators)
+      | _ -> (false, [])
+    in
+    let request headers =
+      before_prepare t ~initial_url ~via ~meth ~url ~headers ~cookie ~body
+    in
+    let pre =
+      request (if validators = [] then headers else headers @ validators)
+    in
+    let prepare hook =
+      let* (r : request) = hook pre in
+      let unchanged name =
+        Headers.get_all r.headers name = Headers.get_all pre.headers name
+      in
+      if not described then return (r, false)
+      else if r.url <> pre.url || r.meth <> pre.meth || not (unchanged "host")
+      then
+        (* A validator belongs to just one resource. If the hook changed
+           it, start again without the validator, so a signature still
+           covers exactly the headers we send. *)
+        if validators = [] then return (r, false)
+        else
+          let* r = hook (request headers) in
+          return (r, false)
+      else return (r, unchanged "if-none-match" && unchanged "if-modified-since")
+    in
+    match (remaining_budget (), t.prepare) with
+    | _, None -> return (`Ok (pre, described))
+    (* Io.with_timeout accepts finite durations below 1e9 seconds. *)
+    | Some d, Some hook when d < 1e9 ->
+        C.Io.with_timeout t.client d (fun () -> prepare hook)
+    | _, Some hook ->
+        let* v = prepare hook in
+        return (`Ok v)
+
   (* [f] is told whether the response is to the request that [conditional]
      describes. *)
-  let request_conditional t ?(query = []) ?(headers = []) ?(body = Empty)
-      ?timeout ?deadline ?idempotent ?decompress ?conditional meth target f =
-    match setup_call t ~query ~headers ~body ~timeout ~deadline ~target with
+  let request_conditional t ?idempotent ?decompress ?conditional meth setup f =
+    match setup with
     | Error _ as e -> return e
     | Ok
         ( initial_url,
           initial_headers,
           initial_body,
-          remaining_head_timeout,
           remaining_deadline,
           remaining_budget ) ->
         let rec step ~via ~redirects_left ~attempt ~meth ~url ~headers ~body =
-          match remaining_head_timeout () with
-          | Some rem when rem <= 0. -> return timeout_error
+          match remaining_budget () with
+          | Some d when d <= 0. -> return timeout_error
           | _ -> (
-              let cookie = jar_cookie t ~url in
-              let described, validators =
-                match conditional with
-                | Some c when via = Call && c.for_cookie = cookie ->
-                    (true, c.validators)
-                | _ -> (false, [])
+              let* result =
+                prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~body
+                  ~conditional ~remaining_budget
               in
-              let* prepared =
-                prepare_attempt t ~initial_url ~via ~meth ~url
-                  ~headers:(headers @ validators) ~cookie ~body
-              in
-              let eff_idem =
-                match idempotent with
-                | Some b -> b
-                | None -> Method.is_idempotent prepared.meth
-              in
-              let attempt_timeout = remaining_head_timeout () in
-              let attempt_deadline = remaining_deadline () in
-              match (attempt_timeout, attempt_deadline) with
-              | Some rem, _ when rem <= 0. -> return timeout_error
-              | _, Some rem when rem <= 0. -> return timeout_error
-              | _ -> (
+              match (result, remaining_budget ()) with
+              | `Timeout, _ -> return timeout_error
+              | _, Some d when d <= 0. -> return timeout_error
+              | `Ok (prepared, described), head_deadline -> (
+                  let eff_idem =
+                    match idempotent with
+                    | Some b -> b
+                    | None -> Method.is_idempotent prepared.meth
+                  in
+                  let attempt_deadline = remaining_deadline () in
                   let c_req : C.request =
                     {
                       meth = prepared.meth;
@@ -642,7 +666,7 @@ module Make (C : Httpc.Client.S) = struct
                     }
                   in
                   let* outcome =
-                    C.with_response t.client ?timeout:attempt_timeout
+                    C.with_response t.client ?head_deadline
                       ?deadline:attempt_deadline ~idempotent:eff_idem
                       ?decompress c_req (fun (resp : C.response) ->
                         match
@@ -694,10 +718,11 @@ module Make (C : Httpc.Client.S) = struct
         step ~via:Call ~redirects_left:t.redirects.max ~attempt:0 ~meth
           ~url:initial_url ~headers:initial_headers ~body:initial_body
 
-  let request t ?query ?headers ?body ?timeout ?deadline ?idempotent ?decompress
-      meth target f =
-    request_conditional t ?query ?headers ?body ?timeout ?deadline ?idempotent
-      ?decompress meth target (fun ~described:_ resp -> f resp)
+  let request t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
+      ?idempotent ?decompress meth target f =
+    let setup = setup_call t ~query ~headers ~body ~timeout ~deadline ~target in
+    request_conditional t ?idempotent ?decompress meth setup
+      (fun ~described:_ resp -> f resp)
 
   let send t ?(query = []) ?(headers = []) ?(body = Empty) ?timeout ?deadline
       ?idempotent ?decompress meth target =
@@ -707,29 +732,26 @@ module Make (C : Httpc.Client.S) = struct
         ( initial_url,
           initial_headers,
           initial_body,
-          remaining_head_timeout,
           remaining_deadline,
           remaining_budget ) ->
         let rec step ~via ~redirects_left ~attempt ~meth ~url ~headers ~body =
-          match remaining_head_timeout () with
-          | Some rem when rem <= 0. -> return timeout_error
+          match remaining_budget () with
+          | Some d when d <= 0. -> return timeout_error
           | _ -> (
-              let cookie = jar_cookie t ~url in
-              let* prepared =
-                prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~cookie
-                  ~body
+              let* result =
+                prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~body
+                  ~conditional:None ~remaining_budget
               in
-              let eff_idem =
-                match idempotent with
-                | Some b -> b
-                | None -> Method.is_idempotent prepared.meth
-              in
-              let attempt_timeout = remaining_head_timeout () in
-              let attempt_deadline = remaining_deadline () in
-              match (attempt_timeout, attempt_deadline) with
-              | Some rem, _ when rem <= 0. -> return timeout_error
-              | _, Some rem when rem <= 0. -> return timeout_error
-              | _ -> (
+              match (result, remaining_budget ()) with
+              | `Timeout, _ -> return timeout_error
+              | _, Some d when d <= 0. -> return timeout_error
+              | `Ok (prepared, _), head_deadline -> (
+                  let eff_idem =
+                    match idempotent with
+                    | Some b -> b
+                    | None -> Method.is_idempotent prepared.meth
+                  in
+                  let attempt_deadline = remaining_deadline () in
                   let c_req : C.request =
                     {
                       meth = prepared.meth;
@@ -739,9 +761,8 @@ module Make (C : Httpc.Client.S) = struct
                     }
                   in
                   let* res =
-                    C.send t.client ?timeout:attempt_timeout
-                      ?deadline:attempt_deadline ~idempotent:eff_idem
-                      ?decompress c_req
+                    C.send t.client ?head_deadline ?deadline:attempt_deadline
+                      ~idempotent:eff_idem ?decompress c_req
                   in
                   match res with
                   | Ok (resp : C.response) -> (
@@ -802,32 +823,25 @@ module Make (C : Httpc.Client.S) = struct
     | Ok (status, Ok s) -> return (Ok (status, s))
     | Ok (_, Error e) -> return (Error (`Http e))
 
-  let get_uncached t ?query ?headers ?max ?timeout url =
-    let* res =
-      request t ?query ?headers ?timeout `GET url (fun resp ->
-          let* body = C.Body.to_string ?max resp.body in
-          return (resp.status, body))
+  (* Reuse the same setup so the cache lookup and any preparation count
+     towards the call's original time budget. *)
+  let get_string t ?(query = []) ?(headers = []) ?max ?timeout url =
+    let setup =
+      setup_call t ~query ~headers ~body:Empty ~timeout ~deadline:None
+        ~target:url
     in
-    string_result res
-
-  (* With a cache: the stored response, if any, revalidated, and a 304
-     answered with it; a response worth it stored. The key is the URL and
-     the headers that the request starts with: a [prepare] signer and
-     cookies change what is sent, not what is asked for. *)
-  let get_string t ?query ?headers ?max ?timeout url =
-    let own = Option.value headers ~default:[] in
-    match t.cache with
-    | None -> get_uncached t ?query ?headers ?max ?timeout url
-    | Some _ when Conditional.revalidates own ->
-        get_uncached t ?query ?headers ?max ?timeout url
-    | Some cache -> (
-        match
-          setup_call t
-            ~query:(Option.value query ~default:[])
-            ~headers:own ~body:Empty ~timeout ~deadline:None ~target:url
-        with
-        | Error _ -> get_uncached t ?query ?headers ?max ?timeout url
-        | Ok (url', headers', _, _, _, _) ->
+    match setup with
+    | Error _ as e -> return e
+    | Ok (url', headers', _, _, _) -> (
+        match if Conditional.revalidates headers' then None else t.cache with
+        | None ->
+            let* res =
+              request_conditional t `GET setup (fun ~described:_ resp ->
+                  let* body = C.Body.to_string ?max resp.body in
+                  return (resp.status, body))
+            in
+            string_result res
+        | Some cache ->
             (* The jar's cookies tell users apart as credentials do. *)
             let for_cookie = jar_cookie t ~url:url' in
             let cookie =
@@ -872,9 +886,8 @@ module Make (C : Httpc.Client.S) = struct
               | None -> []
             in
             let* res =
-              request_conditional t ?query ~headers:own ?timeout
-                ~conditional:{ for_cookie; validators } `GET url
-                (fun ~described resp ->
+              request_conditional t ~conditional:{ for_cookie; validators } `GET
+                setup (fun ~described resp ->
                   match entry with
                   | Some e when resp.status = 304 && described ->
                       let e =

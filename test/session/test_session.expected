@@ -43,6 +43,8 @@ retryable_unsent: url=false conn=true sent=false
 prefix trunc: "0123456789" trunc=true aborted=true
 prefix exact: "0123456789ABCDEF" trunc=false aborted=false
 deadline during body: timeout
+body after session timeout: chunk1-chunk2
+body with separate deadline: timeout
 post retry-after-ms: 200 post-ok retries=1:0.2
 custom auth cross-origin: 200 landed leaked=false derived_kept=true
 with_ auth=None: has_key=false
@@ -206,3 +208,25 @@ absolute elsewhere: 200
   prepare http://api.test/y trusted=false
   api.test/y auth=-
 no base_url, elsewhere then back: 200
+== session deadlines
+connect, timeout: timeout sent=false after 0.1s
+  requests received: 0
+connect, max_elapsed: timeout sent=false after 0.1s
+  requests received: 0
+queue: timeout sent=false after 0.1s
+  requests received: 1
+connect then wait for headers: timeout sent=true after 0.3s
+  requests received: 1
+prepare: timeout sent=false after 0.1s
+  requests received: 0
+== cache, prepare changes the resource
+  /user/alice validator=-
+  got /user/alice
+  /user/bob validator=-
+  got /user/bob
+  /user/ validator=-
+  got /user/
+  /user/bob validator=-
+  got /user/bob
+  /user/ validator="1"
+  got /user/

@@ -657,3 +657,9 @@ connections opened: 2, open: 1, requests: 3, reused: 1
   timers left: 0
  -1: Httpc.Client.create: queue_timeout must not be negative
  nan: Httpc.Client.create: queue_timeout must not be negative
+== queue_timeout, a batch after ALPN
+first: ok, unsent timeouts: 1999
+== head_deadline across attempts
+200 warm (at 0s)
+after 1.5s: timeout
+connections opened: 2, open: 0, failures: 1, requests: 3, reused: 1, sent again: 1

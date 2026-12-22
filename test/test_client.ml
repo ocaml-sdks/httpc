@@ -3323,3 +3323,76 @@ let () =
       | _ -> print " %g: accepted" queue_timeout
       | exception Invalid_argument m -> print " %g: %s" queue_timeout m)
     [ -1.; Float.nan ]
+
+(* All requests wait for ALPN. Once HTTP/1.1 is chosen only one has a
+   connection. Expiring the rest must not build the whole list again for
+   each timeout. Measure only dispatch, with ample margin for both runtimes. *)
+let () =
+  print "== queue_timeout, a batch after ALPN";
+  Vrun.reset ();
+  (Vrun.hosts :=
+     fun _ ->
+       Vrun.Slow
+         (1., fun () -> Server.create (fun reqd -> respond reqd `OK "ok")));
+  Vrun.run (fun () ->
+      let client =
+        Client.create ~tls:C.Runner_tls
+          ~config:
+            {
+              C.default_config with
+              max_connections = 1;
+              queue_timeout = 0.;
+              proxy = C.No_proxy;
+            }
+          ()
+      in
+      let calls =
+        List.init 2000 (fun _ -> get client "https://example.test/")
+      in
+      let before = Gc.allocated_bytes () in
+      let* first = List.hd calls in
+      let allocated = Gc.allocated_bytes () -. before in
+      if allocated > 16_000_000. then
+        failwith (Printf.sprintf "dispatch allocated %.0f bytes" allocated);
+      let* body = Client.Body.to_string (Result.get_ok first).body in
+      let rec count n = function
+        | [] -> Vrun.return n
+        | call :: rest -> (
+            let* r = call in
+            match r with
+            | Error { C.reason = `Timeout; sent = false; _ } ->
+                count (n + 1) rest
+            | _ -> failwith "expected an unsent timeout")
+      in
+      let* expired = count 0 (List.tl calls) in
+      print "first: %s, unsent timeouts: %d" (Result.get_ok body) expired;
+      Client.close client;
+      Vrun.return ());
+  Vrun.settle ()
+
+(* A head deadline runs across the client's own retry. The reused socket
+   fails at 1s, and its replacement would answer another second later. *)
+let () =
+  test "head_deadline across attempts" (fun client ->
+      let url = "http://example.test/" in
+      let req : Client.request =
+        { meth = `GET; url; headers = []; body = Empty }
+      in
+      List.iter
+        (fun head_deadline ->
+          match Client.send client ~head_deadline req with
+          | exception Invalid_argument _ -> ()
+          | _ -> failwith "invalid head_deadline accepted")
+        [ -1.; Float.nan ];
+      serve (fun _ conn reqd ->
+          if conn = 1 then respond reqd `OK "warm"
+          else Vrun.after 1. (fun () -> respond reqd `OK "again"));
+      let* () = fetch client url in
+      let s = the_socket () in
+      Vrun.break s;
+      Vrun.after 1. (fun () -> Vrun.resets := [ s.server ]);
+      let* r = Client.send client ~head_deadline:1.5 ~deadline:3. req in
+      print "after %gs: %s" (Vrun.now ())
+        (match r with Ok _ -> "answered" | Error e -> C.error_to_string e);
+      Client.close client;
+      Vrun.return ())

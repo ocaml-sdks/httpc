@@ -370,12 +370,22 @@ module Make (S : Httpd.Server.S) = struct
             S.Body.set_limit req.body limit;
             handler req
 
+    let release_body (resp : S.response) =
+      match resp.body with
+      | Stream { release; _ } -> release ()
+      | Empty | String _ | Upgrade _ -> ()
+
     let logger log handler req =
       let t0 = S.Io.now () in
       let* resp = handler req in
-      let elapsed = S.Io.now () -. t0 in
-      log req resp elapsed;
-      return resp
+      match log req resp (S.Io.now () -. t0) with
+      | () -> return resp
+      | exception e ->
+          (* The server never receives this response. Preserve the logging
+             error even if closing the discarded stream fails too. *)
+          let bt = Printexc.get_raw_backtrace () in
+          (try release_body resp with _ -> ());
+          Printexc.raise_with_backtrace e bt
 
     (* RFC 9110 §8.8.3.2 weak ETag comparison. *)
     let strip_weak tag =
@@ -449,9 +459,7 @@ module Make (S : Httpd.Server.S) = struct
             List.filter (fun (n, _) -> not (is_304_omitted n)) resp.headers
           in
           (* The body is not sent: its stream will not be asked for more. *)
-          (match resp.body with
-          | Stream { release; _ } -> release ()
-          | Empty | String _ | Upgrade _ -> ());
+          release_body resp;
           return (S.response ~headers 304 Empty)
   end
 
@@ -481,7 +489,7 @@ module Make (S : Httpd.Server.S) = struct
   (* Literals are compared decoded, on both sides: "/%61dmin" is "/admin"
      (RFC 3986 §6.2.2.2). It would otherwise miss the route, and the
      middleware of its scope, and reach a wildcard that decodes it. *)
-  let literal s = Literal (Option.value (decode_segment s) ~default:s)
+  let literal_value s = Option.value (decode_segment s) ~default:s
 
   let parse_pattern pat =
     let pat =
@@ -501,7 +509,7 @@ module Make (S : Httpd.Server.S) = struct
               "Httpd_router.route: wildcard segment must be last in pattern"
         | s :: rest when String.length s > 1 && s.[0] = ':' ->
             Param (String.sub s 1 (String.length s - 1)) :: go rest
-        | s :: rest -> literal s :: go rest
+        | s :: rest -> Literal (literal_value s) :: go rest
       in
       go raw
 
@@ -586,8 +594,7 @@ module Make (S : Httpd.Server.S) = struct
           match decode_segments rest with
           | Some decoded -> Some (List.rev ((name, decoded) :: acc))
           | None -> None)
-      | Literal l :: pr, s :: sr when l = s || decode_segment s = Some l ->
-          go acc pr sr
+      | Literal l :: pr, s :: sr when l = literal_value s -> go acc pr sr
       | Param name :: pr, s :: sr when s <> "" -> (
           match decode_segment s with
           | Some v -> go ((name, v) :: acc) pr sr
@@ -618,8 +625,7 @@ module Make (S : Httpd.Server.S) = struct
   let rec match_prefix prefix segs =
     match (prefix, segs) with
     | [], _ -> true
-    | Literal l :: pr, s :: sr when l = s || decode_segment s = Some l ->
-        match_prefix pr sr
+    | Literal l :: pr, s :: sr when l = literal_value s -> match_prefix pr sr
     | Param _ :: pr, s :: sr when s <> "" && decode_segment s <> None ->
         match_prefix pr sr
     | _ -> false

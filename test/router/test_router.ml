@@ -703,7 +703,7 @@ let () =
   Vrun.settle ()
 
 (* A 304 replaces the response: its stream is released, without a call to
-   [next]. *)
+   [next], and its [on_sent] is told of the 304. *)
 let () =
   print "== router: conditional, the stream of a response that it drops";
   Vrun.reset ();
@@ -724,6 +724,9 @@ let () =
                 return
                   (S.response
                      ~headers:[ ("etag", "\"v1\"") ]
+                     ~on_sent:(fun sent ->
+                       print "on_sent: %d, complete: %b" sent.status
+                         sent.complete)
                      200
                      (S.stream ~release:(fun () -> incr released) next)));
           ];

@@ -467,35 +467,6 @@ module Make (S : Httpd.Server.S) = struct
           (try release_body resp with _ -> ());
           Printexc.raise_with_backtrace e bt
 
-    (* RFC 9110 §8.8.3.2 weak ETag comparison. *)
-    let strip_weak tag =
-      let t = String.trim tag in
-      if String.length t >= 2 && t.[0] = 'W' && t.[1] = '/' then
-        String.sub t 2 (String.length t - 2)
-      else t
-
-    (* Quote-aware comma split for If-None-Match header values so commas inside
-       quoted entity-tags (e.g. ["v1,2"]) are not split. *)
-    let split_etag_list s =
-      let len = String.length s in
-      let rec go acc start in_q i =
-        if i >= len then
-          let item = String.trim (String.sub s start (len - start)) in
-          List.rev (if item = "" then acc else item :: acc)
-        else if in_q then
-          if s.[i] = '"' then go acc start false (i + 1)
-          else go acc start true (i + 1)
-        else
-          match s.[i] with
-          | '"' -> go acc start true (i + 1)
-          | ',' ->
-              let item = String.trim (String.sub s start (i - start)) in
-              let acc = if item = "" then acc else item :: acc in
-              go acc (i + 1) false (i + 1)
-          | _ -> go acc start false (i + 1)
-      in
-      go [] 0 false 0
-
     let is_304_omitted name =
       match String.lowercase_ascii name with
       | "content-type" | "content-length" | "content-encoding"
@@ -509,29 +480,14 @@ module Make (S : Httpd.Server.S) = struct
       if (req.meth <> `GET && req.meth <> `HEAD) || resp.status <> 200 then
         return resp
       else
-        let inm_headers = Headers.get_all req.headers "if-none-match" in
         let not_modified =
-          match inm_headers with
-          | _ :: _ -> (
-              let tags = List.concat_map split_etag_list inm_headers in
-              if List.exists (fun item -> item = "*") tags then true
-              else
-                match Headers.get resp.headers "etag" with
-                | Some etag ->
-                    let target = strip_weak etag in
-                    target <> ""
-                    && List.exists (fun item -> strip_weak item = target) tags
-                | None -> false)
-          | [] -> (
-              match
-                ( Headers.get req.headers "if-modified-since",
-                  Headers.get resp.headers "last-modified" )
-              with
-              | Some ims, Some lm -> (
-                  match (Date.parse ims, Date.parse lm) with
-                  | Some t_ims, Some t_lm -> t_lm <= t_ims
-                  | _ -> false)
-              | _ -> false)
+          Conditional.not_modified
+            ?etag:(Headers.get resp.headers "etag")
+            ?last_modified:
+              (Option.bind
+                 (Headers.get resp.headers "last-modified")
+                 Date.parse)
+            req.headers
         in
         if not not_modified then return resp
         else
@@ -540,7 +496,7 @@ module Make (S : Httpd.Server.S) = struct
           in
           (* The body is not sent: its stream will not be asked for more. *)
           release_body resp;
-          return (S.response ~headers 304 Empty)
+          return { resp with status = 304; headers; body = Empty }
   end
 
   type segment = Literal of string | Param of string | Wildcard of string

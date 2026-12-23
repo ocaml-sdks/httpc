@@ -505,6 +505,24 @@ end
                     Hashtbl.replace counts address (count () - 1)
                   else Hashtbl.remove counts address))
         | _ -> Httpd.Server.admit ()
+    ]}
+
+    This counts each IPv6 address on its own, while one client often has all
+    those that start with the same 64 bits. A server that listens on IPv6 should
+    count these together, and an IPv4 address written as an IPv6 one
+    ([::ffff:192.0.2.1]) as the IPv4 address. With the [ipaddr] library, use
+    [client_of address] in place of [address] above:
+
+    {[
+      let client_of address =
+        match Ipaddr_unix.of_inet_addr address with
+        | Ipaddr.V4 _ as ip -> ip
+        | Ipaddr.V6 ip -> (
+            match Ipaddr.v4_of_v6 ip with
+            | Some ip -> Ipaddr.V4 ip
+            | None ->
+                Ipaddr.V6
+                  (Ipaddr.V6.Prefix.network (Ipaddr.V6.Prefix.make 64 ip)))
     ]} *)
 type admission =
   | Refuse  (** Close it at once. *)
@@ -527,6 +545,12 @@ val admit : ?context:Context.t -> ?on_close:(unit -> unit) -> unit -> admission
       let site2 = Httpd_lwt_ssl.create ~pool ~context:context2 handler in
       ...
     ]}
+
+    The limit is on the connections that are served, or in their TLS handshake.
+    Once it is reached, the [listen] function of the drivers holds one more
+    connection for each socket that it listens on, which [connections] does not
+    count. If the limit comes from that on file descriptors, leave room for them,
+    as well as for the sockets themselves and what the handlers open.
 
     The servers may come from different drivers for the same library, such as
     [Httpd_lwt] and [Httpd_lwt_ssl]. With Eio, they must all run in the same
@@ -806,11 +830,19 @@ module type S = sig
             gRPC's [grpc-status]. The server calls it once the body has been
             sent. It does not call it for a [HEAD] request, for a status without
             a body, or over HTTP/1.0. *)
+    on_sent : (sent -> unit) option;
+        (** What to call once it is known what became of this response, as
+            [on_response] of [create] for all of them, and just before it: at
+            the same time, with the same rules, and once. It is also called if
+            the server gives a 500 in place of this response. But the server
+            has to get the response: a middleware that replaces it by another
+            has to keep this function, as [{ resp with ... }] does. *)
   }
 
   val response :
     ?headers:(string * string) list ->
     ?trailers:(unit -> (string * string) list io) ->
+    ?on_sent:(sent -> unit) ->
     int ->
     body ->
     response
@@ -935,18 +967,19 @@ module type S = sig
 
       It sets [Content-Encoding], adds [Accept-Encoding] to the [Vary] header,
       and makes a strong [ETag] weak ([W/...]), since the bytes are no longer
-      the same.
+      the same. For the same reason, it removes [Accept-Ranges].
 
       The response is returned unchanged if:
 
       - its body is [Empty] or [Upgrade], or is shorter than [min_size] bytes
         (256 by default);
-      - its status is [1xx], [204], [206] or [304];
+      - its status is [1xx], [204] or [206];
       - it has a [Content-Encoding] or a [Content-Range] header, or
         [Cache-Control: no-transform].
 
       If the client accepts none of the encodings, only the [Vary] header is
-      added.
+      added. So it is for a [304], which must have the [Vary] of the [200] that it
+      stands for: the server cannot know whether it would have compressed it.
 
       A [Stream] body is compressed piece by piece, and the client gets each
       piece at once. This adds a few bytes to each piece, so use pieces of

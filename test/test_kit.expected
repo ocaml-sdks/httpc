@@ -284,3 +284,91 @@ no part: opening multipart boundary not found
 headers too long: multipart part headers too long
 padding too long: multipart delimiter line too long
 events before an error: 3 events, then: malformed multipart header line
+== the conditions of a request
+GET []: proceed
+GET [If-None-Match: "v1"]: 304
+GET [If-None-Match: W/"v1"]: 304
+GET [If-None-Match: "a,", "v1"]: 304
+GET [If-None-Match: "v2"]: proceed
+GET [If-None-Match: *]: 304
+GET [If-None-Match: v1]: proceed
+GET [If-None-Match: ]: proceed
+GET [If-None-Match: "v2"; If-None-Match: "v1"]: 304
+HEAD [If-None-Match: "v1"]: 304
+PUT [If-None-Match: "v1"]: 412
+PUT [If-None-Match: *]: 412
+PUT [If-None-Match: *], nothing there: proceed
+OPTIONS [If-None-Match: *]: proceed
+GET [If-Modified-Since: Sun, 06 Nov 1994 08:49:36 GMT]: proceed
+GET [If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT]: 304
+GET [If-Modified-Since: Sun, 06 Nov 1994 08:49:38 GMT]: 304
+GET [If-Modified-Since: no date]: proceed
+PUT [If-Modified-Since: Sun, 06 Nov 1994 08:49:38 GMT]: proceed
+GET [If-Modified-Since: Sun, 06 Nov 1994 08:49:38 GMT]: proceed
+If-None-Match wins over the date
+GET [If-None-Match: "v2"; If-Modified-Since: Sun, 06 Nov 1994 08:49:38 GMT]: proceed
+PUT [If-Match: "v1"]: proceed
+PUT [If-Match: W/"v1"]: 412
+PUT [If-Match: "v2", "v1"]: proceed
+PUT [If-Match: "v2"]: 412
+PUT [If-Match: *]: proceed
+PUT [If-Match: ]: 412
+a weak tag is never the same for If-Match
+PUT [If-Match: W/"v1"]: 412
+PUT [If-Match: "v1"]: 412
+PUT [If-Match: *], nothing there: 412
+PUT [If-Unmodified-Since: Sun, 06 Nov 1994 08:49:36 GMT]: 412
+PUT [If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT]: proceed
+PUT [If-Unmodified-Since: Sun, 06 Nov 1994 08:49:38 GMT]: proceed
+PUT [If-Unmodified-Since: no date]: proceed
+If-Match wins over the date, and comes before If-None-Match
+PUT [If-Match: "v1"; If-Unmodified-Since: Sun, 06 Nov 1994 08:49:36 GMT]: proceed
+GET [If-Match: "v1"; If-None-Match: "v1"]: 304
+GET [If-Match: "v2"; If-None-Match: "v1"]: 412
+== ranges
+"bytes=0-9" of 100: bytes 0-9/100, 10 bytes
+"bytes=90-" of 100: bytes 90-99/100, 10 bytes
+"bytes=90-200" of 100: bytes 90-99/100, 10 bytes
+"bytes=99-99" of 100: bytes 99-99/100, 1 bytes
+"bytes=100-" of 100: bytes */100
+"bytes=-10" of 100: bytes 90-99/100, 10 bytes
+"bytes=-200" of 100: bytes 0-99/100, 100 bytes
+"bytes=-0" of 100: bytes */100
+"Bytes= 0-0 " of 100: bytes 0-0/100, 1 bytes
+"bytes=9-0" of 100: all
+"bytes=0-1,5-6" of 100: all
+"bytes=-" of 100: all
+"bytes=" of 100: all
+"bytes=a-b" of 100: all
+"bytes=+1-2" of 100: all
+"bytes=0x1-2" of 100: all
+"bytes=--1" of 100: all
+"lines=0-9" of 100: all
+"0-9" of 100: all
+"" of 100: all
+"bytes=0-99999999999999999999" of 100: bytes 0-99/100, 100 bytes
+"bytes=99999999999999999999-" of 100: bytes */100
+"bytes=-99999999999999999999" of 100: bytes 0-99/100, 100 bytes
+"bytes=9223372036854775807-9223372036854775807" of 100: bytes */100
+"bytes=0-" of 0: bytes */0
+"bytes=0-0" of 0: bytes */0
+"bytes=-5" of 0: all
+"bytes=-0" of 0: bytes */0
+"bytes=-1" of 9223372036854775807: bytes 9223372036854775806-9223372036854775806/9223372036854775807, 1 bytes
+Navette_kit.Range: negative length
+GET []: all
+GET [Range: bytes=0-9]: bytes 0-9/100, 10 bytes
+HEAD [Range: bytes=0-9]: all
+POST [Range: bytes=0-9]: all
+GET [Range: bytes=0-9; Range: bytes=1-2]: all
+GET [Range: bytes=0-9; If-Range: "v1"]: bytes 0-9/100, 10 bytes
+GET [Range: bytes=0-9; If-Range: "v2"]: all
+GET [Range: bytes=0-9; If-Range: W/"v1"]: all
+GET [Range: bytes=0-9; If-Range: Sun, 06 Nov 1994 08:49:37 GMT]: bytes 0-9/100, 10 bytes
+GET [Range: bytes=0-9; If-Range: Sun, 06 Nov 1994 08:49:38 GMT]: all
+GET [Range: bytes=0-9; If-Range: no date]: all
+the current tag is weak
+GET [Range: bytes=0-9; If-Range: W/"v1"]: all
+== the headers that a proxy passes on
+[Host: a; Content-Length: 3; X-Two: 2]
+[Trailer: x; Accept: */*]

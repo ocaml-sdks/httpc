@@ -167,6 +167,38 @@
   CONFORMS
   handler: (not called)
   server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== a port alone in Host
+  RFC 9110 §4.2.1: the host is not empty
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== a port too large
+  RFC 9112 §3.2: Host is uri-host [:port]
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== a port not a number
+  RFC 9112 §3.2: Host is uri-host [:port]
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== brackets without an address
+  RFC 3986 §3.2.2: an IPv6 address in brackets
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== an IPv6 address and a port
+  RFC 3986 §3.2.2: an IPv6 address in brackets
+  CONFORMS
+  handler: GET / host=[::ffff:192.0.2.1]:80 ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=4] body="ok:/"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
+== absolute-form target with a port too large
+  RFC 9112 §3.2.2: an http or https URI
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
 == space before colon in header name
   RFC 9112 §5.1: whitespace between field name and colon MUST get 400
   CONFORMS
@@ -192,6 +224,18 @@
   CONFORMS
   handler: (not called)
   server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+== control character in header value
+  RFC 9110 §5.5: no control character in a value
+  CONFORMS
+  handler: (not called)
+  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+== tab and UTF-8 in header value
+  RFC 9110 §5.5: a tab and bytes from 0x80 are allowed
+  CONFORMS
+  handler: GET / host=example.test ok(0:"")
+  handler: GET /next host=example.test ok(0:"")
+  server: HTTP/1.1 200 OK [cl=4] body="ok:/"
+  server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
 == empty header name
   RFC 9112 §5: empty header name MUST be rejected
   CONFORMS

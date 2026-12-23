@@ -1402,10 +1402,78 @@ let all p s =
   let rec go i = i = String.length s || (p s.[i] && go (i + 1)) in
   go 0
 
+(* RFC 3986 §3.2.2: eight groups of up to four hexadecimal digits, where one
+   "::" stands for some that are zero, and an IPv4 address may stand for the last
+   two. *)
+let is_ipv6 s =
+  let digits p max g =
+    g <> "" && String.length g <= max && String.for_all p g
+  in
+  let dec c = c >= '0' && c <= '9' in
+  let hex c = dec c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') in
+  let is_ipv4 g =
+    match String.split_on_char '.' g with
+    | [ _; _; _; _ ] as l ->
+        List.for_all (fun n -> digits dec 3 n && int_of_string n <= 255) l
+    | _ -> false
+  in
+  (* How many groups [s] has; more than eight if it is not valid. *)
+  let count ~last s =
+    if s = "" then 0
+    else
+      let rec go n = function
+        | [] -> n
+        | [ g ] when last && is_ipv4 g -> n + 2
+        | g :: l -> if digits hex 4 g then go (n + 1) l else 9
+      in
+      go 0 (String.split_on_char ':' s)
+  in
+  let len = String.length s in
+  let rec gap i =
+    if i + 1 >= len then None
+    else if s.[i] = ':' && s.[i + 1] = ':' then Some i
+    else gap (i + 1)
+  in
+  match gap 0 with
+  | None -> count ~last:true s = 8
+  | Some i ->
+      count ~last:false (String.sub s 0 i)
+      + count ~last:true (String.sub s (i + 2) (len - i - 2))
+      < 8
+
 (* A [Host] or an [:authority]: no user, path or query. Empty, as RFC 9112
    §3.2 allows when the target has no host. *)
 let is_host s =
-  all (fun c -> is_target_char c && c <> '@' && c <> '/' && c <> '?') s
+  let len = String.length s in
+  let digit c = c >= '0' && c <= '9' in
+  let hex c = digit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') in
+  (* From [i], where the host ends: nothing, or a port, which may be empty. *)
+  let rec port i n = i = len || (digit s.[i] && port_digit i n)
+  and port_digit i n =
+    let n = (10 * n) + Char.code s.[i] - Char.code '0' in
+    n <= 65535 && port (i + 1) n
+  in
+  let port i = i = len || (s.[i] = ':' && port (i + 1) 0) in
+  (* RFC 3986 §3.2.2: a name, or an IPv4 address, which looks like one. *)
+  let rec name i =
+    if i = len then true
+    else
+      match s.[i] with
+      | 'a' .. 'z'
+      | 'A' .. 'Z'
+      | '0' .. '9'
+      | '-' | '.' | '_' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+'
+      | ',' | ';' | '=' ->
+          name (i + 1)
+      | '%' -> i + 2 < len && hex s.[i + 1] && hex s.[i + 2] && name (i + 3)
+      | ':' -> i > 0 && port i
+      | _ -> false
+  in
+  if len > 0 && s.[0] = '[' then
+    match String.index_opt s ']' with
+    | Some i -> is_ipv6 (String.sub s 1 (i - 1)) && port (i + 1)
+    | None -> false
+  else name 0
 
 (* RFC 9112 §3.2.3: host ":" port, for CONNECT. *)
 let is_authority s =
@@ -1463,8 +1531,14 @@ let check_target ~absolute ~meth target =
       | _ -> None)
   | _ -> None
 
-let hosts_ok headers =
-  List.for_all (fun (n, v) -> (not (equal_lower n "host")) || is_host v) headers
+(* RFC 9110 §5.5: no control character in a value. The codecs only refuse
+   those that would end it. *)
+let headers_ok headers =
+  List.for_all
+    (fun (n, v) ->
+      Navette_kit.Headers.is_value v
+      && ((not (equal_lower n "host")) || is_host v))
+    headers
 
 (* The headers, with [Host] as the target's: RFC 9112 §3.2.2 says that it
    wins. In the place of the first [Host], if any. *)
@@ -1490,7 +1564,7 @@ let request_of_h1 t q =
   let checked =
     if req.version.major <> 1 then Error 505
     else if String.length req.target > t.max_target then Error 414
-    else if not (Navette_kit.Headers.is_name meth && hosts_ok headers) then
+    else if not (Navette_kit.Headers.is_name meth && headers_ok headers) then
       Error 400
     else
       match check_target ~absolute:true ~meth req.target with
@@ -1609,7 +1683,9 @@ let h2_checks (req : H2.Request.t) ~meth ~target =
   Navette_kit.Headers.is_name meth
   && check_target ~absolute:false ~meth target <> None
   && List.for_all
-       (fun (n, v) -> (n <> ":authority" && n <> "host") || is_host v)
+       (fun (n, v) ->
+         Navette_kit.Headers.is_value v
+         && ((n <> ":authority" && n <> "host") || is_host v))
        (H2.Headers.to_list req.headers)
   && one_host req
 

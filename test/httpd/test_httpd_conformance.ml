@@ -387,6 +387,20 @@ let cases =
       "GET / HTTP/1.1\r\nHost: user@example.test\r\n\r\n";
     case ~rule:"RFC 9112 §3.2: Host is uri-host [:port]" "a path in Host"
       "GET / HTTP/1.1\r\nHost: example.test/x?y\r\n\r\n";
+    case ~rule:"RFC 9110 §4.2.1: the host is not empty" "a port alone in Host"
+      "GET / HTTP/1.1\r\nHost: :80\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2: Host is uri-host [:port]" "a port too large"
+      "GET / HTTP/1.1\r\nHost: a:99999\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2: Host is uri-host [:port]" "a port not a number"
+      "GET / HTTP/1.1\r\nHost: a:b\r\n\r\n";
+    case ~rule:"RFC 3986 §3.2.2: an IPv6 address in brackets"
+      "brackets without an address" "GET / HTTP/1.1\r\nHost: [zz]\r\n\r\n";
+    case ~rule:"RFC 3986 §3.2.2: an IPv6 address in brackets"
+      "an IPv6 address and a port"
+      "GET / HTTP/1.1\r\nHost: [::ffff:192.0.2.1]:80\r\n\r\n";
+    case ~rule:"RFC 9112 §3.2.2: an http or https URI"
+      "absolute-form target with a port too large"
+      "GET http://b:99999/p HTTP/1.1\r\nHost: b\r\n\r\n";
     (* --- Header syntax (RFC 9112 §5) --- *)
     case
       ~rule:
@@ -405,6 +419,12 @@ let cases =
     case ~rule:"RFC 9112 §5.5: NUL in header value MUST be rejected"
       "NUL in header value"
       "GET / HTTP/1.1\r\nHost: example.test\r\nX-Bad: a\x00b\r\n\r\n";
+    case ~rule:"RFC 9110 §5.5: no control character in a value"
+      "control character in header value"
+      "GET / HTTP/1.1\r\nHost: example.test\r\nX-Bad: a\x01b\r\n\r\n";
+    case ~rule:"RFC 9110 §5.5: a tab and bytes from 0x80 are allowed"
+      "tab and UTF-8 in header value"
+      "GET / HTTP/1.1\r\nHost: example.test\r\nX-Ok: a\t\xc3\xa9\r\n\r\n";
     case ~rule:"RFC 9112 §5: empty header name MUST be rejected"
       "empty header name"
       "GET / HTTP/1.1\r\nHost: example.test\r\n: val\r\n\r\n";

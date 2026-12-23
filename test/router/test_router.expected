@@ -57,6 +57,7 @@ GET http://app.example.test/page?q=1: 200 "page"
 GET HTTP://app.example.test/other?q=1: 200 "any:other:/other"
 GET http://app.example.test/admin/k: 401 "denied"
 == router: conditional, the stream of a response that it drops
+on_sent: 304, complete: true
 status 304, next: 0, released: 1
 == router: not found, under a scope
 GET /admin/keys: 401

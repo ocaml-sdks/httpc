@@ -174,7 +174,9 @@ let update_headers_compressed encoding_name headers =
   let headers =
     List.filter_map
       (fun (n, v) ->
-        if equal_lower n "content-length" then None
+        (* A range would be one of the bytes before the compression. *)
+        if equal_lower n "content-length" || equal_lower n "accept-ranges" then
+          None
         else if equal_lower n "etag" then Some (n, weaken_etag v)
         else Some (n, v))
       headers

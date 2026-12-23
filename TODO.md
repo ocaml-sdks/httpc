@@ -96,8 +96,8 @@ Implemented across all three layers:
   `bearer_auth`, `require_https`, `recover`, `max_body_size`,
   `default_headers`, `logger`, `conditional` ETag/304, `compress`), with
   `Vrun` and real-socket Eio/Lwt/Async integration tests.
-- **Not yet included (add if needed):** static file serving with range
-  requests (`206 Partial Content`), and `SameSite` enforcement in
+- **Not yet included (add if needed):** static file serving (navette-kit has
+  `Conditional.check` and `Range`, for the `304`, `412`, `206` and `416`), and `SameSite` enforcement in
   `Cookie.Jar`.
 
 ## Performance

@@ -308,6 +308,7 @@ type response = S.response = {
   headers : (string * string) list;
   body : body;
   trailers : unit -> (string * string) list io;
+  on_sent : (Httpd.Server.sent -> unit) option;
 }
 
 let response = S.response

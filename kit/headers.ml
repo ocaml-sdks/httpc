@@ -44,6 +44,19 @@ let with_defaults ~defaults h =
   let missing = List.filter (fun (n, _) -> not (mem h n)) defaults in
   match missing with [] -> h | _ -> h @ missing
 
+let without_hop_by_hop h =
+  let named =
+    List.concat_map
+      (fun v -> List.map String.trim (String.split_on_char ',' v))
+      (get_all h "connection")
+    |> List.filter (fun n -> not (same n "content-length" || same n "host"))
+  in
+  let dropped =
+    "connection" :: "keep-alive" :: "proxy-connection" :: "te"
+    :: "transfer-encoding" :: "upgrade" :: named
+  in
+  List.filter (fun (n, _) -> not (List.exists (same n) dropped)) h
+
 let tchar_table =
   String.init 256 (fun code ->
       match Char.chr code with

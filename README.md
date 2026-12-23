@@ -231,7 +231,8 @@ standard error, unless you give an `on_error` function. An `on_refused`
 function gets the requests and the connections that the server turns
 away itself, and the clients that are too slow, which it does not report
 otherwise. For an access log, an `on_response` function gets the status of
-each response, the bytes sent, and whether all of it went.
+each response, the bytes sent, and whether all of it went. A response can
+also have its own such function, `on_sent`.
 
 An `on_connection` function can refuse a connection before its TLS
 handshake, to limit those of each address for instance. Several servers,

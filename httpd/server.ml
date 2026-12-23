@@ -494,11 +494,13 @@ module type S = sig
     headers : (string * string) list;
     body : body;
     trailers : unit -> (string * string) list io;
+    on_sent : (sent -> unit) option;
   }
 
   val response :
     ?headers:(string * string) list ->
     ?trailers:(unit -> (string * string) list io) ->
+    ?on_sent:(sent -> unit) ->
     int ->
     body ->
     response
@@ -982,6 +984,7 @@ module Make (R : RUNNER) = struct
     headers : (string * string) list;
     body : body;
     trailers : unit -> (string * string) list io;
+    on_sent : (sent -> unit) option;
   }
 
   type handler = request -> response io
@@ -1084,8 +1087,8 @@ module Make (R : RUNNER) = struct
 
   let no_trailers () = return []
 
-  let response ?(headers = []) ?(trailers = no_trailers) status body =
-    { status; headers; body; trailers }
+  let response ?(headers = []) ?(trailers = no_trailers) ?on_sent status body =
+    { status; headers; body; trailers; on_sent }
 
   let stream ?length ?(release = ignore) next = Stream { length; next; release }
 
@@ -1197,7 +1200,13 @@ module Make (R : RUNNER) = struct
         headers
       @ [ ("Connection", "Upgrade"); ("Upgrade", protocol) ]
     in
-    { status = 101; headers; body = Upgrade f; trailers = no_trailers }
+    {
+      status = 101;
+      headers;
+      body = Upgrade f;
+      trailers = no_trailers;
+      on_sent = None;
+    }
 
   let is_bodiless status = status / 100 = 1 || status = 204 || status = 304
 
@@ -1219,7 +1228,16 @@ module Make (R : RUNNER) = struct
       | Stream { length = Some n; _ } -> n >= Int64.of_int min_size
       | Stream { length = None; _ } -> true
     in
-    if not eligible then resp
+    if not eligible then
+      (* The headers of a 304 are those of the 200, whose body is not known
+         here: it may have been compressed (RFC 9110 §15.4.5). *)
+      if
+        resp.status = 304
+        && (not (Compress.has_header resp.headers "content-encoding"))
+        && not (Compress.has_no_transform resp.headers)
+      then
+        { resp with headers = Compress.add_vary_accept_encoding resp.headers }
+      else resp
     else
       let all_encoders =
         encoders
@@ -1982,6 +2000,9 @@ module Make (R : RUNNER) = struct
               return (Ok resp))
             (fun e -> return (Error e))
         in
+        let on_sent =
+          match result with Ok resp -> resp.on_sent | Error _ -> None
+        in
         (* An interim response would leave the client waiting for the final
            one: the server sends [100 Continue] itself, and [101] goes with an
            upgrade. *)
@@ -1997,17 +2018,22 @@ module Make (R : RUNNER) = struct
                       "Httpd.Server: the interim status %d as a response" status))
           | result -> result
         in
-        (match t.on_response with
-        | None -> ()
-        | Some on_response ->
+        (match (on_sent, t.on_response) with
+        | None, None -> ()
+        | _ ->
             let status =
               match result with Ok r -> r.status | Error _ -> 500
             in
             Connection.on_sent r ~status (fun ~status ~bytes ~complete ->
-                try on_response request { status; bytes; complete }
-                with e ->
-                  bt := Printexc.get_raw_backtrace ();
-                  report e));
+                let sent = { status; bytes; complete } in
+                let tell f =
+                  try f sent
+                  with e ->
+                    bt := Printexc.get_raw_backtrace ();
+                    report e
+                in
+                Option.iter tell on_sent;
+                Option.iter (fun f -> tell (f request)) t.on_response));
         match result with
         | Error e ->
             report e;

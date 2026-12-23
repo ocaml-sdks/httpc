@@ -462,6 +462,31 @@
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
+== a port too large in :authority
+  RFC 3986 §3.2.3: a port
+  CONFORMS
+  handler: GET /next ok(0:"")
+  server: HEADERS(s=1 [:status=400])
+  server: DATA(s=1 END_STREAM "bad request\n")
+  server: HEADERS(s=9 [content-length=8, :status=200])
+  server: DATA(s=9 END_STREAM "ok:/next")
+== an IPv6 address in :authority
+  RFC 3986 §3.2.2: in brackets
+  CONFORMS
+  handler: GET / host=[2001:db8::1]:443 ok(0:"")
+  handler: GET /next ok(0:"")
+  server: HEADERS(s=1 [content-length=4, :status=200])
+  server: DATA(s=1 END_STREAM "ok:/")
+  server: HEADERS(s=9 [content-length=8, :status=200])
+  server: DATA(s=9 END_STREAM "ok:/next")
+== a control character in a value
+  RFC 9110 §5.5: none in a value
+  CONFORMS
+  handler: GET /next ok(0:"")
+  server: HEADERS(s=1 [:status=400])
+  server: DATA(s=1 END_STREAM "bad request\n")
+  server: HEADERS(s=9 [content-length=8, :status=200])
+  server: DATA(s=9 END_STREAM "ok:/next")
 == CONNECT, the target is the :authority
   RFC 9113 §8.5: :authority is the target
   CONFORMS

@@ -30,6 +30,20 @@ val with_defaults : defaults:t -> t -> t
 (** [with_defaults ~defaults h] adds to [h], at the end, the headers of
     [defaults] whose names are not in [h]. *)
 
+val without_hop_by_hop : t -> t
+(** The headers that a proxy passes on (RFC 9110, section 7.6.1): without those
+    that are for one connection only, which are [Connection], the headers that
+    it names, [Keep-Alive], [Proxy-Connection], [TE], [Transfer-Encoding] and
+    [Upgrade].
+
+    [Content-Length] and [Host] stay even if [Connection] names them. The other
+    side chooses what [Connection] names, so add the headers of the proxy, such
+    as [X-Forwarded-For], after this and not before.
+
+    [Proxy-Authenticate] and [Proxy-Authorization] stay: remove them if it is
+    this proxy that asks for the credentials. For gRPC, a proxy that passes the
+    trailers on has to add [TE: trailers] again. *)
+
 val is_name : string -> bool
 (** Whether a string can be the name of a header, or a method (a token, in RFC
     9110, section 5.1). *)

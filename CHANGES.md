@@ -101,7 +101,8 @@ extend them.
   handshakes, and the clients that it gives up on because they are too
   slow.
 - `on_response` says what became of each response: its status, the bytes
-  sent, and whether all of it went. It is for access logs.
+  sent, and whether all of it went. It is for access logs. A response can
+  have a function of its own, `on_sent`.
 - A request has the client's address (`peer`), the version of HTTP
   (`version`), and a `Context` where a
   middleware leaves data for the handler.
@@ -211,6 +212,9 @@ Each package contains a client library and a server library:
 - It depends only on the standard library, and works with OCaml 4.14 and
   later, js_of_ocaml and wasm_of_ocaml.
 - `Multipart.Parser` parses a multipart body piece by piece.
+- `Conditional.check` and `Range` say what a server has to answer to a
+  request with conditions, or for a part of a file.
+- `Headers.without_hop_by_hop` gives the headers that a proxy passes on.
 
 ### Internal: `navette-wire`
 

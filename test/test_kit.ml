@@ -1152,3 +1152,144 @@ let () =
   let a = feed (part ^ "x\r\n--b-b\r\nbad\r\n\r\n") in
   let b = feed "more" in
   print "events before an error: %s, then: %s" a b
+
+let () =
+  print "== the conditions of a request";
+  let etag = "\"v1\"" and last_modified = 784111777.5 in
+  let date = "Sun, 06 Nov 1994 08:49:37 GMT"
+  and before = "Sun, 06 Nov 1994 08:49:36 GMT"
+  and after = "Sun, 06 Nov 1994 08:49:38 GMT" in
+  let check ?exists ?(etag = Some etag) ?(last_modified = Some last_modified)
+      meth headers =
+    print "%s %s%s: %s" (Method.to_string meth) (show headers)
+      (if exists = Some false then ", nothing there" else "")
+      (match Conditional.check ?exists ?etag ?last_modified meth headers with
+      | `Proceed -> "proceed"
+      | `Not_modified -> "304"
+      | `Precondition_failed -> "412")
+  in
+  let inm v = [ ("If-None-Match", v) ] and im v = [ ("If-Match", v) ] in
+  let ims v = [ ("If-Modified-Since", v) ]
+  and ius v = [ ("If-Unmodified-Since", v) ] in
+  check `GET [];
+  List.iter
+    (fun v -> check `GET (inm v))
+    [ etag; "W/" ^ etag; "\"a,\", \"v1\""; "\"v2\""; "*"; "v1"; "" ];
+  check `GET (inm "\"v2\"" @ inm etag);
+  check `HEAD (inm etag);
+  check `PUT (inm etag);
+  check `PUT (inm "*");
+  check ~exists:false `PUT (inm "*");
+  check `OPTIONS (inm "*");
+  List.iter (fun v -> check `GET (ims v)) [ before; date; after; "no date" ];
+  check `PUT (ims after);
+  check ~last_modified:None `GET (ims after);
+  print "If-None-Match wins over the date";
+  check `GET (inm "\"v2\"" @ ims after);
+  List.iter
+    (fun v -> check `PUT (im v))
+    [ etag; "W/" ^ etag; "\"v2\", \"v1\""; "\"v2\""; "*"; "" ];
+  print "a weak tag is never the same for If-Match";
+  check ~etag:(Some "W/\"v1\"") `PUT (im "W/\"v1\"");
+  check ~etag:None `PUT (im "\"v1\"");
+  check ~exists:false `PUT (im "*");
+  List.iter (fun v -> check `PUT (ius v)) [ before; date; after; "no date" ];
+  print "If-Match wins over the date, and comes before If-None-Match";
+  check `PUT (im etag @ ius before);
+  check `GET (im etag @ inm etag);
+  check `GET (im "\"v2\"" @ inm etag)
+
+let () =
+  print "== ranges";
+  let result ~length = function
+    | `Full -> "all"
+    | `Unsatisfiable -> Range.unsatisfiable ~length
+    | `Partial r ->
+        Printf.sprintf "%s, %Ld bytes"
+          (Range.content_range ~length r)
+          (Range.length r)
+  in
+  let parse length v =
+    print "%S of %Ld: %s" v length (result ~length (Range.parse ~length v))
+  in
+  List.iter (parse 100L)
+    [
+      "bytes=0-9";
+      "bytes=90-";
+      "bytes=90-200";
+      "bytes=99-99";
+      "bytes=100-";
+      "bytes=-10";
+      "bytes=-200";
+      "bytes=-0";
+      "Bytes= 0-0 ";
+      "bytes=9-0";
+      "bytes=0-1,5-6";
+      "bytes=-";
+      "bytes=";
+      "bytes=a-b";
+      "bytes=+1-2";
+      "bytes=0x1-2";
+      "bytes=--1";
+      "lines=0-9";
+      "0-9";
+      "";
+      "bytes=0-99999999999999999999";
+      "bytes=99999999999999999999-";
+      "bytes=-99999999999999999999";
+      "bytes=9223372036854775807-9223372036854775807";
+    ];
+  List.iter (parse 0L) [ "bytes=0-"; "bytes=0-0"; "bytes=-5"; "bytes=-0" ];
+  parse Int64.max_int "bytes=-1";
+  (match Range.parse ~length:(-1L) "bytes=0-" with
+  | exception Invalid_argument m -> print "%s" m
+  | _ -> print "accepted");
+  let etag = "\"v1\"" and last_modified = 784111777. in
+  let request ?(etag = etag) ?(meth = `GET) headers =
+    print "%s %s: %s" (Method.to_string meth) (show headers)
+      (result ~length:100L
+         (Range.of_request ~etag ~last_modified ~length:100L meth headers))
+  in
+  let range = ("Range", "bytes=0-9") in
+  request [];
+  request [ range ];
+  request ~meth:`HEAD [ range ];
+  request ~meth:`POST [ range ];
+  request [ range; ("Range", "bytes=1-2") ];
+  List.iter
+    (fun v -> request [ range; ("If-Range", v) ])
+    [
+      etag;
+      "\"v2\"";
+      "W/\"v1\"";
+      "Sun, 06 Nov 1994 08:49:37 GMT";
+      "Sun, 06 Nov 1994 08:49:38 GMT";
+      "no date";
+    ];
+  print "the current tag is weak";
+  request ~etag:"W/\"v1\"" [ range; ("If-Range", "W/\"v1\"") ]
+
+let () =
+  print "== the headers that a proxy passes on";
+  List.iter
+    (fun h -> print "%s" (show (Headers.without_hop_by_hop h)))
+    [
+      [
+        ("Host", "a");
+        ("Connection", "close, X-One ,, host, Content-Length");
+        ("Content-Length", "3");
+        ("x-one", "1");
+        ("X-Two", "2");
+        ("connection", "x-three");
+        ("X-Three", "3");
+      ];
+      [
+        ("Keep-Alive", "timeout=5");
+        ("Proxy-Connection", "keep-alive");
+        ("TE", "trailers");
+        ("Trailer", "x");
+        ("Transfer-Encoding", "chunked");
+        ("Upgrade", "h2c");
+        ("Accept", "*/*");
+      ];
+    ]

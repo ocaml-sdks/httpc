@@ -3112,6 +3112,18 @@ let () =
               (S.response
                  ~headers:[ ("etag", "\"abc\""); ("vary", "Origin") ]
                  200 (String big_text))
+        | "/ranges" ->
+            return
+              (S.response
+                 ~headers:[ ("accept-ranges", "bytes") ]
+                 200 (String big_text))
+        | "/304" ->
+            return (S.response ~headers:[ ("etag", "W/\"a\"") ] 304 Empty)
+        | "/304-notransform" ->
+            return
+              (S.response
+                 ~headers:[ ("cache-control", "no-transform") ]
+                 304 Empty)
         | "/vary-star" ->
             return (S.response ~headers:[ ("vary", "*") ] 200 (String big_text))
         | "/stream" ->
@@ -3234,9 +3246,32 @@ let () =
     let* () =
       inspect "content-range" ~headers:[ ("Accept-Encoding", "gzip") ] "/range"
     in
-    inspect "no-transform"
-      ~headers:[ ("Accept-Encoding", "gzip") ]
-      "/notransform"
+    let* () =
+      inspect "no-transform"
+        ~headers:[ ("Accept-Encoding", "gzip") ]
+        "/notransform"
+    in
+    let* () = inspect "304" ~headers:[ ("Accept-Encoding", "gzip") ] "/304" in
+    let* () = inspect "304, no-transform" "/304-notransform" in
+    let ranges headers =
+      let* res =
+        Client.send client ~headers `GET "http://example.test/ranges"
+      in
+      match res with
+      | Error e ->
+          print "%s ranges: error %s" proto_label (kind e);
+          return ()
+      | Ok resp ->
+          let* _ = Client.Body.to_string resp.body in
+          print "%s ranges: ce=%s accept-ranges=%s" proto_label
+            (Option.value
+               (get_hdr resp.headers "content-encoding")
+               ~default:"-")
+            (Option.value (get_hdr resp.headers "accept-ranges") ~default:"-");
+          return ()
+    in
+    let* () = ranges [ ("Accept-Encoding", "gzip") ] in
+    ranges [ ("Accept-Encoding", "identity") ]
   in
   test "response compression (HTTP/1.1)" ~protocols:[ `Http1 ] comp_handler
     (fun client _ -> check_comp client "h1");
@@ -4863,3 +4898,59 @@ let () =
   show "of_stream" (S.Body.of_stream (fun () -> return (Ok None)));
   S.close server;
   Vrun.settle ()
+
+(* A function for one response, before the one for them all. *)
+let () =
+  print "== on_sent";
+  Vrun.reset ();
+  let show who (s : Httpd.Server.sent) =
+    print "  %s: %d, %d bytes, complete: %b" who s.status s.bytes s.complete
+  in
+  let handler (r : S.request) =
+    let respond ?headers status body =
+      return (S.response ?headers ~on_sent:(show "on_sent") status body)
+    in
+    match r.target with
+    | "/string" -> respond 200 (String "hello")
+    | "/raises" ->
+        return
+          (S.response ~on_sent:(fun _ -> failwith "on_sent") 200 (String "x"))
+    | "/bad-header" -> respond ~headers:[ ("a b", "c") ] 200 (String "hello")
+    | "/interim" -> respond 103 Empty
+    | "/cut" ->
+        let n = ref 0 in
+        respond 200
+          (S.stream (fun () ->
+               incr n;
+               if !n = 1 then return (Some "abc") else failwith "cut"))
+    | "/left" ->
+        let* () = sleep 5. in
+        respond 200 (String "late")
+    | _ -> return (S.response 404 Empty)
+  in
+  let on_error _ e _ = print "  error: %s" (Printexc.to_string e) in
+  let run server paths =
+    Vrun.run (fun () ->
+        let rec go = function
+          | [] -> return ()
+          | path :: rest ->
+              print "%s" path;
+              let s, up = raw_connect server in
+              let* () =
+                Vrun.write s [ "GET " ^ path ^ " HTTP/1.1\r\nHost: a\r\n\r\n" ]
+              in
+              let* () = sleep 1. in
+              up.eof <- true;
+              if path = "/left" then Vrun.close s;
+              let* () = sleep 10. in
+              go rest
+        in
+        go paths);
+    S.close server;
+    Vrun.settle ()
+  in
+  run
+    (S.create () ~on_error ~on_response:(fun _ -> show "on_response") handler)
+    [ "/string"; "/raises"; "/bad-header"; "/interim"; "/cut"; "/left"; "/no" ];
+  print "without on_response";
+  run (S.create () ~on_error handler) [ "/string"; "/no" ]

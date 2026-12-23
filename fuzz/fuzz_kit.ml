@@ -291,6 +291,31 @@ let check input =
       abort "Secure cookie overwritten by http://: %s"
         (Option.value other ~default:"None"));
 
+  (* 10b. Conditions and ranges *)
+  List.iter
+    (fun length ->
+      match Range.parse ~length input with
+      | `Full | `Unsatisfiable -> ()
+      | `Partial r ->
+          if not (0L <= r.first && r.first <= r.last && r.last < length) then
+            abort "Range.parse out of bounds for %S" input)
+    [ 0L; 1L; 100L; Int64.max_int ];
+  List.iter
+    (fun name ->
+      let headers = [ (name, input) ] in
+      let etag = "\"v1\"" in
+      ignore (Conditional.if_range ~etag ~last_modified:0. headers : bool);
+      match Conditional.check ~etag ~last_modified:0. `PUT headers with
+      | `Not_modified -> abort "304 for a PUT, with %s: %S" name input
+      | `Proceed | `Precondition_failed -> ())
+    [ "If-Match"; "If-None-Match"; "If-Unmodified-Since"; "If-Range" ];
+  let passed =
+    Headers.without_hop_by_hop
+      [ ("Connection", input); ("Host", "a"); ("Content-Length", "0") ]
+  in
+  if passed <> [ ("Host", "a"); ("Content-Length", "0") ] then
+    abort "Headers.without_hop_by_hop with Connection: %S" input;
+
   (* 11. Redirect safety invariants *)
   let req : string Redirect.request =
     {

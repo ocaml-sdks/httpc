@@ -1130,7 +1130,9 @@ its two system calls add up when a handler only waits for a small file.
 gone when it is complete, the client's windows hold none of it back, and
 the writer has nothing left to write. Its count of bytes is of those that
 the system took, as no more is known. The server looks when the writer is
-idle, so that nothing is counted for each write.
+idle, so that nothing is counted for each write. A response's own `on_sent`
+is called with it: a program that logs its own values has them there, while
+`on_response` only has the request.
 
 A request carries a `Context`, values under typed keys, so that a
 middleware can tell the handler what it found, such as the user. A header

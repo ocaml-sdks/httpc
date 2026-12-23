@@ -375,6 +375,12 @@ let target_cases =
       (get ~extra:[ (":authority", "a/b?c") ] "/");
     t "a user in host" "RFC 9112 §3.2: uri-host [:port]"
       (get ~extra:[ ("host", "user@a.test") ] "/");
+    t "a port too large in :authority" "RFC 3986 §3.2.3: a port"
+      (get ~extra:[ (":authority", "a.test:99999") ] "/");
+    t "an IPv6 address in :authority" "RFC 3986 §3.2.2: in brackets"
+      (get ~extra:[ (":authority", "[2001:db8::1]:443") ] "/");
+    t "a control character in a value" "RFC 9110 §5.5: none in a value"
+      (get ~extra:[ ("x-a", "a\x01b") ] "/");
     t "CONNECT, the target is the :authority"
       "RFC 9113 §8.5: :authority is the target"
       (headers_frame ~end_stream:true ~stream:1

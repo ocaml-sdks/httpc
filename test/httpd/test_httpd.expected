@@ -473,6 +473,10 @@ h1 204: 204 ce=- vary="-" etag=- len=0 matches=true
 h1 already-encoded: 200 ce=br vary="-" etag=- len=576 matches=true
 h1 content-range: 206 ce=- vary="-" etag=- len=576 matches=true
 h1 no-transform: 200 ce=- vary="-" etag=- len=576 matches=true
+h1 304: 304 ce=- vary="Accept-Encoding" etag=W/"a" len=0 matches=true
+h1 304, no-transform: 304 ce=- vary="-" etag=- len=0 matches=true
+h1 ranges: ce=gzip accept-ranges=-
+h1 ranges: ce=- accept-ranges=bytes
 client connections: 1, server connections: 1
 == response compression (HTTP/2)
 h2 gzip-decompressed: 200 ce=- vary="Origin, Accept-Encoding" etag=W/"abc" len=576 matches=true
@@ -492,6 +496,10 @@ h2 204: 204 ce=- vary="-" etag=- len=0 matches=true
 h2 already-encoded: 200 ce=br vary="-" etag=- len=576 matches=true
 h2 content-range: 206 ce=- vary="-" etag=- len=576 matches=true
 h2 no-transform: 200 ce=- vary="-" etag=- len=576 matches=true
+h2 304: 304 ce=- vary="Accept-Encoding" etag=W/"a" len=0 matches=true
+h2 304, no-transform: 304 ce=- vary="-" etag=- len=0 matches=true
+h2 ranges: ce=gzip accept-ranges=-
+h2 ranges: ce=- accept-ranges=bytes
 client connections: 1, server connections: 1
 == Body.set_limit (HTTP/1.1)
   h1 exact10: 200 ok:10
@@ -960,3 +968,31 @@ empty: true
 of_string, nothing: true
 of_string: false
 of_stream: false
+== on_sent
+/string
+  on_sent: 200, 5 bytes, complete: true
+  on_response: 200, 5 bytes, complete: true
+/raises
+  error: Failure("on_sent")
+  on_response: 200, 1 bytes, complete: true
+/bad-header
+  error: Invalid_argument("Httpd: invalid header name \"a b\"")
+  on_sent: 500, 0 bytes, complete: true
+  on_response: 500, 0 bytes, complete: true
+/interim
+  error: Invalid_argument("Httpd.Server: the interim status 103 as a response")
+  on_sent: 500, 0 bytes, complete: true
+  on_response: 500, 0 bytes, complete: true
+/cut
+  error: Failure("cut")
+  on_sent: 200, 3 bytes, complete: false
+  on_response: 200, 3 bytes, complete: false
+/left
+  on_sent: 200, 0 bytes, complete: false
+  on_response: 200, 0 bytes, complete: false
+/no
+  on_response: 404, 0 bytes, complete: true
+without on_response
+/string
+  on_sent: 200, 5 bytes, complete: true
+/no

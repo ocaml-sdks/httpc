@@ -664,6 +664,8 @@ let () =
             done;
             sleep 0.001)
       in
+      (* 431, after the first response. *)
+      let* () = sleep 40. in
       print "connections: %d" (connections c);
       return ())
 
@@ -1103,8 +1105,13 @@ let () =
     let up = pipe () and down = pipe () in
     let started = Option.map (fun d -> Vrun.now () -. d) started in
     Vrun.spawn () (fun () ->
-        S.serve_tls ?started server ~protocol:`Http1
-          { server = Server.raw ignore; closed = false; link = Some (up, down) });
+        let socket : Vrun.socket =
+          { server = Server.raw ignore; closed = false; link = Some (up, down) }
+        in
+        S.accept server
+          ~close:(fun () -> Vrun.close socket)
+          (fun place ->
+            S.serve_tls ?started ~place server ~protocol:`Http1 socket));
     Vrun.run ~max_time:1e6 (fun () ->
         Buffer.add_string up.data "GET / HTTP/1.1\r\n";
         let* () = sleep 1.9 in

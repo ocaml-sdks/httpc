@@ -229,7 +229,14 @@ control frames or cancel too many requests.
 An exception in a handler gives the client a 500, and is written to the
 standard error, unless you give an `on_error` function. An `on_refused`
 function gets the requests and the connections that the server turns
-away itself, which it does not report otherwise.
+away itself, and the clients that are too slow, which it does not report
+otherwise. For an access log, an `on_response` function gets the status of
+each response, the bytes sent, and whether all of it went.
+
+An `on_connection` function can refuse a connection before its TLS
+handshake, to limit those of each address for instance. Several servers,
+such as one for each certificate, can share a limit on connections, with
+`Httpd.Server.Pool`.
 
 A handler that waits for long, as with long polling, can learn that the
 client has left with `watch_client`.

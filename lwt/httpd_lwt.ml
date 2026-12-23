@@ -346,10 +346,14 @@ let seed_rng =
       | _ -> ()
       | exception _ -> Mirage_crypto_rng_unix.use_default ())
 
-let create ?tls ?config ?(on_error = default_on_error) ?on_refused handler =
+let create ?tls ?config ?(on_error = default_on_error) ?on_refused
+    ?on_connection ?on_response ?pool handler =
   ignore_sigpipe ();
   if tls <> None then seed_rng ();
-  let server = S.create ?tls ?config ~on_error ?on_refused () handler in
+  let server =
+    S.create ?tls ?config ~on_error ?on_refused ?on_connection ?on_response
+      ?pool () handler
+  in
   {
     server;
     on_error;
@@ -359,7 +363,8 @@ let create ?tls ?config ?(on_error = default_on_error) ?on_refused handler =
     closed = false;
   }
 
-let serve ?peer t fd = S.serve ?peer t.server (Runner.of_fd fd)
+let serve_next ?next ?peer t fd = S.serve ?next ?peer t.server (Runner.of_fd fd)
+let serve ?peer t fd = serve_next ?peer t fd
 
 let listen t sock =
   if t.closed || t.draining then Lwt.return ()
@@ -389,10 +394,7 @@ let listen t sock =
                     (* The next one once this one has its place. *)
                     let admitted, admit = Lwt.task () in
                     Lwt.async (fun () ->
-                        Lwt.bind (S.wait_for_room t.server) (fun () ->
-                            let served = serve ~peer t fd in
-                            Lwt.wakeup_later admit ();
-                            served));
+                        serve_next ~next:(Lwt.wakeup_later admit) ~peer t fd);
                     Lwt.bind admitted loop
               | `Again -> loop ()
               | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop

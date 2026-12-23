@@ -347,9 +347,21 @@ let decompress encoding s =
           r
       | exception (Zlib.Error _ | Invalid_argument _) -> None)
 
+(* What [on_response] said of each request, by its id. *)
+let reports : (int, Httpd.Server.sent) Hashtbl.t = Hashtbl.create 16
+
 (* A response that the client takes for whole. *)
 let check_response p ~status ~headers body =
   trace "response %d: %d, %d bytes" p.id status (String.length body);
+  (if p.calls > 0 && (Hashtbl.find conns p.conn).clean && not (fails_midway p)
+   then
+     match Hashtbl.find_opt reports p.id with
+     | None -> violation "request %d: not reported" p.id
+     | Some { status = status'; bytes; complete } ->
+         if status' <> status || bytes <> String.length body || not complete
+         then
+           violation "request %d: %d, %d bytes, reported as %d, %d, %b" p.id
+             status (String.length body) status' bytes complete);
   let id = List.assoc_opt "x-id" headers in
   (* The handler fails after the whole length that it announced. *)
   let all_sent =
@@ -1100,6 +1112,12 @@ let h2_client c =
                 check_response p ~status ~headers body)
           | _ ->
               trace "stream %d, request %d: no whole response" id p.id;
+              (match Hashtbl.find_opt reports p.id with
+              | Some { complete = true; bytes; _ }
+                when not (c.left || c.conn.stopped_reading) ->
+                  violation "request %d: reported complete, %d bytes, of %d"
+                    p.id bytes (Buffer.length s.data)
+              | _ -> ());
               if c.conn.clean && (not !stopping) && not (fails_midway p) then
                 violation "stream %d, request %d: no whole response" id p.id
               else if
@@ -1201,11 +1219,34 @@ let run_seed seed =
   let flood = chance 0.03 in
   (* As a driver's [listen] does: connections wait for room. *)
   let waits = (not flood) && chance 0.5 in
+  Hashtbl.reset reports;
+  let open_ = ref 0 and calls = ref 0 and reported = ref 0 in
   let server =
     S.create ~config:cfg
       ~on_error:(fun _ e _ -> trace "on_error: %s" (Printexc.to_string e))
+      ~on_connection:(fun _ ->
+        incr open_;
+        let closed = ref false in
+        Httpd.Server.admit
+          ~on_close:(fun () ->
+            if !closed then violation "a connection closed twice";
+            closed := true;
+            decr open_)
+          ())
+      ~on_response:(fun r sent ->
+        incr reported;
+        match List.assoc_opt "x-id" r.headers with
+        | Some id when id <> "0" ->
+            let id = int_of_string id in
+            if Hashtbl.mem reports id then
+              violation "request %d: reported twice" id;
+            trace "sent %d: %d, %d bytes, %b" id sent.status sent.bytes
+              sent.complete;
+            Hashtbl.replace reports id sent
+        | _ -> ())
       ()
       (fun r ->
+        incr calls;
         if List.assoc_opt "x-id" r.headers = Some "0" then (
           incr flood_calls;
           return (S.response 204 Empty))
@@ -1273,8 +1314,8 @@ let run_seed seed =
                (Buffer.length up.data))
          else on_close s);
     Vrun.spawn () (fun () ->
-        let* () = if waits then S.wait_for_room server else return () in
-        S.serve server theirs);
+        if waits then S.serve server theirs ~next:ignore
+        else S.serve server theirs);
     if refused then (
       let* () = sleep 0.001 in
       if not up.gone then violation "connection %d: not refused" n;
@@ -1361,6 +1402,9 @@ let run_seed seed =
   wait ();
   if S.connections server > 0 then
     violation "%d connections left" (S.connections server);
+  if !open_ <> 0 then violation "%d connections not told closed" !open_;
+  if !calls <> !reported then
+    violation "%d requests handled, %d reported" !calls !reported;
   Hashtbl.iter
     (fun n (conn : conn) ->
       if conn.handlers > 0 then

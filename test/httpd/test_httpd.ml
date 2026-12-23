@@ -1459,6 +1459,9 @@ let () =
   let dc = Httpd.Server.default_config in
   check_invalid "max_connections=0" { dc with max_connections = 0 };
   check_invalid "min_data_rate=-1" { dc with min_data_rate = -1 };
+  check_invalid "max_target=0" { dc with max_target = 0 };
+  check_invalid "max_headers=1023" { dc with max_headers = 1023 };
+  check_invalid "max_headers=2 MiB" { dc with max_headers = 2097152 };
   check_invalid "header_timeout=0" { dc with header_timeout = 0. };
   check_invalid "header_timeout=-1" { dc with header_timeout = -1. };
   check_invalid "header_timeout=nan" { dc with header_timeout = Float.nan };
@@ -3936,6 +3939,7 @@ let () =
         print "  %s: %d, method %s, target %s" peer status (show meth)
           (show target)
     | Refused_connection why -> print "  %s: %s" peer why
+    | Slow_client _ -> print "  %s: too slow" peer
   in
   let handler (r : S.request) =
     print "  handler: %s" r.target;
@@ -4082,11 +4086,9 @@ let listen_on server =
         busy := true;
         held := rest;
         Vrun.spawn () (fun () ->
-            let* () = S.wait_for_room server in
-            Vrun.spawn () (fun () -> S.serve server socket);
-            busy := false;
-            next ();
-            return ())
+            S.serve server socket ~next:(fun () ->
+                busy := false;
+                next ()))
     | _ -> ()
   in
   Vrun.hosts :=
@@ -4419,3 +4421,360 @@ let () =
           download server ~h2 10_000);
       Vrun.settle ())
     [ (false, 0); (false, 5000); (true, 0); (true, 5000) ]
+
+(* {1 Raw clients, and what the server says of them} *)
+
+let pipe () : Vrun.pipe = { data = Buffer.create 10; eof = false; gone = false }
+
+let sock link : Vrun.socket =
+  { server = Server.raw ignore; closed = false; link = Some link }
+
+let raw_connect ?peer server =
+  let up = pipe () and down = pipe () in
+  Vrun.spawn () (fun () -> S.serve ?peer server (sock (up, down)));
+  (sock (down, up), up)
+
+(* What comes until the end, or for [d] seconds. *)
+let raw_read ?(d = 1.) s =
+  let buf = Bigstringaf.create 65536 in
+  let got = Buffer.create 100 and over = ref false in
+  Vrun.spawn () (fun () ->
+      let rec loop () =
+        let* n = Vrun.read s buf ~off:0 ~len:65536 in
+        if n = 0 then (
+          over := true;
+          return ())
+        else (
+          Buffer.add_string got (Bigstringaf.substring buf ~off:0 ~len:n);
+          loop ())
+      in
+      loop ());
+  let* () = sleep d in
+  return (Buffer.contents got, !over)
+
+let first_line s =
+  match String.index_opt s '\r' with Some i -> String.sub s 0 i | None -> s
+
+let show = function None -> "?" | Some s -> s
+
+let print_refusal _ = function
+  | Httpd.Server.Refused_request { status; meth; target } ->
+      print "  refused: %d %s %s" status (show meth) (show target)
+  | Refused_connection why -> print "  refused: %s" why
+  | Slow_client { during; meth; target } ->
+      print "  slow: %s %s %s"
+        (match during with
+        | `Handshake -> "handshake"
+        | `Headers -> "headers"
+        | `Body -> "body"
+        | `Response -> "response")
+        (show meth) (show target)
+
+let print_sent (r : S.request) (s : Httpd.Server.sent) =
+  print "  sent: %s: %d, %d bytes, complete: %b" r.target s.status s.bytes
+    s.complete
+
+let on_error _ e _ = print "  error: %s" (Printexc.to_string e)
+
+(* The limits on the head of a request. *)
+let () =
+  print "== heads too large";
+  Vrun.reset ();
+  let config =
+    { Httpd.Server.default_config with max_target = 100; max_headers = 2000 }
+  in
+  let server =
+    S.create ~config ~on_refused:print_refusal ~on_response:print_sent ()
+      (fun r ->
+        print "  handler: %d bytes of target" (String.length r.target);
+        return (S.response 200 (String "ok")))
+  in
+  let ask name data =
+    let s, up = raw_connect server in
+    let* () = Vrun.write s data in
+    let* got, over = raw_read s in
+    print "%s: %s, closed: %b" name (first_line got) over;
+    up.eof <- true;
+    return ()
+  in
+  let get ?(meth = "GET") n h =
+    Printf.sprintf "%s /%s HTTP/1.1\r\nHost: a\r\nX: %s\r\n\r\n" meth
+      (String.make (n - 1) 't')
+      (String.make h 'h')
+  in
+  Vrun.run (fun () ->
+      let* () = ask "a target that fits" [ get 100 1 ] in
+      let* () = ask "a target too long" [ get 101 1 ] in
+      let* () = ask "a target and a head too long" [ get 3000 1 ] in
+      let* () =
+        ask "a target without an end" [ "GET /" ^ String.make 3000 't' ]
+      in
+      let* () = ask "headers that fit" [ get 1 1900 ] in
+      let* () = ask "headers too large" [ get 1 2000 ] in
+      let* () = ask "HEAD" [ get ~meth:"HEAD" 1 2000 ] in
+      let* () =
+        ask "headers without an end"
+          [ "GET / HTTP/1.1\r\nX: "; String.make 60_000 'h' ]
+      in
+      let* () = ask "not HTTP" [ String.make 5000 'z' ] in
+      let s, _ = raw_connect server in
+      let* () = Vrun.write s [ get 1 1; get 1 2000 ] in
+      let* got, over = raw_read s in
+      let count = ref 0 in
+      String.iteri
+        (fun i _ ->
+          if i + 9 <= String.length got && String.sub got i 9 = "HTTP/1.1 " then (
+            incr count;
+            print "  response %d: %s" !count (String.sub got (i + 9) 3)))
+        got;
+      print "two requests, closed: %b" over;
+      return ());
+  S.close server;
+  Vrun.settle ();
+  test "a target too long, HTTP/2" ~protocols:[ `Http2_cleartext ] ~config
+    (fun _ -> return (S.response 200 (String "ok")))
+    (fun client _ ->
+      let* () =
+        fetch client (request ("http://example.test/" ^ String.make 100 't'))
+      in
+      fetch client (request "http://example.test/"))
+
+(* Slow clients: what [on_refused] says. *)
+let () =
+  print "== slow clients";
+  Vrun.reset ();
+  let server =
+    S.create ~on_refused:print_refusal ~on_response:print_sent ~on_error ()
+      (fun r ->
+        if r.meth = `POST then
+          let* b = S.Body.to_string r.body in
+          return
+            (S.response (match b with Ok _ -> 200 | Error _ -> 408) Empty)
+        else return (S.response 200 (String (String.make 1_000_000 'x'))))
+  in
+  let ask name data =
+    print "%s" name;
+    let s, up = raw_connect server in
+    let* () = if data = [] then return () else Vrun.write s data in
+    let* () = sleep 100. in
+    up.eof <- true;
+    return ()
+  in
+  Vrun.run (fun () ->
+      let* () = ask "nothing" [] in
+      let* () = ask "half a head" [ "GET / HT" ] in
+      let* () = ask "half a preface" [ "PRI * HT" ] in
+      let* () =
+        ask "HTTP/2, and no request"
+          [
+            "PRI * HTTP/2.0\r\n\
+             \r\n\
+             SM\r\n\
+             \r\n\
+             \x00\x00\x00\x04\x00\x00\x00\x00\x00";
+          ]
+      in
+      let* () =
+        ask "half a body"
+          [ "POST /up HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc" ]
+      in
+      let* () =
+        ask "a response not read" [ "GET /down HTTP/1.1\r\nHost: a\r\n\r\n" ]
+      in
+      ask "a response not read, HTTP/2"
+        [
+          "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+          "\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+          "\x00\x00\x03\x01\x05\x00\x00\x00\x01\x82\x84\x86";
+        ]);
+  S.close server;
+  Vrun.settle ();
+  print "connections: %d" (S.connections server)
+
+(* What [on_response] says. *)
+let () =
+  let handler (r : S.request) =
+    match r.target with
+    | "/string" -> return (S.response 200 (String "hello"))
+    | "/large" -> return (S.response 200 (String (String.make 300_000 'x')))
+    | "/empty" -> return (S.response 204 Empty)
+    | "/trailers" ->
+        return
+          (S.response 200 (String "hello") ~trailers:(fun () ->
+               return [ ("x", "y") ]))
+    | "/stream" ->
+        let n = ref 0 in
+        return
+          (S.response 200
+             (S.stream (fun () ->
+                  incr n;
+                  let* () = S.Io.sleep r 1. in
+                  return (if !n > 5 then None else Some "piece"))))
+    | "/midway" ->
+        let n = ref 0 in
+        return
+          (S.response 200
+             (S.stream (fun () ->
+                  incr n;
+                  if !n > 2 then failwith "midway";
+                  let* () = S.Io.sleep r 1. in
+                  return (Some "piece"))))
+    | "/fails" -> failwith "fails"
+    | "/invalid" ->
+        return (S.response 200 ~headers:[ ("a b", "") ] (String "hello"))
+    | "/slow" ->
+        let* () = S.Io.sleep r 10. in
+        return (S.response 200 (String "hello"))
+    | _ -> return (S.response 404 (String "no"))
+  in
+  List.iter
+    (fun (name, protocols) ->
+      print "== on_response, %s" name;
+      Vrun.reset ();
+      let server = S.create ~on_response:print_sent ~on_error () handler in
+      serve server;
+      let client =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with protocols }
+          ()
+      in
+      Vrun.run (fun () ->
+          let get ?(meth = `GET) path =
+            let* _ =
+              Client.request client meth ("http://example.test" ^ path)
+            in
+            sleep 0.1
+          in
+          let* () = get "/string" in
+          let* () = get "/large" in
+          let* () = get "/empty" in
+          let* () = get "/trailers" in
+          let* () = get "/stream" in
+          let* () = get "/midway" in
+          let* () = get "/fails" in
+          let* () = get "/invalid" in
+          let* () = get ~meth:`HEAD "/large" in
+          (* The client leaves in the middle, then before the response. *)
+          let* r = Client.send client `GET "http://example.test/stream" in
+          let* () =
+            match r with
+            | Ok r ->
+                let* _ = Client.Body.next r.body in
+                let* () = sleep 1.5 in
+                Client.Body.abort r.body;
+                sleep 5.
+            | Error _ -> return ()
+          in
+          let* _ =
+            Client.request client ~attempt_timeout:2. `GET
+              "http://example.test/slow"
+          in
+          sleep 20.);
+      S.close server;
+      Client.close client;
+      Vrun.settle ())
+    [ ("HTTP/1.1", [ `Http1 ]); ("HTTP/2", [ `Http2_cleartext ]) ]
+
+(* [on_connection]. *)
+let () =
+  print "== on_connection";
+  Vrun.reset ();
+  let who : string Httpd.Server.Context.key = Httpd.Server.Context.key () in
+  let on_connection = function
+    | Some (Unix.ADDR_UNIX name) ->
+        print "  %s connects" name;
+        if name = "raises" then failwith "raises"
+        else if name = "bad" then Httpd.Server.Refuse
+        else
+          Httpd.Server.admit
+            ~context:Httpd.Server.Context.(add who name empty)
+            ~on_close:(fun () ->
+              print "  %s closes" name;
+              if name = "b" then failwith "on_close")
+            ()
+    | _ -> Httpd.Server.admit ()
+  in
+  let config = { Httpd.Server.default_config with max_connections = 2 } in
+  let server =
+    S.create ~config ~on_connection ~on_error () (fun r ->
+        let* () = S.Io.sleep r 0.1 in
+        return
+          (S.response 200
+             (String (show (Httpd.Server.Context.find who r.context)))))
+  in
+  Vrun.run (fun () ->
+      let connect name =
+        let s, up = raw_connect ~peer:(Unix.ADDR_UNIX name) server in
+        let* () = Vrun.write s [ "GET / HTTP/1.1\r\nHost: a\r\n\r\n" ] in
+        let* got, over = raw_read s in
+        let n = String.length got in
+        print "%s: %s, closed: %b, connections: %d" name
+          (String.sub got (max 0 (n - 1)) (min n 1))
+          over (S.connections server);
+        return up
+      in
+      let* a = connect "a" in
+      let* _ = connect "bad" in
+      let* _ = connect "raises" in
+      let* b = connect "b" in
+      let* _ = connect "c" in
+      a.eof <- true;
+      let* () = sleep 1. in
+      b.eof <- true;
+      let* () = sleep 1. in
+      print "connections: %d" (S.connections server);
+      let* _ = connect "d" in
+      let* () = S.drain server in
+      print "drained, connections: %d" (S.connections server);
+      return ())
+
+(* Servers that share a pool. *)
+let () =
+  print "== a pool for two servers";
+  Vrun.reset ();
+  let pool = Httpd.Server.Pool.create ~max_connections:2 () in
+  let make () =
+    S.create ~pool () (fun r ->
+        let* () = if r.target = "/slow" then S.Io.sleep r 10. else return () in
+        return (S.response 200 Empty))
+  in
+  let s1 = make () and s2 = make () in
+  let state what =
+    print "%.1f s: %s: %d + %d = %d" (Vrun.now ()) what (S.connections s1)
+      (S.connections s2)
+      (Httpd.Server.Pool.connections pool)
+  in
+  Vrun.run (fun () ->
+      let connect name server path =
+        let up = pipe () and down = pipe () in
+        Vrun.spawn () (fun () ->
+            S.serve server
+              ~next:(fun () -> state (name ^ " has its place"))
+              (sock (up, down)));
+        Buffer.add_string up.data
+          (Printf.sprintf "GET %s HTTP/1.1\r\nHost: a\r\n\r\n" path);
+        up
+      in
+      let _ = connect "a" s1 "/" in
+      let* () = sleep 2. in
+      let _ = connect "b" s2 "/slow" in
+      let* () = sleep 2. in
+      (* a, idle on the other server, leaves. *)
+      let _ = connect "c" s2 "/slow" in
+      let* () = sleep 1. in
+      let _ = connect "d" s1 "/slow" in
+      let _ = connect "e" s2 "/slow" in
+      let* () = sleep 1. in
+      state "d and e wait";
+      (* e's server closes: d goes on alone. *)
+      S.close s2;
+      let* () = sleep 2. in
+      state "after close";
+      Httpd.Server.Pool.set_max_connections pool 1;
+      let _ = connect "f" s1 "/" in
+      let* () = sleep 20. in
+      state "at the end";
+      return ());
+  S.close s1;
+  Vrun.settle ();
+  state "closed"

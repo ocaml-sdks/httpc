@@ -735,9 +735,12 @@ let run input =
       Vrun.spawn () (fun () ->
           let* () =
             if use_serve_tls then
-              S.serve_tls server
-                ~protocol:(if h2 then `Http2 else `Http1)
-                srv_sock
+              S.accept server
+                ~close:(fun () -> Vrun.close srv_sock)
+                (fun place ->
+                  S.serve_tls ~place server
+                    ~protocol:(if h2 then `Http2 else `Http1)
+                    srv_sock)
             else S.serve server srv_sock
           in
           decr active_serves;

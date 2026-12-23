@@ -77,6 +77,9 @@ val create :
   ?config:Httpd.Server.config ->
   ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
   ?on_refused:(Unix.sockaddr option -> Httpd.Server.refusal -> unit) ->
+  ?on_connection:(Unix.sockaddr option -> Httpd.Server.admission) ->
+  ?on_response:(request -> Httpd.Server.sent -> unit) ->
+  ?pool:Httpd.Server.Pool.t ->
   sw:Eio.Switch.t ->
   clock:_ Eio.Time.clock ->
   handler ->
@@ -95,7 +98,16 @@ val create :
       exception to the standard error.
     - [on_refused] is called when the server turns away a request or a
       connection itself (see {!Httpd.Server.Make.create}). By default, it does
-      nothing. *)
+      nothing.
+    - [on_connection] is called for each connection, before its TLS handshake.
+      It can refuse it, give values to its requests, and learn when it closes
+      (see {!Httpd.Server.Make.create}).
+    - [on_response] is called for each request, when its response has gone, or
+      when it was cut, for an access log for instance (see
+      {!Httpd.Server.Make.create}).
+    - [pool] is a limit on connections that several servers share
+      ({!Httpd.Server.Pool}). By default, the server has its own,
+      [config.max_connections]. *)
 
 val serve : ?peer:Unix.sockaddr -> t -> _ Eio.Flow.two_way -> unit
 (** Serves a single connection on an already-accepted flow until it closes,

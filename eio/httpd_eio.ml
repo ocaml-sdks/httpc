@@ -388,12 +388,13 @@ let seed_rng =
             | exception _ -> Mirage_crypto_rng_unix.use_default ());
             seeded := true))
 
-let create ?tls ?config ?(on_error = default_on_error) ?on_refused ~sw ~clock
-    handler =
+let create ?tls ?config ?(on_error = default_on_error) ?on_refused
+    ?on_connection ?on_response ?pool ~sw ~clock handler =
   if tls <> None then seed_rng ();
   let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
   let server =
-    S.create ?tls ?config ~on_error ?on_refused { Runner.sw; clock } handler
+    S.create ?tls ?config ~on_error ?on_refused ?on_connection ?on_response
+      ?pool { Runner.sw; clock } handler
   in
   {
     server;
@@ -406,8 +407,10 @@ let create ?tls ?config ?(on_error = default_on_error) ?on_refused ~sw ~clock
     closed = false;
   }
 
-let serve ?peer t flow =
-  S.serve ?peer t.server (Runner.of_flow ~clock:t.clock flow)
+let serve_next ?next ?peer t flow =
+  S.serve ?next ?peer t.server (Runner.of_flow ~clock:t.clock flow)
+
+let serve ?peer t fd = serve_next ?peer t fd
 
 let listen t listening_socket =
   if t.closed || t.draining then ()
@@ -435,9 +438,8 @@ let listen t listening_socket =
                         Eio.Net.accept_fork ~sw:t.sw listening_socket
                           ~on_error:(fun e -> report t e)
                           (fun flow addr ->
-                            Fun.protect ~finally:(Eio.Promise.resolve admit)
-                              (fun () -> S.wait_for_room t.server);
-                            serve
+                            serve_next
+                              ~next:(Eio.Promise.resolve admit)
                               ~peer:(Eio_unix.Net.sockaddr_to_unix addr)
                               t flow);
                         (* The next one once this one has its place. *)

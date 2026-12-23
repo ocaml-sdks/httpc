@@ -81,7 +81,13 @@ extend them.
   control frames. `Body.set_limit` limits the size of a body.
   `min_data_rate` sets a least speed for clients.
 - Past `max_connections`, `listen` lets new connections wait, and the
-  server closes the unused one that is the oldest to make room.
+  server closes the unused one that is the oldest to make room. Servers
+  can share a limit (`Pool`).
+- `on_connection` can refuse a connection before its TLS handshake, give
+  values to its requests, and learn when it closes: for a limit for each
+  address, for instance.
+- `max_target` and `max_headers` limit the head of a request. Past them,
+  the server answers 414 or 431.
 - `set_config` changes the configuration of a running server.
 - One time limit for the TLS handshake and the headers of the first
   request together, and others for the next steps.
@@ -92,7 +98,10 @@ extend them.
   standard error by default.
 - `on_refused` gets the requests and the connections that the server
   turns away itself, such as malformed requests and failed TLS
-  handshakes.
+  handshakes, and the clients that it gives up on because they are too
+  slow.
+- `on_response` says what became of each response: its status, the bytes
+  sent, and whether all of it went. It is for access logs.
 - A request has the client's address (`peer`), the version of HTTP
   (`version`), and a `Context` where a
   middleware leaves data for the handler.

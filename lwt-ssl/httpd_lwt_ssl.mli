@@ -84,6 +84,9 @@ val create :
   ?config:Httpd.Server.config ->
   ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
   ?on_refused:(Unix.sockaddr option -> Httpd.Server.refusal -> unit) ->
+  ?on_connection:(Unix.sockaddr option -> Httpd.Server.admission) ->
+  ?on_response:(request -> Httpd.Server.sent -> unit) ->
+  ?pool:Httpd.Server.Pool.t ->
   handler ->
   t
 (** [create handler] makes a server that runs [handler] for each request.
@@ -101,6 +104,15 @@ val create :
     - [on_refused] is called when the server turns away a request or a
       connection itself (see {!Httpd.Server.Make.create}). By default, it does
       nothing.
+    - [on_connection] is called for each connection, before its TLS handshake.
+      It can refuse it, give values to its requests, and learn when it closes
+      (see {!Httpd.Server.Make.create}).
+    - [on_response] is called for each request, when its response has gone, or
+      when it was cut, for an access log for instance (see
+      {!Httpd.Server.Make.create}).
+    - [pool] is a limit on connections that several servers share
+      ({!Httpd.Server.Pool}). By default, the server has its own,
+      [config.max_connections].
 
     It also makes the program ignore [SIGPIPE]
     ({{!Httpd_lwt.ignore_sigpipe}[Httpd_lwt.ignore_sigpipe]}). Raises

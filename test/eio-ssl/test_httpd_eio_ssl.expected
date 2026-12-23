@@ -42,6 +42,7 @@ listen stopped
 200 http1 https=false peer=true /plain
 listen stopped
 == OpenSSL handshake header_timeout
+slow handshake, an address: true
 openssl handshake timeout: empty=true conns=0
 listen stopped
 == OpenSSL max_connections includes handshaking
@@ -49,6 +50,16 @@ while handshaking: conns=1
 the handshake that went nowhere gave its place
 200 http2 https=true peer=true /after
 listen stopped
+== a pool for two servers, on_connection and on_response
+200 http2 https=true peer=true /one
+200 http2 https=true peer=true /two
+connections: 0 and 1, 1 in the pool
+refused
+listen stopped
+listen stopped
+addresses known: true, connections: 2 opened, 2 closed
+/one: 200, 31 bytes, complete: true
+/two: 200, 31 bytes, complete: true
 == OpenSSL graceful drain cancels handshake and finishes HTTP/2
 200 http2 https=true peer=true slow-ok
 openssl drained: conns=0

@@ -1122,7 +1122,15 @@ the client has left. It is told apart whether the request has ended or
 the client's side has, since a client that ends its side may still want
 the response, and only the program knows how much an answer costs. The
 server reads ahead over HTTP/1.1 to see this, but not past a body that
-nobody has read, nor past the next request.
+nobody has read, nor past the next request. Without a `watch_client`, it
+starts after 0.1 second: such a read finds nothing most of the time, and
+its two system calls add up when a handler only waits for a small file.
+
+`on_response` is told what became of each response, once. A response has
+gone when it is complete, the client's windows hold none of it back, and
+the writer has nothing left to write. Its count of bytes is of those that
+the system took, as no more is known. The server looks when the writer is
+idle, so that nothing is counted for each write.
 
 A request carries a `Context`, values under typed keys, so that a
 middleware can tell the handler what it found, such as the user. A header
@@ -1187,8 +1195,8 @@ flood attacks; a client that goes over gets a GOAWAY with
 ENHANCE_YOUR_CALM, and is disconnected.
 
 The server takes at most `max_connections` connections at once. A
-driver holds the next one, already accepted, until there is room
-(`wait_for_room`), and the others wait in the system's queue: a client
+driver holds the next one, already accepted, until there is room, and the
+others wait in the system's queue: a client
 that waits a little is better off than one that is turned away.
 Meanwhile, the server closes the oldest connection that waits for a
 request. It is only done when another connection wants the place, and
@@ -1196,6 +1204,22 @@ spares those that have waited for less than a second: under load, those
 that have just been let in would go first otherwise, before their
 request is read. The handshakes of OpenSSL, which the drivers do, count
 too, and can be stopped in the same way.
+
+The limit is that of a `Pool`, which several servers can share: a program
+with a certificate for each port has a server for each, but one table of
+file descriptors. The pool is outside of the functor, so that servers of
+different drivers can have the same. It knows of each connection only
+since when it is unused, and how to close it.
+
+`on_connection` runs before a connection waits for its place, so that an
+address with too many connections does not hold up the others, and
+before the TLS handshake, which costs the server more than it does the
+client.
+
+Over HTTP/1.1, a head that is too large never reaches httpun. It gets a
+small request in its place, whose response is the 414 or the 431: httpun
+then writes it after the responses that come before, and closes the
+connection as it does after any other.
 
 `set_config` replaces the configuration, but each connection keeps the
 one it started with, except for `max_connections`: the timers of a

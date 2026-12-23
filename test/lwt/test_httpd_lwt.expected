@@ -55,6 +55,16 @@ the other waits: true, conns=1
 200 http1 https=false /excess
 200 http1 https=false /after
 listen stopped
+== a pool for two servers, on_connection and on_response
+200 http1 https=false /one
+200 http1 https=false /two
+connections: 0 and 1, 1 in the pool
+refused
+listen stopped
+listen stopped
+addresses known: true, connections: 2 opened, 2 closed
+/one: 200, 22 bytes, complete: true
+/two: 200, 22 bytes, complete: true
 == upgrade ws:// (cleartext)
 accept=lwt-ok first=hi reply=echo:hello conns=0
 listen stopped

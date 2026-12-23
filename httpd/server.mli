@@ -137,10 +137,9 @@
 
     {2 Size of the headers}
 
-    The request line and the headers may take up to 1 MiB over HTTP/1.1. Past
-    that, the connection closes without a response. Over HTTP/2, the limit is
-    256 KiB once decompressed ([SETTINGS_MAX_HEADER_LIST_SIZE]), and a larger
-    request gets a [431] response.
+    [max_target] and [max_headers] of {!config} limit the target and the headers
+    of a request. Past them, the server answers 414 or 431 itself, and
+    [on_refused] is told.
 
     The number of headers has no limit of its own. {!Navette_kit.Headers.get}
     searches the whole list, so a handler that looks up many names in a request
@@ -178,7 +177,7 @@
     for another (see [max_connections]). But a client that keeps enough requests
     in progress leaves no room for the others. If your server is open to the
     Internet, put a proxy in front of it, or limit the number of connections
-    from each address.
+    from each address, with [on_connection] (see {!Make.create}).
 
     {1 How connections close}
 
@@ -272,7 +271,20 @@ type config = {
           TLS handshake has lasted as long. If all are busy, the new ones wait.
 
           [serve], which gets a connection that the program accepted, closes it
-          at once if there is no room. *)
+          at once if there is no room.
+
+          A server created with a {!Pool} has the limit of the pool instead, and
+          ignores this one. *)
+  max_target : int;
+      (** The longest target of a request, in bytes: 32 KiB by default. Past
+          that, the server answers 414 without calling the handler. *)
+  max_headers : int;
+      (** The largest headers of a request, in bytes: 256 KiB by default, and
+          from 1 KiB to 1 MiB. Past that, the server answers 431 without calling
+          the handler. Over HTTP/1.1, this counts the request's line too, and
+          the connection then closes. Over HTTP/2, it counts what the headers
+          take once decompressed, and 32 bytes more for each, as the protocol
+          does (RFC 9113 §6.5.2). *)
   header_timeout : float;
       (** Seconds that a client has to complete the TLS handshake and send the
           headers of its first request, together. For the next requests, this is
@@ -379,6 +391,34 @@ type refusal =
           TLS handshake failed, a request's headers were too large, or there
           were too many HTTP/2 control frames, for instance. The text says
           why. *)
+  | Slow_client of {
+      during : [ `Handshake | `Headers | `Body | `Response ];
+      meth : string option;
+      target : string option;
+    }
+      (** The server gave up on a client that was too slow: one of the timeouts
+          of {!config} passed, or the client went under [min_data_rate]. It was
+          waiting for the TLS handshake, the headers of a request, a piece of
+          its body that the handler asked for, or for the client to take the
+          response. The method and the target are those of the request, if the
+          server knows which.
+
+          A client that sent nothing of a request is not one of these, except
+          during the handshake: browsers open connections that they may not use.
+          Nor is a connection closed to make room for another. *)
+
+type sent = {
+  status : int;
+  bytes : int;
+      (** The bytes of the body that the system took, compressed if the server
+          compressed them. Neither the headers nor what HTTP adds around the
+          body count. If the response was cut, some of the last ones may be
+          missing from the count. *)
+  complete : bool;
+      (** Whether all of the response went. It can still be lost on its way:
+          only an answer of the client's could tell. *)
+}
+(** What became of a response. *)
 
 type encoder_stream = {
   feed : string -> string option;
@@ -437,6 +477,67 @@ module Context : sig
 
   val add : 'a key -> 'a -> t -> t
   (** Adds a value, in place of the one that the key had, if any. *)
+end
+
+(** What to do with a connection, which [on_connection] says. For instance, at
+    most 10 connections for each address:
+
+    {[
+      let counts = Hashtbl.create 100
+
+      let on_connection = function
+        | Some (Unix.ADDR_INET (address, _)) ->
+            let count () =
+              Option.value (Hashtbl.find_opt counts address) ~default:0
+            in
+            if count () >= 10 then Httpd.Server.Refuse
+            else (
+              Hashtbl.replace counts address (count () + 1);
+              Httpd.Server.admit ()
+                ~on_close:(fun () ->
+                  if count () > 1 then
+                    Hashtbl.replace counts address (count () - 1)
+                  else Hashtbl.remove counts address))
+        | _ -> Httpd.Server.admit ()
+    ]} *)
+type admission =
+  | Refuse  (** Close it at once. *)
+  | Admit of { context : Context.t; on_close : unit -> unit }
+      (** Serve it. Each of its requests starts with [context]. [on_close] is
+          called once, when it has closed, even if it was never served. *)
+
+val admit : ?context:Context.t -> ?on_close:(unit -> unit) -> unit -> admission
+(** [Admit], by default with an empty context and nothing to do at the end. *)
+
+(** A limit on connections that several servers share, such as those of a
+    program that listens on several ports with a certificate for each: it is the
+    program that runs out of file descriptors. To make room, the pool closes the
+    unused connection that has waited the longest among those of all the
+    servers, as [max_connections] of {!config} explains.
+
+    {[
+      let pool = Httpd.Server.Pool.create ~max_connections:1000 () in
+      let site1 = Httpd_lwt_ssl.create ~pool ~context:context1 handler in
+      let site2 = Httpd_lwt_ssl.create ~pool ~context:context2 handler in
+      ...
+    ]}
+
+    The servers may come from different drivers for the same library, such as
+    [Httpd_lwt] and [Httpd_lwt_ssl]. With Eio, they must all run in the same
+    domain. *)
+module Pool : sig
+  type t
+
+  val create : max_connections:int -> unit -> t
+  (** Raises [Invalid_argument] if [max_connections] is smaller than 1. *)
+
+  val connections : t -> int
+  (** The connections of all the servers. *)
+
+  val set_max_connections : t -> int -> unit
+  (** Changes the limit at once. If it goes down, the connections in excess
+      stay, and no other is accepted until there is room. Raises
+      [Invalid_argument] if it is smaller than 1. *)
 end
 
 (** {1 The server} *)
@@ -793,7 +894,8 @@ module type S = sig
       [f] must not block. It can fulfil a promise, for instance. If it raises an
       exception, that goes to [on_error].
 
-      Over HTTP/1.1, the server only sees the client leave if it has nothing
+      If no function watches a request over HTTP/1.1, the server only looks for
+      the client's leaving after 0.1 second. And it only sees it if it has nothing
       else to read before: read the request's body to its end first. It does not
       see it either if the client has already sent another request, or after a
       [CONNECT]. Nor does it see those that disappear without
@@ -935,8 +1037,11 @@ module Make (R : RUNNER) : sig
   val create :
     ?tls:Tls.Config.server ->
     ?config:config ->
+    ?pool:Pool.t ->
     ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
     ?on_refused:(Unix.sockaddr option -> refusal -> unit) ->
+    ?on_connection:(Unix.sockaddr option -> admission) ->
+    ?on_response:(request -> sent -> unit) ->
     R.scope ->
     handler ->
     t
@@ -954,9 +1059,25 @@ module Make (R : RUNNER) : sig
       - [on_refused] is called when the server turns away a request or a
         connection itself, with the address at the other end, if it is known. By
         default, it does nothing: on the Internet, scanners cause many of these.
-        It must not block. It is not called for a client that is too slow or
-        that leaves, for the connections past [max_connections], or for the
-        errors of the HTTP/2 framing.
+        It must not block. It is not called for a client that leaves, for the
+        connections past [max_connections], for those that [on_connection]
+        refuses, or for the errors of the HTTP/2 framing.
+      - [pool] is a limit on connections that the server shares with others. By
+        default, it has its own, [config.max_connections].
+      - [on_connection] is called for each connection, with the address at the
+        other end, if it is known, before the connection waits for its place and
+        before the TLS handshake. It can refuse the connection, for instance if
+        its address has too many, give values to its requests, and learn when it
+        closes. It must not block. If it raises an exception, [on_error] gets
+        it, and the connection is refused.
+      - [on_response] is called once for each request that the handler got, when
+        the last byte of the response was given to the system, or once it is
+        known that the rest will not go: for an access log, for instance. It is
+        also called for the 500 of a handler that fails, for the response to a
+        client that has left, and at the end of an upgraded connection, whose
+        [bytes] do not count what the program wrote. It must not block. Over
+        HTTP/1.1, the end of a response may only be known with that of the next
+        one, if the client had already sent the next request.
 
       Raises [Invalid_argument] if:
 
@@ -966,38 +1087,46 @@ module Make (R : RUNNER) : sig
         than [Int32.max_int];
       - [max_connections] is smaller than 1;
       - a timeout is [nan], zero or negative;
+      - [max_target] is smaller than 1, or [max_headers] is not between 1 KiB
+        and 1 MiB;
       - [min_data_rate] is negative. *)
 
-  val serve : ?peer:Unix.sockaddr -> t -> R.socket -> unit R.io
+  val serve :
+    ?next:(unit -> unit) -> ?peer:Unix.sockaddr -> t -> R.socket -> unit R.io
   (** Serves a connection that the driver accepted, until it closes, then closes
-      the socket. It never fails. [peer] is the address given to the handler. If
-      the server has [max_connections] connections, the socket is closed at once:
-      call {!wait_for_room} first. *)
+      the socket. It never fails. [peer] is the address given to the handler.
 
-  val wait_for_room : t -> unit R.io
-  (** Waits until the server has less than [max_connections] connections, or
-      {!S.drain} or {!S.close} is called. The server closes unused connections
-      to make room. A driver's [listen] calls it for each connection that it has
-      accepted, before {!serve}, and accepts the next one after that. *)
+      Without [next], the socket is closed at once if there is no room for it.
+      With [next], the connection waits for its place, and [next] is called, once,
+      when it has it, or when it was refused: a driver's [listen] accepts the
+      next connection only then. *)
 
-  type handshake
-  (** A connection whose TLS handshake the driver is doing. It counts in
-      {!S.connections}. *)
+  type place
+  (** A connection that [on_connection] let in and that has its place in the
+      count. *)
 
-  val start_handshake : t -> stop:(unit -> unit) -> handshake
-  (** Counts a connection. The server calls [stop] if it needs its place for
-      another: the driver should then end the handshake, and close the
-      connection. *)
+  val accept :
+    ?next:(unit -> unit) ->
+    ?peer:Unix.sockaddr ->
+    t ->
+    close:(unit -> unit) ->
+    (place -> unit R.io) ->
+    unit R.io
+  (** What {!serve} does before it serves a connection, for a driver with its own
+      TLS: [accept t ~close f] calls [on_connection], waits with [next], then
+      calls [f], which should do the handshake, call {!serve_tls}, and close the
+      connection. If the connection is refused, it calls [close] and not [f]. *)
 
-  val end_handshake : t -> handshake -> unit
-  (** Says that the connection has closed. Does nothing if it was given to
-      {!serve_tls}, or the second time. *)
+  val on_make_way : place -> (unit -> unit) -> unit
+  (** What to call if the server needs the place for another connection during the
+      handshake: it should end the handshake, and close the connection. [close]
+      by default. *)
 
   val serve_tls :
     ?started:float ->
     ?peer:Unix.sockaddr ->
     ?client_certificate:X509.Certificate.t ->
-    ?handshake:handshake ->
+    place:place ->
     t ->
     protocol:protocol ->
     R.socket ->
@@ -1011,8 +1140,6 @@ module Make (R : RUNNER) : sig
       [header_timeout], as they do with ocaml-tls. The driver must also apply
       [header_timeout] to the handshake itself. Without [started], the headers
       have all of [header_timeout].
-
-      With [handshake], the connection takes its place in the count.
 
       Raises [Invalid_argument] if [t] was created with [~tls], or if
       [protocol] is not in [config.protocols]. *)

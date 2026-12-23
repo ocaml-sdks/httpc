@@ -110,6 +110,11 @@ type refusal =
       target : string option;
     }
   | Refused_connection of string
+  | Slow_client of {
+      during : [ `Handshake | `Headers | `Body | `Response ];
+      meth : string option;
+      target : string option;
+    }
 
 type watcher = { notify : unit -> unit }
 
@@ -154,6 +159,10 @@ type request = {
   mutable written : int;
   mutable gone : int;
   mutable held_since : float option;
+  mutable status : int; (* of the response, or 0 *)
+  mutable sent : int; (* bytes of the response's body known to have gone *)
+  mutable on_sent : (status:int -> bytes:int -> complete:bool -> unit) option;
+  (* told once, when the response has gone, or is cut *)
   mutable in_active : bool;
   mutable prev_active : request option;
   mutable next_active : request option;
@@ -177,6 +186,17 @@ and t = {
   mutable tap : H2_tap.t option;
   mutable rsts : bool; (* the tap saw a RST_STREAM, not looked at yet *)
   mutable errors_seen : int; (* of [client_errors], charged already *)
+  max_target : int;
+  max_headers : int;
+  mutable refused_head : (int * string option * string option) option;
+      (* HTTP/1.1: the status, the method and the target of a request whose
+         head is too large, while httpun has another in its place *)
+  mutable h1_latest : (string * string) option;
+      (* HTTP/1.1: the method and the target of the latest request *)
+  mutable watching : bool;
+      (* HTTP/1.1: reads during a response, to see the client's end *)
+  mutable unsettled : request list; (* with [on_sent] *)
+  mutable settled : bool; (* the connection is over: nothing more will go *)
   mutable unsent : request list;
       (* HTTP/2: the responses with bytes that may not have gone yet *)
   mutable active_head : request option;
@@ -223,10 +243,12 @@ and t = {
    head, or an HTTP/2 frame, that has not arrived in full. *)
 let max_plain = 1024 * 1024
 
-(* HTTP/2: the largest list of headers of a request, uncompressed, as
-   SETTINGS_MAX_HEADER_LIST_SIZE counts it. Compressed, [max_plain] bytes
-   could give gigabytes. As httpc's limit for a response's head. *)
-let max_header_list = 256 * 1024
+(* The largest head of a request: over HTTP/1.1, its bytes, and over HTTP/2,
+   the list of its headers, uncompressed, as SETTINGS_MAX_HEADER_LIST_SIZE
+   counts it. Compressed, [max_plain] bytes could give gigabytes. As httpc's
+   limit for a response's head. *)
+let default_max_headers = 256 * 1024
+let default_max_target = 32 * 1024
 
 (* The bytes of frames, and the TLS records, that may wait behind a write
    that the client holds up: past them, nothing more is read, since what the
@@ -377,6 +399,13 @@ let maybe_expect_h1_head t =
 let call_watchers r =
   List.iter (fun w -> if List.memq w r.watchers then w.notify ()) r.watchers
 
+let tell_sent r ~complete =
+  match r.on_sent with
+  | None -> ()
+  | Some k ->
+      r.on_sent <- None;
+      after_codec r.conn (fun () -> k ~status:r.status ~bytes:r.sent ~complete)
+
 (* The request ends early: the client reset its stream, or the connection
    ended. A read in progress ends, as do the flushes; what is written next
    is dropped. *)
@@ -391,6 +420,7 @@ let end_early r why =
         r.pending_eof <- None;
         k ()
     | None -> ());
+    if not r.finished then tell_sent r ~complete:false;
     call_flushes r;
     if r.watchers <> [] then after_codec r.conn (fun () -> call_watchers r))
 
@@ -476,6 +506,14 @@ let refuse t msg =
     refused t (Refused_connection msg);
     fail t msg)
 
+let slow t ?request during =
+  let meth, target =
+    match request with
+    | Some (meth, target) -> (Some meth, Some target)
+    | None -> (None, None)
+  in
+  refused t (Slow_client { during; meth; target })
+
 (* HTTP/1.1: the response is over, and the rest of the request's body is
    being thrown away. *)
 let discarding t =
@@ -490,6 +528,18 @@ let discarding t =
 let should_linger t =
   (t.linger || (t.protocol = Some `Http2 && not t.shut))
   && (not t.eof) && t.failure = None
+
+(* What the server waits for from a client that has not sent a whole request,
+   if it has started: a client may also open a connection and not use it. *)
+let waits_for t =
+  match (t.codec, t.tls) with
+  | None, Tls _ -> Some `Handshake
+  | None, _ -> if t.plen > 0 then Some `Headers else None
+  | Some _, _ -> (
+      match (t.protocol, t.tap) with
+      | Some `Http1, _ -> if t.plen > 0 then Some `Headers else None
+      | _, Some tap when H2_tap.in_progress tap -> Some `Headers
+      | _ -> None)
 
 let has_partial_head t =
   match t.codec with
@@ -532,6 +582,15 @@ let response_done ?(drain = true) r =
   maybe_expect_h1_head r.conn
 
 let ended r = r.ended
+let connection r = r.conn
+
+(* HTTP/1.1: from now on, reads while the request in progress lasts, to see the
+   client's end ([watches_end]). Such a read finds nothing most of the time, and
+   costs two system calls: a short request is over before it is of use. *)
+let watch_end t =
+  if (not t.watching) && t.protocol = Some `Http1 && t.active_count > 0 then (
+    t.watching <- true;
+    wake_reader t)
 
 (* [k] is called when the request ends early, and when the client ends its
    side of the connection, until the result is called. *)
@@ -812,8 +871,9 @@ let h2_headers headers =
             else H2.Headers.add acc ~sensitive:(is_sensitive_response n) n v)
         H2.Headers.empty headers
 
-let check_respond r =
+let check_respond r ~status =
   if r.responded then invalid_arg "Httpd.Connection: a second response";
+  r.status <- status;
   r.responded <- true
 
 let has_connection_close headers =
@@ -902,7 +962,7 @@ let track r =
 let respond_string r ~status ~headers body =
   validate_status status;
   validate_headers headers;
-  check_respond r;
+  check_respond r ~status;
   if r.ended = None then (
     let closing_h1 = ref false in
     (match r.q with
@@ -917,6 +977,7 @@ let respond_string r ~status ~headers body =
             ~headers:(H.Headers.of_list headers)
             (H.Status.of_code status)
         in
+        r.written <- String.length body;
         try H.Reqd.respond_with_string q resp body with Failure _ -> ())
     | Q2 q -> (
         let resp =
@@ -950,7 +1011,7 @@ let respond_string r ~status ~headers body =
 let respond r ~status ~headers =
   validate_status status;
   validate_headers headers;
-  check_respond r;
+  check_respond r ~status;
   if r.ended <> None then r.writer <- Dropped
   else
     r.writer <-
@@ -996,7 +1057,7 @@ let upgrade r ~headers ~on_ready =
       invalid_arg "Httpd.Connection.upgrade: upgrade requires HTTP/1.1");
   if r.has_body && not r.body_ended then
     invalid_arg "Httpd.Connection.upgrade: request body not completely read";
-  check_respond r;
+  check_respond r ~status:101;
   let t = r.conn in
   if r.ended <> None || t.failure <> None || t.shut then (
     r.writer <- Dropped;
@@ -1093,6 +1154,7 @@ let write_substring r s ~off ~len =
   match r.writer with
   | W1 w ->
       r.conn.writer_at_yield <- false;
+      r.written <- r.written + len;
       if len > 0 && len <= h1_stage_size && not r.conn.h1_wbuf_busy then (
         let buf =
           match r.conn.h1_wbuf with
@@ -1127,6 +1189,7 @@ let write r s =
   match r.writer with
   | W1 w ->
       r.conn.writer_at_yield <- false;
+      r.written <- r.written + String.length s;
       H.Body.Writer.write_string w s
   | W2 w ->
       r.conn.writer_at_yield <- false;
@@ -1160,8 +1223,10 @@ let flush r k =
   match r.writer with
   | W1 w when r.ended = None ->
       r.flushes <- once :: r.flushes;
-      H.Body.Writer.flush w (fun _ ->
+      let written = r.written in
+      H.Body.Writer.flush w (fun reason ->
           r.conn.h1_wbuf_busy <- false;
+          if reason = `Written then r.sent <- max r.sent written;
           once ())
   | W2 w when r.ended = None ->
       r.flushes <- once :: r.flushes;
@@ -1208,6 +1273,12 @@ let abort ?(reason = `Closed "the response was aborted") r =
             after_codec r.conn (fun () -> H.Reqd.report_exn q Aborted)
           else shutdown r.conn
       | Q2 q -> after_codec r.conn (fun () -> H2.Reqd.report_exn q Aborted))
+
+(* The client is too slow for this request. *)
+let too_slow r during =
+  if r.ended = None then (
+    slow r.conn ~request:(r.meth, r.target) during;
+    abort ~reason:`Timeout r)
 
 (* HTTP/2: a read of a body has waited [idle] seconds. The bytes of bodies
    that their handlers do not read may hold the connection's window, and the
@@ -1417,6 +1488,7 @@ let request_of_h1 t q =
   let meth = H.Method.to_string req.meth in
   let checked =
     if req.version.major <> 1 then Error 505
+    else if String.length req.target > t.max_target then Error 414
     else if not (Navette_kit.Headers.is_name meth && hosts_ok headers) then
       Error 400
     else
@@ -1429,6 +1501,8 @@ let request_of_h1 t q =
     match checked with Ok th -> th | Error _ -> (req.target, headers)
   in
   t.h1_body <- Some b;
+  t.watching <- false;
+  t.h1_latest <- Some (meth, req.target);
   let h1_0 =
     req.version.major < 1 || (req.version.major = 1 && req.version.minor < 1)
   in
@@ -1450,6 +1524,9 @@ let request_of_h1 t q =
       written = 0;
       gone = 0;
       held_since = None;
+      status = 0;
+      sent = 0;
+      on_sent = None;
       h1_0;
       must_close = String.equal meth "CONNECT" || has_both_lengths headers;
       has_body = not (H.Body.Reader.is_closed b);
@@ -1546,7 +1623,9 @@ let request_of_h2 t q =
       Option.value (H2.Headers.get req.headers ":authority") ~default:""
     else req.target
   in
-  ( h2_checks req ~meth ~target,
+  ( (if String.length target > t.max_target then Error 414
+     else if h2_checks req ~meth ~target then Ok ()
+     else Error 400),
     {
       conn = t;
       q = Q2 q;
@@ -1559,6 +1638,9 @@ let request_of_h2 t q =
       written = 0;
       gone = 0;
       held_since = None;
+      status = 0;
+      sent = 0;
+      on_sent = None;
       h1_0 = false;
       must_close = false;
       has_body = false;
@@ -1584,6 +1666,15 @@ let request_of_h2 t q =
       prev_active = None;
       next_active = None;
     } )
+
+let refusal_text = function
+  | 414 -> "request target too long\n"
+  | 431 -> "request header fields too large\n"
+  | 505 -> "HTTP version not supported\n"
+  | _ -> "bad request\n"
+
+(* For [on_refused]: not a target that is too long. *)
+let target_of status r = if status = 414 then None else Some r.target
 
 let h1_codec t =
   let error_handler ?request error start =
@@ -1631,19 +1722,24 @@ let h1_codec t =
     H.Server_connection.create ~config:h1_config ~error_handler (fun q ->
         let checked, r = request_of_h1 t q in
         add_active r;
+        let checked, meth, target =
+          match (t.refused_head, checked) with
+          | Some (status, meth, target), _ ->
+              t.refused_head <- None;
+              (Error status, meth, target)
+          | None, Error status -> (checked, Some r.meth, target_of status r)
+          | None, Ok () -> (checked, None, None)
+        in
         match checked with
         | Ok () -> after_codec t (fun () -> t.on_request r)
         | Error status ->
             (* What follows may not be a request either. *)
             t.close_when_done <- true;
-            refused t
-              (Refused_request
-                 { status; meth = Some r.meth; target = Some r.target });
+            refused t (Refused_request { status; meth; target });
             after_codec t (fun () ->
                 respond_string r ~status
                   ~headers:[ ("connection", "close") ]
-                  (if status = 505 then "HTTP version not supported\n"
-                   else "bad request\n")))
+                  (if meth = Some "HEAD" then "" else refusal_text status)))
   in
   {
     next_read_operation = (fun () -> H.Server_connection.next_read_operation c);
@@ -1710,15 +1806,16 @@ let h2_codec t =
   in
   let c =
     H2.Server_connection.create ~config:t.h2_config ~error_handler (fun q ->
-        let ok, r = request_of_h2 t q in
+        let checked, r = request_of_h2 t q in
         add_active r;
-        if ok then after_codec t (fun () -> t.on_request r)
-        else (
-          refused t
-            (Refused_request
-               { status = 400; meth = Some r.meth; target = Some r.target });
-          after_codec t (fun () ->
-              respond_string r ~status:400 ~headers:[] "bad request\n")))
+        match checked with
+        | Ok () -> after_codec t (fun () -> t.on_request r)
+        | Error status ->
+            refused t
+              (Refused_request
+                 { status; meth = Some r.meth; target = target_of status r });
+            after_codec t (fun () ->
+                respond_string r ~status ~headers:[] (refusal_text status)))
   in
   {
     next_read_operation =
@@ -1872,6 +1969,45 @@ let codec_read_into t c len =
     ignore (drain_after_codec t : bool));
   used
 
+(* The head of a request is too large: httpun gets a small one in its place, so
+   that it writes the response in its turn, and closes the connection. *)
+let refuse_head t =
+  let b = t.plain in
+  let index c ~from ~until =
+    let rec go i =
+      if i >= until then until
+      else if Bigstringaf.get b (t.poff + i) = c then i
+      else go (i + 1)
+    in
+    go from
+  in
+  let line = index '\n' ~from:0 ~until:t.plen in
+  let meth = index ' ' ~from:0 ~until:line in
+  let start = min line (meth + 1) in
+  let target = index ' ' ~from:start ~until:line in
+  let sub off len = Bigstringaf.substring b ~off:(t.poff + off) ~len in
+  let too_long = target - start > t.max_target in
+  let whole = target < line in
+  let known_meth =
+    if meth < line && meth <= 32 then
+      let m = sub 0 meth in
+      if Navette_kit.Headers.is_name m then Some m else None
+    else None
+  in
+  t.refused_head <-
+    Some
+      ( (if too_long then 414 else 431),
+        known_meth,
+        if whole && not too_long then Some (sub start (target - start))
+        else None );
+  let head = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" in
+  let len = String.length head in
+  (* [max_headers] is larger than that. *)
+  Bigstringaf.blit_from_string head ~src_off:0 b ~dst_off:t.poff ~len;
+  t.plen <- len;
+  t.linger <- true;
+  len
+
 let rec pump t =
   if t.failure <> None then ()
   else
@@ -1902,15 +2038,14 @@ let rec pump t =
                     consume t 2;
                     pump t)
               | Some scanned -> (
-                  match h1_head_end t (max 0 (scanned - 3)) with
-                  | None ->
-                      if t.plen > max_plain then (
-                        t.plen <- 0;
-                        refuse t "the client sent too large a head or frame")
-                      else t.h1_head <- Some t.plen
-                  | Some i when i > max_plain ->
-                      t.plen <- 0;
-                      refuse t "the client sent too large a head or frame"
+                  let head =
+                    match h1_head_end t (max 0 (scanned - 3)) with
+                    | Some i when i > t.max_headers -> Some (refuse_head t)
+                    | None when t.plen > t.max_headers -> Some (refuse_head t)
+                    | head -> head
+                  in
+                  match head with
+                  | None -> t.h1_head <- Some t.plen
                   | Some i ->
                       t.h1_head <- None;
                       t.crlf_skipped <- false;
@@ -2118,7 +2253,7 @@ let rec next_read t =
             else (
               end_reading t;
               `Close)
-        | `Yield when watches_end t -> read_from_socket ()
+        | `Yield when t.watching && watches_end t -> read_from_socket ()
         | `Yield -> `Yield
         | `Read when t.plen > 0 && http1_waits t ->
             (* Bytes that httpun did not take before, as it waited for the
@@ -2327,7 +2462,7 @@ let check_unsent t ~start =
     in
     if late then (
       gave_up := true;
-      abort ~reason:`Timeout r)
+      too_slow r `Response)
     else if n > 0 && n < r.held_back then (
       r.stop_deadline ();
       r.held_back <- n;
@@ -2365,7 +2500,58 @@ let is_quiet t =
     | None -> true)
   && not (is_closing t)
 
+let pending_response r =
+  match r.q with
+  | Q2 q when r.ended = None -> H2.Reqd.pending_response_bytes q
+  | Q1 _ | Q2 _ -> 0
+
+(* To call when the writer has written all that the codec gave it. *)
+let settle t =
+  match t.unsettled with
+  | [] -> ()
+  | l ->
+      t.unsettled <- [];
+      let waits r =
+        let left = pending_response r in
+        let cut =
+          match r.q with Q2 q -> H2.Reqd.is_cut_short q | Q1 _ -> false
+        in
+        (match r.q with
+        | Q2 _ when (not cut) && r.ended = None -> r.sent <- r.written - left
+        | Q1 _ | Q2 _ -> ());
+        if r.on_sent = None then false
+        else if cut then (
+          tell_sent r ~complete:false;
+          false)
+        else if r.finished && left = 0 then (
+          r.sent <- r.written;
+          tell_sent r ~complete:true;
+          false)
+        else true
+      in
+      let l = List.filter waits l in
+      t.unsettled <- List.rev_append t.unsettled l
+
+(* The connection is over: what is left has not gone. *)
+let settle_all t =
+  t.settled <- true;
+  let l = t.unsettled in
+  t.unsettled <- [];
+  List.iter (tell_sent ~complete:false) l
+
+(* [k] is called once, when the response has gone, or when it is cut: with its
+   status, [status] if none has started, and the bytes of its body that have
+   gone. To call before the response. *)
+let on_sent r ~status k =
+  r.status <- status;
+  r.on_sent <- Some k;
+  if r.ended <> None || r.conn.settled then tell_sent r ~complete:false
+  else r.conn.unsettled <- r :: r.conn.unsettled
+
 let write_failed t why =
+  if why = `Timeout && t.failure = None && not (is_closed t || t.shut) then
+    if t.codec = None then slow t `Handshake
+    else slow t ?request:t.h1_latest `Response;
   if t.failure = None && not (is_closed t) then t.failure <- Some why;
   end_requests t;
   (match t.codec with
@@ -2394,7 +2580,9 @@ let on_writable t k =
 let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
     ?(max_concurrent = 100) ?(window = 1024 * 1024)
     ?(connection_window = 4 * 1024 * 1024) ?(now = fun () -> 0.)
-    ?(on_refused = ignore) ?(new_pace = fun () -> None) ~on_request () =
+    ?(on_refused = ignore) ?(new_pace = fun () -> None)
+    ?(max_target = default_max_target) ?(max_headers = default_max_headers)
+    ~on_request () =
   if tls <> None && external_tls <> None then
     invalid_arg "Httpd.Connection.create: both tls and external_tls";
   if protocols = [] then invalid_arg "Httpd.Connection.create: no protocol";
@@ -2431,7 +2619,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
              handlers read. *)
           initial_connection_window_size = Some (Int32.of_int connection_window);
           enable_server_push = false;
-          max_header_list_size = Some max_header_list;
+          max_header_list_size = Some max_headers;
         };
       stream_window = window;
       connection_window;
@@ -2447,6 +2635,13 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       tap = None;
       rsts = false;
       errors_seen = 0;
+      max_target;
+      max_headers;
+      refused_head = None;
+      h1_latest = None;
+      watching = false;
+      unsettled = [];
+      settled = false;
       unsent = [];
       active_head = None;
       active_tail = None;

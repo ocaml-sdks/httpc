@@ -67,11 +67,12 @@ let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_eio_ssl.Empty) client
       | Ok b -> print "%d %s" resp.status b
       | Error e -> print "body err: %s" (C.error_to_string e))
 
-let with_server ~net ~clock ?context ?tls ?config ?(on_slow = ignore) f =
+let with_server ~net ~clock ?context ?tls ?config ?pool ?on_connection
+    ?on_response ?on_refused ?(on_slow = ignore) f =
   Eio.Switch.run @@ fun sw ->
   let server =
-    Httpd_eio_ssl.create ?context ?tls ?config ~sw ~clock
-      (handler ~clock ~on_slow)
+    Httpd_eio_ssl.create ?context ?tls ?config ?pool ?on_connection ?on_response
+      ?on_refused ~sw ~clock (handler ~clock ~on_slow)
   in
   let sock =
     Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
@@ -375,6 +376,10 @@ let () =
   print "== OpenSSL handshake header_timeout";
   with_server ~net ~clock ~context:ctx_h2
     ~config:{ Httpd.Server.default_config with header_timeout = 0.15 }
+    ~on_refused:(fun peer -> function
+      | Slow_client { during = `Handshake; _ } ->
+          print "slow handshake, an address: %b" (peer <> None)
+      | _ -> print "another refusal")
     (fun ~sw ~port ~server ->
       let f =
         Eio.Net.connect ~sw net (`Tcp (Eio.Net.Ipaddr.V4.loopback, port))
@@ -404,6 +409,48 @@ let () =
       wait_conns ~clock server 0;
       fetch c (Printf.sprintf "https://127.0.0.1:%d/after" port);
       Httpc_eio_ssl.close c);
+  print "== a pool for two servers, on_connection and on_response";
+  let pool = Httpd.Server.Pool.create ~max_connections:1 () in
+  let refusing = ref false and opened = ref 0 and closed = ref 0 in
+  let known = ref true and responses = ref [] in
+  let on_connection peer =
+    if peer = None then known := false;
+    if !refusing then Httpd.Server.Refuse
+    else (
+      incr opened;
+      Httpd.Server.admit ~on_close:(fun () -> incr closed) ())
+  in
+  let on_response (r : Httpd_eio_ssl.request) (s : Httpd.Server.sent) =
+    responses := (r.target, s.status, s.bytes, s.complete) :: !responses
+  in
+  with_server ~net ~clock ~context:ctx_h2 ~pool ~on_connection ~on_response
+    (fun ~sw ~port:p1 ~server:one ->
+      with_server ~net ~clock ~context:ctx_h2 ~pool ~on_connection ~on_response
+        (fun ~sw:_ ~port:p2 ~server:two ->
+          let url p path = Printf.sprintf "https://127.0.0.1:%d%s" p path in
+          let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
+          fetch c (url p1 "/one");
+          (* The first server's connection leaves. *)
+          fetch c (url p2 "/two");
+          print "connections: %d and %d, %d in the pool"
+            (Httpd_eio_ssl.connections one)
+            (Httpd_eio_ssl.connections two)
+            (Httpd.Server.Pool.connections pool);
+          refusing := true;
+          let c' =
+            Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock ()
+          in
+          (match Httpc_eio_ssl.send c' `GET (url p1 "/no") with
+          | Ok _ -> print "not refused"
+          | Error _ -> print "refused");
+          Httpc_eio_ssl.close c;
+          Httpc_eio_ssl.close c'));
+  print "addresses known: %b, connections: %d opened, %d closed" !known !opened
+    !closed;
+  List.iter
+    (fun (target, status, bytes, complete) ->
+      print "%s: %d, %d bytes, complete: %b" target status bytes complete)
+    (List.rev !responses);
   print "== OpenSSL graceful drain cancels handshake and finishes HTTP/2";
   let started, set_started = Eio.Promise.create () in
   with_server ~net ~clock ~context:ctx_h2
@@ -648,7 +695,7 @@ let () =
         | Refused_connection why ->
             print "  an address: %b, TLS: %b" (peer <> None)
               (String.starts_with ~prefix:"TLS: " why)
-        | Refused_request _ -> print "  a request")
+        | Refused_request _ | Slow_client _ -> print "  something else")
       (fun _ -> Httpd_eio_ssl.response 200 Empty)
   in
   let s, p = tcp_socket () in

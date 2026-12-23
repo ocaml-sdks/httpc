@@ -88,10 +88,11 @@ let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_async.Empty) client url
           print "body err: %s" (C.error_to_string e);
           return ())
 
-let with_server ?tls ?config ?(on_slow = ignore) ?(on_hold = ignore)
+let with_server ?tls ?config ?pool ?on_connection ?on_response
+    ?(on_slow = ignore) ?(on_hold = ignore)
     ?(release_hold = fun () -> return ()) ?(on_big = ignore) f =
   let server =
-    Httpd_async.create ?tls ?config
+    Httpd_async.create ?tls ?config ?pool ?on_connection ?on_response
       ~on_error:(fun _ _ _ -> ())
       (handler ~on_slow ~on_hold ~release_hold ~on_big)
   in
@@ -457,6 +458,50 @@ let main () =
         Httpc_async.close c2;
         return ())
   in
+  print "== a pool for two servers, on_connection and on_response";
+  let pool = Httpd.Server.Pool.create ~max_connections:1 () in
+  let refusing = ref false and opened = ref 0 and closed = ref 0 in
+  let known = ref true and responses = ref [] in
+  let on_connection peer =
+    if peer = None then known := false;
+    if !refusing then Httpd.Server.Refuse
+    else (
+      incr opened;
+      Httpd.Server.admit ~on_close:(fun () -> incr closed) ())
+  in
+  let on_response (r : Httpd_async.request) (s : Httpd.Server.sent) =
+    responses := (r.target, s.status, s.bytes, s.complete) :: !responses
+  in
+  let* () =
+    with_server ~pool ~on_connection ~on_response (fun ~port:p1 ~server:one ->
+        with_server ~pool ~on_connection ~on_response
+          (fun ~port:p2 ~server:two ->
+            let url p path = Printf.sprintf "http://127.0.0.1:%d%s" p path in
+            let c = Httpc_async.create () in
+            let* () = fetch c (url p1 "/one") in
+            (* The first server's connection leaves. *)
+            let* () = fetch c (url p2 "/two") in
+            print "connections: %d and %d, %d in the pool"
+              (Httpd_async.connections one)
+              (Httpd_async.connections two)
+              (Httpd.Server.Pool.connections pool);
+            refusing := true;
+            let c' = Httpc_async.create () in
+            let* r = Httpc_async.send c' `GET (url p1 "/no") in
+            (match r with
+            | Ok _ -> print "not refused"
+            | Error _ -> print "refused");
+            Httpc_async.close c;
+            Httpc_async.close c';
+            return ()))
+  in
+  let* () = sleep 0.2 in
+  print "addresses known: %b, connections: %d opened, %d closed" !known !opened
+    !closed;
+  List.iter
+    (fun (target, status, bytes, complete) ->
+      print "%s: %d, %d bytes, complete: %b" target status bytes complete)
+    (List.rev !responses);
   let test_upgrade ~label ?tls scheme =
     print "== %s" label;
     with_server ?tls (fun ~port ~server ->

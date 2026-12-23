@@ -69,11 +69,12 @@ let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_eio.Empty) client url =
       | Ok b -> print "%d %s" resp.status b
       | Error e -> print "body err: %s" (C.error_to_string e))
 
-let with_server ~net ~clock ?tls ?config ?(on_slow = ignore) ?(on_hold = ignore)
-    ?(release_hold = ignore) ?(on_big = ignore) f =
+let with_server ~net ~clock ?tls ?config ?pool ?on_connection ?on_response
+    ?(on_slow = ignore) ?(on_hold = ignore) ?(release_hold = ignore)
+    ?(on_big = ignore) f =
   Eio.Switch.run @@ fun sw ->
   let server =
-    Httpd_eio.create ?tls ?config
+    Httpd_eio.create ?tls ?config ?pool ?on_connection ?on_response
       ~on_error:(fun _ _ _ -> ())
       ~sw ~clock
       (handler ~clock ~on_slow ~on_hold ~release_hold ~on_big)
@@ -363,6 +364,46 @@ let () =
       Httpc_eio.close c1;
       fetch c2 (url "/after");
       Httpc_eio.close c2);
+  print "== a pool for two servers, on_connection and on_response";
+  let pool = Httpd.Server.Pool.create ~max_connections:1 () in
+  let refusing = ref false and opened = ref 0 and closed = ref 0 in
+  let known = ref true and responses = ref [] in
+  let on_connection peer =
+    if peer = None then known := false;
+    if !refusing then Httpd.Server.Refuse
+    else (
+      incr opened;
+      Httpd.Server.admit ~on_close:(fun () -> incr closed) ())
+  in
+  let on_response (r : Httpd_eio.request) (s : Httpd.Server.sent) =
+    responses := (r.target, s.status, s.bytes, s.complete) :: !responses
+  in
+  with_server ~net ~clock ~pool ~on_connection ~on_response
+    (fun ~sw ~port:p1 ~server:one ->
+      with_server ~net ~clock ~pool ~on_connection ~on_response
+        (fun ~sw:_ ~port:p2 ~server:two ->
+          let url p path = Printf.sprintf "http://127.0.0.1:%d%s" p path in
+          let c = Httpc_eio.create ~sw ~net ~clock () in
+          fetch c (url p1 "/one");
+          (* The first server's connection leaves. *)
+          fetch c (url p2 "/two");
+          print "connections: %d and %d, %d in the pool"
+            (Httpd_eio.connections one)
+            (Httpd_eio.connections two)
+            (Httpd.Server.Pool.connections pool);
+          refusing := true;
+          let c' = Httpc_eio.create ~sw ~net ~clock () in
+          (match Httpc_eio.send c' `GET (url p1 "/no") with
+          | Ok _ -> print "not refused"
+          | Error _ -> print "refused");
+          Httpc_eio.close c;
+          Httpc_eio.close c'));
+  print "addresses known: %b, connections: %d opened, %d closed" !known !opened
+    !closed;
+  List.iter
+    (fun (target, status, bytes, complete) ->
+      print "%s: %d, %d bytes, complete: %b" target status bytes complete)
+    (List.rev !responses);
   let test_upgrade ~label ?tls scheme =
     print "== %s" label;
     with_server ~net ~clock ?tls (fun ~sw ~port ~server ->

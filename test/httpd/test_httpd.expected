@@ -265,6 +265,9 @@ client connections: 2, server connections: 2
 == config validation
 max_connections=0: rejected
 min_data_rate=-1: rejected
+max_target=0: rejected
+max_headers=1023: rejected
+max_headers=2 MiB: rejected
 header_timeout=0: rejected
 header_timeout=-1: rejected
 header_timeout=nan: rejected
@@ -689,8 +692,8 @@ a bad chunk, for the handler
   body: failed
   "HTTP/1.1 400 Bad Request"
 headers too large
-  a: the client sent too large a head or frame
-  ""
+  a: 431, method none, target none
+  "HTTP/1.1 431 Request Header Fields Too Large"
 a client that leaves
   ""
 a client that says nothing
@@ -830,3 +833,114 @@ client connections: 1, server connections: 1
 == downloads over HTTP/2, at least 5000 bytes/s
   4000 bytes/s: cut after 666062 bytes, 162 s
   10000 bytes/s: all of it, 101 s
+== heads too large
+  handler: 100 bytes of target
+  sent: /ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt: 200, 2 bytes, complete: true
+a target that fits: HTTP/1.1 200 OK, closed: false
+  refused: 414 GET ?
+a target too long: HTTP/1.1 414 URI Too Long, closed: true
+  refused: 414 GET ?
+a target and a head too long: HTTP/1.1 414 URI Too Long, closed: true
+  refused: 414 GET ?
+a target without an end: HTTP/1.1 414 URI Too Long, closed: true
+  handler: 1 bytes of target
+  sent: /: 200, 2 bytes, complete: true
+headers that fit: HTTP/1.1 200 OK, closed: false
+  refused: 431 GET /
+headers too large: HTTP/1.1 431 Request Header Fields Too Large, closed: true
+  refused: 431 HEAD /
+HEAD: HTTP/1.1 431 Request Header Fields Too Large, closed: true
+  refused: 431 GET /
+headers without an end: HTTP/1.1 431 Request Header Fields Too Large, closed: true
+  refused: 431 ? ?
+not HTTP: HTTP/1.1 431 Request Header Fields Too Large, closed: true
+  handler: 1 bytes of target
+  refused: 431 GET /
+  sent: /: 200, 2 bytes, complete: true
+  response 1: 200
+  response 2: 431
+two requests, closed: true
+== a target too long, HTTP/2
+414 request target too long
+
+200 ok
+client connections: 1, server connections: 1
+== slow clients
+nothing
+half a head
+  slow: headers ? ?
+half a preface
+  slow: headers ? ?
+HTTP/2, and no request
+half a body
+  slow: body POST /up
+  sent: /up: 408, 0 bytes, complete: false
+a response not read
+  slow: response GET /down
+  sent: /down: 200, 0 bytes, complete: false
+a response not read, HTTP/2
+  slow: response ? ?
+  sent: /: 200, 0 bytes, complete: false
+connections: 0
+== on_response, HTTP/1.1
+  sent: /string: 200, 5 bytes, complete: true
+  sent: /large: 200, 300000 bytes, complete: true
+  sent: /empty: 204, 0 bytes, complete: true
+  sent: /trailers: 200, 5 bytes, complete: true
+  sent: /stream: 200, 25 bytes, complete: true
+  error: Failure("midway")
+  sent: /midway: 200, 10 bytes, complete: false
+  error: Failure("fails")
+  sent: /fails: 500, 0 bytes, complete: true
+  error: Invalid_argument("Httpd: invalid header name \"a b\"")
+  sent: /invalid: 500, 0 bytes, complete: true
+  sent: /large: 200, 0 bytes, complete: true
+  sent: /stream: 200, 10 bytes, complete: false
+  sent: /slow: 200, 0 bytes, complete: false
+== on_response, HTTP/2
+  sent: /string: 200, 5 bytes, complete: true
+  sent: /large: 200, 300000 bytes, complete: true
+  sent: /empty: 204, 0 bytes, complete: true
+  sent: /trailers: 200, 5 bytes, complete: true
+  sent: /stream: 200, 25 bytes, complete: true
+  error: Failure("midway")
+  sent: /midway: 200, 10 bytes, complete: false
+  error: Failure("fails")
+  sent: /fails: 500, 0 bytes, complete: true
+  error: Invalid_argument("Httpd: invalid header name \"a b\"")
+  sent: /invalid: 500, 0 bytes, complete: true
+  sent: /large: 200, 0 bytes, complete: true
+  sent: /stream: 200, 10 bytes, complete: false
+  sent: /slow: 200, 0 bytes, complete: false
+== on_connection
+  a connects
+a: a, closed: false, connections: 1
+  bad connects
+bad: , closed: true, connections: 1
+  raises connects
+  error: Failure("raises")
+raises: , closed: true, connections: 1
+  b connects
+b: b, closed: false, connections: 2
+  c connects
+  c closes
+c: , closed: true, connections: 2
+  a closes
+  b closes
+  error: Failure("on_close")
+connections: 0
+  d connects
+d: d, closed: false, connections: 1
+  d closes
+drained, connections: 0
+== a pool for two servers
+0.0 s: a has its place: 1 + 0 = 1
+2.0 s: b has its place: 1 + 1 = 2
+4.0 s: c has its place: 0 + 2 = 2
+6.0 s: d and e wait: 0 + 2 = 2
+6.0 s: e has its place: 0 + 2 = 2
+6.0 s: d has its place: 1 + 0 = 1
+8.0 s: after close: 1 + 0 = 1
+17.0 s: f has its place: 1 + 0 = 1
+28.0 s: at the end: 1 + 0 = 1
+28.0 s: closed: 0 + 0 = 0

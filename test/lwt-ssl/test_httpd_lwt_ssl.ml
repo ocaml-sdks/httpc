@@ -82,8 +82,12 @@ let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_lwt_ssl.Empty) client
           print "body err: %s" (C.error_to_string e);
           Lwt.return ())
 
-let with_server ?context ?tls ?config ?(on_slow = ignore) f =
-  let server = Httpd_lwt_ssl.create ?context ?tls ?config (handler ~on_slow) in
+let with_server ?context ?tls ?config ?pool ?on_connection ?on_response
+    ?on_refused ?(on_slow = ignore) f =
+  let server =
+    Httpd_lwt_ssl.create ?context ?tls ?config ?pool ?on_connection ?on_response
+      ?on_refused (handler ~on_slow)
+  in
   let sock = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
   let* () = Lwt_unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0)) in
@@ -277,6 +281,10 @@ let main ca_file cert_file key_file =
   let* () =
     with_server ~context:ctx_h2
       ~config:{ Httpd.Server.default_config with header_timeout = 0.15 }
+      ~on_refused:(fun peer -> function
+        | Slow_client { during = `Handshake; _ } ->
+            print "slow handshake, an address: %b" (peer <> None)
+        | _ -> print "another refusal")
       (fun ~port ~server ->
         let* fd = connect_raw port in
         let* resp = read_all_fd fd in
@@ -308,6 +316,51 @@ let main ca_file cert_file key_file =
         Httpc_lwt_ssl.close c;
         Lwt.return ())
   in
+  print "== a pool for two servers, on_connection and on_response";
+  let pool = Httpd.Server.Pool.create ~max_connections:1 () in
+  let refusing = ref false and opened = ref 0 and closed = ref 0 in
+  let known = ref true and responses = ref [] in
+  let on_connection peer =
+    if peer = None then known := false;
+    if !refusing then Httpd.Server.Refuse
+    else (
+      incr opened;
+      Httpd.Server.admit ~on_close:(fun () -> incr closed) ())
+  in
+  let on_response (r : Httpd_lwt_ssl.request) (s : Httpd.Server.sent) =
+    responses := (r.target, s.status, s.bytes, s.complete) :: !responses
+  in
+  let* () =
+    with_server ~context:ctx_h2 ~pool ~on_connection ~on_response
+      (fun ~port:p1 ~server:one ->
+        with_server ~context:ctx_h2 ~pool ~on_connection ~on_response
+          (fun ~port:p2 ~server:two ->
+            let url p path = Printf.sprintf "https://127.0.0.1:%d%s" p path in
+            let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+            let* () = fetch c (url p1 "/one") in
+            (* The first server's connection leaves. *)
+            let* () = fetch c (url p2 "/two") in
+            print "connections: %d and %d, %d in the pool"
+              (Httpd_lwt_ssl.connections one)
+              (Httpd_lwt_ssl.connections two)
+              (Httpd.Server.Pool.connections pool);
+            refusing := true;
+            let c' = Httpc_lwt_ssl.create ~context:client_ctx () in
+            let* r = Httpc_lwt_ssl.send c' `GET (url p1 "/no") in
+            (match r with
+            | Ok _ -> print "not refused"
+            | Error _ -> print "refused");
+            Httpc_lwt_ssl.close c;
+            Httpc_lwt_ssl.close c';
+            Lwt.return ()))
+  in
+  let* () = Lwt_unix.sleep 0.2 in
+  print "addresses known: %b, connections: %d opened, %d closed" !known !opened
+    !closed;
+  List.iter
+    (fun (target, status, bytes, complete) ->
+      print "%s: %d, %d bytes, complete: %b" target status bytes complete)
+    (List.rev !responses);
   print "== OpenSSL graceful drain cancels handshake and finishes HTTP/2";
   let started, set_started = Lwt.wait () in
   let* () =
@@ -662,7 +715,7 @@ let test_refused () =
         | Refused_connection why ->
             print "  an address: %b, TLS: %b" (peer <> None)
               (String.starts_with ~prefix:"TLS: " why)
-        | Refused_request _ -> print "  a request")
+        | Refused_request _ | Slow_client _ -> print "  something else")
       (fun _ -> Lwt.return (Httpd_lwt_ssl.response 200 Empty))
   in
   let s, p = tcp_socket () in

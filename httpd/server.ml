@@ -9,6 +9,8 @@ type config = {
   stream_window : int;
   connection_window : int;
   max_connections : int;
+  max_target : int;
+  max_headers : int;
   header_timeout : float;
   idle_timeout : float;
   read_timeout : float;
@@ -24,6 +26,8 @@ let default_config =
     stream_window = 1024 * 1024;
     connection_window = 4 * 1024 * 1024;
     max_connections = 1024;
+    max_target = Connection.default_max_target;
+    max_headers = Connection.default_max_headers;
     header_timeout = 10.;
     idle_timeout = 60.;
     read_timeout = 30.;
@@ -75,6 +79,13 @@ type refusal = Connection.refusal =
       target : string option;
     }
   | Refused_connection of string
+  | Slow_client of {
+      during : [ `Handshake | `Headers | `Body | `Response ];
+      meth : string option;
+      target : string option;
+    }
+
+type sent = { status : int; bytes : int; complete : bool }
 
 let error_to_string = function
   | `Timeout -> "timeout: the client was too slow"
@@ -109,6 +120,151 @@ module Context = struct
 
   let add k v t =
     Binding (k, v) :: List.filter (fun b -> Option.is_none (value k b)) t
+end
+
+type admission =
+  | Refuse
+  | Admit of { context : Context.t; on_close : unit -> unit }
+
+let admit ?(context = Context.empty) ?(on_close = ignore) () =
+  Admit { context; on_close }
+
+(* The connections that share a limit, and making room, once it is reached. A
+   driver holds the next connection, which it has accepted, until one closes,
+   and accepts no other meanwhile: they wait in the system's queue. As long as
+   one is held, the pool closes a connection that waits for a request, the one
+   that has waited the longest, but not in its first second: a client that has
+   just connected, or got its response, may be about to send a request. *)
+module Pool = struct
+  type entry = {
+    id : int;
+    mutable unused_since : unit -> float option;
+    mutable make_way : unit -> unit;
+    mutable leaving : bool; (* [make_way] was called *)
+  }
+
+  type waiter = {
+    go : unit -> unit;
+    over : unit -> bool; (* its server takes no more connections *)
+    now : unit -> float;
+    timer : float -> (unit -> unit) -> unit -> unit;
+  }
+
+  type t = {
+    mutable max : int;
+    entries : (int, entry) Hashtbl.t;
+    mutable leaving : int; (* the entries that are *)
+    mutable next_id : int;
+    mutable waiters : waiter list; (* the first to come first *)
+    mutable stop_timer : (unit -> unit) option;
+  }
+
+  let grace = 1.
+
+  let create ~max_connections () =
+    if max_connections < 1 then
+      invalid_arg "Httpd.Server.Pool.create: max_connections must be >= 1";
+    {
+      max = max_connections;
+      entries = Hashtbl.create 64;
+      leaving = 0;
+      next_id = 0;
+      waiters = [];
+      stop_timer = None;
+    }
+
+  let connections p = Hashtbl.length p.entries
+  let has_room p = connections p < p.max
+  let has_waiters p = p.waiters <> []
+
+  let stop_timer p =
+    Option.iter (fun stop -> stop ()) p.stop_timer;
+    p.stop_timer <- None
+
+  (* Closes unused connections, if it takes that to let in those that wait. *)
+  let rec make_room p =
+    match p.waiters with
+    | { now; timer; _ } :: _
+      when p.stop_timer = None
+           && (not (has_room p))
+           && connections p - p.leaving + List.length p.waiters > p.max -> (
+        let oldest =
+          Hashtbl.fold
+            (fun _ (e : entry) oldest ->
+              match if e.leaving then None else e.unused_since () with
+              | None -> oldest
+              | Some since -> (
+                  match oldest with
+                  | Some (since', (e' : entry))
+                    when since' < since || (since' = since && e'.id < e.id) ->
+                      oldest
+                  | _ -> Some (since, e)))
+            p.entries None
+        in
+        match oldest with
+        | None -> ()
+        | Some (since, e) ->
+            let left = grace -. (now () -. since) in
+            if left <= 0. then (
+              e.leaving <- true;
+              p.leaving <- p.leaving + 1;
+              e.make_way ();
+              make_room p)
+            else
+              p.stop_timer <-
+                Some
+                  (timer (Float.max 0.001 left) (fun () ->
+                       p.stop_timer <- None;
+                       make_room p)))
+    | _ -> ()
+
+  (* To call once there may be room: as many go on as there is room for. They
+     look again, as another may have come first. *)
+  let changed p =
+    if p.waiters <> [] then (
+      let over, waiters = List.partition (fun w -> w.over ()) p.waiters in
+      let rec split n = function
+        | w :: l when n > 0 ->
+            let go, stay = split (n - 1) l in
+            (w :: go, stay)
+        | l -> ([], l)
+      in
+      let go, stay = split (p.max - connections p) waiters in
+      p.waiters <- stay;
+      (* The timer may be that of a server that stops. *)
+      stop_timer p;
+      List.iter (fun w -> w.go ()) over;
+      List.iter (fun w -> w.go ()) go;
+      make_room p)
+
+  let set_max_connections p max =
+    if max < 1 then
+      invalid_arg
+        "Httpd.Server.Pool.set_max_connections: max_connections must be >= 1";
+    p.max <- max;
+    changed p
+
+  let add_waiter p w =
+    p.waiters <- p.waiters @ [ w ];
+    make_room p
+
+  let remove_waiter p w =
+    p.waiters <- List.filter (fun w' -> w' != w) p.waiters;
+    stop_timer p;
+    make_room p
+
+  let add p ~unused_since ~make_way =
+    let id = p.next_id in
+    p.next_id <- id + 1;
+    let e = { id; unused_since; make_way; leaving = false } in
+    Hashtbl.replace p.entries id e;
+    e
+
+  let remove p (e : entry) =
+    if Hashtbl.mem p.entries e.id then (
+      Hashtbl.remove p.entries e.id;
+      if e.leaving then p.leaving <- p.leaving - 1;
+      changed p)
 end
 
 type ticket_entry = {
@@ -568,7 +724,7 @@ module Make (R : RUNNER) = struct
                         b.reading <- false;
                         if keeps_up len then give (Ok (Some { buf; off; len }))
                         else (
-                          Connection.abort ~reason:`Timeout r;
+                          Connection.too_slow r `Body;
                           let v = Error `Timeout in
                           b.final <- Some v;
                           give v))
@@ -598,8 +754,7 @@ module Make (R : RUNNER) = struct
                         else (
                           active := false;
                           b.cancel_timer <- ignore;
-                          if b.waiter <> None then
-                            Connection.abort ~reason:`Timeout r)
+                          if b.waiter <> None then Connection.too_slow r `Body)
                     in
                     b.cancel_timer <- b.start_timer on_timeout);
                   fun () ->
@@ -830,18 +985,11 @@ module Make (R : RUNNER) = struct
     drain : unit -> unit;
     close_socket : unit -> unit;
     mutable close_timer : unit -> unit;
-    unused_since : unit -> float option;
-        (* since when it waits for a request, if nothing of one has come *)
-    make_way : unit -> unit; (* closes it, for another *)
-    mutable leaving : bool; (* [make_way] was called *)
   }
 
-  (* A connection whose TLS handshake the driver is doing. *)
-  type handshake = {
-    since : float;
-    stop : unit -> unit;
-    mutable stopped : bool;
-  }
+  (* A connection that was let in: its place in the pool, what [on_connection]
+     gave for its requests, and what gives the place back, once. *)
+  type place = { entry : Pool.entry; context : Context.t; leave : unit -> unit }
 
   type t = {
     handler : handler;
@@ -851,13 +999,12 @@ module Make (R : RUNNER) = struct
     mutable tls : Tls.Config.server option;
     mutable config : config;
     scope : R.scope;
-    context : Context.t; (* what each request starts with: the scope *)
-    mutable conns : conn_entry list;
-    mutable handshakes : handshake list;
-    mutable room_waiters : (unit -> unit) list;
-        (* the connections that the drivers hold until there is room, the first
-           that came first *)
-    mutable stop_room_timer : (unit -> unit) option;
+    on_connection : (Unix.sockaddr option -> admission) option;
+    on_response : (request -> sent -> unit) option;
+    pool : Pool.t;
+    shared : bool; (* the pool is not only this server's *)
+    mutable open_ : int; (* the connections that have a place *)
+    mutable conns : conn_entry list; (* those past the drivers' handshake *)
     mutable draining : bool;
     mutable drain_waiters : (unit -> unit) list;
     mutable closed : bool;
@@ -925,6 +1072,7 @@ module Make (R : RUNNER) = struct
                   call `Stopped_sending)
         in
         unwatch := Connection.watch r look;
+        Connection.watch_end (Connection.connection r);
         look ();
         stop
 
@@ -1247,6 +1395,9 @@ module Make (R : RUNNER) = struct
     | _ -> ());
     if config.max_connections < 1 then
       invalid_arg "max_connections must be >= 1";
+    if config.max_target < 1 then invalid_arg "max_target must be >= 1";
+    if config.max_headers < 1024 || config.max_headers > Connection.max_plain
+    then invalid_arg "max_headers must be between 1 KiB and 1 MiB";
     let check_timeout name d =
       if Float.is_nan d || d <= 0. then
         invalid_arg (Printf.sprintf "invalid %s" name)
@@ -1260,158 +1411,136 @@ module Make (R : RUNNER) = struct
   let own_tls (config : config) tls =
     Option.map (complete_tls ~now:R.now ~protocols:config.protocols) tls
 
-  let create ?tls ?(config = default_config) ?(on_error = default_on_error)
-      ?(on_refused = fun _ _ -> ()) scope handler =
+  let create ?tls ?(config = default_config) ?pool
+      ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ())
+      ?on_connection ?on_response scope handler =
     check_config "create" config;
     {
       handler;
       on_error;
       on_refused;
+      on_connection;
+      on_response;
       given_tls = tls;
       tls = own_tls config tls;
       config;
       scope;
-      context = Context.add scope_key scope Context.empty;
+      shared = pool <> None;
+      pool =
+        (match pool with
+        | Some pool -> pool
+        | None -> Pool.create ~max_connections:config.max_connections ());
+      open_ = 0;
       conns = [];
-      handshakes = [];
-      room_waiters = [];
-      stop_room_timer = None;
       draining = false;
       drain_waiters = [];
       closed = false;
     }
 
-  let connections t = List.length t.conns + List.length t.handshakes
+  let connections t = t.open_
   let config t = t.config
 
-  (* Making room, once there are [max_connections]. A driver holds the next
-     connection, which it has accepted, until one closes, and accepts no other
-     meanwhile: they wait in the system's queue. As long as one is held, the
-     server closes a connection that waits for a request, the one that has waited
-     the longest, but not in its first second: a client that has just connected,
-     or got its response, may be about to send a request. *)
-
-  let has_room t = connections t < t.config.max_connections
-  let room_grace = 1.
-
-  let stop_room_timer t =
-    Option.iter (fun stop -> stop ()) t.stop_room_timer;
-    t.stop_room_timer <- None
-
-  (* To call once there may be room: as many go on as there is room for. They
-     look again, as another may have come first. *)
-  let wake_room t =
-    let rec take n =
-      match t.room_waiters with
-      | k :: l when n > 0 ->
-          t.room_waiters <- l;
-          k ();
-          take (n - 1)
-      | _ -> ()
-    in
-    if t.room_waiters <> [] then
-      take
-        (if t.closed || t.draining then max_int
-         else t.config.max_connections - connections t);
-    if t.room_waiters = [] then stop_room_timer t
-
-  (* Closes unused connections, if it takes that to let in those that wait. *)
-  let rec make_room t =
-    if
-      t.room_waiters <> [] && t.stop_room_timer = None
-      && (not (has_room t))
-      && not (t.closed || t.draining)
-    then
-      let count f l =
-        List.fold_left (fun n x -> if f x then n + 1 else n) 0 l
-      in
-      let leaving =
-        count (fun e -> e.leaving) t.conns
-        + count (fun h -> h.stopped) t.handshakes
-      in
-      if
-        connections t - leaving + List.length t.room_waiters
-        > t.config.max_connections
-      then
-        let older since close = function
-          | Some (since', _) as oldest when since' <= since -> oldest
-          | _ -> Some (since, close)
-        in
-        let oldest =
-          List.fold_left
-            (fun oldest e ->
-              match if e.leaving then None else e.unused_since () with
-              | None -> oldest
-              | Some since ->
-                  older since
-                    (fun () ->
-                      e.leaving <- true;
-                      e.make_way ())
-                    oldest)
-            None t.conns
-        in
-        let oldest =
-          List.fold_left
-            (fun oldest h ->
-              if h.stopped then oldest
-              else
-                older h.since
-                  (fun () ->
-                    h.stopped <- true;
-                    h.stop ())
-                  oldest)
-            oldest t.handshakes
-        in
-        match oldest with
-        | None -> ()
-        | Some (since, close) ->
-            let left = room_grace -. (R.now () -. since) in
-            if left <= 0. then (
-              close ();
-              make_room t)
-            else
-              t.stop_room_timer <-
-                Some
-                  (R.timer t.scope (Float.max 0.001 left) (fun () ->
-                       t.stop_room_timer <- None;
-                       make_room t))
-
   let rec wait_for_room t =
-    if t.closed || t.draining || has_room t then return ()
+    if t.closed || t.draining || Pool.has_room t.pool then return ()
     else
       let* () =
         R.wait (fun k ->
-            let rec go () = k ()
-            and undo () =
-              t.room_waiters <- List.filter (fun k' -> k' != go) t.room_waiters;
-              if t.room_waiters = [] then stop_room_timer t
+            let w =
+              {
+                Pool.go = k;
+                over = (fun () -> t.closed || t.draining);
+                now = R.now;
+                timer = R.timer t.scope;
+              }
             in
-            t.room_waiters <- t.room_waiters @ [ go ];
-            make_room t;
-            undo)
+            Pool.add_waiter t.pool w;
+            fun () -> Pool.remove_waiter t.pool w)
       in
       wait_for_room t
-
-  let room_changed t =
-    wake_room t;
-    make_room t
-
-  let start_handshake t ~stop =
-    let h = { since = R.now (); stop; stopped = false } in
-    t.handshakes <- h :: t.handshakes;
-    h
-
-  let end_handshake t h =
-    if List.memq h t.handshakes then (
-      t.handshakes <- List.filter (fun h' -> h' != h) t.handshakes;
-      room_changed t)
 
   let set_config t config =
     check_config "set_config" config;
     if config.protocols <> t.config.protocols then
       t.tls <- own_tls config t.given_tls;
     t.config <- config;
-    room_changed t
+    if not t.shared then Pool.set_max_connections t.pool config.max_connections
+
+  let report t ?req ?(bt = no_backtrace) e =
+    try t.on_error req e bt with _ -> ()
+
+  (* A connection, from the time when it is accepted, and with [next], when it
+     has waited for its place, until it has closed: [f] serves it. *)
+  let accept ?next ?peer t ~close f =
+    let next =
+      match next with
+      | None -> ignore
+      | Some next ->
+          let called = ref false in
+          fun () ->
+            if not !called then (
+              called := true;
+              next ())
+    and may_wait = next <> None in
+    if t.closed || t.draining then (
+      close ();
+      next ();
+      return ())
+    else
+      let admission =
+        match t.on_connection with
+        | None -> admit ()
+        | Some on_connection -> (
+            try on_connection peer
+            with e ->
+              report t ~bt:(Printexc.get_raw_backtrace ()) e;
+              Refuse)
+      in
+      match admission with
+      | Refuse ->
+          close ();
+          next ();
+          return ()
+      | Admit { context; on_close } ->
+          let entry = ref None and left = ref false in
+          let leave () =
+            if not !left then (
+              left := true;
+              Option.iter
+                (fun e ->
+                  t.open_ <- t.open_ - 1;
+                  Pool.remove t.pool e)
+                !entry;
+              try on_close ()
+              with e -> report t ~bt:(Printexc.get_raw_backtrace ()) e)
+          in
+          R.protect
+            ~finally:(fun () ->
+              if Option.is_none !entry then close ();
+              leave ();
+              next ())
+            (fun () ->
+              let start () =
+                if t.closed || t.draining || not (Pool.has_room t.pool) then
+                  return ()
+                else
+                  (* Until [f] says more: during the TLS handshake. *)
+                  let since = R.now () in
+                  let e =
+                    Pool.add t.pool
+                      ~unused_since:(fun () -> Some since)
+                      ~make_way:close
+                  in
+                  entry := Some e;
+                  t.open_ <- t.open_ + 1;
+                  next ();
+                  f { entry = e; context; leave }
+              in
+              if may_wait && not (Pool.has_room t.pool) then
+                let* () = wait_for_room t in
+                start ()
+              else start ())
+
+  let on_make_way place make_way = place.entry.Pool.make_way <- make_way
 
   let wake_drain t =
     if t.conns = [] then (
@@ -1422,7 +1551,7 @@ module Make (R : RUNNER) = struct
   let close t =
     t.closed <- true;
     t.draining <- true;
-    wake_room t;
+    Pool.changed t.pool;
     List.iter
       (fun e ->
         Connection.shutdown e.c;
@@ -1434,7 +1563,7 @@ module Make (R : RUNNER) = struct
     if Float.is_nan timeout || timeout < 0. then
       invalid_arg "Httpd.Server.drain: invalid timeout";
     t.draining <- true;
-    wake_room t;
+    Pool.changed t.pool;
     if timeout = 0. then close t
     else if not t.closed then List.iter (fun e -> e.drain ()) t.conns;
     if t.conns = [] then return ()
@@ -1551,9 +1680,6 @@ module Make (R : RUNNER) = struct
     mutable stopped : bool;
   }
 
-  let report t ?req ?(bt = no_backtrace) e =
-    try t.on_error req e bt with _ -> ()
-
   let refused t ~peer refusal = try t.on_refused peer refusal with _ -> ()
 
   let pieces t ~bt next =
@@ -1599,6 +1725,9 @@ module Make (R : RUNNER) = struct
      client's side as its leaving at once. A stream that gives its pieces as
      it reads them, such as a file's, still goes to a client that only ended
      its side. *)
+  (* How long a request over HTTP/1.1 lasts before the server reads on, to see
+     the client's end. *)
+  let watch_after = 0.1
   let quiet_after_end config = Float.min 1. config.read_timeout
 
   (* The next piece, or [None] once the request has ended, or the client's
@@ -1782,7 +1911,7 @@ module Make (R : RUNNER) = struct
           ""
       with _ -> Connection.abort r
 
-  let handle t ~config ~peer ~client_certificate ~start_read_timer r =
+  let handle t ~config ~peer ~context ~client_certificate ~start_read_timer r =
     match Connection.expect r with
     | `Unsupported ->
         refused t ~peer
@@ -1833,7 +1962,9 @@ module Make (R : RUNNER) = struct
               (match client_certificate with
               | Some _ -> client_certificate
               | None -> Connection.client_certificate r);
-            context = Context.add wire_key (t, r) t.context;
+            context =
+              Context.add wire_key (t, r)
+                (Context.add scope_key t.scope context);
           }
         in
         let bt = ref no_backtrace in
@@ -1860,6 +1991,17 @@ module Make (R : RUNNER) = struct
                       "Httpd.Server: the interim status %d as a response" status))
           | result -> result
         in
+        (match t.on_response with
+        | None -> ()
+        | Some on_response ->
+            let status =
+              match result with Ok r -> r.status | Error _ -> 500
+            in
+            Connection.on_sent r ~status (fun ~status ~bytes ~complete ->
+                try on_response request { status; bytes; complete }
+                with e ->
+                  bt := Printexc.get_raw_backtrace ();
+                  report e));
         match result with
         | Error e ->
             report e;
@@ -2043,6 +2185,7 @@ module Make (R : RUNNER) = struct
     let rec loop () =
       match Connection.next_write c with
       | `Close ->
+          Connection.settle c;
           set_writing false;
           if start_lingering () then R.shutdown_write socket
           else (
@@ -2232,16 +2375,12 @@ module Make (R : RUNNER) = struct
   let linger_total = 30.
 
   let serve_connection ?external_tls ?(started = R.now ()) ?peer
-      ?client_certificate ?handshake t socket =
-    (* The connection takes the place of its handshake. *)
-    (match handshake with
-    | Some h -> t.handshakes <- List.filter (fun h' -> h' != h) t.handshakes
-    | None -> ());
-    if t.closed || t.draining || not (handshake <> None || has_room t) then (
+      ?client_certificate ~place t socket =
+    if t.closed || t.draining then (
       R.close socket;
-      room_changed t;
       return ())
     else
+      let context = place.context in
       (* That of its start, whatever [set_config] does. *)
       let config = t.config in
       let requests_seen = ref 0 in
@@ -2261,6 +2400,7 @@ module Make (R : RUNNER) = struct
       let conn_mode = ref None_ in
       let mode_since = ref started in
       let conn_deadline = ref Float.infinity in
+      let watch_deadline = ref Float.infinity in
       let write_deadline = ref Float.infinity in
       let write_on_timeout = ref ignore in
       let linger_until = ref None in
@@ -2273,6 +2413,7 @@ module Make (R : RUNNER) = struct
         timer_cancel := ignore;
         scheduled_at := Float.infinity;
         conn_deadline := Float.infinity;
+        watch_deadline := Float.infinity;
         write_deadline := Float.infinity;
         write_on_timeout := ignore;
         conn_mode := None_;
@@ -2301,10 +2442,11 @@ module Make (R : RUNNER) = struct
         R.spawn t.scope (fun () ->
             R.protect
               (fun () ->
-                handle t ~config ~peer ~client_certificate
+                handle t ~config ~peer ~context ~client_certificate
                   ~start_read_timer:!start_read_timer_ref r)
               ~finally:(fun () ->
                 in_flight := !in_flight - 1;
+                if !in_flight = 0 then watch_deadline := Float.infinity;
                 start_waiting ();
                 !update_conn_timer_ref ~activity:false ();
                 !maybe_finish_drain_ref ()))
@@ -2321,12 +2463,15 @@ module Make (R : RUNNER) = struct
           ~max_concurrent:config.max_concurrent_streams
           ~window:config.stream_window
           ~connection_window:config.connection_window ~now:R.now
-          ~on_refused:(refused t ~peer)
+          ~on_refused:(refused t ~peer) ~max_target:config.max_target
+          ~max_headers:config.max_headers
           ~new_pace:(fun () ->
             Connection.Pace.create ~rate:config.min_data_rate
               ~allowance:config.write_timeout)
           ~on_request:(fun r ->
             requests_seen := !requests_seen + 1;
+            if Connection.request_protocol r = `Http1 then
+              watch_deadline := R.now () +. watch_after;
             if
               !in_flight < max_in_flight
               || Connection.request_protocol r = `Http1
@@ -2347,26 +2492,12 @@ module Make (R : RUNNER) = struct
           R.close socket)
       in
       let drain_conn_ref = ref ignore in
-      let arm_close_timer_ref = ref ignore in
       let entry =
         {
           c;
           drain = (fun () -> !drain_conn_ref ());
           close_socket = close;
           close_timer = ignore;
-          unused_since =
-            (fun () ->
-              match !conn_mode with
-              | (Idle | Initial)
-                when !in_flight = 0 && (not !closing) && Connection.is_quiet c
-                ->
-                  Some !mode_since
-              | _ -> None);
-          make_way =
-            (fun () ->
-              Connection.shutdown c;
-              !arm_close_timer_ref ());
-          leaving = false;
         }
       in
       let timer_armed = ref false in
@@ -2378,12 +2509,22 @@ module Make (R : RUNNER) = struct
           entry.close_timer <-
             R.timer t.scope (Float.min 1. config.write_timeout) close)
       in
-      arm_close_timer_ref := arm_close_timer;
+      place.entry.unused_since <-
+        (fun () ->
+          match !conn_mode with
+          | (Idle | Initial)
+            when !in_flight = 0 && (not !closing) && Connection.is_quiet c ->
+              Some !mode_since
+          | _ -> None);
+      on_make_way place (fun () ->
+          Connection.shutdown c;
+          arm_close_timer ());
       let rec ensure_timer () =
         if not !closed then
           let next =
             Float.min
-              (Float.min !write_deadline !conn_deadline)
+              (Float.min !write_deadline
+                 (Float.min !conn_deadline !watch_deadline))
               (Float.min
                  (Deadlines.next read_deadlines)
                  (Deadlines.next window_deadlines))
@@ -2406,6 +2547,9 @@ module Make (R : RUNNER) = struct
           let windows = Deadlines.take_due window_deadlines ~now in
           List.iter (fun f -> f ()) reads;
           List.iter (fun f -> f ()) windows;
+          if now >= !watch_deadline then (
+            watch_deadline := Float.infinity;
+            Connection.watch_end c);
           if not !closed then
             if now >= !write_deadline then (
               let f = !write_on_timeout in
@@ -2418,6 +2562,7 @@ module Make (R : RUNNER) = struct
               conn_mode := None_;
               match mode with
               | Initial | Partial_head ->
+                  Option.iter (Connection.slow c) (Connection.waits_for c);
                   Connection.timeout c;
                   arm_close_timer ()
               | Discarding ->
@@ -2513,8 +2658,9 @@ module Make (R : RUNNER) = struct
                        (linger_idle (Connection.protocol c))
                        config.read_timeout));
           ensure_timer ());
+        if !watch_deadline < !scheduled_at then ensure_timer ();
         match mode with
-        | (Idle | Initial) when t.room_waiters <> [] -> make_room t
+        | (Idle | Initial) when Pool.has_waiters t.pool -> Pool.make_room t.pool
         | _ -> ()
       in
       update_conn_timer_ref := update_conn_timer;
@@ -2524,6 +2670,7 @@ module Make (R : RUNNER) = struct
           update_conn_timer ~activity:false ())
       in
       let on_writer_idle () =
+        Connection.settle c;
         set_writing false;
         let more = Connection.check_unsent c ~start:start_window_timer in
         update_conn_timer ~activity:false ();
@@ -2594,21 +2741,24 @@ module Make (R : RUNNER) = struct
               entry.close_timer ();
               entry.close_timer <- ignore;
               close ();
+              Connection.settle_all c;
               t.conns <- List.filter (fun e' -> e' != entry) t.conns;
-              wake_drain t;
-              room_changed t))
+              place.leave ();
+              wake_drain t))
         (fun e ->
           report t e;
           return ())
 
-  let serve ?peer t socket = serve_connection ?peer t socket
+  let serve ?next ?peer t socket =
+    accept ?next ?peer t
+      ~close:(fun () -> R.close socket)
+      (fun place -> serve_connection ?peer ~place t socket)
 
-  let serve_tls ?started ?peer ?client_certificate ?handshake t ~protocol socket
-      =
+  let serve_tls ?started ?peer ?client_certificate ~place t ~protocol socket =
     if t.tls <> None then
       invalid_arg "Httpd.Server.serve_tls: server already has ocaml-tls";
     if not (List.mem protocol t.config.protocols) then
       invalid_arg "Httpd.Server.serve_tls: protocol not allowed";
     serve_connection ~external_tls:protocol ?started ?peer ?client_certificate
-      ?handshake t socket
+      ~place t socket
 end

@@ -6,6 +6,7 @@ type tls_proxy = No_tls_proxy | Https_only | Proto_header of string
 type config = {
   protocols : protocol list;
   max_concurrent_streams : int;
+  max_resets : int;
   stream_window : int;
   connection_window : int;
   max_connections : int;
@@ -23,6 +24,7 @@ let default_config =
   {
     protocols = [ `Http1; `Http2 ];
     max_concurrent_streams = 100;
+    max_resets = 1000;
     stream_window = 1024 * 1024;
     connection_window = 4 * 1024 * 1024;
     max_connections = 1024;
@@ -1409,6 +1411,7 @@ module Make (R : RUNNER) = struct
       config.max_concurrent_streams < 0
       || config.max_concurrent_streams > max_i32
     then invalid_arg "invalid max_concurrent_streams";
+    if config.max_resets < 1 then invalid_arg "max_resets must be >= 1";
     if config.stream_window < 65535 || config.stream_window > max_i32 then
       invalid_arg "stream_window must be >= 65535";
     if config.connection_window < 65535 || config.connection_window > max_i32
@@ -2518,7 +2521,7 @@ module Make (R : RUNNER) = struct
       let c =
         Connection.create ?tls:t.tls ?external_tls ~protocols:config.protocols
           ~max_concurrent:config.max_concurrent_streams
-          ~window:config.stream_window
+          ~max_resets:config.max_resets ~window:config.stream_window
           ~connection_window:config.connection_window ~now:R.now
           ~on_refused:(refused t ~peer) ~max_target:config.max_target
           ~max_headers:config.max_headers

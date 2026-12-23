@@ -121,7 +121,8 @@
     Over HTTP/2, the server limits how fast a connection may send these:
 
     - resets of streams ([RST_STREAM]), including the resets that the server
-      sends because of the client's errors;
+      sends because of the client's errors: [max_resets] of {!config} sets this
+      limit;
     - control frames: [PING], [SETTINGS], [PRIORITY], empty [DATA] frames
       without [END_STREAM], and [CONTINUATION] frames without [END_HEADERS].
 
@@ -240,6 +241,16 @@ type config = {
   max_concurrent_streams : int;
       (** HTTP/2: the most requests in progress on a connection, and the most
           handlers running at once for it. 100 by default. *)
+  max_resets : int;
+      (** HTTP/2: how many streams a client may reset at once on a connection,
+          1000 by default. This allowance comes back in 5 seconds, so a client
+          can go on with a fifth of it each second. Past that, the server cuts
+          the connection, and all its requests with it.
+
+          A client resets a stream when it cancels a request. A proxy that sends
+          the requests of many users on one connection may need more. Resets
+          cost little here, since [max_concurrent_streams] also counts the
+          handlers whose request was reset. [max_int] sets no limit. *)
   stream_window : int;
       (** HTTP/2: how many bytes of a request's body a client may send before
           the handler reads them. 1 MiB by default. *)
@@ -1130,6 +1141,7 @@ module Make (R : RUNNER) : sig
 
       - [protocols] is empty;
       - [max_concurrent_streams] is negative or larger than [Int32.max_int];
+      - [max_resets] is smaller than 1;
       - [stream_window] or [connection_window] is smaller than 65535 or larger
         than [Int32.max_int];
       - [max_connections] is smaller than 1;

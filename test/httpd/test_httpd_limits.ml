@@ -27,7 +27,8 @@ let sleep d =
 
 type client = { up : Vrun.pipe; down : Vrun.pipe; server : S.t }
 
-let config = Httpd.Server.default_config
+(* Fewer resets than by default: the floods below go over it. *)
+let config = { Httpd.Server.default_config with max_resets = 200 }
 
 let run name ?(config = config) handler f =
   print "== %s" name;

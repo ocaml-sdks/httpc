@@ -2681,7 +2681,7 @@ let on_writable t k =
     | _ -> ()
 
 let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
-    ?(max_concurrent = 100) ?(window = 1024 * 1024)
+    ?(max_concurrent = 100) ?(max_resets = 1000) ?(window = 1024 * 1024)
     ?(connection_window = 4 * 1024 * 1024) ?(now = fun () -> 0.)
     ?(on_refused = ignore) ?(new_pace = fun () -> None)
     ?(max_target = default_max_target) ?(max_headers = default_max_headers)
@@ -2727,7 +2727,9 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       stream_window = window;
       connection_window;
       now;
-      rst_bucket = make_bucket ~now ~burst:200. ~rate:50.;
+      rst_bucket =
+        (let burst = float max_resets in
+         make_bucket ~now ~burst ~rate:(burst /. 5.));
       ctrl_bucket = make_bucket ~now ~burst:100. ~rate:20.;
       on_request;
       on_refused;

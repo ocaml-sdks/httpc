@@ -1191,10 +1191,10 @@ response going for long, unless `min_data_rate` sets a least speed, and
 Only the time spent waiting for the client counts, against an allowance
 that never goes over the timeout, so that a fast start does not pay for
 hours of trickle. A large response is written 64 KiB at a time, so that
-`write_timeout` is not for the whole of it. Over HTTP/2, token buckets bound the resets and the
-control frames that a connection may send, as in the "rapid reset" and
-flood attacks; a client that goes over gets a GOAWAY with
-ENHANCE_YOUR_CALM, and is disconnected.
+`write_timeout` is not for the whole of it. Over HTTP/2, token buckets
+bound the resets (`max_resets`) and the control frames that a connection
+may send, as in the "rapid reset" and flood attacks; a client that goes
+over gets a GOAWAY with ENHANCE_YOUR_CALM, and is disconnected.
 
 The server takes at most `max_connections` connections at once. A
 driver holds the next one, already accepted, until there is room, and the

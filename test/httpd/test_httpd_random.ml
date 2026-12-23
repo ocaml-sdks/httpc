@@ -1181,8 +1181,13 @@ let flood_client c =
     taken !flood_calls;
   if (not up.gone) && taken > 1_500_000 then
     violation "connection %d: %d bytes read, and nothing sent" c.conn.n taken;
-  if resets && (not up.gone) && !config.max_concurrent_streams > 0 then
-    violation "connection %d: %d requests reset, and it goes on" c.conn.n !i;
+  (* The last requests may be on their way, and some of the allowance has come
+     back. *)
+  if
+    resets && (not up.gone)
+    && !config.max_concurrent_streams > 0
+    && !i - 300 > !config.max_resets
+  then violation "connection %d: %d requests reset, and it goes on" c.conn.n !i;
   return ignore
 
 (* {1 A run} *)
@@ -1202,6 +1207,7 @@ let run_seed seed =
     {
       Httpd.Server.default_config with
       max_concurrent_streams = pick [ 0; 1; 3; 10; 100 ];
+      max_resets = pick [ 200; 1000; max_int ];
       stream_window = pick [ 65535; 1024 * 1024 ];
       connection_window = pick [ 65535; 2 * 65535; 4 * 1024 * 1024 ];
       max_connections = pick [ 1; 3; 100 ];

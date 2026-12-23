@@ -1458,6 +1458,7 @@ let () =
   in
   let dc = Httpd.Server.default_config in
   check_invalid "max_connections=0" { dc with max_connections = 0 };
+  check_invalid "max_resets=0" { dc with max_resets = 0 };
   check_invalid "min_data_rate=-1" { dc with min_data_rate = -1 };
   check_invalid "max_target=0" { dc with max_target = 0 };
   check_invalid "max_headers=1023" { dc with max_headers = 1023 };
@@ -1625,7 +1626,7 @@ let () =
   let repeat n s = String.concat "" (List.init n (fun _ -> s)) in
   test_h2_flood "rapid RST_STREAM flood"
     (String.concat ""
-       (List.init 201 (fun i ->
+       (List.init 1001 (fun i ->
             h2_frame ~typ:3 ~flags:0 ~stream:((2 * i) + 1) "\x00\x00\x00\x08")));
   test_h2_flood "PING flood"
     (repeat 101 (h2_frame ~typ:6 ~flags:0 ~stream:0 "12345678"));
@@ -1735,6 +1736,68 @@ let () =
      in
      h2_frame ~typ:1 ~flags:1 ~stream:1 hdrs
      ^ repeat 101 (h2_frame ~typ:9 ~flags:0 ~stream:1 ""));
+  List.iter
+    (fun (max_resets, batches) ->
+      test
+        (Printf.sprintf "HTTP/2, max_resets = %d: %s" max_resets
+           (String.concat ", then after 1 s "
+              (List.map (Printf.sprintf "%d resets") batches)))
+        ~config:{ Httpd.Server.default_config with max_resets }
+        (fun _ -> return (S.response 200 (String "ok")))
+        (fun _ server ->
+          let sleep d =
+            Vrun.wait (fun k ->
+                Vrun.after d k;
+                ignore)
+          in
+          let up : Vrun.pipe =
+            { data = Buffer.create 4096; eof = false; gone = false }
+          and down : Vrun.pipe =
+            { data = Buffer.create 4096; eof = false; gone = false }
+          in
+          let head =
+            h2_encode_headers
+              [ (":method", "GET"); (":scheme", "http"); (":path", "/") ]
+          in
+          Buffer.add_string up.data h2_preface;
+          Buffer.add_string up.data (h2_frame ~typ:4 ~flags:0 ~stream:0 "");
+          Vrun.spawn () (fun () ->
+              let rec go stream = function
+                | [] ->
+                    up.eof <- true;
+                    return ()
+                | n :: rest ->
+                    for i = 0 to n - 1 do
+                      let stream = stream + (2 * i) in
+                      Buffer.add_string up.data
+                        (h2_frame ~typ:1 ~flags:5 ~stream head);
+                      Buffer.add_string up.data
+                        (h2_frame ~typ:3 ~flags:0 ~stream "\x00\x00\x00\x08")
+                    done;
+                    let* () = sleep 1. in
+                    go (stream + (2 * n)) rest
+              in
+              go 1 batches);
+          let* () =
+            S.serve server
+              {
+                server = Server.raw ignore;
+                closed = false;
+                link = Some (up, down);
+              }
+          in
+          print "%s"
+            (match h2_find_goaway (Buffer.contents down.data) with
+            | [] -> "not cut"
+            | (_, code, why) :: _ -> Printf.sprintf "cut: %d, %s" code why);
+          return ()))
+    [
+      (10, [ 10 ]);
+      (10, [ 11 ]);
+      (10, [ 10; 2; 2 ]);
+      (10, [ 10; 3 ]);
+      (max_int, [ 2000 ]);
+    ];
   test "HTTP/2 DoS: token bucket refills over time"
     ~config:{ Httpd.Server.default_config with protocols = [ `Http2 ] }
     (fun _ -> return (S.response 200 (String "ok")))

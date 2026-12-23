@@ -264,6 +264,7 @@ c4: 200 ok
 client connections: 2, server connections: 2
 == config validation
 max_connections=0: rejected
+max_resets=0: rejected
 min_data_rate=-1: rejected
 max_target=0: rejected
 max_headers=1023: rejected
@@ -306,6 +307,21 @@ goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
 client connections: 0, server connections: 0
 == HTTP/2 DoS: CONTINUATION flood
 goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
+client connections: 0, server connections: 0
+== HTTP/2, max_resets = 10: 10 resets
+not cut
+client connections: 0, server connections: 0
+== HTTP/2, max_resets = 10: 11 resets
+cut: 11, too many HTTP/2 stream resets
+client connections: 0, server connections: 0
+== HTTP/2, max_resets = 10: 10 resets, then after 1 s 2 resets, then after 1 s 2 resets
+not cut
+client connections: 0, server connections: 0
+== HTTP/2, max_resets = 10: 10 resets, then after 1 s 3 resets
+cut: 11, too many HTTP/2 stream resets
+client connections: 0, server connections: 0
+== HTTP/2, max_resets = 4611686018427387903: 2000 resets
+not cut
 client connections: 0, server connections: 0
 == HTTP/2 DoS: token bucket refills over time
 goaways=0 conns=0

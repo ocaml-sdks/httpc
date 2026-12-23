@@ -1629,6 +1629,87 @@ let () =
             h2_frame ~typ:3 ~flags:0 ~stream:((2 * i) + 1) "\x00\x00\x00\x08")));
   test_h2_flood "PING flood"
     (repeat 101 (h2_frame ~typ:6 ~flags:0 ~stream:0 "12345678"));
+  (* The requests in progress when a client goes over a limit are not bad ones:
+     neither [on_refused] nor the client hears of a 400. *)
+  test "HTTP/2 DoS: requests in progress, cut by a flood"
+    (fun _ -> return (S.response 200 (String "unused")))
+    (fun _ _ ->
+      let sleep d =
+        Vrun.wait (fun k ->
+            Vrun.after d k;
+            ignore)
+      in
+      let on_refused _ : Httpd.Server.refusal -> unit = function
+        | Refused_connection why -> print "  refused connection: %s" why
+        | Refused_request { status; target; _ } ->
+            print "  refused request: %d %s" status
+              (Option.value target ~default:"?")
+        | _ -> print "  refused"
+      in
+      let on_response (r : S.request) (sent : Httpd.Server.sent) =
+        print "  %s: %d, complete %b" r.target sent.status sent.complete
+      in
+      let server =
+        S.create ~on_refused ~on_response () (fun r ->
+            let* b = S.Body.to_string r.body in
+            print "  %s: the body %s" r.target
+              (match b with
+              | Ok _ -> "came"
+              | Error e -> "failed: " ^ Httpd.Server.error_to_string e);
+            let* () = sleep 1. in
+            return (S.response 200 (String "ok")))
+      in
+      let up : Vrun.pipe =
+        { data = Buffer.create 4096; eof = false; gone = false }
+      and down : Vrun.pipe =
+        { data = Buffer.create 4096; eof = false; gone = false }
+      in
+      let add ~typ ~flags ~stream payload =
+        Buffer.add_string up.data (h2_frame ~typ ~flags ~stream payload)
+      in
+      let head meth path =
+        h2_encode_headers
+          [
+            (":method", meth);
+            (":scheme", "http");
+            (":path", path);
+            (":authority", "example.test");
+          ]
+      in
+      Buffer.add_string up.data h2_preface;
+      add ~typ:4 ~flags:0 ~stream:0 "";
+      add ~typ:1 ~flags:4 ~stream:1 (head "POST" "/uploading");
+      add ~typ:0 ~flags:0 ~stream:1 "abc";
+      add ~typ:1 ~flags:5 ~stream:3 (head "GET" "/waiting");
+      Vrun.spawn () (fun () ->
+          let* () = sleep 0.5 in
+          for _ = 1 to 101 do
+            add ~typ:6 ~flags:0 ~stream:0 "12345678"
+          done;
+          return ());
+      let* () =
+        S.serve server
+          { server = Server.raw ignore; closed = false; link = Some (up, down) }
+      in
+      let* () = sleep 2. in
+      let sent = Buffer.contents down.data in
+      let rec frames i =
+        if i + 9 > String.length sent then []
+        else
+          let len =
+            (Char.code sent.[i] lsl 16) lor String.get_uint16_be sent (i + 1)
+          in
+          (Char.code sent.[i + 3], String.get_uint16_be sent (i + 7))
+          :: frames (i + 9 + len)
+      in
+      print "  frames of the requests:%s"
+        (String.concat ""
+           (List.filter_map
+              (fun (typ, stream) ->
+                if stream = 0 then None
+                else Some (Printf.sprintf " type %d on %d" typ stream))
+              (frames 0)));
+      return ());
   test_h2_flood "SETTINGS flood"
     (repeat 101 (h2_frame ~typ:4 ~flags:0 ~stream:0 ""));
   test_h2_flood "empty DATA flood"

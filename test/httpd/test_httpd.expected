@@ -284,6 +284,14 @@ client connections: 0, server connections: 0
 == HTTP/2 DoS: PING flood
 goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
 client connections: 0, server connections: 0
+== HTTP/2 DoS: requests in progress, cut by a flood
+  /waiting: the body came
+  refused connection: too many HTTP/2 control frames
+  /uploading: the body failed: too many HTTP/2 control frames
+  /waiting: 200, complete false
+  /uploading: 200, complete false
+  frames of the requests:
+client connections: 0, server connections: 0
 == HTTP/2 DoS: SETTINGS flood
 goaways: (0,code=11,"too many HTTP/2 control frames"), conns=0
 client connections: 0, server connections: 0

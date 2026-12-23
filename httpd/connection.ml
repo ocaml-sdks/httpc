@@ -1900,6 +1900,12 @@ let h2_codec t =
         H2.Body.Writer.write_string w body;
         H2.Body.Writer.close w
   in
+  (* When the server closes the connection, h2 fails the requests in progress,
+     as bad ones if the client went over a limit. They have ended already, and
+     may be good ones: the client gets no 400. *)
+  let error_handler ?request error start =
+    if t.failure = None then error_handler ?request error start
+  in
   let c =
     H2.Server_connection.create ~config:t.h2_config ~error_handler (fun q ->
         let checked, r = request_of_h2 t q in

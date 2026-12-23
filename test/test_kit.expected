@@ -277,3 +277,10 @@ and the host itself: (none)
 "a\001b=4": refused
 "=5": refused
 "c=6": "c"="6"
+== Multipart.Parser
+the same as parse: true, some valid: true
+cut short: closing multipart boundary not found
+no part: opening multipart boundary not found
+headers too long: multipart part headers too long
+padding too long: multipart delimiter line too long
+events before an error: 3 events, then: malformed multipart header line

@@ -1900,3 +1900,84 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* A session opens an upgraded connection with its base URL, its credentials
+   and its cookies. *)
+let () =
+  print "== upgrade";
+  Vrun.reset ();
+  let jar = Cookie.Jar.create () in
+  let header (r : S.request) name =
+    Option.value (Headers.get r.headers name) ~default:"none"
+  in
+  let handler (r : S.request) =
+    print "  %s, authorization: %s, cookie: %s, x-signed: %s" r.target
+      (header r "authorization") (header r "cookie") (header r "x-signed");
+    if r.target = "/v1/refused" then
+      return (S.response ~headers:[ ("Set-Cookie", "b=2") ] 401 (String "no"))
+    else if r.target = "/v1/moved" then
+      return (S.response ~headers:[ ("Location", "/v1/a") ] 302 Empty)
+    else
+      return
+        (S.upgrade
+           ~headers:[ ("Set-Cookie", "a=1") ]
+           ~protocol:"test"
+           (fun u ->
+             let* _ = S.Upgraded.write u "hello" in
+             return ()))
+  in
+  let srv = S.create () handler in
+  (Vrun.hosts :=
+     fun _ -> Vrun.Pipe (fun sock -> Vrun.spawn () (fun () -> S.serve srv sock)));
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let session prepare =
+        Session.create ~base_url:"http://api.test/v1/" ~cookies:jar
+          ~auth:(`Bearer_provider (fun () -> return "token"))
+          ~on_response:(fun ~status ~headers:_ -> print "  status %d" status)
+          ~prepare client
+      in
+      let s =
+        session (fun r ->
+            return
+              {
+                r with
+                headers =
+                  Headers.set r.headers "X-Signed" (string_of_bool r.trusted);
+              })
+      in
+      let call ?query ?headers_timeout s url =
+        let* r =
+          Session.upgrade s ?query ?headers_timeout ~protocol:"test" `GET url
+        in
+        match r with
+        | Error e ->
+            print "%s: %s" url (C.error_to_string e);
+            return ()
+        | Ok (`Response resp) ->
+            let* b = Client.Body.to_string resp.body in
+            print "%s: %d %s" url resp.status (Result.value b ~default:"error");
+            return ()
+        | Ok (`Upgraded u) ->
+            let* r = Client.Upgraded.read u in
+            print "%s: %s" url
+              (match r with Ok (Some s) -> s | _ -> "nothing");
+            Client.Upgraded.close u;
+            return ()
+      in
+      let* () = call s ~query:[ ("q", "a b") ] "events" in
+      let* () = call s "ws://api.test/v1/again" in
+      let* () = call s "ws://other.test/away" in
+      let* () = call s "refused" in
+      let* () = call s "moved" in
+      let slow =
+        session (fun r ->
+            let* () = Client.Io.sleep client 5. in
+            return r)
+      in
+      let* () = call slow ~headers_timeout:1. "events" in
+      let none = Session.create client in
+      let* () = call none "events" in
+      Client.close client;
+      return ());
+  Vrun.settle ()

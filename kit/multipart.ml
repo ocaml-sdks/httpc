@@ -256,6 +256,24 @@ let parse_part_headers raw =
   in
   go [] lines
 
+(* The name, the filename and the type that a part's headers give. *)
+let part_info raw =
+  match parse_part_headers raw with
+  | Error _ as e -> e
+  | Ok hdrs -> (
+      match Headers.get hdrs "content-disposition" with
+      | None -> Error "missing Content-Disposition in part"
+      | Some cd -> (
+          let params = parse_disp_params cd in
+          match List.assoc_opt "name" params with
+          | None -> Error "missing name in Content-Disposition"
+          | Some name ->
+              (* RFC 7578 forbids filename*, and browsers ignore it. *)
+              Ok
+                ( unescape_param name,
+                  Option.map unescape_param (List.assoc_opt "filename" params),
+                  Headers.get hdrs "content-type" )))
+
 (* Check what follows ["--boundary"] at [after] per RFC 2046 §5.1.1:
    either ["--"] (closing delimiter) or optional LWSP then CRLF. *)
 let classify_after_delim body blen after =
@@ -318,30 +336,171 @@ let parse ~boundary body =
                         String.sub raw_part (hdr_end + 4)
                           (String.length raw_part - hdr_end - 4)
                       in
-                      match parse_part_headers hdr_raw with
+                      match part_info hdr_raw with
                       | Error _ as e -> e
-                      | Ok hdrs -> (
-                          match Headers.get hdrs "content-disposition" with
-                          | None -> Error "missing Content-Disposition in part"
-                          | Some cd -> (
-                              let params = parse_disp_params cd in
-                              match List.assoc_opt "name" params with
-                              | None ->
-                                  Error "missing name in Content-Disposition"
-                              | Some name ->
-                                  let name = unescape_param name in
-                                  (* RFC 7578 forbids filename*, and
-                                     browsers ignore it. *)
-                                  let filename =
-                                    Option.map unescape_param
-                                      (List.assoc_opt "filename" params)
-                                  in
-                                  let content_type =
-                                    Headers.get hdrs "content-type"
-                                  in
-                                  loop
-                                    ({ name; filename; content_type; data }
-                                    :: acc)
-                                    next_kind)))))
+                      | Ok (name, filename, content_type) ->
+                          loop
+                            ({ name; filename; content_type; data } :: acc)
+                            next_kind)))
         in
         loop [] first_kind
+
+module Parser = struct
+  type header = {
+    name : string;
+    filename : string option;
+    content_type : string option;
+  }
+
+  type event = Part of header | Data of string | Part_end
+
+  type state =
+    | Preamble
+    | Head (* a part's headers *)
+    | Body of { skip : int }
+      (* [skip]: the bytes at the start of [pending] that are the end of the
+           headers, a line break which may be the delimiter's too *)
+    | Epilogue
+    | Failed of string
+
+  type t = {
+    delim : string; (* with the line break before it *)
+    max_header_size : int;
+    mutable pending : string;
+    mutable scanned : int;
+        (* In [Head]: the end of the headers does not start before. *)
+    mutable state : state;
+  }
+
+  let create ?(max_header_size = 16 * 1024) ~boundary () =
+    check_boundary "Parser.create" boundary;
+    if max_header_size < 0 then
+      invalid_arg "Navette_kit.Multipart.Parser.create: negative size";
+    {
+      delim = "\r\n--" ^ boundary;
+      max_header_size;
+      (* So that a delimiter at the very start is like the others. *)
+      pending = "\r\n";
+      scanned = 0;
+      state = Preamble;
+    }
+
+  (* The first delimiter of [s]: where it starts, and what it opens. [`More i]
+     if none is whole: one may start at [i]. *)
+  let next_delim t s =
+    let len = String.length s and dlen = String.length t.delim in
+    let rec go pos =
+      match find_sub ~needle:t.delim s pos with
+      | None ->
+          (* The end of [s] may be the start of one. *)
+          let rec partial i =
+            if i >= len then len
+            else if String.sub s i (len - i) = String.sub t.delim 0 (len - i)
+            then i
+            else partial (i + 1)
+          in
+          `More (partial (max pos (len - dlen + 1)))
+      | Some i -> (
+          let after = i + dlen in
+          match classify_after_delim s len after with
+          | Some kind -> `Delim (i, kind)
+          | None ->
+              let rec blank j =
+                if j < len && (s.[j] = ' ' || s.[j] = '\t') then blank (j + 1)
+                else j
+              in
+              let j = blank after in
+              let undecided =
+                j = len
+                || (j = len - 1 && s.[j] = '\r')
+                || (after = len - 1 && s.[after] = '-')
+              in
+              if undecided then `More i else go (i + 1))
+    in
+    go 0
+
+  (* The spaces that may follow a delimiter on its line. *)
+  let max_padding = 1024
+  let from s i = String.sub s i (String.length s - i)
+
+  let rec run t acc =
+    let s = t.pending in
+    let fail m =
+      t.state <- Failed m;
+      t.pending <- "";
+      acc
+    in
+    (* What is kept of a delimiter that is not whole. *)
+    let keep i acc =
+      if String.length s - i > String.length t.delim + max_padding then
+        fail "multipart delimiter line too long"
+      else (
+        t.pending <- from s i;
+        acc)
+    in
+    let opened = function
+      | `End ->
+          t.pending <- "";
+          t.state <- Epilogue
+      | `Part j ->
+          t.pending <- from s j;
+          t.scanned <- 0;
+          t.state <- Head
+    in
+    match t.state with
+    | Failed _ -> acc
+    | Epilogue ->
+        t.pending <- "";
+        acc
+    | Preamble -> (
+        match next_delim t s with
+        | `More i -> keep i acc
+        | `Delim (_, kind) ->
+            opened kind;
+            run t acc)
+    | Head -> (
+        match find_sub ~needle:"\r\n\r\n" s t.scanned with
+        | Some i when i <= t.max_header_size -> (
+            match part_info (String.sub s 0 i) with
+            | Error m -> fail m
+            | Ok (name, filename, content_type) ->
+                t.pending <- from s (i + 2);
+                t.state <- Body { skip = 2 };
+                run t (Part { name; filename; content_type } :: acc))
+        | None when String.length s - 3 <= t.max_header_size ->
+            t.scanned <- max 0 (String.length s - 3);
+            acc
+        | _ -> fail "multipart part headers too long")
+    | Body { skip } -> (
+        let data until acc =
+          if until > skip then Data (String.sub s skip (until - skip)) :: acc
+          else acc
+        in
+        match next_delim t s with
+        | `Delim (i, _) when i < skip ->
+            fail "missing blank line in multipart part"
+        | `Delim (i, kind) ->
+            opened kind;
+            run t (Part_end :: data i acc)
+        | `More i when i < skip -> keep i acc
+        | `More i ->
+            t.state <- Body { skip = 0 };
+            keep i (data i acc))
+
+  let feed t chunk =
+    match t.state with
+    | Failed m -> Error m
+    | _ -> (
+        if chunk <> "" then
+          t.pending <- (if t.pending = "" then chunk else t.pending ^ chunk);
+        match (run t [], t.state) with
+        | [], Failed m -> Error m
+        | events, _ -> Ok (List.rev events))
+
+  let finish t =
+    match t.state with
+    | Epilogue -> Ok ()
+    | Failed m -> Error m
+    | Preamble -> Error "opening multipart boundary not found"
+    | Head | Body _ -> Error "closing multipart boundary not found"
+end

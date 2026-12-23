@@ -603,21 +603,21 @@ module Make (C : Httpc.Client.S) = struct
             remaining_total,
             remaining_budget )
 
-  let notify_response t (resp : C.response) =
-    match t.on_response with
-    | Some f -> f ~status:resp.status ~headers:resp.headers
+  let store_cookies t ~url headers =
+    match t.cookies with
+    | Some jar -> Cookie.Jar.store jar ~now:(t.now ()) ~url headers
     | None -> ()
+
+  let notify_response t ~status ~headers =
+    match t.on_response with Some f -> f ~status ~headers | None -> ()
 
   let notify_retry t ~attempt ~delay =
     match t.on_retry with Some f -> f ~attempt ~delay | None -> ()
 
   let classify_response t ~redirects_left ~attempt ~idempotent ~remaining_budget
       ~(prepared : request) ~orig_headers ~orig_body (resp : C.response) =
-    (match t.cookies with
-    | Some jar ->
-        Cookie.Jar.store jar ~now:(t.now ()) ~url:prepared.url resp.headers
-    | None -> ());
-    notify_response t resp;
+    store_cookies t ~url:prepared.url resp.headers;
+    notify_response t ~status:resp.status ~headers:resp.headers;
     let redir_decision =
       if t.redirects.max = 0 then Ok None
       else
@@ -1087,6 +1087,68 @@ module Make (C : Httpc.Client.S) = struct
                           { status = resp.status; headers = resp.headers; body }
                     | _ -> ());
                     return res))
+
+  (* ws and wss are http and https, for the request that switches. *)
+  let http_url url =
+    let after scheme =
+      let n = String.length scheme in
+      if
+        String.length url >= n
+        && String.lowercase_ascii (String.sub url 0 n) = scheme
+      then Some (String.sub url n (String.length url - n))
+      else None
+    in
+    match (after "ws://", after "wss://") with
+    | Some rest, _ -> "http://" ^ rest
+    | _, Some rest -> "https://" ^ rest
+    | None, None -> url
+
+  let upgrade t ?(query = []) ?(headers = []) ?attempt_timeout ?headers_timeout
+      ?response_timeout ?read_timeout ~protocol meth target =
+    match
+      setup_call t ~query ~headers ~body:Empty ~headers_timeout
+        ~total_timeout:None ~target:(http_url target)
+    with
+    | Error (`Http e) -> return (Error e)
+    | Ok (initial_url, headers, body, _, remaining_budget) -> (
+        let timeout () =
+          Error
+            {
+              Httpc.Client.sent = false;
+              reused = false;
+              reason = `Timeout `Prepare;
+            }
+        in
+        let* prepared =
+          prepare_attempt t ~initial_url ~via:Call ~meth ~url:initial_url
+            ~headers ~body ~conditional:None ~remaining_budget
+        in
+        match (prepared, remaining_budget ()) with
+        | `Timeout, _ -> return (timeout ())
+        | _, Some d when d <= 0. -> return (timeout ())
+        | `Ok ((prepared : request), _), headers_timeout ->
+            let* r =
+              C.upgrade t.client ?attempt_timeout ?headers_timeout
+                ?response_timeout ?read_timeout ~headers:prepared.headers
+                ~protocol prepared.meth prepared.url
+            in
+            let received status headers =
+              store_cookies t ~url:prepared.url headers;
+              notify_response t ~status ~headers
+            in
+            (match r with
+            | Error _ -> ()
+            | Ok (`Upgraded u) -> (
+                try received 101 (C.Upgraded.headers u)
+                with e ->
+                  C.Upgraded.close u;
+                  raise e)
+            | Ok (`Response (resp : C.response)) -> (
+                try received resp.status resp.headers
+                with e ->
+                  C.Body.abort resp.body;
+                  raise e));
+            return r)
 
   let header (resp : _ response_of) name = Headers.get resp.headers name
 

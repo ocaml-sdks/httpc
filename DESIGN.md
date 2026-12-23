@@ -1066,6 +1066,16 @@ socket buffers, or by HTTP/2's windows, 1 MiB for each stream and 4 MiB
 for the connection by default: the tests measure both, through pipes in
 memory with buffers of 64 KiB.
 
+`push_stream` turns this around: a function pushes the pieces, in a task
+of its own. It is a `Stream` whose `next` waits for the function's next
+piece, so compression and the rest see nothing new. As the server only
+asks for a piece once the one before is written, that is when the
+function's write returns; if the server calls `release` first, the write
+fails, and the program knows that the event was not sent. The task needs
+the server's scope, as do the timers of `Io`. A handler exists before its
+server does, so the scope comes with the request, in its context, under a
+key that only httpd has.
+
 The connection's window limits the memory that unread bodies can use, to
 4 MiB for each connection. With only the limit of each stream, 100
 streams could use 100 MiB.

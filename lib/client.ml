@@ -180,6 +180,9 @@ let default_config =
       ];
   }
 
+(* After the messages of [Cleartext_local]. *)
+let cleartext_hint = ": use https://, or set cleartext to Cleartext_anywhere"
+
 (* Whether going through this proxy sends its password in cleartext, which
    [config.cleartext_proxy_password] does not allow. *)
 let exposes_password config (p : Proxy.t) =
@@ -1742,6 +1745,8 @@ module Make (R : RUNNER) = struct
                   m
                   ^ ", as the proxy's URL has a password: use an https:// \
                      proxy, or set cleartext_proxy_password"
+              | Failure m when Happy_eyeballs.is_refused_message m ->
+                  m ^ cleartext_hint
               | Failure m -> m
               | e -> Printexc.to_string e
             in
@@ -3213,14 +3218,18 @@ module Make (R : RUNNER) = struct
       | Cleartext_anywhere, _
       | Cleartext_local, (Direct | Socks { kind = Socks5; _ }) ->
           None
-      | No_cleartext, _ -> Some (u.host ^ ": refused in cleartext (http://)")
+      | No_cleartext, _ ->
+          Some
+            (u.host
+           ^ ": refused in cleartext (http://): use https://, or another \
+              cleartext setting than No_cleartext")
       | Cleartext_local, (Forward _ | Tunnel _ | Socks _) ->
           if Happy_eyeballs.is_local_name u.host then None
           else
             Some
               (u.host
              ^ ": not a local host: refused in cleartext (http://) through a \
-                proxy")
+                proxy" ^ cleartext_hint)
 
   (* The phase of a request that waits for a place: whether a connection is
      being opened for it, as in [queue_clocks]. *)

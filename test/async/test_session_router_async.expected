@@ -12,6 +12,12 @@ me: 200 alice
 not me: 401 Unauthorized
 quiet: timeout
 quiet: first, second
+pushed: 200 one, two
+late: 503 Service Unavailable
+soon: 200 soon
+upload: 2 parts, 5 bytes
+upload: Payload Too Large
+upload: not multipart
 the server's reads: timeout, timeout, bytes
 == async https h2
 hello: 200 {"hello":"alice","proto":"http2"}
@@ -27,5 +33,11 @@ me: 200 alice
 not me: 401 Unauthorized
 quiet: timeout
 quiet: first, second
+pushed: 200 one, two
+late: 503 Service Unavailable
+soon: 200 soon
+upload: 2 parts, 5 bytes
+upload: Payload Too Large
+upload: not multipart
 the server's reads: timeout, timeout, bytes
 async slow-retry budget: 503 slow-retry fast=true

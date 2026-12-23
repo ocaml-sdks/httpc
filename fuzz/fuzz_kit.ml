@@ -210,9 +210,38 @@ let check input =
          then abort "Multipart name roundtrip failed for input %S" input
      | _ -> abort "Multipart data roundtrip failed for input %S" input
    with Invalid_argument _ -> ());
-  ignore
-    (Multipart.parse ~boundary:"BOUND" input
-      : (Multipart.part list, string) result);
+  (* The parser that takes pieces finds the parts that [parse] finds. *)
+  (let whole = Multipart.parse ~boundary:"BOUND" input in
+   let p =
+     Multipart.Parser.create ~max_header_size:max_int ~boundary:"BOUND" ()
+   in
+   let parts = ref [] and buf = Buffer.create 16 in
+   let event = function
+     | Multipart.Parser.Part { name; filename; content_type } ->
+         Buffer.clear buf;
+         parts :=
+           { Multipart.name; filename; content_type; data = "" } :: !parts
+     | Data s -> Buffer.add_string buf s
+     | Part_end ->
+         parts :=
+           { (List.hd !parts) with data = Buffer.contents buf }
+           :: List.tl !parts
+   in
+   let rec go off =
+     if off >= String.length input then Multipart.Parser.finish p
+     else
+       let n = min 3 (String.length input - off) in
+       match Multipart.Parser.feed p (String.sub input off n) with
+       | Error _ as e -> Result.map ignore e
+       | Ok l ->
+           List.iter event l;
+           go (off + n)
+   in
+   match (whole, go 0) with
+   | Ok l, Ok () when l = List.rev !parts -> ()
+   | Error _, Error _ -> ()
+   | Ok _, Error "multipart delimiter line too long" -> ()
+   | _ -> abort "Multipart.Parser differs from parse for input %S" input);
 
   (* 10. Cookie & Jar *)
   ignore (Cookie.parse ~now:1700000000. ~url:base input : Cookie.t option);

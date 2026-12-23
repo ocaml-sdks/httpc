@@ -56,12 +56,14 @@ This program answers every request on port 8080. It uses the libraries
 [navette-eio.httpd] and [eio_main]:
 
 {[
+let handler (req : Httpd_eio.request) =
+  Httpd_eio.response 200 (String ("hello " ^ req.target))
+
 let () =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let server =
-    Httpd_eio.create ~sw ~clock:(Eio.Stdenv.clock env) (fun req ->
-        Httpd_eio.response 200 (String ("hello " ^ req.target)))
+    Httpd_eio.create ~sw ~clock:(Eio.Stdenv.clock env) handler
   in
   let socket =
     Eio.Net.listen ~sw ~backlog:128 ~reuse_addr:true (Eio.Stdenv.net env)
@@ -69,6 +71,9 @@ let () =
   in
   Httpd_eio.listen server socket
 ]}
+
+The type annotation lets OCaml find the fields of the request, such as
+[req.target].
 
 There is one package for each concurrency library. It contains a client
 library and a server library, whose pages have examples:

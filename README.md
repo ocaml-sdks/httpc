@@ -64,12 +64,14 @@ This program answers every request on port 8080. It uses the libraries
 `navette-eio.httpd` and `eio_main`:
 
 ```ocaml
+let handler (req : Httpd_eio.request) =
+  Httpd_eio.response 200 (String ("hello " ^ req.target))
+
 let () =
   Eio_main.run @@ fun env ->
   Eio.Switch.run @@ fun sw ->
   let server =
-    Httpd_eio.create ~sw ~clock:(Eio.Stdenv.clock env) (fun req ->
-        Httpd_eio.response 200 (String ("hello " ^ req.target)))
+    Httpd_eio.create ~sw ~clock:(Eio.Stdenv.clock env) handler
   in
   let socket =
     Eio.Net.listen ~sw ~backlog:128 ~reuse_addr:true (Eio.Stdenv.net env)
@@ -77,6 +79,9 @@ let () =
   in
   Httpd_eio.listen server socket
 ```
+
+The type annotation lets OCaml find the fields of the request, such as
+`req.target`.
 
 There is one package for each concurrency library. It contains a client
 library and a server library:
@@ -203,6 +208,10 @@ httpd also supports:
 - the client's address, and data that a middleware attaches to a request
   for the handler, such as the user;
 - requests made by the program, to test a handler without a server;
+- streams that the program pushes, such as Server-Sent Events, where it
+  learns which events were not sent;
+- the client's TLS certificate, with ocaml-tls;
+- timers for handlers and middleware, to limit the time of a request;
 - `Expect: 100-continue`;
 - switching a connection to another protocol, such as WebSocket;
 - trailers, the headers sent after a body, over HTTP/1.1 and HTTP/2;
@@ -229,8 +238,9 @@ request. A path can contain parameters (`:param`) and end with a
 (functions that wrap handlers) for the whole group. The router answers
 `HEAD` and `OPTIONS` requests, and sends `405 Method Not Allowed`,
 without any code of yours. Its middleware covers CORS, Basic and Bearer
-authentication, errors, body size limits, logging, `ETag` and `304 Not
-Modified`, and compression. By default, authentication refuses
+authentication, errors, time and body size limits, logging, `ETag` and
+`304 Not Modified`, and compression. It can read uploads piece by piece,
+without holding the files in memory. By default, authentication refuses
 the requests sent without TLS, and cookies are `Secure` and `HttpOnly`.
 If your server is behind a proxy that runs TLS, say so with the server's
 `tls_proxy` setting.

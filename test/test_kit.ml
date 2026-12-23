@@ -1044,3 +1044,111 @@ let () =
         | Some c -> Printf.sprintf "%S=%S" (Cookie.name c) (Cookie.value c)
         | None -> "refused"))
     [ "a[b]=1"; "a:b=2"; "a b=3"; "a\001b=4"; "=5"; "c=6" ]
+
+(* The multipart parser that takes the body piece by piece gives what [parse]
+   gives, wherever the body is cut. *)
+let () =
+  print "== Multipart.Parser";
+  let run ?max_header_size ~cut body =
+    let p = Multipart.Parser.create ?max_header_size ~boundary:"b-b" () in
+    let parts = ref [] and buf = Buffer.create 16 in
+    let event = function
+      | Multipart.Parser.Part { name; filename; content_type } ->
+          Buffer.clear buf;
+          parts :=
+            { Multipart.name; filename; content_type; data = "" } :: !parts
+      | Data "" -> failwith "empty data"
+      | Data s -> Buffer.add_string buf s
+      | Part_end ->
+          parts :=
+            { (List.hd !parts) with data = Buffer.contents buf }
+            :: List.tl !parts
+    in
+    let len = String.length body in
+    let rec go off =
+      if off >= len then
+        Result.map (fun () -> List.rev !parts) (Multipart.Parser.finish p)
+      else
+        let n = min (max 1 (cut ())) (len - off) in
+        match Multipart.Parser.feed p (String.sub body off n) with
+        | Error m -> Error m
+        | Ok l ->
+            List.iter event l;
+            go (off + n)
+    in
+    go 0
+  in
+  let rng = Random.State.make [| 7 |] in
+  let int n = Random.State.int rng n in
+  (* Bodies made of what parsers trip on. *)
+  let bits =
+    [|
+      "\r\n";
+      "--b-b";
+      "\r\n--b-b";
+      "--";
+      "\r";
+      "\n";
+      "-";
+      " ";
+      "\t";
+      "x";
+      "--b-";
+      "Content-Disposition: form-data; name=\"a\"";
+      "\r\n\r\n";
+      "a: b";
+      "\r\n\
+       --b-b\r\n\
+       Content-Disposition: form-data; name=\"f\"; filename=\"g\"\r\n\
+       Content-Type: text/plain\r\n\
+       \r\n";
+      "\r\n--b-b--";
+      "\r\n--b-b--\r\n";
+    |]
+  in
+  let same = ref 0 and valid = ref 0 in
+  let total = 40_000 in
+  for i = 1 to total do
+    let body =
+      (if i mod 2 = 0 then
+         "--b-b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n"
+       else "")
+      ^ String.concat "" (List.init (int 12) (fun _ -> bits.(int 17)))
+      ^ if i mod 4 = 0 then "\r\n--b-b--" else ""
+    in
+    let whole = Multipart.parse ~boundary:"b-b" body in
+    let pieces = run ~cut:(fun () -> 1 + int 9) body in
+    let bytes = run ~cut:(fun () -> 1) body in
+    let agree p =
+      match (whole, p) with
+      | Ok a, Ok b -> a = b
+      | Error _, Error _ -> true
+      | _ -> false
+    in
+    if Result.is_ok whole then incr valid;
+    if agree pieces && agree bytes then incr same
+    else
+      print "%S: whole %b, pieces %b, bytes %b" body (Result.is_ok whole)
+        (Result.is_ok pieces) (Result.is_ok bytes)
+  done;
+  print "the same as parse: %b, some valid: %b" (!same = total) (!valid > 1000);
+  let show = function
+    | Ok l -> Printf.sprintf "%d parts" (List.length l)
+    | Error m -> m
+  in
+  let part = "--b-b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n" in
+  let cut () = 5 in
+  print "cut short: %s" (show (run ~cut (part ^ "data")));
+  print "no part: %s" (show (run ~cut "data"));
+  print "headers too long: %s" (show (run ~cut ~max_header_size:10 part));
+  print "padding too long: %s"
+    (show (run ~cut ("--b-b" ^ String.make 2000 ' ' ^ "\r\n")));
+  let p = Multipart.Parser.create ~boundary:"b-b" () in
+  let feed s =
+    match Multipart.Parser.feed p s with
+    | Ok l -> Printf.sprintf "%d events" (List.length l)
+    | Error m -> m
+  in
+  let a = feed (part ^ "x\r\n--b-b\r\nbad\r\n\r\n") in
+  let b = feed "more" in
+  print "events before an error: %s, then: %s" a b

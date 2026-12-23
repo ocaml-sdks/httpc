@@ -285,3 +285,21 @@ refused: cannot connect: connection refused (the request was not sent)
 not valid: Invalid_argument("Navette_kit.Multipart.part_header: invalid content-type")
   a released, b released
 helpers: 81, true, 0 links
+== upgrade
+  /v1/events?q=a%20b, authorization: Bearer token, cookie: none, x-signed: true
+  status 101
+events: hello
+  /v1/again, authorization: Bearer token, cookie: a=1, x-signed: true
+  status 101
+ws://api.test/v1/again: hello
+  /away, authorization: none, cookie: none, x-signed: false
+  status 101
+ws://other.test/away: hello
+  /v1/refused, authorization: Bearer token, cookie: a=1, x-signed: true
+  status 401
+refused: 401 no
+  /v1/moved, authorization: Bearer token, cookie: a=1; b=2, x-signed: true
+  status 302
+moved: 302 
+events: timeout while preparing the request (the request was not sent)
+events: invalid request: cannot resolve URL (the request was not sent)

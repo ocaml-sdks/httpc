@@ -74,6 +74,26 @@ module Make (S : Httpd.Server.S) : sig
     (** The parts of a multipart body, such as a form with files. It fails if
         the [Content-Type] is not [multipart/*] with a valid boundary, or if the
         body is larger than [max] bytes (10 MiB by default). *)
+
+    val fold_multipart :
+      ?max:int ->
+      t ->
+      init:'a ->
+      ('a -> Navette_kit.Multipart.Parser.event -> 'a S.io) ->
+      ( 'a,
+        [ `Body of Httpd.Server.error | `Bad_media_type | `Malformed of string ]
+      )
+      result
+      S.io
+    (** [fold_multipart t ~init f] reads a multipart body without holding it in
+        memory, for large files. It calls [f] on each event, with the result of
+        the previous call, or [init] for the first: the start of a part, each
+        piece of its data, and its end. It waits for [f] before it reads more.
+
+        The errors are those of {!body_multipart}. [max] still limits the whole
+        body, to 10 MiB by default: raise it for large files. An error may come
+        after some parts, so what [f] has written may have to be deleted. If [f]
+        raises an exception, so does [fold_multipart]. *)
   end
 
   (** Functions that build and change responses. *)
@@ -290,6 +310,17 @@ module Make (S : Httpd.Server.S) : sig
         length is not known in advance, reading the body fails with [`Too_large]
         past the limit (see {!S.Body.set_limit}). Raises [Invalid_argument] if
         [n] is negative. *)
+
+    val timeout :
+      ?response:(S.request -> S.response) -> float -> S.handler -> S.handler
+    (** [timeout d] gives the handler [d] seconds to return its response. After
+        that, it cancels the handler, and the response is [response req], by
+        default a [503]. The time to send the body does not count: the server's
+        [write_timeout] limits it.
+
+        Async cannot cancel, so the handler may go on; its response is then
+        dropped. Raises [Invalid_argument] if [d] is not positive or is [1e9] or
+        more. The request must come from a server (see {!S.Io.with_timeout}). *)
 
     val logger : (S.request -> S.response -> float -> unit) -> t
     (** [logger f] calls [f req resp seconds] once the handler has returned

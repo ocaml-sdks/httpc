@@ -329,7 +329,7 @@
   the proxy's connection 1 got "CONNECT example.test:80 HTTP/1.1\r\nHost: example.test:80\r\n\r\n"
   connections opened: 1
 == cleartext, local only: through a proxy, by the host's name
-  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy (the request was not sent) [sent = false]
+  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy: use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
   200 conn 1: GET http://localhost/ HTTP/1.1
   200 conn 1: GET http://127.0.0.1:8080/ HTTP/1.1
   200 conn 1: GET http://[::1]/ HTTP/1.1
@@ -340,11 +340,11 @@
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
   connections opened: 1
 == no cleartext: http fails, through a proxy or not
-  cannot connect: localhost: refused in cleartext (http://) (the request was not sent) [sent = false]
-  cannot connect: direct.test: refused in cleartext (http://) (the request was not sent) [sent = false]
+  cannot connect: localhost: refused in cleartext (http://): use https://, or another cleartext setting than No_cleartext (the request was not sent) [sent = false]
+  cannot connect: direct.test: refused in cleartext (http://): use https://, or another cleartext setting than No_cleartext (the request was not sent) [sent = false]
   connections opened: 0
 == cleartext, local only: a proxy that is not local, http and https
-  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://): use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
   200 HTTP/1.1 /
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
   connections opened: 2
@@ -463,7 +463,7 @@
   connections opened: 1
 == cleartext, local only: an https:// proxy that is not local
   200 conn 1: GET http://localhost/ HTTP/1.1
-  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy (the request was not sent) [sent = false]
+  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy: use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
   the proxy's connection 1 got "GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n"
   the proxy's TLS: ALPN http/1.1
   the proxy got the client's close_notify: true
@@ -562,14 +562,14 @@
   the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\000P"
   connections opened: 1
 == cleartext, local only: socks5h, by the host's name
-  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy (the request was not sent) [sent = false]
+  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy: use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
   200 HTTP/1.1 /
   the proxy's connection 1 got "\005\001\000\005\001\000\003\tlocalhost\000P"
   connections opened: 1
 == cleartext, local only: socks5, by the host's address
-  cannot connect: example.test: not a local address (192.0.2.1): refused in cleartext (http://) (the request was not sent) [sent = false]
+  cannot connect: example.test: not a local address (192.0.2.1): refused in cleartext (http://): use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
   200 HTTP/1.1 /
-  cannot connect: 10.0.0.1: not a local address (10.0.0.1): refused in cleartext (http://) (the request was not sent) [sent = false]
+  cannot connect: 10.0.0.1: not a local address (10.0.0.1): refused in cleartext (http://): use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
   200 HTTP/1.1 /
   200 HTTP/1.1 /
   the proxy's connection 1 got "\005\001\000\005\001\000\001\169\254\169\254\000P"
@@ -577,7 +577,7 @@
   the proxy's connection 3 got "\005\001\000\005\001\000\004\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\001\000P"
   connections opened: 5
 == cleartext, local only: a SOCKS5 proxy that is not local
-  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://) (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://): use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
   200 HTTP/1.1 /
   the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\001\187"
   connections opened: 2
@@ -599,8 +599,8 @@
   connections opened: 1
 == proxy password: allowed; http URLs still are not
   200 HTTP/1.1 /
-  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy (the request was not sent) [sent = false]
-  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://) (the request was not sent) [sent = false]
+  cannot connect: example.test: not a local host: refused in cleartext (http://) through a proxy: use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
+  cannot connect: proxy proxy.test:3128: proxy.test: not a local address (192.0.2.7): refused in cleartext (http://): use https://, or set cleartext to Cleartext_anywhere (the request was not sent) [sent = false]
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
   connections opened: 2
 == proxy password: a SOCKS5 proxy that is not local
@@ -612,7 +612,7 @@
   connections opened: 1
 == proxy password: allowed, with no cleartext
   200 HTTP/1.1 /
-  cannot connect: localhost: refused in cleartext (http://) (the request was not sent) [sent = false]
+  cannot connect: localhost: refused in cleartext (http://): use https://, or another cleartext setting than No_cleartext (the request was not sent) [sent = false]
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nProxy-Authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n"
   connections opened: 1
 == stricter URL, no_proxy, CONNECT and SOCKS5 checks

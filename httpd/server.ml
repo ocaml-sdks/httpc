@@ -303,6 +303,7 @@ module type S = sig
     protocol : protocol;
     https : bool;
     peer : Unix.sockaddr option;
+    client_certificate : X509.Certificate.t option;
     context : Context.t;
   }
 
@@ -312,7 +313,9 @@ module type S = sig
     ?protocol:protocol ->
     ?https:bool ->
     ?peer:Unix.sockaddr ->
+    ?client_certificate:X509.Certificate.t ->
     ?context:Context.t ->
+    ?server:t ->
     Navette_kit.Method.t ->
     string ->
     request
@@ -335,6 +338,12 @@ module type S = sig
     ?length:int64 ->
     ?release:(unit -> unit) ->
     (unit -> string option io) ->
+    body
+
+  val push_stream :
+    ?release:(unit -> unit) ->
+    request ->
+    ((string -> (unit, error) result io) -> unit io) ->
     body
 
   val upgrade :
@@ -369,6 +378,10 @@ module type S = sig
     val catch : (unit -> 'a io) -> (exn -> 'a io) -> 'a io
     val protect : (unit -> 'a io) -> finally:(unit -> unit) -> 'a io
     val now : unit -> float
+    val sleep : request -> float -> unit io
+
+    val with_timeout :
+      request -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
   end
 end
 
@@ -377,16 +390,6 @@ module Make (R : RUNNER) = struct
 
   let return = R.return
   let ( let* ) = R.bind
-
-  module Io = struct
-    let return = R.return
-    let bind = R.bind
-    let map f m = R.bind m (fun x -> R.return (f x))
-    let fail = R.fail
-    let catch = R.catch
-    let protect = R.protect
-    let now = R.now
-  end
 
   module Body = struct
     type slice = { buf : Bigstringaf.t; off : int; len : int }
@@ -767,6 +770,7 @@ module Make (R : RUNNER) = struct
     protocol : protocol;
     https : bool;
     peer : Unix.sockaddr option;
+    client_certificate : X509.Certificate.t option;
     context : Context.t;
   }
 
@@ -777,9 +781,51 @@ module Make (R : RUNNER) = struct
     trailers : unit -> (string * string) list io;
   }
 
+  type handler = request -> response io
+
+  type conn_entry = {
+    c : Connection.t;
+    drain : unit -> unit;
+    close_socket : unit -> unit;
+    mutable close_timer : unit -> unit;
+  }
+
+  type t = {
+    handler : handler;
+    on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
+    tls : Tls.Config.server option;
+    config : config;
+    scope : R.scope;
+    context : Context.t; (* what each request starts with: the scope *)
+    mutable conns : conn_entry list;
+    mutable draining : bool;
+    mutable drain_waiters : (unit -> unit) list;
+    mutable closed : bool;
+  }
+
+  (* The scope of the server that a request comes from, for its tasks and its
+     timers. *)
+  let scope_key : R.scope Context.key = Context.key ()
+
   let request ?(headers = []) ?(body = Body.empty) ?(protocol = `Http1)
-      ?(https = false) ?peer ?(context = Context.empty) meth target =
-    { meth; target; headers; body; protocol; https; peer; context }
+      ?(https = false) ?peer ?client_certificate ?(context = Context.empty)
+      ?server meth target =
+    let context =
+      match server with
+      | None -> context
+      | Some t -> Context.add scope_key t.scope context
+    in
+    {
+      meth;
+      target;
+      headers;
+      body;
+      protocol;
+      https;
+      peer;
+      client_certificate;
+      context;
+    }
 
   let no_trailers () = return []
 
@@ -787,6 +833,103 @@ module Make (R : RUNNER) = struct
     { status; headers; body; trailers }
 
   let stream ?length ?(release = ignore) next = Stream { length; next; release }
+
+  let scope_of what (req : request) =
+    match Context.find scope_key req.context with
+    | Some scope -> scope
+    | None ->
+        invalid_arg
+          ("Httpd.Server." ^ what
+         ^ ": the request does not come from a server: give one to S.request")
+
+  type push_piece = {
+    piece : string;
+    mutable ack : ((unit, error) result -> unit) option;
+        (* [None] once the writer no longer waits. *)
+  }
+
+  (* A stream whose pieces come from [f], which runs in a task of its own from
+     the first [next] on. The server asks for a piece once the one before is
+     written: that is what [write] waits for. *)
+  let push_stream ?(release = ignore) req f =
+    let scope = scope_of "push_stream" req in
+    let queue : push_piece Queue.t = Queue.create () in
+    let current = ref None in
+    let started = ref false in
+    let over = ref None in
+    let wake = ref ignore in
+    let answer p v =
+      match p.ack with
+      | Some k ->
+          p.ack <- None;
+          k v
+      | None -> ()
+    in
+    let gone = Error (`Closed "the response has ended") in
+    let finish v =
+      if !over = None then (
+        over := Some v;
+        let left = Queue.create () in
+        Queue.transfer queue left;
+        Queue.iter (fun p -> answer p gone) left;
+        !wake ())
+    in
+    let write piece =
+      if !over <> None then return gone
+      else
+        R.wait (fun k ->
+            let p = { piece; ack = Some k } in
+            Queue.push p queue;
+            !wake ();
+            fun () -> p.ack <- None)
+    in
+    let rec take () =
+      match Queue.take_opt queue with
+      | Some { ack = None; _ } -> take () (* cancelled before it was sent *)
+      | Some p ->
+          current := Some p;
+          return (Some p.piece)
+      | None -> (
+          match !over with
+          | Some (Ok ()) -> return None
+          | Some (Error e) -> R.fail e
+          | None ->
+              let* () =
+                R.wait (fun k ->
+                    let undo () = wake := ignore in
+                    (wake :=
+                       fun () ->
+                         undo ();
+                         k ());
+                    undo)
+              in
+              take ())
+    in
+    let next () =
+      Option.iter (fun p -> answer p (Ok ())) !current;
+      current := None;
+      if not !started then (
+        started := true;
+        R.spawn scope (fun () ->
+            let* v =
+              R.catch_all
+                (fun () ->
+                  let* () = f write in
+                  return (Ok ()))
+                (fun e -> return (Error e))
+            in
+            finish v;
+            return ()));
+      take ()
+    in
+    let release () =
+      let p = !current in
+      current := None;
+      finish (Ok ());
+      Option.iter (fun p -> answer p gone) p;
+      release ()
+    in
+    Stream { length = None; next; release }
 
   let upgrade ?(headers = []) ~protocol f =
     if not (is_protocol protocol) then
@@ -800,8 +943,6 @@ module Make (R : RUNNER) = struct
       @ [ ("Connection", "Upgrade"); ("Upgrade", protocol) ]
     in
     { status = 101; headers; body = Upgrade f; trailers = no_trailers }
-
-  type handler = request -> response io
 
   let is_bodiless status = status / 100 = 1 || status = 204 || status = 304
 
@@ -919,6 +1060,34 @@ module Make (R : RUNNER) = struct
                 body = Stream { length = None; next = compressed_next; release };
               })
 
+  module Io = struct
+    let return = R.return
+    let bind = R.bind
+    let map f m = R.bind m (fun x -> R.return (f x))
+    let fail = R.fail
+    let catch = R.catch
+    let protect = R.protect
+    let now = R.now
+
+    let sleep req d =
+      if (not (Float.is_finite d)) || d >= 1e9 then
+        invalid_arg "Httpd.Server.Io.sleep: duration must be finite and < 1e9"
+      else
+        let scope = scope_of "Io.sleep" req in
+        if not (d > 0.) then return () else R.wait (fun k -> R.timer scope d k)
+
+    let with_timeout req d f =
+      if Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9) then
+        invalid_arg
+          "Httpd.Server.Io.with_timeout: duration must be non-negative and < \
+           1e9"
+      else
+        let scope = scope_of "Io.with_timeout" req in
+        if d = 0. then return `Timeout
+        else if not (Float.is_finite d) then map (fun v -> `Ok v) (f ())
+        else R.with_timeout scope d f
+  end
+
   let compress ?(level = 6) ?(min_size = 256) ?(encoders = []) handler =
     Compress.validate_options ~level ~min_size ~encoders;
     fun req ->
@@ -957,25 +1126,6 @@ module Make (R : RUNNER) = struct
          trace);
     flush stderr
 
-  type conn_entry = {
-    c : Connection.t;
-    drain : unit -> unit;
-    close_socket : unit -> unit;
-    mutable close_timer : unit -> unit;
-  }
-
-  type t = {
-    handler : handler;
-    on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
-    tls : Tls.Config.server option;
-    config : config;
-    scope : R.scope;
-    mutable conns : conn_entry list;
-    mutable draining : bool;
-    mutable drain_waiters : (unit -> unit) list;
-    mutable closed : bool;
-  }
-
   let create ?tls ?(config = default_config) ?(on_error = default_on_error)
       scope handler =
     if config.protocols = [] then invalid_arg "Httpd.Server.create: no protocol";
@@ -1013,6 +1163,7 @@ module Make (R : RUNNER) = struct
       tls;
       config;
       scope;
+      context = Context.add scope_key scope Context.empty;
       conns = [];
       draining = false;
       drain_waiters = [];
@@ -1375,7 +1526,7 @@ module Make (R : RUNNER) = struct
             with e -> report t ~req ~bt:(Printexc.get_raw_backtrace ()) e)
     | Empty | String _ | Upgrade _ -> ignore
 
-  let handle t ~peer ~start_read_timer r =
+  let handle t ~peer ~client_certificate ~start_read_timer r =
     match Connection.expect r with
     | `Unsupported ->
         Connection.respond_string r ~status:417
@@ -1411,7 +1562,11 @@ module Make (R : RUNNER) = struct
               request_https t.config.tls_proxy ~https:(Connection.https r)
                 headers;
             peer;
-            context = Context.empty;
+            client_certificate =
+              (match client_certificate with
+              | Some _ -> client_certificate
+              | None -> Connection.client_certificate r);
+            context = t.context;
           }
         in
         let bt = ref no_backtrace in
@@ -1759,7 +1914,8 @@ module Make (R : RUNNER) = struct
   let linger_idle = function Some `Http2 -> 1. | _ -> 5.
   let linger_total = 30.
 
-  let serve_connection ?external_tls ?(started = R.now ()) ?peer t socket =
+  let serve_connection ?external_tls ?(started = R.now ()) ?peer
+      ?client_certificate t socket =
     if t.closed || t.draining || List.length t.conns >= t.config.max_connections
     then (
       R.close socket;
@@ -1821,7 +1977,8 @@ module Make (R : RUNNER) = struct
         R.spawn t.scope (fun () ->
             R.protect
               (fun () ->
-                handle t ~peer ~start_read_timer:!start_read_timer_ref r)
+                handle t ~peer ~client_certificate
+                  ~start_read_timer:!start_read_timer_ref r)
               ~finally:(fun () ->
                 in_flight := !in_flight - 1;
                 start_waiting ();
@@ -2098,10 +2255,11 @@ module Make (R : RUNNER) = struct
 
   let serve ?peer t socket = serve_connection ?peer t socket
 
-  let serve_tls ?started ?peer t ~protocol socket =
+  let serve_tls ?started ?peer ?client_certificate t ~protocol socket =
     if t.tls <> None then
       invalid_arg "Httpd.Server.serve_tls: server already has ocaml-tls";
     if not (List.mem protocol t.config.protocols) then
       invalid_arg "Httpd.Server.serve_tls: protocol not allowed";
-    serve_connection ~external_tls:protocol ?started ?peer t socket
+    serve_connection ~external_tls:protocol ?started ?peer ?client_certificate t
+      socket
 end

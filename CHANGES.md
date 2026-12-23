@@ -89,6 +89,12 @@ extend them.
   middleware leaves data for the handler.
 - `request` and `Body.of_stream` make requests and bodies, to test a
   handler without a server, or to replace a request's body.
+- `push_stream` is a body whose pieces the program pushes, for
+  Server-Sent Events: each write says whether the piece was sent.
+- `Io.sleep` and `Io.with_timeout`, with the timers of the request's
+  server.
+- With ocaml-tls, a request has the client's certificate
+  (`client_certificate`).
 - `drain` lets the requests in progress finish, and `close` stops at
   once.
 
@@ -134,6 +140,8 @@ Each package contains a client library and a server library:
   server whether a stored response is still current. Requests with
   different credentials or cookies do not share their responses.
 - Secrets in URLs are hidden in error messages.
+- `upgrade` switches a connection to another protocol, such as
+  WebSocket, with the session's credentials and cookies.
 
 ### Routes for the server: `httpd-router`
 
@@ -147,6 +155,9 @@ Each package contains a client library and a server library:
 - The Basic and Bearer middleware refuses the requests sent without TLS,
   as RFC 10095 recommends. `require_https` does the same for other credentials.
 - Cookies are `Secure` and `HttpOnly` by default.
+- `Req.fold_multipart` reads an upload piece by piece, without holding
+  it in memory.
+- `Middleware.timeout` limits the time of a handler.
 
 ### WebSockets: `navette-ws`
 
@@ -156,6 +167,7 @@ Each package contains a client library and a server library:
 - Choice of a subprotocol, limits on the size of messages, automatic
   answers to pings, a time limit for closing (`config.close_timeout`), and
   optional pings that detect a peer that has gone (`config.ping_interval`).
+- `Client.connect_with` opens a WebSocket through a session.
 
 ### Zstandard: `navette-zstd`
 
@@ -177,6 +189,7 @@ Each package contains a client library and a server library:
   sent safe to use in a directory.
 - It depends only on the standard library, and works with OCaml 4.14 and
   later, js_of_ocaml and wasm_of_ocaml.
+- `Multipart.Parser` parses a multipart body piece by piece.
 
 ### Internal: `navette-wire`
 

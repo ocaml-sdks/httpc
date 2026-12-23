@@ -92,6 +92,44 @@ module Make (S : Httpd.Server.S) = struct
                   match Multipart.parse ~boundary body with
                   | Ok parts -> return (Ok parts)
                   | Error m -> return (Error (`Malformed m)))))
+
+    let fold_multipart ?(max = 10 * 1024 * 1024) t ~init f =
+      match
+        Option.bind
+          (Headers.get t.raw.headers "content-type")
+          Multipart.boundary_of_content_type
+      with
+      | None -> return (Error `Bad_media_type)
+      | Some boundary ->
+          let body = t.raw.body in
+          S.Body.set_limit body max;
+          let parser = Multipart.Parser.create ~boundary () in
+          let malformed m =
+            S.Body.abort body;
+            return (Error (`Malformed m))
+          in
+          let rec events acc = function
+            | [] -> return acc
+            | e :: rest ->
+                let* acc = f acc e in
+                events acc rest
+          in
+          let rec loop acc =
+            let* piece = S.Body.next body in
+            match piece with
+            | Error e -> return (Error (`Body e))
+            | Ok None -> (
+                match Multipart.Parser.finish parser with
+                | Ok () -> return (Ok acc)
+                | Error m -> return (Error (`Malformed m)))
+            | Ok (Some s) -> (
+                match Multipart.Parser.feed parser s with
+                | Error m -> malformed m
+                | Ok l ->
+                    let* acc = events acc l in
+                    loop acc)
+          in
+          loop init
   end
 
   module Resp = struct
@@ -396,6 +434,26 @@ module Make (S : Httpd.Server.S) = struct
       match resp.body with
       | Stream { release; _ } -> release ()
       | Empty | String _ | Upgrade _ -> ()
+
+    let timeout
+        ?(response = fun _ -> Resp.text ~status:503 "Service Unavailable") d =
+      if not (d > 0. && d < 1e9) then
+        invalid_arg
+          "Httpd_router.Middleware.timeout: duration must be positive and < 1e9";
+      fun handler (req : S.request) ->
+        let late = ref false in
+        let* r =
+          S.Io.with_timeout req d (fun () ->
+              let* (resp : S.response) = handler req in
+              (* Async cannot cancel: the response may still come. *)
+              if !late then release_body resp;
+              return resp)
+        in
+        match r with
+        | `Ok resp -> return resp
+        | `Timeout ->
+            late := true;
+            return (response req)
 
     let logger log handler req =
       let t0 = S.Io.now () in

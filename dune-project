@@ -112,7 +112,7 @@
     :with-test
     (= :version)))
   (angstrom :with-test)
-  (x509 :with-test)
+  x509
   (ipaddr :with-test)
   (mirage-crypto-rng
    (and

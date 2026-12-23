@@ -553,3 +553,46 @@ httpd: GET /stream: exception Failure("stream")
 body: malformed response
 httpd: GET /release: exception Failure("release")
 200 
+== push_stream, HTTP/1.1
+  written: ok, ok, ok
+200 one, two, three
+200 
+body: malformed response
+200 ab
+503 timeout
+200 quick
+  released
+200 
+  released
+  first: ok, second: the response has ended
+client connections: 0, server connections: 0
+== push_stream, HTTP/2
+  written: ok, ok, ok
+200 one, two, three
+200 
+body: failed
+200 ab
+503 timeout
+200 quick
+  released
+200 
+  released
+  first: ok, second: the response has ended
+client connections: 1, server connections: 1
+== push_stream, compressed
+  written: ok, ok, ok
+one, two, three
+client connections: 1, server connections: 1
+== a request without a server
+Httpd.Server.Io.sleep: the request does not come from a server: give one to S.request
+Httpd.Server.push_stream: the request does not come from a server: give one to S.request
+with one: 503
+== a client's certificate: HTTP/1.1
+200 /CN=client.test
+200 /CN=client.test
+== a client's certificate: HTTP/2
+200 /CN=client.test
+200 /CN=client.test
+== a client's certificate: not asked
+200 none
+200 none

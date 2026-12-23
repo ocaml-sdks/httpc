@@ -137,6 +137,41 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
                      S.Upgraded.write u (String.concat ", " [ a; b; c ])
                    in
                    s_ret ())));
+        App.get "/push" (fun ctx ->
+            let req = App.Req.raw ctx in
+            s_ret
+              (S.response 200
+                 (S.push_stream req (fun write ->
+                      let+ _ = write "one, " in
+                      let+ () = S.Io.sleep req 0.02 in
+                      let+ _ = write "two" in
+                      s_ret ()))));
+        App.post "/count" (fun ctx ->
+            let+ r =
+              App.Req.fold_multipart ctx ~init:(0, 0) (fun (parts, bytes) e ->
+                  s_ret
+                    (match e with
+                    | Multipart.Parser.Part _ -> (parts + 1, bytes)
+                    | Data s -> (parts, bytes + String.length s)
+                    | Part_end -> (parts, bytes)))
+            in
+            s_ret
+              (App.Resp.text
+                 (match r with
+                 | Ok (parts, bytes) ->
+                     Printf.sprintf "%d parts, %d bytes" parts bytes
+                 | Error (`Body e) -> Httpd.Server.error_to_string e
+                 | Error `Bad_media_type -> "not multipart"
+                 | Error (`Malformed m) -> m)));
+        App.scope
+          ~middlewares:[ App.Middleware.timeout 0.05 ]
+          "/limited/"
+          [
+            App.get "/late" (fun ctx ->
+                let+ () = S.Io.sleep (App.Req.raw ctx) 5. in
+                s_ret (App.Resp.text "late"));
+            App.get "/soon" (fun _ -> s_ret (App.Resp.text "soon"));
+          ];
         App.scope
           ~middlewares:
             [
@@ -349,8 +384,28 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
     let* () = quiet ~read_timeout:0.05 () in
     let* () = quiet ~read_timeout:infinity () in
 
-    (* 10. A server's read that times out leaves the bytes to the next *)
-    let* r = C.upgrade client ~protocol:"test" `GET (base_url ^ "/ws") in
+    (* 10. Streams that are pushed, timeouts, and uploads read piece by piece *)
+    let* r = get_string sess "/push" in
+    print "pushed: %s" (shown r);
+    let* r = get_string sess "/limited/late" in
+    print "late: %s" (shown r);
+    let* r = get_string sess "/limited/soon" in
+    print "soon: %s" (shown r);
+    let count body =
+      let* r = Session.request sess ~body `POST "/count" in
+      print "upload: %s"
+        (match r with Ok r -> r.body | Error e -> Session.error_to_string e);
+      c_ret ()
+    in
+    let part name data =
+      { Multipart.name; filename = None; content_type = None; data }
+    in
+    let* () = count (Multipart [ part "a" "12345"; part "b" "" ]) in
+    let* () = count (Multipart [ part "a" (String.make 1000 'x') ]) in
+    let* () = count (Form [ ("a", "b") ]) in
+
+    (* 11. A server's read that times out leaves the bytes to the next *)
+    let* r = Session.upgrade sess ~protocol:"test" `GET "/ws" in
     match r with
     | Error e ->
         print "upgrade: %s" (C.error_to_string e);

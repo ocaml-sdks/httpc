@@ -406,6 +406,36 @@ module Make (C : Httpc.Client.S) : sig
       response, so that you can read its body later. You must read the body to
       its end, or call {!C.Body.abort}, to free the connection. *)
 
+  val upgrade :
+    t ->
+    ?query:(string * string) list ->
+    ?headers:(string * string) list ->
+    ?attempt_timeout:float ->
+    ?headers_timeout:float ->
+    ?response_timeout:float ->
+    ?read_timeout:float ->
+    protocol:string ->
+    Httpc.Client.meth ->
+    string ->
+    ( [ `Upgraded of C.Upgraded.t | `Response of C.response ],
+      Httpc.Client.error )
+    result
+    C.io
+  (** [upgrade t ~protocol meth url] switches a connection to another protocol,
+      as {!C.upgrade} does, with the session's base URL, headers, credentials,
+      cookies and [prepare]. A URL may start with [ws://] or [wss://], which
+      mean [http://] and [https://]. For a WebSocket, with [navette-ws]:
+
+      {[
+        Ws.connect_with (fun ~headers ~protocol ->
+            Session.upgrade session ~headers ~protocol `GET "events")
+      ]}
+
+      The request is sent once: the session follows no redirect and does not
+      retry, but returns the server's [`Response], whose body must be read to
+      its end or aborted. [prepare] does not see the [Connection] and [Upgrade]
+      headers, which httpc adds. *)
+
   val header : _ response_of -> string -> string option
   (** The value of the first header of this name, in any case. *)
 

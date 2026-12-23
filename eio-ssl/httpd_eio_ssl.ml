@@ -97,6 +97,7 @@ type request = S.request = {
   protocol : Httpd.Server.protocol;
   https : bool;
   peer : Unix.sockaddr option;
+  client_certificate : X509.Certificate.t option;
   context : Httpd.Server.Context.t;
 }
 
@@ -107,9 +108,9 @@ type response = S.response = {
   trailers : unit -> (string * string) list io;
 }
 
-let request = S.request
 let response = S.response
 let stream = S.stream
+let push_stream = S.push_stream
 let upgrade = S.upgrade
 
 type handler = S.handler
@@ -133,6 +134,12 @@ type t = {
   mutable draining : bool;
   mutable closed : bool;
 }
+
+let request ?headers ?body ?protocol ?https ?peer ?client_certificate ?context
+    ?server meth target =
+  S.request ?headers ?body ?protocol ?https ?peer ?client_certificate ?context
+    ?server:(Option.map (fun t -> t.server) server)
+    meth target
 
 let connections t = S.connections t.server + t.handshaking
 

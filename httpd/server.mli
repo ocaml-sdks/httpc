@@ -594,9 +594,14 @@ module type S = sig
         (** The address at the other end of the connection: the client's, or
             that of the proxy in front of the server. [None] if the driver was
             not given it. *)
+    client_certificate : X509.Certificate.t option;
+        (** The client's TLS certificate. A client only sends one if the TLS
+            configuration has an [authenticator], which has accepted this one.
+            Always [None] over OpenSSL: the drivers do not provide it yet. *)
     context : Context.t;
-        (** What the middleware attached to the request. The server gives an
-            empty one. *)
+        (** What the middleware attached to the request. Add to it rather than
+            replace it: the server keeps there what {!push_stream} and the
+            timers of {!Io} need. *)
   }
 
   val request :
@@ -605,7 +610,9 @@ module type S = sig
     ?protocol:protocol ->
     ?https:bool ->
     ?peer:Unix.sockaddr ->
+    ?client_certificate:X509.Certificate.t ->
     ?context:Context.t ->
+    ?server:t ->
     Navette_kit.Method.t ->
     string ->
     request
@@ -617,8 +624,12 @@ module type S = sig
       ]}
 
       By default, it has no headers, no body, no address and an empty context,
-      and comes over HTTP/1.1, without TLS. Prefer this function to a record: a
-      later version may add fields. *)
+      and comes over HTTP/1.1, without TLS.
+
+      {!push_stream}, {!Io.sleep} and {!Io.with_timeout} need a server, for
+      their tasks and their timers. If the handler uses them, give one as
+      [server]; it does not have to serve anything. Prefer this function to a
+      record: a later version may add fields. *)
 
   type response = {
     status : int;
@@ -649,6 +660,45 @@ module type S = sig
     body
   (** [stream ?length ?release next] is [Stream { length; next; release }].
       By default, the length is unknown and [release] does nothing. *)
+
+  val push_stream :
+    ?release:(unit -> unit) ->
+    request ->
+    ((string -> (unit, error) result io) -> unit io) ->
+    body
+  (** [push_stream req f] is a stream whose pieces are pushed: the server calls
+      [f write] in a task of its own, and the body ends when [f] returns. It
+      suits Server-Sent Events, since [f] knows which events were not sent:
+
+      {[
+        let events req =
+          S.push_stream req
+            ~release:(fun () -> Events.unsubscribe queue)
+            (fun write ->
+              let rec loop () =
+                match Events.next queue with
+                | None -> ()
+                | Some event -> (
+                    match write (Navette_kit.Sse.encode event) with
+                    | Ok () -> loop ()
+                    | Error _ -> Events.put_back queue event)
+              in
+              loop ())
+      ]}
+
+      [write s] sends a piece. It returns [Ok ()] once the piece is written to
+      the socket, which does not say that the client has received it, and an
+      error if the response ended before that. Several tasks may call [write];
+      their pieces are sent one after the other.
+
+      The server calls [release] exactly once, as for {!stream}, even if it
+      never called [f]. When the client leaves, [f] is not cancelled: [release]
+      should make what [f] waits for return, and [f] should return when [write]
+      gives an error. If [f] raises an exception, the response is cut short, and
+      the exception goes to [on_error].
+
+      Raises [Invalid_argument] if [req] does not come from a server (see
+      {!val-request}). *)
 
   val upgrade :
     ?headers:(string * string) list ->
@@ -748,6 +798,21 @@ module type S = sig
     val now : unit -> float
     (** The time in seconds, from a clock that never goes back. It is not the
         date. *)
+
+    val sleep : request -> float -> unit io
+    (** [sleep req d] waits [d] seconds, or not at all if [d <= 0.], with the
+        timers of the server that [req] comes from. Raises [Invalid_argument] if
+        [d] is infinite, [nan], or [1e9] or more, or if [req] does not come from
+        a server (see {!val-request}). *)
+
+    val with_timeout :
+      request -> float -> (unit -> 'a io) -> [ `Ok of 'a | `Timeout ] io
+    (** [with_timeout req d f] runs [f ()] for at most [d] seconds, then cancels
+        it and returns [`Timeout]. [infinity] sets no limit, and [0.] returns
+        [`Timeout] at once. Async cannot cancel: [f] is only interrupted where
+        it waits for this library, and otherwise goes on. Raises
+        [Invalid_argument] if [d] is [nan], negative, or finite and [>= 1e9], or
+        if [req] does not come from a server. *)
   end
 end
 
@@ -796,6 +861,7 @@ module Make (R : RUNNER) : sig
   val serve_tls :
     ?started:float ->
     ?peer:Unix.sockaddr ->
+    ?client_certificate:X509.Certificate.t ->
     t ->
     protocol:protocol ->
     R.socket ->

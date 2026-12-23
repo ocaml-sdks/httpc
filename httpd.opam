@@ -19,7 +19,7 @@ depends: [
   "camlzip" {>= "1.13"}
   "httpc" {with-test & = version}
   "angstrom" {with-test}
-  "x509" {with-test}
+  "x509"
   "ipaddr" {with-test}
   "mirage-crypto-rng" {with-test & >= "1.2.0"}
   "odoc" {with-doc}

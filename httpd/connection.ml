@@ -487,6 +487,16 @@ let expect r = r.expect
 let request_protocol r = match r.q with Q1 _ -> `Http1 | Q2 _ -> `Http2
 let supports_trailers r = match r.q with Q2 _ -> true | Q1 _ -> not r.h1_0
 
+(* With ocaml-tls: the certificate that the client gave, which the
+   configuration's authenticator accepted. *)
+let client_certificate r =
+  match r.conn.tls with
+  | Tls tls -> (
+      match Tls.Engine.epoch tls.st with
+      | Ok { peer_certificate; _ } -> peer_certificate
+      | Error () -> None)
+  | No_tls | External_tls | Tls_closed -> None
+
 let https r =
   match r.conn.tls with
   | No_tls -> false

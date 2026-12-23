@@ -3591,3 +3591,159 @@ let () =
       Unix.dup2 saved Unix.stderr;
       Unix.close saved)
     (fun () -> run None)
+
+(* Streams that are pushed, and the timers of a request. *)
+let () =
+  let sleep = S.Io.sleep in
+  let result = function
+    | Ok () -> "ok"
+    | Error e -> Httpd.Server.error_to_string e
+  in
+  let push req ?(release = ignore) f =
+    return (S.response 200 (S.push_stream req ~release f))
+  in
+  let left = ref ignore in
+  let handler (r : S.request) =
+    match r.target with
+    | "/three" ->
+        push r (fun write ->
+            let* a = write "one, " in
+            let* () = sleep r 1. in
+            let* b = write "" in
+            let* c = write "two, " in
+            print "  written: %s, %s, %s" (result a) (result b) (result c);
+            let* _ = write "three" in
+            return ())
+    | "/none" -> push r (fun _ -> return ())
+    | "/fails" ->
+        push r (fun write ->
+            let* _ = write "some" in
+            failwith "push")
+    | "/two-writers" ->
+        push r (fun write ->
+            let task s =
+              Vrun.wait (fun k ->
+                  Vrun.spawn () (fun () ->
+                      let* _ = write s in
+                      k ();
+                      return ());
+                  ignore)
+            in
+            let* () = task "a" in
+            task "b")
+    | "/leave" ->
+        let wake = ref ignore in
+        push r
+          ~release:(fun () ->
+            print "  released";
+            !wake ())
+          (fun write ->
+            let* a = write "first" in
+            (* An event that does not come before the client leaves. *)
+            let* () =
+              Vrun.wait (fun k ->
+                  wake := k;
+                  ignore)
+            in
+            let* b = write "second" in
+            print "  first: %s, second: %s" (result a) (result b);
+            !left ();
+            return ())
+    | "/slow" -> (
+        let* r =
+          S.Io.with_timeout r 1. (fun () ->
+              let* () = sleep r 5. in
+              return "slept")
+        in
+        match r with
+        | `Ok s -> return (S.response 200 (String s))
+        | `Timeout -> return (S.response 503 (String "timeout")))
+    | "/quick" -> (
+        let* r = S.Io.with_timeout r infinity (fun () -> return "quick") in
+        match r with
+        | `Ok s -> return (S.response 200 (String s))
+        | `Timeout -> return (S.response 503 (String "timeout")))
+    | _ -> return (S.response 404 Empty)
+  in
+  List.iter
+    (fun (name, protocols) ->
+      test ("push_stream, " ^ name) ~protocols handler (fun client _ ->
+          let get ?meth ?headers path =
+            fetch client (request ?meth ?headers ("http://example.test" ^ path))
+          in
+          let* () = get "/three" in
+          let* () = get "/none" in
+          let* () = get "/fails" in
+          let* () = get "/two-writers" in
+          let* () = get "/slow" in
+          let* () = get "/quick" in
+          (* [f] is not called, but [release] is. *)
+          let* () = get ~meth:`HEAD "/leave" in
+          let* r = Client.send client `GET "http://example.test/leave" in
+          match r with
+          | Error e ->
+              print "%s" (kind e);
+              return ()
+          | Ok resp ->
+              let* _ = Client.Body.next resp.body in
+              Vrun.wait (fun k ->
+                  left := k;
+                  Client.Body.abort resp.body;
+                  ignore)))
+    [ ("HTTP/1.1", [ `Http1 ]); ("HTTP/2", [ `Http2_cleartext ]) ];
+  test "push_stream, compressed" (S.compress handler) (fun client _ ->
+      let* r =
+        Client.request client ~decompress:true `GET "http://example.test/three"
+      in
+      (match r with
+      | Ok r -> print "%s" r.body
+      | Error e -> print "%s" (kind e));
+      return ());
+  print "== a request without a server";
+  Vrun.reset ();
+  let refused f =
+    match f () with
+    | _ -> print "not refused"
+    | exception Invalid_argument m -> print "%s" m
+  in
+  let r = S.request `GET "/slow" in
+  refused (fun () -> ignore (sleep r 1. : unit Vrun.io));
+  refused (fun () -> ignore (S.push_stream r (fun _ -> return ()) : S.body));
+  let server = S.create () handler in
+  Vrun.run (fun () ->
+      let* resp = handler (S.request ~server `GET "/slow") in
+      print "with one: %d" resp.status;
+      return ())
+
+(* The client's certificate. *)
+let () =
+  let subject = function
+    | None -> "none"
+    | Some c ->
+        Fmt.str "%a" X509.Distinguished_name.pp (X509.Certificate.subject c)
+  in
+  let handler (r : S.request) =
+    return (S.response 200 (String (subject r.client_certificate)))
+  in
+  let certificate =
+    { C.chain = [ Certs.client_cert ]; key = Certs.client_key }
+  in
+  List.iter
+    (fun (name, server_tls, certificate) ->
+      print "== a client's certificate: %s" name;
+      Vrun.reset ();
+      let client =
+        Client.create ~tls:(C.Ocaml_tls authenticator) ?certificate
+          ~config:C.default_config ()
+      in
+      serve (S.create ~tls:server_tls () handler);
+      Vrun.run (fun () ->
+          let* () = fetch client (request "https://example.test/") in
+          fetch client (request "https://example.test/"));
+      Client.close client;
+      Vrun.settle ())
+    [
+      ("HTTP/1.1", Certs.asking [ "http/1.1" ], Some certificate);
+      ("HTTP/2", Certs.asking [ "h2" ], Some certificate);
+      ("not asked", server_tls [ "h2" ], None);
+    ]

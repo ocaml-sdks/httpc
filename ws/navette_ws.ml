@@ -707,9 +707,8 @@ module Client = struct
       Core.create ~mode:`Client ?protocol ~headers:(C.Upgraded.headers u)
         ?config ?on_pong ?rng u
 
-    let connect client ?attempt_timeout ?headers_timeout ?response_timeout
-        ?read_timeout ?(headers = []) ?(protocols = [])
-        ?(config = default_config) ?on_pong ?(rng = default_rng) url =
+    let connect_with ?(headers = []) ?(protocols = [])
+        ?(config = default_config) ?on_pong ?(rng = default_rng) upgrade =
       check_config config;
       Hs.validate_client_protocols protocols;
       let key = Hs.generate_key ~rng in
@@ -724,10 +723,7 @@ module Client = struct
             Navette_kit.Headers.set h "Sec-WebSocket-Protocol"
               (String.concat ", " ps)
       in
-      let* r =
-        C.upgrade client ?attempt_timeout ?headers_timeout ?response_timeout
-          ?read_timeout ~headers:req_headers ~protocol:"websocket" `GET url
-      in
+      let* r = upgrade ~headers:req_headers ~protocol:"websocket" in
       match r with
       | Error e -> C.Io.return (Error (`Http e))
       | Ok (`Response resp) -> C.Io.return (Ok (`Rejected resp))
@@ -745,6 +741,13 @@ module Client = struct
                   ~headers:(C.Upgraded.headers u) ~config ?on_pong ~rng u
               in
               C.Io.return (Ok (`Connected ws)))
+
+    let connect client ?attempt_timeout ?headers_timeout ?response_timeout
+        ?read_timeout ?headers ?protocols ?config ?on_pong ?rng url =
+      connect_with ?headers ?protocols ?config ?on_pong ?rng
+        (fun ~headers ~protocol ->
+          C.upgrade client ?attempt_timeout ?headers_timeout ?response_timeout
+            ?read_timeout ~headers ~protocol `GET url)
 
     let protocol = Core.protocol
     let headers = Core.headers

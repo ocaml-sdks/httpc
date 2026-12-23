@@ -67,3 +67,40 @@ val parse : boundary:string -> string -> (part list, string) result
     decoded, but no other escape. A literal [%22] in a name thus reads as
     ['"'], as it does for browsers. [filename*], which RFC 7578 forbids, is
     ignored. *)
+
+(** A parser that takes the body piece by piece, for files too large to hold in
+    memory. It accepts the same bodies as {!parse}, except that it limits the
+    size of the headers. *)
+module Parser : sig
+  type t
+
+  type header = {
+    name : string;
+    filename : string option;
+        (** What the other side sent: see the [filename] of {!type-part}. *)
+    content_type : string option;
+  }
+
+  type event =
+    | Part of header  (** A part starts. *)
+    | Data of string
+        (** The next piece of the part's data, never empty. A part without data
+            has none. *)
+    | Part_end  (** The part is complete. *)
+
+  val create : ?max_header_size:int -> boundary:string -> unit -> t
+  (** [create ~boundary ()] is a new parser. [max_header_size] limits the bytes
+      of the headers of each part, 16 KiB by default. The parser never keeps
+      more than that, plus a delimiter. Raises [Invalid_argument] if [boundary]
+      is not valid or [max_header_size] is negative. *)
+
+  val feed : t -> string -> (event list, string) result
+  (** [feed p chunk] gives the parser the next piece of the body, which may be
+      cut anywhere, and returns what it contains, in order. If the body is
+      malformed after some events, they are returned first, and the next call to
+      {!feed} or {!finish} returns the error. *)
+
+  val finish : t -> (unit, string) result
+  (** [finish p] says that the body has ended. It is an error if its closing
+      boundary has not come: the last part may be cut short. *)
+end

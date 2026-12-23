@@ -297,6 +297,29 @@ module Client : sig
         Raises [Invalid_argument] if [protocols] contains the same name twice or
         an invalid one, or if [config] is not valid (see {!type-config}). *)
 
+    val connect_with :
+      ?headers:(string * string) list ->
+      ?protocols:string list ->
+      ?config:config ->
+      ?on_pong:(string -> unit) ->
+      ?rng:(int -> string) ->
+      (headers:(string * string) list ->
+      protocol:string ->
+      ( [ `Upgraded of C.Upgraded.t | `Response of C.response ],
+        Httpc.Client.error )
+      result
+      C.io) ->
+      ([ `Connected of t | `Rejected of C.response ], error) result C.io
+    (** [connect_with upgrade] is like {!connect}, but the request is sent by
+        [upgrade], which must be a [GET] with these [headers] and [protocol]. It
+        opens a WebSocket through a session of [httpc-session], with its base
+        URL, its credentials and its cookies:
+
+        {[
+          Ws.connect_with (fun ~headers ~protocol ->
+              Session.upgrade session ~headers ~protocol `GET "events")
+        ]} *)
+
     val of_upgraded :
       ?protocol:string ->
       ?config:config ->

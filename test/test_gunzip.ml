@@ -187,18 +187,6 @@ let show = function
       else Printf.sprintf "%d bytes" (String.length s)
   | Error m -> "error: " ^ m
 
-(* The outcome of [s] whole, after checking that the other cuttings give
-   the same. *)
-let outcome ?(full = true) rng s =
-  let whole = decode [ s ] in
-  List.iter
-    (fun (how, pieces) ->
-      let r = decode pieces in
-      if r <> whole then
-        print "  DIFFERS, %s: %s, whole: %s" how (show r) (show whole))
-    (cuttings ~full rng s);
-  whole
-
 (* The kind of an error, without the details that zlib gives. *)
 let kind = function
   | Ok _ -> "the same output"
@@ -206,6 +194,23 @@ let kind = function
       match String.index_opt m ':' with
       | Some i -> "error: " ^ String.sub m 0 i
       | None -> "error: " ^ m)
+
+(* zlib's own words may depend on the cuts: 1.4 says "invalid distance
+   code" or "invalid literal/length/distance code" of the same data. *)
+let same a b =
+  match (a, b) with Error _, Error _ -> kind a = kind b | _ -> a = b
+
+(* The outcome of [s] whole, after checking that the other cuttings give
+   the same. *)
+let outcome ?(full = true) rng s =
+  let whole = decode [ s ] in
+  List.iter
+    (fun (how, pieces) ->
+      let r = decode pieces in
+      if not (same r whole) then
+        print "  DIFFERS, %s: %s, whole: %s" how (show r) (show whole))
+    (cuttings ~full rng s);
+  whole
 
 (* [tally]: [s] is a literal, whose damaged bytes are tried, and whose
    size is printed. *)

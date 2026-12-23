@@ -712,8 +712,8 @@ let () =
     Eio_unix.run_in_systhread (fun () ->
         let c = connect () in
         ignore (Unix.write_substring c data 0 (String.length data) : int);
-        Unix.shutdown c Unix.SHUTDOWN_SEND;
-        (* The server closes. *)
+        (* The server closes, maybe already. *)
+        (try Unix.shutdown c Unix.SHUTDOWN_SEND with Unix.Unix_error _ -> ());
         (try ignore (Unix.read c (Bytes.create 100) 0 100 : int)
          with Unix.Unix_error _ -> ());
         Unix.close c)

@@ -1714,8 +1714,12 @@ let h1_codec t =
   let h1_config =
     {
       H.Config.default with
-      response_buffer_size = 0x4000;
-      response_body_buffer_size = 0x4000;
+      (* Each connection has these from its start. They are outside the heap,
+         and large ones make the major GC run more often when many connections
+         open. Faraday allocates a buffer for a write that has no room: the
+         body's starts empty, since many connections never stream one. *)
+      response_buffer_size = 0x1000;
+      response_body_buffer_size = 0;
       stop_between_requests = true;
     }
   in

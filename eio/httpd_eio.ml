@@ -296,6 +296,7 @@ type request = S.request = {
   headers : (string * string) list;
   body : Body.t;
   protocol : Httpd.Server.protocol;
+  version : int * int;
   https : bool;
   peer : Unix.sockaddr option;
   client_certificate : X509.Certificate.t option;
@@ -312,6 +313,7 @@ type response = S.response = {
 let response = S.response
 let stream = S.stream
 let push_stream = S.push_stream
+let watch_client = S.watch_client
 let upgrade = S.upgrade
 
 type handler = S.handler
@@ -333,9 +335,10 @@ type t = {
   mutable closed : bool;
 }
 
-let request ?headers ?body ?protocol ?https ?peer ?client_certificate ?context
-    ?server meth target =
-  S.request ?headers ?body ?protocol ?https ?peer ?client_certificate ?context
+let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
+    ?context ?server meth target =
+  S.request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
+    ?context
     ?server:(Option.map (fun t -> t.server) server)
     meth target
 
@@ -383,10 +386,13 @@ let seed_rng =
             | exception _ -> Mirage_crypto_rng_unix.use_default ());
             seeded := true))
 
-let create ?tls ?config ?(on_error = default_on_error) ~sw ~clock handler =
+let create ?tls ?config ?(on_error = default_on_error) ?on_refused ~sw ~clock
+    handler =
   if tls <> None then seed_rng ();
   let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
-  let server = S.create ?tls ?config ~on_error { Runner.sw; clock } handler in
+  let server =
+    S.create ?tls ?config ~on_error ?on_refused { Runner.sw; clock } handler
+  in
   {
     server;
     sw;

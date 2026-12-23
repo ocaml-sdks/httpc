@@ -399,6 +399,24 @@ let () =
   h1 "HTTP/1.0, a stream with a length"
     (fun _ -> return (S.response 200 (stream_of ~length:5L [ "hel"; "lo" ])))
     "GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\n\r\n";
+  (* The connection stays open only if the client asked, and the response says
+     so. *)
+  let string _ = return (S.response 200 (String "hello")) in
+  h1 "HTTP/1.0, keep-alive, twice" string
+    "GET / HTTP/1.0\r\n\
+     Connection: Keep-Alive\r\n\
+     \r\n\
+     GET / HTTP/1.0\r\n\
+     Connection: Keep-Alive\r\n\
+     \r\n";
+  h1 "HTTP/1.0, without keep-alive" string "GET / HTTP/1.0\r\n\r\n";
+  h1 "HTTP/1.0, keep-alive, and a handler that closes"
+    (fun _ ->
+      return
+        (S.response ~headers:[ ("Connection", "close") ] 200 (String "hello")))
+    "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n";
+  h1 "HTTP/1.1, keep-alive" string
+    "GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\n\r\n";
   (* HTTP/1.0 has no upgrade: the handler does not see the field. *)
   h1 "HTTP/1.0, an upgrade"
     (fun r ->

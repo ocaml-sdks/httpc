@@ -73,6 +73,7 @@ val create :
   ?tls:Tls.Config.server ->
   ?config:Httpd.Server.config ->
   ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
+  ?on_refused:(Unix.sockaddr option -> Httpd.Server.refusal -> unit) ->
   handler ->
   t
 (** [create handler] makes a server that runs [handler] for each request.
@@ -84,7 +85,10 @@ val create :
       raises, or when {!listen} fails to accept a connection. It gets the
       request, if there is one, and a backtrace, which may be empty (see
       {!Httpd.Server.Make.create}). By default, {!default_on_error} writes the
-      exception to the standard error. *)
+      exception to the standard error.
+    - [on_refused] is called when the server turns away a request or a
+      connection itself (see {!Httpd.Server.Make.create}). By default, it does
+      nothing. *)
 
 val serve :
   ?peer:Unix.sockaddr -> t -> Async_unix.Fd.t -> unit Async_kernel.Deferred.t

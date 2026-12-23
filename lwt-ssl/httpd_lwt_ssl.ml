@@ -113,6 +113,7 @@ type request = S.request = {
   headers : (string * string) list;
   body : Body.t;
   protocol : Httpd.Server.protocol;
+  version : int * int;
   https : bool;
   peer : Unix.sockaddr option;
   client_certificate : X509.Certificate.t option;
@@ -129,6 +130,7 @@ type response = S.response = {
 let response = S.response
 let stream = S.stream
 let push_stream = S.push_stream
+let watch_client = S.watch_client
 let upgrade = S.upgrade
 
 type handler = S.handler
@@ -144,6 +146,7 @@ type t = {
   config : Httpd.Server.config;
   ssl : Ssl.context option;
   on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
+  on_refused : Unix.sockaddr option -> Httpd.Server.refusal -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable handshaking : int;
@@ -151,9 +154,10 @@ type t = {
   mutable closed : bool;
 }
 
-let request ?headers ?body ?protocol ?https ?peer ?client_certificate ?context
-    ?server meth target =
-  S.request ?headers ?body ?protocol ?https ?peer ?client_certificate ?context
+let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
+    ?context ?server meth target =
+  S.request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
+    ?context
     ?server:(Option.map (fun t -> t.server) server)
     meth target
 
@@ -161,6 +165,21 @@ let connections t = S.connections t.server + t.handshaking
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
+
+(* Why a handshake failed, or [None] if the client only left, as the checks of
+   a load balancer do. Read before the error queue is drained. *)
+let handshake_failure = function
+  | Ssl.Accept_error _ -> (
+      let e = Ssl.Error.peek_last_error () in
+      match e.reason with
+      | Some _ when e.library_number = 20 && e.reason_code = 294 ->
+          None (* unexpected eof while reading *)
+      | Some reason -> Some ("TLS: " ^ reason)
+      | None -> None)
+  | _ -> None
+
+let refused t ~peer why =
+  try t.on_refused peer (Httpd.Server.Refused_connection why) with _ -> ()
 
 let stop_listeners t =
   let stops = t.stops in
@@ -195,17 +214,18 @@ let close_fd fd =
       Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
 
 let create ?context ?tls ?(config = Httpd.Server.default_config)
-    ?(on_error = default_on_error) handler =
+    ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) handler =
   if context <> None && tls <> None then
     invalid_arg "Httpd_lwt_ssl.create: give either ~context or ~tls, not both";
   Httpd_lwt.ignore_sigpipe ();
   if tls <> None then Httpd_lwt.seed_rng ();
-  let server = S.create ?tls ~config ~on_error () handler in
+  let server = S.create ?tls ~config ~on_error ~on_refused () handler in
   {
     server;
     config;
     ssl = context;
     on_error;
+    on_refused;
     stops = [];
     next_stop = 0;
     handshaking = 0;
@@ -377,7 +397,9 @@ let serve_openssl ?peer t ctx fd =
                      with Unix.Unix_error _ -> ());
                     close_fd fd;
                     Lwt.fail e
-                | _ ->
+                | e ->
+                    if not !stopped then
+                      Option.iter (refused t ~peer) (handshake_failure e);
                     drain_errors ();
                     Lwt.return None))
         (fun () ->
@@ -404,6 +426,9 @@ let serve_openssl ?peer t ctx fd =
           else
             match negotiated_protocol t.config.protocols ssl with
             | None ->
+                refused t ~peer
+                  "TLS: the client did not negotiate a protocol that the \
+                   server speaks";
                 (try ignore (Ssl.close_notify ssl : bool)
                  with _ -> drain_errors ());
                 (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL

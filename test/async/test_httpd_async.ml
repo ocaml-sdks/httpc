@@ -702,11 +702,51 @@ let test_shutdown_write () =
   Unix.close theirs;
   return ()
 
+(* A handler that waits, and a client that closes its connection. *)
+let test_watch_client () =
+  print "== a client leaves while the handler waits";
+  let started = Async_kernel.Ivar.create ()
+  and told = Async_kernel.Ivar.create () in
+  let server =
+    Httpd_async.create (fun req ->
+        let left = Async_kernel.Ivar.create () in
+        let stop =
+          Httpd_async.watch_client req (fun _ ->
+              Async_kernel.Ivar.fill_if_empty left ())
+        in
+        Async_kernel.Ivar.fill_if_empty started ();
+        let* () = Async_kernel.Ivar.read left in
+        stop ();
+        Async_kernel.Ivar.fill_if_empty told ();
+        return (Httpd_async.response 200 Empty))
+  in
+  let s, p = tcp_socket () in
+  let sock = passive s in
+  let listening = Httpd_async.listen server sock in
+  let c = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.connect c (Unix.ADDR_INET (Unix.inet_addr_loopback, p));
+  let request = "GET /poll HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+  ignore (Unix.write_substring c request 0 (String.length request) : int);
+  let* () = Async_kernel.Ivar.read started in
+  Unix.close c;
+  let* told =
+    Deferred.any
+      [
+        Deferred.map (Async_kernel.Ivar.read told) ~f:(fun () -> true);
+        Deferred.map (sleep 5.) ~f:(fun () -> false);
+      ]
+  in
+  print "told: %b" told;
+  Httpd_async.close server;
+  let* () = listening in
+  Async_unix.Fd.close (Socket.fd sock)
+
 let () =
   Deferred.upon
     (let* () = main () in
      let* () = test_memory () in
      let* () = test_accept_errors () in
-     test_shutdown_write ())
+     let* () = test_shutdown_write () in
+     test_watch_client ())
     (fun () -> Async_unix.Shutdown.shutdown 0);
   Core.never_returns (Async_unix.Scheduler.go ())

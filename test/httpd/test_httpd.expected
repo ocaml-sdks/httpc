@@ -153,8 +153,8 @@ client connections: 1, server connections: 1
 500 
 client connections: 1, server connections: 1
 == CRLF in response header is rejected
-closed before the response
-client connections: 0, server connections: 0
+500 
+client connections: 1, server connections: 1
 == Empty response with trailers over HTTP/2
 200  trailers: grpc-status=3
 client connections: 1, server connections: 1
@@ -596,3 +596,153 @@ with one: 503
 == a client's certificate: not asked
 200 none
 200 none
+== watch_client, HTTP/1.1
+  /poll: stopped sending
+/poll: timeout
+/late: timeout
+  /late: stopped sending
+  /late: watching
+  /two: stopped sending
+  on_error: /two Failure("watch")
+  /two: stopped sending
+/two: timeout
+  /upload: stopped sending
+/upload: timeout
+/quick: 200
+  /stream: stopped sending
+  /stream: gone
+  /poll: gone
+/poll: closed before the response
+server connections: 0
+== watch_client, HTTP/2
+  /poll: gone
+/poll: timeout
+/late: timeout
+  /late: gone
+  /late: watching
+  /two: gone
+  on_error: /two Failure("watch")
+  /two: gone
+/two: timeout
+  /upload: gone
+/upload: timeout
+/quick: 200
+  /stream: gone
+  /poll: gone
+/poll: connect
+server connections: 0
+== watch_client, HTTP/1.1 over TLS
+  /poll: stopped sending
+/poll: timeout
+/late: timeout
+  /late: stopped sending
+  /late: watching
+  /two: stopped sending
+  on_error: /two Failure("watch")
+  /two: stopped sending
+/two: timeout
+  /upload: stopped sending
+/upload: timeout
+/quick: 200
+  /stream: stopped sending
+  /stream: gone
+  /poll: gone
+/poll: closed before the response
+server connections: 0
+== watch_client, a client that only ends its side
+  /two: stopped sending
+  on_error: /two Failure("watch")
+  /two: stopped sending
+HTTP/1.1 200 OK, answered: true
+== watch_client, a request that comes from no client
+== the request's version
+200 HTTP/2.0
+1.0: HTTP/1.0
+1.1: HTTP/1.1
+made: HTTP/1.1, HTTP/2.0, HTTP/1.0
+client connections: 1, server connections: 1
+== on_refused
+no host
+  a: 400, method GET, target /a
+  "HTTP/1.1 400 Bad Request"
+two hosts
+  a: 400, method GET, target /a
+  "HTTP/1.1 400 Bad Request"
+a NUL
+  a: 400, method none, target none
+  "HTTP/1.1 400 Bad Request"
+not HTTP
+  a: 400, method none, target none
+  "HTTP/1.1 400 Bad Request"
+HTTP/3.0
+  a: 505, method GET, target /a
+  "HTTP/1.1 505 HTTP Version Not Supported"
+a bad length
+  a: 400, method POST, target /a
+  "HTTP/1.1 400 Bad Request"
+an unknown expectation
+  a: 417, method POST, target /a
+  "HTTP/1.1 417 Expectation Failed"
+a bad chunk, for the handler
+  handler: /a
+  body: failed
+  "HTTP/1.1 400 Bad Request"
+headers too large
+  a: the client sent too large a head or frame
+  ""
+a client that leaves
+  ""
+a client that says nothing
+  ""
+HTTP/2, a bad host
+  a: 400, method GET, target /
+HTTP/2, no method
+  a: 400, method none, target none
+HTTP/2, too many pings
+  a: too many HTTP/2 control frames
+TLS, a bad record
+  no address: TLS: unexpected: content type 153
+TLS, a client that says nothing
+TLS, no protocol in common
+  no address: TLS: no application protocol
+connect
+== a pushed stream's length, HTTP/1.1
+abcdef, length 6
+/exact
+  released
+  released
+200 
+/short
+body: malformed response
+/long
+body: malformed response
+/bad-string
+500 
+/bad-stream
+  released
+500 
+/bad-status
+500 
+/bad-trailers
+body: malformed response
+client connections: 0, server connections: 0
+== a pushed stream's length, HTTP/2
+abcdef, length 6
+/exact
+  released
+  released
+200 
+/short
+body: failed
+/long
+body: failed
+/bad-string
+500 
+/bad-stream
+  released
+500 
+/bad-status
+500 
+/bad-trailers
+body: failed
+client connections: 1, server connections: 1

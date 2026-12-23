@@ -1206,7 +1206,21 @@ let run_seed seed =
         if List.assoc_opt "x-id" r.headers = Some "0" then (
           incr flood_calls;
           return (S.response 204 Empty))
-        else handler r)
+        else
+          let gone = ref false and stopped = ref false in
+          let (_ : unit -> unit) =
+            S.watch_client r (fun event ->
+                if !gone then violation "%s: told after it was gone" r.target;
+                match event with
+                | `Gone _ ->
+                    trace "%s: gone" r.target;
+                    gone := true
+                | `Stopped_sending ->
+                    trace "%s: the client stopped sending" r.target;
+                    if !stopped then violation "%s: stopped twice" r.target;
+                    stopped := true)
+          in
+          handler r)
   in
   let checks = ref [] in
   let clients = 1 + int 4 in

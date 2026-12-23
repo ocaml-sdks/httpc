@@ -25,7 +25,7 @@
   CONFORMS
   handler: GET /v10-ka ok(0:"")
   handler: GET /next host=example.test ok(0:"")
-  server: HTTP/1.1 200 OK [cl=10] body="ok:/v10-ka"
+  server: HTTP/1.1 200 OK [cl=10, connection=keep-alive] body="ok:/v10-ka"
   server: HTTP/1.1 200 OK [cl=8] body="ok:/next"
 == HTTP/1.1 Connection: close
   RFC 9112 §9.6: HTTP/1.1 Connection: close closes connection

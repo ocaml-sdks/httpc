@@ -74,3 +74,5 @@ reported: true, without a busy loop: true
 == the output ends, the input goes on
 the peer read "hello"
 it answered "bye"
+== a client leaves while the handler waits
+told: true

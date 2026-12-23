@@ -227,7 +227,12 @@ requests with a 400. It disconnects HTTP/2 clients that send too many
 control frames or cancel too many requests.
 
 An exception in a handler gives the client a 500, and is written to the
-standard error, unless you give an `on_error` function.
+standard error, unless you give an `on_error` function. An `on_refused`
+function gets the requests and the connections that the server turns
+away itself, which it does not report otherwise.
+
+A handler that waits for long, as with long polling, can learn that the
+client has left with `watch_client`.
 
 To stop a server, `drain` lets the requests in progress finish, and
 `close` stops at once.

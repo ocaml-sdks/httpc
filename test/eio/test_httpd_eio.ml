@@ -513,6 +513,41 @@ let () =
       Unix.dup2 ~cloexec:true s udp;
       Unix.close s;
       get "/");
+  print "== a client leaves while the handler waits";
+  let started, set_started = Eio.Promise.create ()
+  and told, set_told = Eio.Promise.create () in
+  let port = ref 0 in
+  on_loopback
+    (fun req ->
+      let left, set_left = Eio.Promise.create () in
+      let stop =
+        Httpd_eio.watch_client req (fun _ ->
+            ignore (Eio.Promise.try_resolve set_left () : bool))
+      in
+      Eio.Promise.resolve set_started ();
+      Eio.Promise.await left;
+      stop ();
+      Eio.Promise.resolve set_told ();
+      Httpd_eio.response 200 Empty)
+    (fun ~sw ->
+      let s, p = tcp_socket () in
+      port := p;
+      (import ~sw s, fun () -> p))
+    (fun _ ->
+      let p = !port in
+      let c = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+      Unix.connect c (Unix.ADDR_INET (Unix.inet_addr_loopback, p));
+      let request = "GET /poll HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+      ignore (Unix.write_substring c request 0 (String.length request) : int);
+      Eio.Promise.await started;
+      Unix.close c;
+      print "told: %b"
+        (match
+           Eio.Time.with_timeout clock 5. (fun () ->
+               Ok (Eio.Promise.await told))
+         with
+        | Ok () -> true
+        | Error `Timeout -> false));
   print "== the output ends, the input goes on";
   ( Eio.Switch.run @@ fun sw ->
     let module R = Httpd_eio.Runner in

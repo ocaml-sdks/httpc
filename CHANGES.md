@@ -66,6 +66,7 @@ extend them.
   read and sent piece by piece, and the sender waits when the reader is
   slow. When a streamed response ends, the server calls its `release`
   function, whatever the reason.
+- HTTP/1.0 clients, including those that ask for `keep-alive`.
 - `Expect: 100-continue`, trailers, and switching to another protocol
   (`upgrade`).
 - gzip and deflate compression of responses (`compress` and
@@ -85,12 +86,18 @@ extend them.
   response fails, the response is cut short. `on_error` gets the
   exception, the request and the backtrace, and writes them to the
   standard error by default.
-- A request has the client's address (`peer`), and a `Context` where a
+- `on_refused` gets the requests and the connections that the server
+  turns away itself, such as malformed requests and failed TLS
+  handshakes.
+- A request has the client's address (`peer`), the version of HTTP
+  (`version`), and a `Context` where a
   middleware leaves data for the handler.
 - `request` and `Body.of_stream` make requests and bodies, to test a
   handler without a server, or to replace a request's body.
 - `push_stream` is a body whose pieces the program pushes, for
   Server-Sent Events: each write says whether the piece was sent.
+- `watch_client` tells a handler that the client has left while it waits,
+  for long polling.
 - `Io.sleep` and `Io.with_timeout`, with the timers of the request's
   server.
 - With ocaml-tls, a request has the client's certificate

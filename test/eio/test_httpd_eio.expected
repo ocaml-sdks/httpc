@@ -70,6 +70,8 @@ errors: 1
 == accept fails for a time
 reported: true, without a busy loop: true
 200 accepted at last
+== a client leaves while the handler waits
+told: true
 == the output ends, the input goes on
 the peer read "hello"
 it answered "bye"

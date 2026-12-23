@@ -66,6 +66,14 @@ type encoder = Compress.encoder = {
   create_stream : unit -> encoder_stream;
 }
 
+type refusal = Connection.refusal =
+  | Refused_request of {
+      status : int;
+      meth : string option;
+      target : string option;
+    }
+  | Refused_connection of string
+
 let error_to_string = function
   | `Timeout -> "timeout: the client was too slow"
   | `Closed m -> m
@@ -301,6 +309,7 @@ module type S = sig
     headers : (string * string) list;
     body : Body.t;
     protocol : protocol;
+    version : int * int;
     https : bool;
     peer : Unix.sockaddr option;
     client_certificate : X509.Certificate.t option;
@@ -311,6 +320,7 @@ module type S = sig
     ?headers:(string * string) list ->
     ?body:Body.t ->
     ?protocol:protocol ->
+    ?version:int * int ->
     ?https:bool ->
     ?peer:Unix.sockaddr ->
     ?client_certificate:X509.Certificate.t ->
@@ -341,6 +351,7 @@ module type S = sig
     body
 
   val push_stream :
+    ?length:int64 ->
     ?release:(unit -> unit) ->
     request ->
     ((string -> (unit, error) result io) -> unit io) ->
@@ -351,6 +362,9 @@ module type S = sig
     protocol:string ->
     (Upgraded.t -> unit io) ->
     response
+
+  val watch_client :
+    request -> ([ `Stopped_sending | `Gone of error ] -> unit) -> unit -> unit
 
   type handler = request -> response io
 
@@ -768,6 +782,7 @@ module Make (R : RUNNER) = struct
     headers : (string * string) list;
     body : Body.t;
     protocol : protocol;
+    version : int * int;
     https : bool;
     peer : Unix.sockaddr option;
     client_certificate : X509.Certificate.t option;
@@ -793,6 +808,7 @@ module Make (R : RUNNER) = struct
   type t = {
     handler : handler;
     on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
+    on_refused : Unix.sockaddr option -> refusal -> unit;
     tls : Tls.Config.server option;
     config : config;
     scope : R.scope;
@@ -807,9 +823,15 @@ module Make (R : RUNNER) = struct
      timers. *)
   let scope_key : R.scope Context.key = Context.key ()
 
-  let request ?(headers = []) ?(body = Body.empty) ?(protocol = `Http1)
+  let request ?(headers = []) ?(body = Body.empty) ?(protocol = `Http1) ?version
       ?(https = false) ?peer ?client_certificate ?(context = Context.empty)
       ?server meth target =
+    let version =
+      match (version, protocol) with
+      | Some v, _ -> v
+      | None, `Http1 -> (1, 1)
+      | None, `Http2 -> (2, 0)
+    in
     let context =
       match server with
       | None -> context
@@ -821,11 +843,46 @@ module Make (R : RUNNER) = struct
       headers;
       body;
       protocol;
+      version;
       https;
       peer;
       client_certificate;
       context;
     }
+
+  (* The connection that a request comes from. *)
+  let wire_key : (t * Connection.request) Context.key = Context.key ()
+
+  let watch_client (req : request) f =
+    match Context.find wire_key req.context with
+    | None -> ignore
+    | Some (t, r) ->
+        let over = ref false and stopped_sending = ref false in
+        let unwatch = ref ignore in
+        let stop () =
+          over := true;
+          !unwatch ()
+        in
+        let call event =
+          try f event
+          with e -> (
+            let bt = Printexc.get_raw_backtrace () in
+            try t.on_error (Some req) e bt with _ -> ())
+        in
+        let look () =
+          if not (!over || Connection.finished r) then
+            match Connection.ended r with
+            | Some why ->
+                stop ();
+                call (`Gone (why :> error))
+            | None ->
+                if Connection.client_ended r && not !stopped_sending then (
+                  stopped_sending := true;
+                  call `Stopped_sending)
+        in
+        unwatch := Connection.watch r look;
+        look ();
+        stop
 
   let no_trailers () = return []
 
@@ -851,7 +908,7 @@ module Make (R : RUNNER) = struct
   (* A stream whose pieces come from [f], which runs in a task of its own from
      the first [next] on. The server asks for a piece once the one before is
      written: that is what [write] waits for. *)
-  let push_stream ?(release = ignore) req f =
+  let push_stream ?length ?(release = ignore) req f =
     let scope = scope_of "push_stream" req in
     let queue : push_piece Queue.t = Queue.create () in
     let current = ref None in
@@ -929,7 +986,7 @@ module Make (R : RUNNER) = struct
       Option.iter (fun p -> answer p gone) p;
       release ()
     in
-    Stream { length = None; next; release }
+    Stream { length; next; release }
 
   let upgrade ?(headers = []) ~protocol f =
     if not (is_protocol protocol) then
@@ -1127,7 +1184,7 @@ module Make (R : RUNNER) = struct
     flush stderr
 
   let create ?tls ?(config = default_config) ?(on_error = default_on_error)
-      scope handler =
+      ?(on_refused = fun _ _ -> ()) scope handler =
     if config.protocols = [] then invalid_arg "Httpd.Server.create: no protocol";
     let max_i32 =
       if Sys.int_size > 32 then Int32.to_int Int32.max_int else max_int
@@ -1160,6 +1217,7 @@ module Make (R : RUNNER) = struct
     {
       handler;
       on_error;
+      on_refused;
       tls;
       config;
       scope;
@@ -1310,6 +1368,8 @@ module Make (R : RUNNER) = struct
 
   let report t ?req ?(bt = no_backtrace) e =
     try t.on_error req e bt with _ -> ()
+
+  let refused t ~peer refusal = try t.on_refused peer refusal with _ -> ()
 
   let pieces t ~bt next =
     let p = { got = None; on_got = None; asked = None; stopped = false } in
@@ -1526,9 +1586,27 @@ module Make (R : RUNNER) = struct
             with e -> report t ~req ~bt:(Printexc.get_raw_backtrace ()) e)
     | Empty | String _ | Upgrade _ -> ignore
 
+  (* A 500 if no response has started, as when a header is not valid.
+     Otherwise, the response is cut short. *)
+  let respond_500 r =
+    if Connection.responded r then Connection.abort r
+    else
+      try
+        Connection.respond_string r ~status:500
+          ~headers:[ ("content-length", "0") ]
+          ""
+      with _ -> Connection.abort r
+
   let handle t ~peer ~client_certificate ~start_read_timer r =
     match Connection.expect r with
     | `Unsupported ->
+        refused t ~peer
+          (Refused_request
+             {
+               status = 417;
+               meth = Some (Connection.meth r);
+               target = Some (Connection.target r);
+             });
         Connection.respond_string r ~status:417
           ~headers:[ ("content-length", "0") ]
           "";
@@ -1558,6 +1636,7 @@ module Make (R : RUNNER) = struct
             headers;
             body;
             protocol = Connection.request_protocol r;
+            version = Connection.version r;
             https =
               request_https t.config.tls_proxy ~https:(Connection.https r)
                 headers;
@@ -1566,7 +1645,7 @@ module Make (R : RUNNER) = struct
               (match client_certificate with
               | Some _ -> client_certificate
               | None -> Connection.client_certificate r);
-            context = t.context;
+            context = Context.add wire_key (t, r) t.context;
           }
         in
         let bt = ref no_backtrace in
@@ -1597,11 +1676,7 @@ module Make (R : RUNNER) = struct
         | Error e ->
             report e;
             (* The handler failed before its response. *)
-            (try
-               Connection.respond_string r ~status:500
-                 ~headers:[ ("content-length", "0") ]
-                 ""
-             with _ -> Connection.abort r);
+            respond_500 r;
             return ()
         | Ok resp -> (
             match resp.body with
@@ -1622,11 +1697,7 @@ module Make (R : RUNNER) = struct
                     true
                   with e ->
                     report e;
-                    (try
-                       Connection.respond_string r ~status:500
-                         ~headers:[ ("content-length", "0") ]
-                         ""
-                     with _ -> Connection.abort r);
+                    respond_500 r;
                     false
                 in
                 if not started then return ()
@@ -1691,7 +1762,7 @@ module Make (R : RUNNER) = struct
                            ~headers body
                        with e ->
                          report e;
-                         Connection.abort r);
+                         respond_500 r);
                       return ())
                     else
                       R.catch_all
@@ -1699,9 +1770,9 @@ module Make (R : RUNNER) = struct
                           with_backtrace bt (fun () -> send t r ~bt ~head resp))
                         (fun e ->
                           report e;
-                          (* The body failed: the client cannot take it for
+                          (* If the body failed, the client cannot take it for
                              whole. *)
-                          Connection.abort r;
+                          respond_500 r;
                           return ()))))
 
   (* Reads and drops what the client still sends, until its end, or until
@@ -1997,6 +2068,7 @@ module Make (R : RUNNER) = struct
           ~max_concurrent:t.config.max_concurrent_streams
           ~window:t.config.stream_window
           ~connection_window:t.config.connection_window ~now:R.now
+          ~on_refused:(refused t ~peer)
           ~on_request:(fun r ->
             requests_seen := !requests_seen + 1;
             if

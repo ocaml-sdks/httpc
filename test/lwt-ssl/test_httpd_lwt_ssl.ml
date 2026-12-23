@@ -643,6 +643,65 @@ let test_shutdown_write context =
   R.close t;
   Lwt_unix.close sock
 
+(* Handshakes that fail, and what [on_refused] gets. What OpenSSL says
+   depends on its version. *)
+let test_refused () =
+  print "== on_refused";
+  let refused = ref 0 in
+  let config = { Httpd.Server.default_config with protocols = [ `Http2 ] } in
+  let server =
+    Httpd_lwt_ssl.create
+      ~context:
+        (Httpd_lwt_ssl.context ~protocols:[ `Http2 ]
+           ~certificate:([ Certs.cert ], Certs.key)
+           ())
+      ~config
+      ~on_refused:(fun peer refusal ->
+        incr refused;
+        match refusal with
+        | Refused_connection why ->
+            print "  an address: %b, TLS: %b" (peer <> None)
+              (String.starts_with ~prefix:"TLS: " why)
+        | Refused_request _ -> print "  a request")
+      (fun _ -> Lwt.return (Httpd_lwt_ssl.response 200 Empty))
+  in
+  let s, p = tcp_socket () in
+  let sock = Lwt_unix.of_unix_file_descr ~blocking:false s in
+  let listening = Httpd_lwt_ssl.listen server sock in
+  let send data =
+    let c = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.connect c (Unix.ADDR_INET (Unix.inet_addr_loopback, p));
+    ignore (Unix.write_substring c data 0 (String.length data) : int);
+    Unix.shutdown c Unix.SHUTDOWN_SEND;
+    (* The server closes. *)
+    let* () =
+      Lwt_preemptive.detach
+        (fun () ->
+          try ignore (Unix.read c (Bytes.create 100) 0 100 : int)
+          with Unix.Unix_error _ -> ())
+        ()
+    in
+    Unix.close c;
+    Lwt.return ()
+  in
+  print "a client that says nothing";
+  let* () = send "" in
+  print "clear text";
+  let* () = send "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+  print "no HTTP/2";
+  let* () =
+    Lwt_preemptive.detach
+      (fun () ->
+        let fd, ssl = ssl_connect p in
+        ignore (ssl_read_all ssl : string * string);
+        Unix.close fd)
+      ()
+  in
+  print "refused: %d" !refused;
+  Httpd_lwt_ssl.close server;
+  let* () = listening in
+  Lwt_unix.close sock
+
 let () =
   let ca_file = Filename.temp_file "httpd_lwt_ssl_ca" ".pem" in
   let cert_file = Filename.temp_file "httpd_lwt_ssl_cert" ".pem" in
@@ -665,5 +724,6 @@ let () =
        Httpd_lwt_ssl.context ~certificate:([ Certs.cert ], Certs.key) ()
      in
      let* () = test_last_record context in
-     test_shutdown_write context);
+     let* () = test_shutdown_write context in
+     test_refused ());
   exit 0

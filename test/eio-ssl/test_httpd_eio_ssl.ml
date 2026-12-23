@@ -630,4 +630,63 @@ let () =
   in
   Eio.Promise.await_exn ending;
   print "then the peer got close_notify: %b" (n > filled);
-  R.close t
+  R.close t;
+  (* Handshakes that fail, and what [on_refused] gets. What OpenSSL says
+     depends on its version. *)
+  print "== on_refused";
+  let refused = ref 0 in
+  let server =
+    Httpd_eio_ssl.create ~sw ~clock
+      ~context:
+        (Httpd_eio_ssl.context ~protocols:[ `Http2 ]
+           ~certificate:([ Certs.cert ], Certs.key)
+           ())
+      ~config:{ Httpd.Server.default_config with protocols = [ `Http2 ] }
+      ~on_refused:(fun peer refusal ->
+        incr refused;
+        match refusal with
+        | Refused_connection why ->
+            print "  an address: %b, TLS: %b" (peer <> None)
+              (String.starts_with ~prefix:"TLS: " why)
+        | Refused_request _ -> print "  a request")
+      (fun _ -> Httpd_eio_ssl.response 200 Empty)
+  in
+  let s, p = tcp_socket () in
+  let sock = Eio_unix.Net.import_socket_listening ~sw ~close_unix:true s in
+  let listening =
+    Eio.Fiber.fork_promise ~sw (fun () -> Httpd_eio_ssl.listen server sock)
+  in
+  let connect () =
+    let c = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+    Unix.connect c (Unix.ADDR_INET (Unix.inet_addr_loopback, p));
+    c
+  in
+  let send data =
+    Eio_unix.run_in_systhread (fun () ->
+        let c = connect () in
+        ignore (Unix.write_substring c data 0 (String.length data) : int);
+        Unix.shutdown c Unix.SHUTDOWN_SEND;
+        (* The server closes. *)
+        (try ignore (Unix.read c (Bytes.create 100) 0 100 : int)
+         with Unix.Unix_error _ -> ());
+        Unix.close c)
+  in
+  print "a client that says nothing";
+  send "";
+  print "clear text";
+  send "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+  print "no HTTP/2";
+  Eio_unix.run_in_systhread (fun () ->
+      let c = connect () in
+      let ctx =
+        Ssl.create_context (Ssl.SSLv23 [@alert "-deprecated"])
+          Ssl.Client_context
+      in
+      let ssl = Ssl.embed_socket c ctx in
+      Ssl.connect ssl;
+      (try ignore (Ssl.read ssl (Bytes.create 100) 0 100 : int)
+       with Ssl.Read_error _ -> ());
+      Unix.close c);
+  print "refused: %d" !refused;
+  Httpd_eio_ssl.close server;
+  Eio.Promise.await_exn listening

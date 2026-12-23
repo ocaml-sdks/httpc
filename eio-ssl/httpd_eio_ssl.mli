@@ -84,6 +84,7 @@ val create :
   ?tls:Tls.Config.server ->
   ?config:Httpd.Server.config ->
   ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
+  ?on_refused:(Unix.sockaddr option -> Httpd.Server.refusal -> unit) ->
   sw:Eio.Switch.t ->
   clock:_ Eio.Time.clock ->
   handler ->
@@ -102,6 +103,9 @@ val create :
       there is one, and a backtrace, which may be empty (see
       {!Httpd.Server.Make.create}). By default, {!default_on_error} writes the
       exception to the standard error.
+    - [on_refused] is called when the server turns away a request or a
+      connection itself (see {!Httpd.Server.Make.create}). By default, it does
+      nothing.
 
     Raises [Invalid_argument] if both [context] and [tls] are given. *)
 

@@ -85,3 +85,5 @@ the response failed: true
 errors: 2
 the request's body failed
 200 ok
+== a client leaves while the handler waits
+told: true

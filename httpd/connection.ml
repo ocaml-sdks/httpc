@@ -82,6 +82,17 @@ type pass = {
 (* Why a request or a connection ended early. *)
 type why = [ `Timeout | `Closed of string ]
 
+(* What the server turned away without calling the handler. *)
+type refusal =
+  | Refused_request of {
+      status : int;
+      meth : string option;
+      target : string option;
+    }
+  | Refused_connection of string
+
+type watcher = { notify : unit -> unit }
+
 type request = {
   conn : t;
   q : reqd;
@@ -89,6 +100,7 @@ type request = {
   target : string;
   headers : (string * string) list;
   expect : expect;
+  version : int * int;
   h1_0 : bool;
   must_close : bool; (* HTTP/1.1: the connection closes after the response *)
   has_body : bool;
@@ -104,7 +116,7 @@ type request = {
   mutable finished : bool; (* the response was sent in full *)
   mutable ended : why option; (* why the request ended early *)
   mutable flushes : (unit -> unit) list;
-  mutable watcher : (unit -> unit) option;
+  mutable watchers : watcher list;
   (* told when the request ends, or the client's side *)
   mutable last_read : float;
   (* when the handler last asked for a piece of the body, or got one *)
@@ -130,6 +142,7 @@ and t = {
   rst_bucket : bucket;
   ctrl_bucket : bucket;
   on_request : request -> unit;
+  on_refused : refusal -> unit;
   mutable protocol : protocol option;
   mutable codec : codec option;
   mutable pass : pass option;
@@ -237,6 +250,13 @@ let iter_active f t =
   in
   go t.active_head
 
+(* The active requests that satisfy [f], to go through while what is called may
+   end others. *)
+let filter_active f t =
+  let l = ref [] in
+  iter_active (fun r -> if f r then l := r :: !l) t;
+  List.rev !l
+
 let exists_active f t =
   let rec go = function None -> false | Some r -> f r || go r.next_active in
   go t.active_head
@@ -325,6 +345,10 @@ let maybe_expect_h1_head t =
   if at_h1_head t && t.active_count = 0 && t.h1_head = None then
     t.h1_head <- Some 0
 
+(* A watcher may remove itself, or others. *)
+let call_watchers r =
+  List.iter (fun w -> if List.memq w r.watchers then w.notify ()) r.watchers
+
 (* The request ends early: the client reset its stream, or the connection
    ended. A read in progress ends, as do the flushes; what is written next
    is dropped. *)
@@ -340,7 +364,7 @@ let end_early r why =
         k ()
     | None -> ());
     call_flushes r;
-    Option.iter (fun k -> k ()) r.watcher)
+    if r.watchers <> [] then after_codec r.conn (fun () -> call_watchers r))
 
 (* The requests not ended end early: the connection is over. *)
 let end_requests t =
@@ -394,8 +418,11 @@ let drain t =
           wake_writer t
       | None -> ())
 
+let refused t refusal = after_codec t (fun () -> t.on_refused refusal)
+
 let enhance_your_calm t msg =
   if t.failure = None && not (is_closed t) then (
+    refused t (Refused_connection msg);
     t.failure <- Some (`Closed msg);
     end_requests t;
     (match t.codec with
@@ -414,6 +441,12 @@ let fail_because t why =
 
 let fail t msg = fail_because t (`Closed msg)
 let timeout t = fail_because t `Timeout
+
+(* [fail], because of what the client sent. *)
+let refuse t msg =
+  if t.failure = None && not (is_closed t) then (
+    refused t (Refused_connection msg);
+    fail t msg)
 
 (* HTTP/1.1: the response is over, and the rest of the request's body is
    being thrown away. *)
@@ -475,10 +508,13 @@ let ended r = r.ended
 (* [k] is called when the request ends early, and when the client ends its
    side of the connection, until the result is called. *)
 let watch r k =
-  r.watcher <- Some k;
-  fun () ->
-    match r.watcher with Some k' when k' == k -> r.watcher <- None | _ -> ()
+  let w = { notify = k } in
+  r.watchers <- r.watchers @ [ w ];
+  fun () -> r.watchers <- List.filter (fun w' -> w' != w) r.watchers
 
+let finished r = r.finished
+let responded r = r.responded
+let version r = r.version
 let client_ended r = r.conn.eof
 let meth r = r.meth
 let target r = r.target
@@ -796,7 +832,19 @@ let h1_headers r ~close headers =
     (close || r.must_close || r.conn.draining)
     && not (has_connection_close headers)
   then headers @ [ ("connection", "close") ]
-  else headers
+  else
+    match r.q with
+    | Q1 q
+      when r.h1_0
+           && H.Request.persistent_connection (H.Reqd.request q)
+           && not
+                (List.exists (fun (n, _) -> equal_lower n "connection") headers)
+      ->
+        (* An HTTP/1.0 client that asked for it takes the connection as closing
+           unless the response says otherwise (RFC 9112 §C.2.2), and may then
+           read until it closes. *)
+        headers @ [ ("connection", "keep-alive") ]
+    | Q1 _ | Q2 _ -> headers
 
 (* httpun does not end a connection after a CONNECT, which could have opened a
    tunnel. *)
@@ -1366,6 +1414,7 @@ let request_of_h1 t q =
       target;
       headers;
       expect = parse_expect headers;
+      version = (req.version.major, req.version.minor);
       h1_0;
       must_close = String.equal meth "CONNECT" || has_both_lengths headers;
       has_body = not (H.Body.Reader.is_closed b);
@@ -1381,7 +1430,7 @@ let request_of_h1 t q =
       finished = false;
       ended = None;
       flushes = [];
-      watcher = None;
+      watchers = [];
       last_read = t.now ();
       tracked = false;
       held_back = max_int;
@@ -1470,6 +1519,7 @@ let request_of_h2 t q =
       target;
       headers;
       expect = parse_expect headers;
+      version = (2, 0);
       h1_0 = false;
       must_close = false;
       has_body = false;
@@ -1485,7 +1535,7 @@ let request_of_h2 t q =
       finished = false;
       ended = None;
       flushes = [];
-      watcher = None;
+      watchers = [];
       last_read = t.now ();
       tracked = false;
       held_back = max_int;
@@ -1497,7 +1547,17 @@ let request_of_h2 t q =
     } )
 
 let h1_codec t =
-  let error_handler ?request:_ error start =
+  let error_handler ?request error start =
+    (* A handler that has the request learns it from the request's body. *)
+    (if error = `Bad_request && not (exists_active (fun r -> not r.responded) t)
+     then
+       let meth, target =
+         match request with
+         | Some (req : H.Request.t) ->
+             (Some (H.Method.to_string req.meth), Some req.target)
+         | None -> (None, None)
+       in
+       refused t (Refused_request { status = 400; meth; target }));
     let body =
       match error with
       | `Bad_request -> "bad request\n"
@@ -1537,6 +1597,9 @@ let h1_codec t =
         | Error status ->
             (* What follows may not be a request either. *)
             t.close_when_done <- true;
+            refused t
+              (Refused_request
+                 { status; meth = Some r.meth; target = Some r.target });
             after_codec t (fun () ->
                 respond_string r ~status
                   ~headers:[ ("connection", "close") ]
@@ -1563,7 +1626,24 @@ let h1_codec t =
   }
 
 let h2_codec t =
-  let error_handler ?request:_ error start =
+  let error_handler ?request error start =
+    (let refuse status =
+       let handled r =
+         match r.q with Q2 q -> H2.Reqd.error_code q <> None | Q1 _ -> false
+       in
+       if not (exists_active handled t) then
+         let meth, target =
+           match request with
+           | Some (req : H2.Request.t) ->
+               (Some (H2.Method.to_string req.meth), Some req.target)
+           | None -> (None, None)
+         in
+         refused t (Refused_request { status; meth; target })
+     in
+     match error with
+     | `Bad_request -> refuse 400
+     | `Request_header_fields_too_large -> refuse 431
+     | `Internal_server_error | `Exn _ -> ());
     iter_active
       (fun r ->
         match r.q with
@@ -1594,9 +1674,12 @@ let h2_codec t =
         let ok, r = request_of_h2 t q in
         add_active r;
         if ok then after_codec t (fun () -> t.on_request r)
-        else
+        else (
+          refused t
+            (Refused_request
+               { status = 400; meth = Some r.meth; target = Some r.target });
           after_codec t (fun () ->
-              respond_string r ~status:400 ~headers:[] "bad request\n"))
+              respond_string r ~status:400 ~headers:[] "bad request\n")))
   in
   {
     next_read_operation =
@@ -1629,7 +1712,7 @@ let handle_tap_events t events =
       if t.failure = None then
         match ev with
         | H2_tap.Header_block_too_large ->
-            fail t "the client sent too large a head or frame"
+            refuse t "the client sent too large a head or frame"
         | H2_tap.Rst_stream _ ->
             t.rsts <- true;
             if not (take_token t.rst_bucket ~now:t.now) then
@@ -1701,12 +1784,12 @@ let look_at_resets t =
         else "the request's stream was reset after an error of the client's"
       in
       t.rsts <- false;
-      iter_active
-        (fun r ->
-          match r.q with
-          | Q2 q when H2.Reqd.is_reset q -> end_early r (`Closed why)
-          | Q1 _ | Q2 _ -> ())
-        t;
+      List.iter
+        (fun r -> end_early r (`Closed why))
+        (filter_active
+           (fun r ->
+             match r.q with Q2 q -> H2.Reqd.is_reset q | Q1 _ -> false)
+           t);
       let errors = c.client_errors () in
       while t.errors_seen < errors do
         t.errors_seen <- t.errors_seen + 1;
@@ -1784,11 +1867,11 @@ let rec pump t =
                   | None ->
                       if t.plen > max_plain then (
                         t.plen <- 0;
-                        fail t "the client sent too large a head or frame")
+                        refuse t "the client sent too large a head or frame")
                       else t.h1_head <- Some t.plen
                   | Some i when i > max_plain ->
                       t.plen <- 0;
-                      fail t "the client sent too large a head or frame"
+                      refuse t "the client sent too large a head or frame"
                   | Some i ->
                       t.h1_head <- None;
                       t.crlf_skipped <- false;
@@ -1829,7 +1912,8 @@ let take_input t =
   detect t;
   pump t;
   look_at_resets t;
-  if t.plen > max_plain then fail t "the client sent too large a head or frame";
+  if t.plen > max_plain then
+    refuse t "the client sent too large a head or frame";
   if t.eof && (not t.reading_ended) && t.failure = None then
     match t.codec with
     | Some c ->
@@ -1856,7 +1940,7 @@ let take_input t =
             ignore (drain_after_codec t : bool));
           (* httpun does not end the read of a body that the end of the
              input cuts short, and h2 does not close open streams on TCP EOF. *)
-          iter_active
+          List.iter
             (fun r ->
               match r.reader with
               | R1 b when (not r.body_ended) && not (H.Body.Reader.is_closed b)
@@ -1872,7 +1956,7 @@ let take_input t =
                        "the client closed the connection during the request's \
                         body")
               | R1 _ | R2 _ | R_pass -> ())
-            t)
+            (filter_active (fun _ -> true) t))
     | None -> if t.tls_out = [] then end_writing t
 
 let read_done t n =
@@ -1894,7 +1978,7 @@ let read_done t n =
            | Error (failure, `Response alert) ->
                t.tls_out <- t.tls_out @ [ alert ];
                t.tls <- Tls_closed;
-               fail t ("TLS: " ^ Tls.Engine.string_of_failure failure)
+               refuse t ("TLS: " ^ Tls.Engine.string_of_failure failure)
            | Ok (st, eof, `Response resp, `Data data) ->
                tls.st <- st;
                Option.iter (fun s -> t.tls_out <- t.tls_out @ [ s ]) resp;
@@ -1907,18 +1991,18 @@ let read_done t n =
                    when List.mem `Http2 t.protocols ->
                      start t `Http2
                  | Ok { alpn_protocol = Some "h2"; _ } ->
-                     fail t
+                     refuse t
                        "the client negotiated HTTP/2, which this server does \
                         not speak"
                  | _ when List.mem `Http1 t.protocols -> start t `Http1
-                 | _ -> fail t "the client did not negotiate HTTP/2 (ALPN)");
+                 | _ -> refuse t "the client did not negotiate HTTP/2 (ALPN)");
                if t.failure = None then Option.iter (add_plain t) data;
                if eof <> None then (
                  if resp <> None then t.tls_close_sent <- true;
                  t.eof <- true)));
     if not t.reading_ended then take_input t);
   if t.eof && not had_ended then
-    iter_active (fun r -> Option.iter (fun k -> k ()) r.watcher) t
+    List.iter call_watchers (filter_active (fun r -> r.watchers <> []) t)
 
 let read_failed t msg = fail t msg
 
@@ -2243,8 +2327,8 @@ let on_writable t k =
 
 let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
     ?(max_concurrent = 100) ?(window = 1024 * 1024)
-    ?(connection_window = 4 * 1024 * 1024) ?(now = fun () -> 0.) ~on_request ()
-    =
+    ?(connection_window = 4 * 1024 * 1024) ?(now = fun () -> 0.)
+    ?(on_refused = ignore) ~on_request () =
   if tls <> None && external_tls <> None then
     invalid_arg "Httpd.Connection.create: both tls and external_tls";
   if protocols = [] then invalid_arg "Httpd.Connection.create: no protocol";
@@ -2289,6 +2373,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       rst_bucket = make_bucket ~now ~burst:200. ~rate:50.;
       ctrl_bucket = make_bucket ~now ~burst:100. ~rate:20.;
       on_request;
+      on_refused;
       protocol = None;
       codec = None;
       pass = None;

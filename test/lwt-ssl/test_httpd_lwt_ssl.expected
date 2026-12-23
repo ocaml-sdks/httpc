@@ -64,3 +64,10 @@ the peer read "hello", close_notify, TCP's end: true
 it answered "bye"
 the socket is full: it waits: true
 then the peer got close_notify: true
+== on_refused
+a client that says nothing
+clear text
+  an address: true, TLS: true
+no HTTP/2
+  an address: true, TLS: true
+refused: 2

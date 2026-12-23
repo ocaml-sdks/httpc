@@ -95,6 +95,7 @@ type request = S.request = {
   headers : (string * string) list;
   body : Body.t;
   protocol : Httpd.Server.protocol;
+  version : int * int;
   https : bool;
   peer : Unix.sockaddr option;
   client_certificate : X509.Certificate.t option;
@@ -111,6 +112,7 @@ type response = S.response = {
 let response = S.response
 let stream = S.stream
 let push_stream = S.push_stream
+let watch_client = S.watch_client
 let upgrade = S.upgrade
 
 type handler = S.handler
@@ -128,6 +130,7 @@ type t = {
   config : Httpd.Server.config;
   ssl : Ssl.context option;
   on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
+  on_refused : Unix.sockaddr option -> Httpd.Server.refusal -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
   mutable handshaking : int;
@@ -135,9 +138,10 @@ type t = {
   mutable closed : bool;
 }
 
-let request ?headers ?body ?protocol ?https ?peer ?client_certificate ?context
-    ?server meth target =
-  S.request ?headers ?body ?protocol ?https ?peer ?client_certificate ?context
+let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
+    ?context ?server meth target =
+  S.request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
+    ?context
     ?server:(Option.map (fun t -> t.server) server)
     meth target
 
@@ -145,6 +149,16 @@ let connections t = S.connections t.server + t.handshaking
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
+
+(* Why a handshake failed, or [None] if the client only left, as the checks of
+   a load balancer do: that is [End_of_file], or no reason. *)
+let handshake_failure = function
+  | Eio_ssl.Exn.Ssl_exception { reason = Some reason; _ } ->
+      Some ("TLS: " ^ reason)
+  | _ -> None
+
+let refused t ~peer why =
+  try t.on_refused peer (Httpd.Server.Refused_connection why) with _ -> ()
 
 let stop_listeners t =
   let stops = t.stops in
@@ -175,13 +189,16 @@ let register_stop t stop =
   fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
 
 let create ?context ?tls ?(config = Httpd.Server.default_config)
-    ?(on_error = default_on_error) ~sw ~clock handler =
+    ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ~sw ~clock
+    handler =
   if context <> None && tls <> None then
     invalid_arg "Httpd_eio_ssl.create: give either ~context or ~tls, not both";
   if tls <> None then Httpd_eio.seed_rng ();
   let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
   let server =
-    S.create ?tls ~config ~on_error { Httpd_eio.Runner.sw; clock } handler
+    S.create ?tls ~config ~on_error ~on_refused
+      { Httpd_eio.Runner.sw; clock }
+      handler
   in
   {
     server;
@@ -190,6 +207,7 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     config;
     ssl = context;
     on_error;
+    on_refused;
     stops = [];
     next_stop = 0;
     handshaking = 0;
@@ -316,7 +334,10 @@ let serve_openssl ?peer t ctx socket =
             | exception (Eio.Cancel.Cancelled _ as e) ->
                 shutdown_flow tcp;
                 raise e
-            | exception _ -> None)
+            | exception e ->
+                if not !stopped then
+                  Option.iter (refused t ~peer) (handshake_failure e);
+                None)
     in
     match accepted with
     | None -> shutdown_flow tcp
@@ -327,6 +348,9 @@ let serve_openssl ?peer t ctx socket =
         else
           match negotiated_protocol t.config.protocols ssl with
           | None ->
+              refused t ~peer
+                "TLS: the client did not negotiate a protocol that the server \
+                 speaks";
               shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
               shutdown_flow tcp
           | Some protocol ->

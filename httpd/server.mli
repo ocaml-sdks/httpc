@@ -95,7 +95,9 @@
     or by resetting the request's stream over HTTP/2. If the handler is reading
     the request's body, the read fails with [`Closed]. If the server is sending
     a stream, it stops, and calls the stream's [release] function, even while a
-    call to [next] is in progress (see {!S.type-body}).
+    call to [next] is in progress (see {!S.type-body}). A handler that does
+    neither, because it waits for something else before it answers, can use
+    {!S.watch_client}.
 
     A client may also close only its sending side, once it has sent its
     requests, and still read the responses. The server cannot tell such a
@@ -334,6 +336,23 @@ type error =
   ]
 
 val error_to_string : error -> string
+
+(** What the server turned away itself, without calling the handler. *)
+type refusal =
+  | Refused_request of {
+      status : int;  (** The status of the server's response. *)
+      meth : string option;
+      target : string option;
+    }
+      (** A request that is not valid, or whose [Expect] header the server does
+          not support. The method and the target are [None] if the server could
+          not read them. They are as the client sent them: escape them before you
+          write them to a log. *)
+  | Refused_connection of string
+      (** The server closed the connection because of what the client sent: the
+          TLS handshake failed, a request's headers were too large, or there
+          were too many HTTP/2 control frames, for instance. The text says
+          why. *)
 
 type encoder_stream = {
   feed : string -> string option;
@@ -586,6 +605,9 @@ module type S = sig
             {!Navette_kit.Headers.get} to find a header whatever its case. *)
     body : Body.t;
     protocol : protocol;
+    version : int * int;
+        (** The version of HTTP in the request, for instance for an access log:
+            [(1, 0)] or [(1, 1)] with [`Http1], and [(2, 0)] with [`Http2]. *)
     https : bool;
         (** Whether the client sent the request over TLS: whether the connection
             is, or what the proxy says, if the configuration has a
@@ -608,6 +630,7 @@ module type S = sig
     ?headers:(string * string) list ->
     ?body:Body.t ->
     ?protocol:protocol ->
+    ?version:int * int ->
     ?https:bool ->
     ?peer:Unix.sockaddr ->
     ?client_certificate:X509.Certificate.t ->
@@ -624,7 +647,7 @@ module type S = sig
       ]}
 
       By default, it has no headers, no body, no address and an empty context,
-      and comes over HTTP/1.1, without TLS.
+      and comes over HTTP/1.1, without TLS. [version] follows [protocol].
 
       {!push_stream}, {!Io.sleep} and {!Io.with_timeout} need a server, for
       their tasks and their timers. If the handler uses them, give one as
@@ -662,6 +685,7 @@ module type S = sig
       By default, the length is unknown and [release] does nothing. *)
 
   val push_stream :
+    ?length:int64 ->
     ?release:(unit -> unit) ->
     request ->
     ((string -> (unit, error) result io) -> unit io) ->
@@ -697,6 +721,10 @@ module type S = sig
       gives an error. If [f] raises an exception, the response is cut short, and
       the exception goes to [on_error].
 
+      With [length], the response has a [Content-Length]. If the pieces are
+      longer in total, or shorter once [f] returns, the response is cut short,
+      and [on_error] gets the exception. By default, the length is unknown.
+
       Raises [Invalid_argument] if [req] does not come from a server (see
       {!val-request}). *)
 
@@ -714,6 +742,39 @@ module type S = sig
       The request must use HTTP/1.1, and its body, if any, must have been read
       to its end. Raises [Invalid_argument] if [protocol] is not of the form
       [name] or [name/version]. *)
+
+  val watch_client :
+    request -> ([ `Stopped_sending | `Gone of error ] -> unit) -> unit -> unit
+  (** [watch_client req f] calls [f] if the client leaves before the response is
+      complete. It is for a handler that waits for long before it answers, such
+      as long polling, and lets it give up. It returns a function that stops the
+      watch.
+
+      - [f (`Gone e)] says that the request has ended, and that its response
+        would go nowhere. The connection failed or closed, the client reset the
+        request's stream, or the program ended the request. This comes at most
+        once, and nothing follows it.
+      - [f `Stopped_sending] says that the client has closed its sending side.
+        It has most likely left, as a client that closes its connection first
+        looks like this. But a few clients do so once they have sent their
+        request, and still wait for the response. The handler can answer, and
+        chooses whether to give up. This comes at most once, and [`Gone] may
+        follow.
+
+      What has already happened is told at once, before [watch_client] returns.
+      Several functions can watch the same request.
+
+      [f] must not block. It can fulfil a promise, for instance. If it raises an
+      exception, that goes to [on_error].
+
+      Over HTTP/1.1, the server only sees the client leave if it has nothing
+      else to read before: read the request's body to its end first. It does not
+      see it either if the client has already sent another request, or after a
+      [CONNECT]. Nor does it see those that disappear without
+      closing anything (see {!Httpd.Server}).
+
+      If [req] does not come from a client (see {!val-request}), [f] is never
+      called. *)
 
   type handler = request -> response io
 
@@ -830,6 +891,7 @@ module Make (R : RUNNER) : sig
     ?tls:Tls.Config.server ->
     ?config:config ->
     ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
+    ?on_refused:(Unix.sockaddr option -> refusal -> unit) ->
     R.scope ->
     handler ->
     t
@@ -844,6 +906,12 @@ module Make (R : RUNNER) : sig
         [OCAMLRUNPARAM=b] for instance, and with Lwt and Async, one is known
         only for an exception that the function raises before it first waits. By
         default, {!S.default_on_error}.
+      - [on_refused] is called when the server turns away a request or a
+        connection itself, with the address at the other end, if it is known. By
+        default, it does nothing: on the Internet, scanners cause many of these.
+        It must not block. It is not called for a client that is too slow or
+        that leaves, for the connections past [max_connections], or for the
+        errors of the HTTP/2 framing.
 
       Raises [Invalid_argument] if:
 

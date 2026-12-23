@@ -1108,7 +1108,21 @@ An exception of a handler, or of a response's stream, goes to the
 server's `on_error` with the request. By default it is written to the
 standard error, since the client's 500 says nothing of it, with the path
 but not the query, which may hold secrets. A client that leaves is not an
-error there: a hostile one could fill the log.
+error there: a hostile one could fill the log. For the same reason, what
+the server turns away itself (a malformed request, a TLS handshake that
+fails) goes to another function, `on_refused`, which does nothing by
+default.
+
+If the response cannot start, because one of its headers is not valid for
+instance, the client gets a 500, as if the handler had failed. Once it
+has started, it can only be cut short.
+
+A handler that waits before it answers learns with `watch_client` that
+the client has left. It is told apart whether the request has ended or
+the client's side has, since a client that ends its side may still want
+the response, and only the program knows how much an answer costs. The
+server reads ahead over HTTP/1.1 to see this, but not past a body that
+nobody has read, nor past the next request.
 
 A request carries a `Context`, values under typed keys, so that a
 middleware can tell the handler what it found, such as the user. A header

@@ -114,6 +114,18 @@ connections: 0
 "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\nhello"
 connections: 0
 == HTTP/1.0, a stream with a length
+"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: keep-alive\r\n\r\nhello"
+connections: 1
+== HTTP/1.0, keep-alive, twice
+"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: keep-alive\r\n\r\nhelloHTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: keep-alive\r\n\r\nhello"
+connections: 1
+== HTTP/1.0, without keep-alive
+"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"
+connections: 0
+== HTTP/1.0, keep-alive, and a handler that closes
+"HTTP/1.1 200 OK\r\nConnection: close\r\ncontent-length: 5\r\n\r\nhello"
+connections: 0
+== HTTP/1.1, keep-alive
 "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello"
 connections: 1
 == HTTP/1.0, an upgrade

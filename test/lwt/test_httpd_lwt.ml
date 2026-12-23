@@ -784,11 +784,49 @@ let test_runner () =
   print "caught: %b" ok;
   Lwt.return ()
 
+(* A handler that waits, and a client that closes its connection. *)
+let test_watch_client () =
+  print "== a client leaves while the handler waits";
+  let started, set_started = Lwt.wait () and told, set_told = Lwt.wait () in
+  let server =
+    Httpd_lwt.create (fun req ->
+        let left, set_left = Lwt.wait () in
+        let stop =
+          Httpd_lwt.watch_client req (fun _ -> Lwt.wakeup_later set_left ())
+        in
+        Lwt.wakeup_later set_started ();
+        let* () = left in
+        stop ();
+        Lwt.wakeup_later set_told ();
+        Lwt.return (Httpd_lwt.response 200 Empty))
+  in
+  let s, p = tcp_socket () in
+  let sock = Lwt_unix.of_unix_file_descr ~blocking:false s in
+  let listening = Httpd_lwt.listen server sock in
+  let c = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.connect c (Unix.ADDR_INET (Unix.inet_addr_loopback, p));
+  let request = "GET /poll HTTP/1.1\r\nHost: localhost\r\n\r\n" in
+  ignore (Unix.write_substring c request 0 (String.length request) : int);
+  let* () = started in
+  Unix.close c;
+  let* told =
+    Lwt.pick
+      [
+        Lwt.map (fun () -> true) told;
+        Lwt.map (fun () -> false) (Lwt_unix.sleep 5.);
+      ]
+  in
+  print "told: %b" told;
+  Httpd_lwt.close server;
+  let* () = listening in
+  Lwt_unix.close sock
+
 let () =
   Lwt_main.run
     (let* () = main () in
      let* () = test_memory () in
      let* () = test_accept_errors () in
      let* () = test_runner () in
-     test_cancelled ());
+     let* () = test_cancelled () in
+     test_watch_client ());
   exit 0

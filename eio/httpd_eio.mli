@@ -76,6 +76,7 @@ val create :
   ?tls:Tls.Config.server ->
   ?config:Httpd.Server.config ->
   ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
+  ?on_refused:(Unix.sockaddr option -> Httpd.Server.refusal -> unit) ->
   sw:Eio.Switch.t ->
   clock:_ Eio.Time.clock ->
   handler ->
@@ -91,7 +92,10 @@ val create :
       connection. It gets the request, if
       there is one, and a backtrace, which may be empty (see
       {!Httpd.Server.Make.create}). By default, {!default_on_error} writes the
-      exception to the standard error. *)
+      exception to the standard error.
+    - [on_refused] is called when the server turns away a request or a
+      connection itself (see {!Httpd.Server.Make.create}). By default, it does
+      nothing. *)
 
 val serve : ?peer:Unix.sockaddr -> t -> _ Eio.Flow.two_way -> unit
 (** Serves a single connection on an already-accepted flow until it closes,

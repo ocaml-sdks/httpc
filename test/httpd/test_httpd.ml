@@ -3747,3 +3747,327 @@ let () =
       ("HTTP/2", Certs.asking [ "h2" ], Some certificate);
       ("not asked", server_tls [ "h2" ], None);
     ]
+
+(* [wire], sent by a client that then does [after]; what it gets. *)
+let raw_exchange ?peer ?(after = fun (up : Vrun.pipe) -> up.eof <- true) server
+    wire =
+  let pipe () : Vrun.pipe =
+    { data = Buffer.create 256; eof = false; gone = false }
+  in
+  let up = pipe () and down = pipe () in
+  Buffer.add_string up.data wire;
+  Vrun.after 1. (fun () -> after up);
+  let sock : Vrun.socket =
+    { server = Server.raw ignore; closed = false; link = Some (up, down) }
+  in
+  let* () = S.serve ?peer server sock in
+  return (Buffer.contents down.data)
+
+let first_line s =
+  match String.index_opt s '\r' with Some i -> String.sub s 0 i | None -> s
+
+(* Handlers that wait, while the client leaves. *)
+let () =
+  let event = function
+    | `Stopped_sending -> "stopped sending"
+    | `Gone `Timeout -> "gone: timeout"
+    | `Gone (`Closed _) -> "gone"
+    | `Gone (`Too_large _) -> "gone: too large"
+  in
+  let handler (r : S.request) =
+    let seen e = print "  %s: %s" r.target (event e) in
+    match r.target with
+    | "/poll" ->
+        (* Until the client leaves. *)
+        let* () =
+          Vrun.wait (fun k ->
+              let stop = ref ignore and told = ref false in
+              stop :=
+                S.watch_client r (fun e ->
+                    if not !told then (
+                      told := true;
+                      seen e;
+                      k ()));
+              !stop)
+        in
+        return (S.response 200 Empty)
+    | "/late" ->
+        let* () = S.Io.sleep r 3. in
+        let (_ : unit -> unit) = S.watch_client r seen in
+        print "  /late: watching";
+        return (S.response 200 (String "late"))
+    | "/two" ->
+        let (_ : unit -> unit) = S.watch_client r seen in
+        let stop = S.watch_client r (fun _ -> print "  not stopped") in
+        let (_ : unit -> unit) = S.watch_client r (fun _ -> failwith "watch") in
+        let (_ : unit -> unit) = S.watch_client r seen in
+        stop ();
+        let* () = S.Io.sleep r 3. in
+        return (S.response 200 (String "answered"))
+    | "/upload" ->
+        let* _ = S.Body.to_string r.body in
+        let (_ : unit -> unit) = S.watch_client r seen in
+        let* () = S.Io.sleep r 3. in
+        return (S.response 200 Empty)
+    | "/quick" ->
+        let (_ : unit -> unit) = S.watch_client r seen in
+        return (S.response 200 (String "quick"))
+    | "/stream" ->
+        let (_ : unit -> unit) = S.watch_client r seen in
+        return
+          (S.response 200
+             (S.stream (fun () ->
+                  let* () = S.Io.sleep r 0.6 in
+                  return (Some "x"))))
+    | _ -> return (S.response 404 Empty)
+  in
+  let on_error req e _ =
+    print "  on_error: %s %s"
+      (match req with Some r -> r.S.target | None -> "no request")
+      (Printexc.to_string e)
+  in
+  List.iter
+    (fun (name, scheme, tls, server_tls, protocols) ->
+      print "== watch_client, %s" name;
+      Vrun.reset ();
+      let client =
+        Client.create ~tls ~config:{ C.default_config with protocols } ()
+      in
+      let server = S.create ?tls:server_tls ~on_error () handler in
+      serve server;
+      let leave ?meth ?body path =
+        let* r =
+          Req.send client ~attempt_timeout:1.
+            (request ?meth ?body (scheme ^ "://example.test" ^ path))
+        in
+        (match r with
+        | Ok r -> print "%s: %d" path r.status
+        | Error e -> print "%s: %s" path (kind e));
+        Vrun.wait (fun k ->
+            Vrun.after 5. k;
+            ignore)
+      in
+      Vrun.run (fun () ->
+          let* () = leave "/poll" in
+          let* () = leave "/late" in
+          let* () = leave "/two" in
+          let* () = leave ~meth:`POST ~body:(Client.String "hello") "/upload" in
+          let* () = leave "/quick" in
+          let* r =
+            Client.send client `GET (scheme ^ "://example.test/stream")
+          in
+          (match r with
+          | Ok r -> Client.Body.abort r.body
+          | Error e -> print "%s" (kind e));
+          Vrun.wait (fun k ->
+              Vrun.after 5. k;
+              ignore));
+      (* The server closes. *)
+      Vrun.run (fun () ->
+          Vrun.after 0.5 (fun () -> S.close server);
+          leave "/poll");
+      Client.close client;
+      Vrun.settle ();
+      print "server connections: %d" (S.connections server))
+    [
+      ("HTTP/1.1", "http", C.No_tls, None, [ `Http1 ]);
+      ("HTTP/2", "http", C.No_tls, None, [ `Http2_cleartext ]);
+      ( "HTTP/1.1 over TLS",
+        "https",
+        C.Ocaml_tls authenticator,
+        Some (server_tls [ "http/1.1" ]),
+        [ `Http1 ] );
+    ];
+  print "== watch_client, a client that only ends its side";
+  Vrun.reset ();
+  let server = S.create ~on_error () handler in
+  Vrun.run (fun () ->
+      let* got =
+        raw_exchange server "GET /two HTTP/1.1\r\nHost: example.test\r\n\r\n"
+      in
+      print "%s, answered: %b" (first_line got)
+        (String.ends_with ~suffix:"answered" got);
+      return ());
+  print "== watch_client, a request that comes from no client";
+  let stop = S.watch_client (S.request `GET "/") (fun _ -> print "called") in
+  stop ()
+
+(* The version of HTTP. *)
+let () =
+  let show (r : S.request) =
+    let major, minor = r.version in
+    Printf.sprintf "HTTP/%d.%d" major minor
+  in
+  let handler r = return (S.response 200 (String (show r))) in
+  test "the request's version" ~protocols:[ `Http2_cleartext ] handler
+    (fun client server ->
+      let* () = fetch client (request "http://example.test/") in
+      let raw version =
+        let* got =
+          raw_exchange server
+            ("GET / HTTP/" ^ version ^ "\r\nHost: example.test\r\n\r\n")
+        in
+        let n = String.length got in
+        print "%s: %s" version (String.sub got (n - 8) 8);
+        return ()
+      in
+      let* () = raw "1.0" in
+      let* () = raw "1.1" in
+      print "made: %s, %s, %s"
+        (show (S.request `GET "/"))
+        (show (S.request ~protocol:`Http2 `GET "/"))
+        (show (S.request ~version:(1, 0) `GET "/"));
+      return ())
+
+(* What the server turns away itself. *)
+let () =
+  print "== on_refused";
+  let on_refused peer (refusal : Httpd.Server.refusal) =
+    let peer =
+      match peer with
+      | Some (Unix.ADDR_UNIX p) -> p
+      | Some (Unix.ADDR_INET _) -> "inet"
+      | None -> "no address"
+    in
+    match refusal with
+    | Refused_request { status; meth; target } ->
+        let show = Option.fold ~none:"none" ~some:String.escaped in
+        print "  %s: %d, method %s, target %s" peer status (show meth)
+          (show target)
+    | Refused_connection why -> print "  %s: %s" peer why
+  in
+  let handler (r : S.request) =
+    print "  handler: %s" r.target;
+    let* b = S.Body.to_string r.body in
+    print "  body: %s" (if Result.is_ok b then "read" else "failed");
+    return (S.response 200 Empty)
+  in
+  Vrun.reset ();
+  let server = S.create ~on_refused () handler in
+  let send name wire =
+    print "%s" name;
+    let* got = raw_exchange ~peer:(Unix.ADDR_UNIX "a") server wire in
+    (* Over HTTP/2, what it gets is in frames. *)
+    if got = "" || got.[0] = 'H' then print "  %S" (first_line got);
+    return ()
+  in
+  let host = "Host: example.test\r\n" in
+  Vrun.run (fun () ->
+      let* () = send "no host" "GET /a HTTP/1.1\r\n\r\n" in
+      let* () =
+        send "two hosts" ("GET /a HTTP/1.1\r\n" ^ host ^ host ^ "\r\n")
+      in
+      let* () =
+        send "a NUL" ("GET /a HTTP/1.1\r\n" ^ host ^ "X: a\000b\r\n\r\n")
+      in
+      let* () = send "not HTTP" "hello\r\n\r\n" in
+      let* () = send "HTTP/3.0" ("GET /a HTTP/3.0\r\n" ^ host ^ "\r\n") in
+      let* () =
+        send "a bad length"
+          ("POST /a HTTP/1.1\r\n" ^ host ^ "Content-Length: x\r\n\r\n")
+      in
+      let* () =
+        send "an unknown expectation"
+          ("POST /a HTTP/1.1\r\n" ^ host
+         ^ "Expect: x\r\nContent-Length: 1\r\n\r\n")
+      in
+      let* () =
+        send "a bad chunk, for the handler"
+          ("POST /a HTTP/1.1\r\n" ^ host
+         ^ "Transfer-Encoding: chunked\r\n\r\nzz\r\n")
+      in
+      let* () = send "headers too large" (String.make 1_100_000 'a') in
+      let* () = send "a client that leaves" "GET /a HT" in
+      let* () = send "a client that says nothing" "" in
+      let h2 frames =
+        "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+        ^ frames
+      in
+      (* GET / with [:scheme], without a host, then with a bad one. *)
+      let authority = "\x41\x03a b" in
+      let block = "\x82\x84\x86" ^ authority in
+      let* () =
+        send "HTTP/2, a bad host"
+          (h2
+             ("\x00\x00"
+             ^ String.make 1 (Char.chr (String.length block))
+             ^ "\x01\x05\x00\x00\x00\x01" ^ block))
+      in
+      let* () =
+        send "HTTP/2, no method"
+          (h2 "\x00\x00\x02\x01\x05\x00\x00\x00\x01\x84\x86")
+      in
+      send "HTTP/2, too many pings"
+        (h2
+           (String.concat ""
+              (List.init 150 (fun _ ->
+                   "\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678")))));
+  let server = S.create ~tls:(server_tls [ "h2" ]) ~on_refused () handler in
+  Vrun.run (fun () ->
+      print "TLS, a bad record";
+      let* _ = raw_exchange server "\x99\x03\x03\x00\x05hello" in
+      print "TLS, a client that says nothing";
+      let* _ = raw_exchange server "" in
+      print "TLS, no protocol in common";
+      serve server;
+      let client =
+        Client.create ~tls:(C.Ocaml_tls authenticator)
+          ~config:{ C.default_config with protocols = [ `Http1 ] }
+          ()
+      in
+      fetch client (request "https://example.test/"))
+
+(* A length for a pushed stream, and a head that is not valid. *)
+let () =
+  let push ?release r length pieces =
+    return
+      (S.response 200
+         (S.push_stream ?release ~length r (fun write ->
+              let rec loop = function
+                | [] -> return ()
+                | s :: rest -> (
+                    let* w = write s in
+                    match w with Ok () -> loop rest | Error _ -> return ())
+              in
+              loop pieces)))
+  in
+  let release () = print "  released" in
+  let bad = [ ("X-A", "a\r\nb: c") ] in
+  let handler (r : S.request) =
+    match r.target with
+    | "/exact" -> push ~release r 6L [ "abc"; "def" ]
+    | "/short" -> push r 6L [ "abc" ]
+    | "/long" -> push r 4L [ "abc"; "def" ]
+    | "/bad-string" -> return (S.response ~headers:bad 200 (String "hi"))
+    | "/bad-stream" ->
+        return
+          (S.response ~headers:bad 200
+             (S.stream ~release (fun () -> return None)))
+    | "/bad-status" -> return (S.response 700 (String "hi"))
+    | "/bad-trailers" ->
+        return (S.response ~trailers:(fun () -> return bad) 200 (String "body"))
+    | _ -> return (S.response 404 Empty)
+  in
+  List.iter
+    (fun (name, protocols) ->
+      test ("a pushed stream's length, " ^ name) ~protocols handler
+        (fun client _ ->
+          let get ?meth path =
+            print "%s" path;
+            fetch client (request ?meth ("http://example.test" ^ path))
+          in
+          let* r = Client.request client `GET "http://example.test/exact" in
+          (match r with
+          | Ok r ->
+              print "%s, length %s" r.body
+                (Option.value ~default:"none"
+                   (Navette_kit.Headers.get r.headers "content-length"))
+          | Error e -> print "%s" (kind e));
+          let* () = get ~meth:`HEAD "/exact" in
+          let* () = get "/short" in
+          let* () = get "/long" in
+          let* () = get "/bad-string" in
+          let* () = get "/bad-stream" in
+          let* () = get "/bad-status" in
+          get "/bad-trailers"))
+    [ ("HTTP/1.1", [ `Http1 ]); ("HTTP/2", [ `Http2_cleartext ]) ]

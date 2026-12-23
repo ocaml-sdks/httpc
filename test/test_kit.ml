@@ -164,13 +164,18 @@ let () =
   print "== Query";
   print "encode pct: %s" (Query.encode [ ("a b", "1/2"); ("k", "v+1") ]);
   print "encode plus: %s"
-    (Query.encode ~space:`Plus [ ("a b", "1 2"); ("k", "v+1") ]);
+    (Query.encode ~space_as_plus:true [ ("a b", "1 2"); ("k", "v+1") ]);
   (match Query.decode "?a=1+2&b=3%204&flag" with
   | Some ps ->
       print "decode: %s"
         (String.concat ", " (List.map (fun (k, v) -> k ^ "=" ^ v) ps))
   | None -> print "decode: NONE");
   print "decode bad: %b" (Query.decode "a=%ZZ" = None);
+  print "of_target, a bad pair left out: %s"
+    (String.concat " "
+       (List.map
+          (fun (k, v) -> k ^ "=" ^ v)
+          (Query.of_target "/q?a=1&b=100%&%zz=2&&c=x+y&d")));
   print "append no-q: %s"
     (Query.append "https://example.test/p#frag" [ ("a", "1") ]);
   print "append existing-q: %s"
@@ -228,23 +233,23 @@ let () =
     ];
   print "retry_after delta: %s"
     (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
-       (retry_after ~now:1000. "120"));
+       (Date.retry_after ~now:1000. "120"));
   print "retry_after date: %s"
     (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
-       (retry_after ~now:784111700. "Sun, 06 Nov 1994 08:49:37 GMT"));
+       (Date.retry_after ~now:784111700. "Sun, 06 Nov 1994 08:49:37 GMT"));
   print "retry_after past: %s"
     (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
-       (retry_after ~now:800000000. "Sun, 06 Nov 1994 08:49:37 GMT"));
+       (Date.retry_after ~now:800000000. "Sun, 06 Nov 1994 08:49:37 GMT"));
   print "retry_after decimals: %s"
     (String.concat " "
        (List.map
           (fun v ->
             Option.fold ~none:"-" ~some:(Printf.sprintf "%.2f")
-              (retry_after ~now:1000. v))
+              (Date.retry_after ~now:1000. v))
           [ "1.5"; " 2.25 "; "3."; ".5"; "1.2.3"; "-1.5"; "1e3"; "0x10" ]));
   print "retry_after date without now: %s"
     (Option.fold ~none:"-" ~some:(Printf.sprintf "%.0f")
-       (retry_after ~now:Float.nan "Sun, 06 Nov 1994 08:49:37 GMT"));
+       (Date.retry_after ~now:Float.nan "Sun, 06 Nov 1994 08:49:37 GMT"));
 
   print "== Link";
   let links =
@@ -717,7 +722,7 @@ let () =
   in
   print "32bit-safe max_age=%.0f retry_after=%.0f"
     (Option.value (Option.bind ck_100y Cookie.expires) ~default:(-1.))
-    (Option.value (retry_after ~now:0. "3153600000") ~default:(-1.));
+    (Option.value (Date.retry_after ~now:0. "3153600000") ~default:(-1.));
 
   print "== Retry.retry_after_ms & headers";
   let show_opt = function

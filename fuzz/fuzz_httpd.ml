@@ -77,14 +77,14 @@ let run ~protocols ~close_mid ~chunks =
         let* b = S.Body.to_string ~max:8 req.body in
         match b with
         | Ok s -> return (S.response 200 (String s))
-        | Error `Too_large -> return (S.response 413 (String "too large"))
-        | Error (`Ended _) -> return (S.response 400 Empty))
+        | Error (`Too_large _) -> return (S.response 413 (String "too large"))
+        | Error (`Timeout | `Closed _) -> return (S.response 400 Empty))
     | _ -> (
         let* b = S.Body.to_string ~max:65536 req.body in
         match b with
         | Ok s -> return (S.response 200 (String s))
-        | Error `Too_large -> return (S.response 413 Empty)
-        | Error (`Ended _) -> return (S.response 400 Empty))
+        | Error (`Too_large _) -> return (S.response 413 Empty)
+        | Error (`Timeout | `Closed _) -> return (S.response 400 Empty))
   in
   let config : Httpd.Server.config =
     {

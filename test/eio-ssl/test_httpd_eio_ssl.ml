@@ -6,6 +6,8 @@
 open Httpc_test_support
 module C = Httpc.Client
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok v = Ok v
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
@@ -527,7 +529,7 @@ let () =
     let c = Httpc_eio.create ~sw ~net ~clock () in
     (match
        Httpc_eio.with_response c `GET (Printf.sprintf "http://127.0.0.1:%d/" p)
-         (fun resp -> Httpc_eio.Body.to_string resp.body)
+         (fun resp -> ok (Httpc_eio.Body.to_string resp.body))
      with
     | Ok (Ok b) -> print "%s" b
     | Ok (Error e) | Error e -> print "err: %s" (C.error_to_string e));

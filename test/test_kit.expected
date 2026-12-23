@@ -100,6 +100,7 @@ encode pct: a%20b=1%2F2&k=v%2B1
 encode plus: a+b=1+2&k=v%2B1
 decode: a=1 2, b=3 4, flag=
 decode bad: true
+of_target, a bad pair left out: a=1 c=x y d=
 append no-q: https://example.test/p?a=1#frag
 append existing-q: https://example.test/p?raw=a|b&c=2#frag
 split_target: path=/users q=a=1&b=2

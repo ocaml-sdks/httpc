@@ -52,7 +52,7 @@ let request_https tls_proxy ~https headers =
               | _ -> false)
             values)
 
-type error = [ `Ended of string | `Too_large ]
+type error = [ `Timeout | `Closed of string | `Too_large of int ]
 
 type encoder_stream = Compress.encoder_stream = {
   feed : string -> string option;
@@ -67,8 +67,10 @@ type encoder = Compress.encoder = {
 }
 
 let error_to_string = function
-  | `Ended m -> m
-  | `Too_large -> "the request's body is too large"
+  | `Timeout -> "timeout: the client was too slow"
+  | `Closed m -> m
+  | `Too_large max ->
+      Printf.sprintf "the request's body is larger than %d bytes" max
 
 (* Values of any types, each under a key of its type. *)
 module Context = struct
@@ -192,7 +194,7 @@ let complete_tls ~now ~protocols tls =
         | "h2" -> List.mem `Http2 protocols
         | "http/1.1" -> List.mem `Http1 protocols
         | _ -> true)
-      c.alpn_protocols
+      (match c.alpn_protocols with [] -> [ "h2"; "http/1.1" ] | l -> l)
   in
   match c.ticket_cache with
   | Some _ when alpn_protocols = c.alpn_protocols -> tls
@@ -449,7 +451,7 @@ module Make (R : RUNNER) = struct
       | Wire r -> Connection.abort r
       | Pieces { on_abort; _ } ->
           if b.final = None then (
-            b.final <- Some (Error (`Ended "aborted"));
+            b.final <- Some (Error (`Closed "aborted"));
             on_abort ())
 
     let set_limit b max =
@@ -461,8 +463,8 @@ module Make (R : RUNNER) = struct
     let check b len v =
       match b.limit with
       | Some m when b.read > m || len > m - b.read ->
-          b.final <- Some (Error `Too_large);
-          Error `Too_large
+          b.final <- Some (Error (`Too_large m));
+          Error (`Too_large m)
       | _ ->
           b.read <- b.read + len;
           Ok (Some v)
@@ -496,8 +498,8 @@ module Make (R : RUNNER) = struct
       | None, None -> (
           match b.limit with
           | Some m when b.read > m ->
-              b.final <- Some (Error `Too_large);
-              return (Error `Too_large)
+              b.final <- Some (Error (`Too_large m));
+              return (Error (`Too_large m))
           | _ ->
               if b.waiter <> None then
                 invalid_arg "Httpd.Server.Body.next_slice: already reading";
@@ -534,7 +536,7 @@ module Make (R : RUNNER) = struct
                         let v =
                           match Connection.ended r with
                           | None -> Ok None
-                          | Some m -> Error (`Ended m)
+                          | Some why -> Error (why :> error)
                         in
                         b.final <- Some v;
                         give v));
@@ -553,7 +555,7 @@ module Make (R : RUNNER) = struct
                           active := false;
                           b.cancel_timer <- ignore;
                           if b.waiter <> None then
-                            Connection.abort ~reason:"read timeout" r)
+                            Connection.abort ~reason:`Timeout r)
                     in
                     b.cancel_timer <- b.start_timer on_timeout);
                   fun () ->
@@ -611,7 +613,7 @@ module Make (R : RUNNER) = struct
 
     let to_string ?max b =
       match max with
-      | Some m when m < 0 -> return (Error `Too_large)
+      | Some m when m < 0 -> return (Error (`Too_large m))
       | _ ->
           let dst =
             ref
@@ -633,7 +635,7 @@ module Make (R : RUNNER) = struct
                       else Bytes.sub_string d 0 n))
             | Ok (Some { buf = bs; off; len }) -> (
                 match max with
-                | Some m when len > m - !pos -> return (Error `Too_large)
+                | Some m when len > m - !pos -> return (Error (`Too_large m))
                 | _ ->
                     if len > 0 then (
                       let d = grow_bytes !dst !pos len in
@@ -701,7 +703,7 @@ module Make (R : RUNNER) = struct
                     let v =
                       match Connection.ended u.r with
                       | None -> Ok None
-                      | Some m -> Error (`Ended m)
+                      | Some why -> Error (why :> error)
                     in
                     u.final <- Some v;
                     give v));
@@ -716,10 +718,10 @@ module Make (R : RUNNER) = struct
            s)
 
     let write u data =
-      if u.closed then return (Error (`Ended "the connection is closed"))
+      if u.closed then return (Error (`Closed "the connection is closed"))
       else
         match Connection.ended u.r with
-        | Some m -> return (Error (`Ended m))
+        | Some why -> return (Error (why :> error))
         | None -> (
             Connection.write u.r data;
             let* () =
@@ -728,7 +730,7 @@ module Make (R : RUNNER) = struct
                   ignore)
             in
             match Connection.ended u.r with
-            | Some m -> return (Error (`Ended m))
+            | Some why -> return (Error (why :> error))
             | None -> return (Ok ()))
 
     let timer u d f = R.timer u.scope d f
@@ -1314,7 +1316,8 @@ module Make (R : RUNNER) = struct
                 if Connection.ended r = None then
                   Connection.abort
                     ~reason:
-                      "the client ended its side while the stream was quiet"
+                      (`Closed
+                         "the client ended its side while the stream was quiet")
                     r;
                 return ()
             | Some (Error e) -> R.fail e
@@ -1633,7 +1636,7 @@ module Make (R : RUNNER) = struct
           if armed then
             start_write_timer (fun () ->
                 timed_out := true;
-                Connection.write_failed c "write timeout";
+                Connection.write_failed c `Timeout;
                 close ());
           in_write := true;
           let* () =
@@ -1667,7 +1670,8 @@ module Make (R : RUNNER) = struct
         else (
           if not !timed_out then
             Connection.write_failed c
-              (match e with Failure m -> m | e -> Printexc.to_string e);
+              (`Closed
+                 (match e with Failure m -> m | e -> Printexc.to_string e));
           set_writing false;
           close ();
           return ()))
@@ -1914,10 +1918,10 @@ module Make (R : RUNNER) = struct
               conn_mode := None_;
               match mode with
               | Initial | Partial_head ->
-                  Connection.timeout c "header timeout";
+                  Connection.timeout c;
                   arm_close_timer ()
               | Discarding ->
-                  Connection.timeout c "read timeout";
+                  Connection.timeout c;
                   arm_close_timer ()
               | Lingering -> close ()
               | Idle ->

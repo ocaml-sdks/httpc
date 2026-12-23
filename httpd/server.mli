@@ -12,8 +12,7 @@
 
     Over TLS, the client and the server choose the protocol while the
     connection opens, with a TLS extension called ALPN. They use HTTP/2 if the
-    client offers ["h2"] and the server's TLS configuration lists it in
-    [alpn_protocols], and HTTP/1.1 otherwise.
+    client offers ["h2"] and the server accepts it, and HTTP/1.1 otherwise.
 
     Without TLS, the first bytes from the client decide. If they are the fixed
     text that starts every HTTP/2 connection, the server uses HTTP/2, as
@@ -94,7 +93,7 @@
 
     A client may leave in the middle of a request, by closing the connection,
     or by resetting the request's stream over HTTP/2. If the handler is reading
-    the request's body, the read fails with [`Ended]. If the server is sending
+    the request's body, the read fails with [`Closed]. If the server is sending
     a stream, it stops, and calls the stream's [release] function, even while a
     call to [next] is in progress (see {!S.type-body}).
 
@@ -277,7 +276,7 @@ type config = {
   read_timeout : float;
       (** Seconds that each read of a request's body ({!S.Body.next},
           {!S.Body.next_slice}) may wait for bytes. After that, the request
-          ends, and the read fails with [`Ended "read timeout"]. Over HTTP/1.1,
+          ends, and the read fails with [`Timeout]. Over HTTP/1.1,
           this is also how long the server waits for the rest of a body once the
           response is complete, before it closes the connection. 30 by default.
           [infinity] turns the limit off. *)
@@ -322,12 +321,16 @@ val ticket_cache :
 (** {1 Errors} *)
 
 type error =
-  [ `Ended of string
-    (** The request ended before all of its body arrived: the client left, a
-        time limit passed, or the connection failed. *)
-  | `Too_large
+  [ `Timeout
+    (** The client was too slow: [read_timeout], [write_timeout] or
+        [header_timeout] passed. *)
+  | `Closed of string
+    (** The request ended before all of its body arrived, for another reason:
+        the client left, the connection failed, or the program closed it. The
+        text says which. *)
+  | `Too_large of int
     (** The body is larger than the limit given to {!S.Body.to_string} or
-        {!S.Body.set_limit}. *)
+        {!S.Body.set_limit}, in bytes. *)
   ]
 
 val error_to_string : error -> string
@@ -767,9 +770,9 @@ module Make (R : RUNNER) : sig
     t
   (** A server that calls [handler] for each request, in [scope].
 
-      - With [tls], the connections use TLS. For HTTP/2, list ["h2"] in its
-        [alpn_protocols]. The server does not offer the protocols that are not
-        in [config.protocols].
+      - With [tls], the connections use TLS. If it has no
+        [alpn_protocols], the server offers those of [config.protocols].
+        Otherwise it offers the ones in both lists.
       - [on_error] is called when a handler or the stream of a response raises
         an exception, with the request, if the exception concerns one. The
         backtrace may be empty: OCaml records them only if asked, with

@@ -250,7 +250,8 @@ let test ?config:(cfg = config) ~h2 name f =
   Vrun.settle ~d:100. ();
   List.iter (fun s -> print "  asked: %s" s) (List.rev !seen);
   List.iter (fun o -> print "  %s" o) outcomes;
-  print "  connections opened: %d, open: %d" (Client.opened client)
+  print "  connections opened: %d, open: %d"
+    (Client.stats client).Httpc.Client.opened
     (Client.connections client);
   if !Vrun.timers <> [] then print "  TIMERS LEFT"
 

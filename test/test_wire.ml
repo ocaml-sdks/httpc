@@ -12,6 +12,11 @@ module Client = C.Make (Vrun)
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let ( let* ) = Vrun.bind
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 (* A stream of the given pieces. *)
 let stream ?length pieces : Client.body =
   let rest = ref pieces in
@@ -154,7 +159,7 @@ let h1 () =
         Vrun.run (fun () ->
             let* r =
               Client.with_response client ~decompress ~headers ~body:(body ())
-                meth url (fun resp -> Vrun.return resp.status)
+                meth url (fun resp -> ok (Vrun.return resp.status))
             in
             Vrun.return
               (match r with
@@ -209,7 +214,7 @@ let h2 () =
         Vrun.run (fun () ->
             let* r =
               Client.with_response client ~decompress ~headers ~body:(body ())
-                meth url (fun resp -> Vrun.return resp.status)
+                meth url (fun resp -> ok (Vrun.return resp.status))
             in
             Vrun.return
               (match r with

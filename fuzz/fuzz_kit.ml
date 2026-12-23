@@ -81,7 +81,7 @@ let check input =
        if not (Headers.is_value s) then
          abort "Date.to_string arbitrary float invalid: %S" s
      with Invalid_argument _ -> ());
-  (match retry_after ~now:1700000000. input with
+  (match Date.retry_after ~now:1700000000. input with
   | None -> ()
   | Some d ->
       if (not (Float.is_finite d)) || d < 0. then

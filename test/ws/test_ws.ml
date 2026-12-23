@@ -10,6 +10,12 @@ module Close_code = Navette_ws.Close_code
 module Handshake = Navette_ws.Handshake
 
 let ( let* ) = Vrun.bind
+
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 let return = Vrun.return
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 
@@ -1019,7 +1025,7 @@ let () =
         in
         let* _ =
           Client.with_response client `GET "http://ws.test/" (fun _ ->
-              return ())
+              ok (return ()))
         in
         Client.close client;
         return ());

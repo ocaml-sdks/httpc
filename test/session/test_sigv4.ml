@@ -18,6 +18,11 @@ module Session = Httpc_session.Make (Client)
 let return = Vrun.return
 let ( let* ) = Vrun.bind
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 (* The status and the body, for the tests that need no more. *)
 let get_string s ?query ?headers ?max ?headers_timeout url =
   let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
@@ -373,8 +378,9 @@ let () =
                  })
             `PUT "http://s3.example.test:8080/bucket/stream"
             (fun resp ->
-              let* b = Client.Body.to_string resp.body in
-              return (resp.status, b))
+              ok
+                (let* b = Client.Body.to_string resp.body in
+                 return (resp.status, b)))
         in
         (match r4 with
         | Ok (st, Ok b) -> print "aws-chunked: %d %s" st b

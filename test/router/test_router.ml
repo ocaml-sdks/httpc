@@ -8,6 +8,11 @@ module App = Httpd_router.Make (S)
 let return = Vrun.return
 let ( let* ) = Vrun.bind
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 (* The status and the body, for the tests that need no more. *)
 let get_string s ?query ?headers ?max ?headers_timeout url =
   let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
@@ -63,8 +68,10 @@ let () =
           let* body = App.Req.body_string ~max:64 ctx in
           match body with
           | Ok s -> return (App.Resp.text ~status:201 (id ^ ":" ^ s))
-          | Error `Too_large -> return (App.Resp.text ~status:413 "too large")
-          | Error (`Ended _) -> return (App.Resp.text ~status:400 "ended"));
+          | Error (`Too_large _) ->
+              return (App.Resp.text ~status:413 "too large")
+          | Error (`Timeout | `Closed _) ->
+              return (App.Resp.text ~status:400 "ended"));
       App.get "/files/*path" (fun ctx ->
           let p = Option.value (App.Req.param ctx "path") ~default:"-" in
           return
@@ -174,9 +181,10 @@ let () =
           match r with
           | Ok s ->
               return (App.Resp.text ("len:" ^ string_of_int (String.length s)))
-          | Error `Too_large ->
+          | Error (`Too_large _) ->
               return (App.Resp.text ~status:413 "stream too large")
-          | Error (`Ended _) -> return (App.Resp.text ~status:400 "ended"));
+          | Error (`Timeout | `Closed _) ->
+              return (App.Resp.text ~status:400 "ended"));
     ]
   in
   let handler =
@@ -219,8 +227,9 @@ let () =
       let show_get label ?headers ?decompress path =
         let* r =
           Session.with_response sess ?headers ?decompress `GET path (fun resp ->
-              let* b = Client.Body.to_string resp.body in
-              return (resp.status, resp.headers, b))
+              ok
+                (let* b = Client.Body.to_string resp.body in
+                 return (resp.status, resp.headers, b)))
         in
         match r with
         | Ok (st, hs, Ok b) ->
@@ -269,13 +278,14 @@ let () =
       (* HEAD fallback to GET *)
       let* r_head =
         Session.with_response sess `HEAD "/" (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return
-              ( resp.status,
-                Option.value
-                  (Headers.get resp.headers "content-length")
-                  ~default:"-",
-                b ))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return
+                 ( resp.status,
+                   Option.value
+                     (Headers.get resp.headers "content-length")
+                     ~default:"-",
+                   b )))
       in
       (match r_head with
       | Ok (st, cl, Ok b) -> print "head-fallback: %d cl=%s body=%S" st cl b
@@ -284,18 +294,22 @@ let () =
       (* Automatic OPTIONS and 405 Method Not Allowed *)
       let* r_opt =
         Session.with_response sess `OPTIONS "/users/1" (fun resp ->
-            return
-              ( resp.status,
-                Option.value (Headers.get resp.headers "allow") ~default:"-" ))
+            ok
+              (return
+                 ( resp.status,
+                   Option.value (Headers.get resp.headers "allow") ~default:"-"
+                 )))
       in
       (match r_opt with
       | Ok (st, allow) -> print "options: %d allow=%s" st allow
       | _ -> print "options err");
       let* r_405 =
         Session.with_response sess `DELETE "/users/1" (fun resp ->
-            return
-              ( resp.status,
-                Option.value (Headers.get resp.headers "allow") ~default:"-" ))
+            ok
+              (return
+                 ( resp.status,
+                   Option.value (Headers.get resp.headers "allow") ~default:"-"
+                 )))
       in
       (match r_405 with
       | Ok (st, allow) -> print "405: %d allow=%s" st allow
@@ -312,8 +326,9 @@ let () =
           ~body:(Form [ ("k", "hello world"); ("n", "1") ])
           `POST "/form"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
       in
       (match r_form with
       | Ok (st, Ok b) -> print "form: %d %s" st b
@@ -338,8 +353,9 @@ let () =
                ])
           `POST "/upload"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
       in
       (match r_mp with
       | Ok (st, Ok b) -> print "multipart: %d %s" st b
@@ -352,8 +368,9 @@ let () =
             (String { content_type = "text/plain"; data = String.make 300 'x' })
           `POST "/users/1"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
       in
       (match r_big with
       | Ok (st, Ok b) -> print "max-body: %d %s" st b
@@ -371,11 +388,12 @@ let () =
       (* Scoped bearer_auth & basic_auth *)
       let* r_b1 =
         Session.with_response sess `GET "/admin/stats" (fun resp ->
-            return
-              ( resp.status,
-                Option.value
-                  (Headers.get resp.headers "www-authenticate")
-                  ~default:"-" ))
+            ok
+              (return
+                 ( resp.status,
+                   Option.value
+                     (Headers.get resp.headers "www-authenticate")
+                     ~default:"-" )))
       in
       (match r_b1 with
       | Ok (st, wa) -> print "bearer-401: %d wa=%s" st wa
@@ -387,11 +405,12 @@ let () =
       in
       let* r_ba1 =
         Session.with_response sess `GET "/basic/me" (fun resp ->
-            return
-              ( resp.status,
-                Option.value
-                  (Headers.get resp.headers "www-authenticate")
-                  ~default:"-" ))
+            ok
+              (return
+                 ( resp.status,
+                   Option.value
+                     (Headers.get resp.headers "www-authenticate")
+                     ~default:"-" )))
       in
       (match r_ba1 with
       | Ok (st, wa) -> print "basic-401: %d wa=%s" st wa
@@ -413,17 +432,19 @@ let () =
             ]
           `OPTIONS "/users/1"
           (fun resp ->
-            return
-              ( resp.status,
-                Option.value
-                  (Headers.get resp.headers "access-control-allow-origin")
-                  ~default:"-",
-                Option.value
-                  (Headers.get resp.headers "access-control-allow-credentials")
-                  ~default:"-",
-                Option.value
-                  (Headers.get resp.headers "access-control-max-age")
-                  ~default:"-" ))
+            ok
+              (return
+                 ( resp.status,
+                   Option.value
+                     (Headers.get resp.headers "access-control-allow-origin")
+                     ~default:"-",
+                   Option.value
+                     (Headers.get resp.headers
+                        "access-control-allow-credentials")
+                     ~default:"-",
+                   Option.value
+                     (Headers.get resp.headers "access-control-max-age")
+                     ~default:"-" )))
       in
       (match r_cors1 with
       | Ok (st, acao, acac, ma) ->
@@ -438,7 +459,7 @@ let () =
               ("Access-Control-Request-Method", "POST");
             ]
           `OPTIONS "/users/1"
-          (fun resp -> return resp.status)
+          (fun resp -> ok (return resp.status))
       in
       (match r_cors2 with
       | Ok st -> print "cors-preflight-denied: %d" st
@@ -461,11 +482,11 @@ let () =
       (* Scoped auth must NOT be bypassed by OPTIONS or 405 *)
       let* r_admin_opt =
         Session.with_response sess `OPTIONS "/admin/stats" (fun r ->
-            return r.status)
+            ok (return r.status))
       in
       let* r_admin_405 =
         Session.with_response sess `POST "/admin/stats" (fun r ->
-            return r.status)
+            ok (return r.status))
       in
       print "scoped auth OPTIONS=%d POST=%d"
         (Result.value r_admin_opt ~default:0)
@@ -506,8 +527,9 @@ let () =
                })
           `POST "/stream-check"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
       in
       (match r_chunked_big with
       | Ok (st, Ok b) -> print "chunked max-body: %d %s" st b
@@ -515,11 +537,11 @@ let () =
       (* Wildcard rejects invalid % escape and %00 *)
       let* r_bad_pct =
         Session.with_response sess `GET "/files/a/%ZZ" (fun r ->
-            return r.status)
+            ok (return r.status))
       in
       let* r_nul_pct =
         Session.with_response sess `GET "/files/a/%00" (fun r ->
-            return r.status)
+            ok (return r.status))
       in
       print "wildcard bad_pct=%d nul=%d"
         (Result.value r_bad_pct ~default:0)
@@ -527,7 +549,7 @@ let () =
       (* Nested scope middleware order: handler -> inner -> outer *)
       let* r_nest =
         Session.with_response sess `GET "/v1/sub/ord" (fun resp ->
-            return (resp.status, Headers.get_all resp.headers "x-trace"))
+            ok (return (resp.status, Headers.get_all resp.headers "x-trace")))
       in
       (match r_nest with
       | Ok (st, trace) ->
@@ -545,8 +567,9 @@ let () =
             [ ("If-None-Match", "\"miss\""); ("If-None-Match", "\"u1\"") ]
           `GET "/users/1"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, Result.value b ~default:"ERR"))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, Result.value b ~default:"ERR")))
       in
       (match r_h2_inm with
       | Ok (st, b) -> print "h2 multi-inm: %d body=%S" st b
@@ -629,8 +652,10 @@ let () =
         let* r =
           Client.with_response client meth "http://app.example.test/"
             (fun resp ->
-              let* b = Client.Body.to_string resp.body in
-              return (resp.status, Result.value b ~default:"ERR", resp.headers))
+              ok
+                (let* b = Client.Body.to_string resp.body in
+                 return
+                   (resp.status, Result.value b ~default:"ERR", resp.headers)))
         in
         (match r with
         | Ok (status, b, headers) ->
@@ -711,7 +736,7 @@ let () =
         Client.with_response client
           ~headers:[ ("if-none-match", "\"v1\"") ]
           `GET "http://app.example.test/"
-          (fun resp -> return resp.status)
+          (fun resp -> ok (return resp.status))
       in
       (match r with
       | Ok status ->
@@ -772,9 +797,11 @@ let () =
         let* r =
           Client.with_response client `GET ("http://app.example.test" ^ target)
             (fun resp ->
-              return
-                ( resp.status,
-                  String.concat ">" (Headers.get_all resp.headers "x-trace") ))
+              ok
+                (return
+                   ( resp.status,
+                     String.concat ">" (Headers.get_all resp.headers "x-trace")
+                   )))
         in
         (match r with
         | Ok (status, trace) ->
@@ -874,7 +901,7 @@ let () =
           Client.with_response client ~headers `GET
             ("http://app.example.test" ^ target) (fun resp ->
               let* body = Client.Body.to_string resp.body in
-              return (resp.status, Result.value body ~default:"(error)"))
+              return (Result.map (fun body -> (resp.Client.status, body)) body))
         in
         (match r with
         | Ok (status, body) -> print "GET %s: %d %s" target status body
@@ -947,8 +974,9 @@ let () =
                 :: List.map (fun v -> ("X-Forwarded-Proto", v)) values)
               `GET "http://app.example.test/api/x"
               (fun resp ->
-                let* body = Client.Body.to_string resp.body in
-                return (resp.status, Result.value body ~default:"(error)"))
+                ok
+                  (let* body = Client.Body.to_string resp.body in
+                   return (resp.status, Result.value body ~default:"(error)")))
           in
           (match r with
           | Ok (status, body) ->

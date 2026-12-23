@@ -1,6 +1,5 @@
-let encode ?(space = `Pct) params =
-  let space_as_plus = space = `Plus in
-  let set = match space with `Plus -> Pct.form | `Pct -> Pct.unreserved in
+let encode ?(space_as_plus = false) params =
+  let set = if space_as_plus then Pct.form else Pct.unreserved in
   String.concat "&"
     (List.rev
        (List.rev_map
@@ -10,28 +9,25 @@ let encode ?(space = `Pct) params =
             ^ Pct.encode ~space_as_plus set v)
           params))
 
-let decode_raw ~plus_as_space q =
-  if q = "" then Some []
-  else
-    let parts = String.split_on_char '&' q in
-    let rec go acc = function
-      | [] -> Some (List.rev acc)
-      | "" :: rest -> go acc rest
-      | pair :: rest -> (
-          let raw_k, raw_v =
-            match String.index_opt pair '=' with
-            | Some i ->
-                ( String.sub pair 0 i,
-                  String.sub pair (i + 1) (String.length pair - i - 1) )
-            | None -> (pair, "")
-          in
-          match
-            (Pct.decode ~plus_as_space raw_k, Pct.decode ~plus_as_space raw_v)
-          with
-          | Some k, Some v -> go ((k, v) :: acc) rest
-          | _ -> None)
-    in
-    go [] parts
+(* Each pair of a query, in order, or [None] for one that is not valid. *)
+let pairs ~plus_as_space q =
+  List.filter_map
+    (fun pair ->
+      if pair = "" then None
+      else
+        let raw_k, raw_v =
+          match String.index_opt pair '=' with
+          | Some i ->
+              ( String.sub pair 0 i,
+                String.sub pair (i + 1) (String.length pair - i - 1) )
+          | None -> (pair, "")
+        in
+        match
+          (Pct.decode ~plus_as_space raw_k, Pct.decode ~plus_as_space raw_v)
+        with
+        | Some k, Some v -> Some (Some (k, v))
+        | _ -> Some None)
+    (String.split_on_char '&' q)
 
 let decode ?(plus_as_space = true) q =
   let q =
@@ -39,13 +35,14 @@ let decode ?(plus_as_space = true) q =
       String.sub q 1 (String.length q - 1)
     else q
   in
-  decode_raw ~plus_as_space q
+  let pairs = pairs ~plus_as_space q in
+  if List.mem None pairs then None else Some (List.filter_map Fun.id pairs)
 
-let append ?space url params =
+let append ?space_as_plus url params =
   match params with
   | [] -> url
   | _ ->
-      let encoded = encode ?space params in
+      let encoded = encode ?space_as_plus params in
       let before_frag, frag =
         match String.index_opt url '#' with
         | Some i ->
@@ -74,4 +71,4 @@ let split_target target =
 let of_target target =
   match split_target target with
   | _, None -> []
-  | _, Some q -> Option.value (decode_raw ~plus_as_space:true q) ~default:[]
+  | _, Some q -> List.filter_map Fun.id (pairs ~plus_as_space:true q)

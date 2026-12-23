@@ -317,7 +317,7 @@ module Eio_bench = struct
               }
           in
           let module O = One (H2c_client) in
-          (O.f c, fun () -> H2c_client.opened c)
+          (O.f c, fun () -> (H2c_client.stats c).Httpc.Client.opened)
       | "openssl" ->
           let context = Httpc_eio_ssl.context ~ca_file () in
           let c =
@@ -325,11 +325,11 @@ module Eio_bench = struct
               ~clock ()
           in
           let module O = One (Httpc_eio_ssl) in
-          (O.f c, fun () -> Httpc_eio_ssl.opened c)
+          (O.f c, fun () -> (Httpc_eio_ssl.stats c).Httpc.Client.opened)
       | _ ->
           let c = Httpc_eio.create ~tls:client_tls ~config ~sw ~net ~clock () in
           let module O = One (Httpc_eio) in
-          (O.f c, fun () -> Httpc_eio.opened c)
+          (O.f c, fun () -> (Httpc_eio.stats c).Httpc.Client.opened)
     in
     let run seconds ~measured =
       let deadline = Unix.gettimeofday () +. seconds in
@@ -415,16 +415,16 @@ module Lwt_bench = struct
       | "none" when proto = "h2" ->
           let c = H2c_client.create ~tls:client_tls ~config { R.tls = () } in
           let module O = One (H2c_client) in
-          (O.f c, fun () -> H2c_client.opened c)
+          (O.f c, fun () -> (H2c_client.stats c).Httpc.Client.opened)
       | "openssl" ->
           let context = Httpc_lwt_ssl.context ~ca_file () in
           let c = Httpc_lwt_ssl.create ~tls:client_tls ~config ~context () in
           let module O = One (Httpc_lwt_ssl) in
-          (O.f c, fun () -> Httpc_lwt_ssl.opened c)
+          (O.f c, fun () -> (Httpc_lwt_ssl.stats c).Httpc.Client.opened)
       | _ ->
           let c = Httpc_lwt.create ~tls:client_tls ~config () in
           let module O = One (Httpc_lwt) in
-          (O.f c, fun () -> Httpc_lwt.opened c)
+          (O.f c, fun () -> (Httpc_lwt.stats c).Httpc.Client.opened)
     in
     let run seconds ~measured =
       let deadline = Unix.gettimeofday () +. seconds in

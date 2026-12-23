@@ -18,6 +18,12 @@ client connections: 1, server connections: 1
 == TLS, without ALPN
 200 GET / to example.test, 0 bytes, https over HTTP/1.1
 client connections: 1, server connections: 1
+== TLS, where the server's configuration has no ALPN protocols
+200 HTTP/2
+client connections: 1, server connections: 1
+== the same, limited to HTTP/1.1
+200 HTTP/1.1
+client connections: 1, server connections: 1
 == a megabyte back, as it comes, over HTTP/1.1
 200, the same body: true
 client connections: 1, server connections: 1
@@ -238,10 +244,10 @@ idle at 1.0s: 2
 idle at 2.2s: 0
 client connections: 0, server connections: 0
 == read_timeout aborts stalled request body (HTTP/1.1)
-h1 body result: error:read timeout
+h1 body result: error:timeout: the client was too slow
 client connections: 0, server connections: 0
 == read_timeout aborts only stalled stream over HTTP/2
-h2 stalled stream: error:read timeout
+h2 stalled stream: error:timeout: the client was too slow
 slow: body: failed
 fast: 200 fast-ok
 client connections: 1, server connections: 1
@@ -516,11 +522,11 @@ client connections: 1, server connections: 1
 == requests made by the program
 200 GET /a, "", user none, count none, peer false
 200 POST /b, "hello", user alice, count 3, peer true
-200 POST /c, the request's body is too large, user none, count none, peer false
+200 POST /c, the request's body is larger than 10 bytes, user none, count none, peer false
 a slice: ab
 the rest: "cd", trailers: 0 then 1
 after the end: ""
-past the limit: the request's body is too large
+past the limit: the request's body is larger than 3 bytes
   abort called
 aborted: aborted, trailers: 0
 failed: gone

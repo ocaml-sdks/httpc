@@ -28,5 +28,3 @@ module Retry = Retry
 module Rate_limit = Rate_limit
 module Conditional = Conditional
 module Sse = Sse
-
-let retry_after = Date.retry_after

@@ -704,6 +704,12 @@ a timeout: timeout while reading the response's body (on a reused connection) (a
 f fails: then: aborted by the program
 f fails: Failure("no") (at 10.5s)
 connections opened: 2, open: 0, requests: 4, reused: 2
+== with_response: the function's result
+all: 0123456789
+too long: the response's body is larger than 4 bytes (on a reused connection)
+its size: 10
+no response: true
+connections opened: 3, open: 1, connect failures: 1, requests: 3, reused: 1
 == HTTP/1.1: a body read too late
 unread: aborted by the program; aborted by the program; aborted by the program; aborted by the program
 HEAD: aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection)

@@ -24,11 +24,11 @@ val parse : now:float -> url:string -> string -> t option
     value is longer than 1024 bytes is ignored, as RFC 6265bis asks. *)
 
 module Jar : sig
-  type jar
+  type t
   (** The cookies that a client has received, in memory. Several threads and
       domains can share a jar. *)
 
-  val create : ?public_suffix:(string -> bool) -> unit -> jar
+  val create : ?public_suffix:(string -> bool) -> unit -> t
   (** [create ()] is an empty jar.
 
       {b Domains.} A server can use the [Domain] attribute to share a cookie
@@ -53,16 +53,16 @@ module Jar : sig
       The jar does not use the [SameSite] attribute, which only makes sense in a
       browser. {!val-same_site} returns it. *)
 
-  val store : jar -> now:float -> url:string -> Headers.t -> unit
+  val store : t -> now:float -> url:string -> Headers.t -> unit
   (** [store jar ~now ~url headers] stores the cookies in the [Set-Cookie]
       headers of a response from [url]. [now] is the current time, in seconds
       since the epoch. *)
 
-  val header : jar -> now:float -> url:string -> string option
+  val header : t -> now:float -> url:string -> string option
   (** The value of the [Cookie] header to send to [url] at the time [now], or
       [None] if no cookie matches. *)
 
-  val clear : jar -> unit
+  val clear : t -> unit
   (** Removes all cookies from [jar]. *)
 end
 

@@ -92,7 +92,7 @@ let test name ?(tls = C.No_tls) ?certificate ?(config = C.default_config) f =
   Vrun.settle ~d:100. ();
   print "  sockets closed: %b, timers left: %d, opened: %d"
     (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets)
-    (List.length !Vrun.timers) (Client.opened client)
+    (List.length !Vrun.timers) (Client.stats client).Httpc.Client.opened
 
 let upgrade client ?read_timeout ?(meth = `GET)
     ?(headers = [ ("Sec-WebSocket-Version", "13") ]) ~protocol url =

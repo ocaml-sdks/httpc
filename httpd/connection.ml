@@ -79,6 +79,9 @@ type pass = {
   mutable closed : bool;
 }
 
+(* Why a request or a connection ended early. *)
+type why = [ `Timeout | `Closed of string ]
+
 type request = {
   conn : t;
   q : reqd;
@@ -99,7 +102,7 @@ type request = {
   mutable responded : bool;
   mutable upgrading : bool;
   mutable finished : bool; (* the response was sent in full *)
-  mutable ended : string option; (* why the request ended early *)
+  mutable ended : why option; (* why the request ended early *)
   mutable flushes : (unit -> unit) list;
   mutable watcher : (unit -> unit) option;
   (* told when the request ends, or the client's side *)
@@ -149,7 +152,7 @@ and t = {
   mutable eof : bool; (* the client's side has ended *)
   mutable reading_ended : bool;
   mutable writing_ended : bool;
-  mutable failure : string option;
+  mutable failure : why option;
   mutable read_waiter : (unit -> unit) option;
   mutable write_waiter : (unit -> unit) option;
   mutable in_codec : bool;
@@ -342,7 +345,9 @@ let end_early r why =
 (* The requests not ended end early: the connection is over. *)
 let end_requests t =
   let why =
-    match t.failure with Some m -> m | None -> "the connection closed"
+    match t.failure with
+    | Some why -> why
+    | None -> `Closed "the connection closed"
   in
   let rec go () =
     match t.active_head with
@@ -391,7 +396,7 @@ let drain t =
 
 let enhance_your_calm t msg =
   if t.failure = None && not (is_closed t) then (
-    t.failure <- Some msg;
+    t.failure <- Some (`Closed msg);
     end_requests t;
     (match t.codec with
     | Some c ->
@@ -401,13 +406,14 @@ let enhance_your_calm t msg =
     end_reading t;
     wake_writer t)
 
-let fail t msg =
+let fail_because t why =
   if t.failure = None && not (is_closed t) then (
-    t.failure <- Some msg;
+    t.failure <- Some why;
     end_requests t;
     shutdown t)
 
-let timeout t msg = fail t msg
+let fail t msg = fail_because t (`Closed msg)
+let timeout t = fail_because t `Timeout
 
 (* HTTP/1.1: the response is over, and the rest of the request's body is
    being thrown away. *)
@@ -595,7 +601,7 @@ let read_body r ~on_chunk ~on_eof =
          match r.q with
          | Q2 q when H2.Reqd.is_reset q ->
              (* Such as after an early response: not the end of the body. *)
-             end_early r "the request's stream was reset"
+             end_early r (`Closed "the request's stream was reset")
          | Q2 q -> (
              r.body_ended <- true;
              match H2.Reqd.request_trailers q with
@@ -1102,7 +1108,7 @@ let close_body ?(trailers = []) r =
   if r.ended = None && r.writer <> W_pass then
     response_done ~drain:(not r.no_drain) r
 
-let abort ?(reason = "the response was aborted") r =
+let abort ?(reason = `Closed "the response was aborted") r =
   if r.ended = None then (
     end_early r reason;
     if r.conn.pass <> None then shutdown r.conn
@@ -1152,7 +1158,9 @@ let free_window r ~idle =
           | (n, r) :: l when !held > bound ->
               held := !held - n;
               abort
-                ~reason:"the request's body was not read, and held the window" r;
+                ~reason:
+                  (`Closed
+                     "the request's body was not read, and held the window") r;
               go true l
           | _ -> ended
         in
@@ -1490,7 +1498,8 @@ let h1_codec t =
     iter_active
       (fun r ->
         match r.q with
-        | Q1 _ when not r.responded -> end_early r "malformed HTTP/1.1 request"
+        | Q1 _ when not r.responded ->
+            end_early r (`Closed "malformed HTTP/1.1 request")
         | _ -> ())
       t;
     let w =
@@ -1549,7 +1558,7 @@ let h2_codec t =
       (fun r ->
         match r.q with
         | Q2 q when H2.Reqd.error_code q <> None ->
-            end_early r "malformed HTTP/2 request"
+            end_early r (`Closed "malformed HTTP/2 request")
         | _ -> ())
       t;
     match error with
@@ -1685,7 +1694,7 @@ let look_at_resets t =
       iter_active
         (fun r ->
           match r.q with
-          | Q2 q when H2.Reqd.is_reset q -> end_early r why
+          | Q2 q when H2.Reqd.is_reset q -> end_early r (`Closed why)
           | Q1 _ | Q2 _ -> ())
         t;
       let errors = c.client_errors () in
@@ -1843,11 +1852,15 @@ let take_input t =
               | R1 b when (not r.body_ended) && not (H.Body.Reader.is_closed b)
                 ->
                   end_early r
-                    "the client closed the connection during the request's body"
+                    (`Closed
+                       "the client closed the connection during the request's \
+                        body")
               | R2 b when (not r.body_ended) && not (H2.Body.Reader.is_closed b)
                 ->
                   end_early r
-                    "the client closed the connection during the request's body"
+                    (`Closed
+                       "the client closed the connection during the request's \
+                        body")
               | R1 _ | R2 _ | R_pass -> ())
             t)
     | None -> if t.tls_out = [] then end_writing t
@@ -2164,7 +2177,7 @@ let check_unsent t ~start =
     let late = n > 0 && n >= r.held_back && r.overdue in
     if late then (
       gave_up := true;
-      abort ~reason:"write timeout" r)
+      abort ~reason:`Timeout r)
     else if n > 0 && n < r.held_back then (
       r.stop_deadline ();
       r.held_back <- n;
@@ -2192,8 +2205,8 @@ let check_unsent t ~start =
 
 let has_unsent t = t.unsent <> []
 
-let write_failed t msg =
-  if t.failure = None && not (is_closed t) then t.failure <- Some msg;
+let write_failed t why =
+  if t.failure = None && not (is_closed t) then t.failure <- Some why;
   end_requests t;
   (match t.codec with
   | Some c -> in_codec t (fun () -> c.report_write_result `Closed)

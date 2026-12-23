@@ -6,6 +6,9 @@ open Httpc_test_support
 module C = Httpc.Client
 
 let ( let* ) = Lwt.bind
+
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p = Lwt.map Result.ok p
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
@@ -600,8 +603,9 @@ let main () =
     let* r =
       Httpc_lwt.with_response c ~body:(String big) `POST
         (Printf.sprintf "http://127.0.0.1:%d/echo" port) (fun resp ->
-          let* b = Httpc_lwt.Body.to_string resp.body in
-          Lwt.return (resp.status, b))
+          ok
+            (let* b = Httpc_lwt.Body.to_string resp.body in
+             Lwt.return (resp.status, b)))
     in
     (match r with
     | Ok (st, Ok s) ->
@@ -720,7 +724,7 @@ let test_cancelled () =
   let* () = fetch c (url "/handler") in
   let* r =
     Httpc_lwt.with_response c `GET (url "/body") (fun resp ->
-        Httpc_lwt.Body.to_string resp.body)
+        ok (Httpc_lwt.Body.to_string resp.body))
   in
   print "the response failed: %b"
     (match r with Ok (Ok _) -> false | Ok (Error _) | Error _ -> true);

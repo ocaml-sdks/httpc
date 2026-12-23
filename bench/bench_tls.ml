@@ -83,7 +83,8 @@ let () =
           Eio.Switch.run (fun sw ->
               let c = client () sw in
               let measure =
-                measure ~opened:(fun () -> Httpc_eio_ssl.opened c)
+                measure ~opened:(fun () ->
+                    (Httpc_eio_ssl.stats c).Httpc.Client.opened)
               in
               ignore (get c "/small" : int);
               measure "256 MiB, one connection" (fun () ->
@@ -117,7 +118,8 @@ let () =
                 Eio.Switch.run (fun sw ->
                     let c = client () sw in
                     ignore (get c "/small" : int);
-                    total := !total + Httpc_eio_ssl.opened c;
+                    total :=
+                      !total + (Httpc_eio_ssl.stats c).Httpc.Client.opened;
                     Httpc_eio_ssl.close c)
               done;
               fun ~wall -> Printf.sprintf "%.0f handshakes/s" (500. /. wall));
@@ -125,7 +127,7 @@ let () =
           Eio.Switch.run (fun sw ->
               let c = client () sw in
               measure
-                ~opened:(fun () -> Httpc_eio_ssl.opened c)
+                ~opened:(fun () -> (Httpc_eio_ssl.stats c).Httpc.Client.opened)
                 "500 new connections, one client"
                 (fun () ->
                   for _ = 1 to 500 do

@@ -316,7 +316,7 @@ let parse ~now ~url header =
 module Jar = struct
   type entry = { cookie : t; created : int }
 
-  type jar = {
+  type t = {
     public_suffix : (string -> bool) option;
     entries : entry list Atomic.t;
     seq : int Atomic.t;

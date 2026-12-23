@@ -390,7 +390,7 @@ module type S = sig
     ?body:body ->
     meth ->
     string ->
-    (response -> 'a io) ->
+    (response -> ('a, error) result io) ->
     ('a, error) result io
 
   val send :
@@ -437,7 +437,6 @@ module type S = sig
     ([ `Upgraded of Upgraded.t | `Response of response ], error) result io
 
   val connections : t -> int
-  val opened : t -> int
   val stats : t -> stats
   val close : t -> unit
   val error_to_string : error -> string
@@ -817,7 +816,6 @@ module Make (R : RUNNER) = struct
                 Queue.transfer live q.queue;
                 q.cancelled <- 0))
 
-  let opened t = t.stats.opened
   let stats t = t.stats
   let count t f = t.stats <- f t.stats
 
@@ -3529,27 +3527,20 @@ module Make (R : RUNNER) = struct
     match r with
     | Error e -> return (Error e)
     | Ok resp ->
-        R.protect
-          (fun () ->
-            let* v = f resp in
-            return (Ok v))
-          ~finally:(fun () -> Body.release resp.body)
+        R.protect (fun () -> f resp) ~finally:(fun () -> Body.release resp.body)
 
   let request t ?attempt_timeout ?headers_timeout ?response_timeout
       ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body ?max
       meth url =
-    let* r =
-      with_response t ?attempt_timeout ?headers_timeout ?response_timeout
-        ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body meth
-        url (fun (resp : response) ->
-          let* body = Body.to_string ?max resp.body in
-          return
-            (Result.map
-               (fun body ->
-                 { status = resp.status; headers = resp.headers; body })
-               body))
-    in
-    return (Result.join r)
+    with_response t ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body meth
+      url (fun (resp : response) ->
+        let* body = Body.to_string ?max resp.body in
+        return
+          (Result.map
+             (fun body ->
+               { status = resp.status; headers = resp.headers; body })
+             body))
 
   module Upgraded = struct
     type t = {

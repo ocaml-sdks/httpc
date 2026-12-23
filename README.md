@@ -50,7 +50,15 @@ let () =
 request failed, or if the body did not arrive in full. A `404` is not an
 error, but a response with that status. To read a large body piece by
 piece, use `with_response`, which gives the response to a function and
-frees the connection when the function returns.
+frees the connection when the function returns. Its result is the one
+that the function returned:
+
+```ocaml
+let size client url =
+  Httpc_eio.with_response client `GET url (fun response ->
+      Httpc_eio.Body.fold response.body ~init:0 (fun n piece ->
+          n + String.length piece))
+```
 
 This program answers every request on port 8080. It uses the libraries
 `navette-eio.httpd` and `eio_main`:

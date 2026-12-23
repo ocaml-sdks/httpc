@@ -44,7 +44,7 @@ prefix trunc: "0123456789" trunc=true aborted=true
 prefix exact: "0123456789ABCDEF" trunc=false aborted=false
 deadline during body: timeout
 body after session timeout: chunk1-chunk2
-body with separate deadline: timeout
+body with separate deadline: timeout, calls: 1
 post retry-after-ms: 200 post-ok retries=1:0.2
 custom auth cross-origin: 200 landed leaked=false derived_kept=true
 with_ auth=None: has_key=false

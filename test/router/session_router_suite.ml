@@ -10,6 +10,9 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
   let c_ret = C.Io.return
   let ( let* ) = C.Io.bind
 
+  (* What [with_response]'s function returned, whatever it is. *)
+  let ok p = C.Io.map Result.ok p
+
   (* The status and the body, for the tests that need no more. *)
   let get_string s ?query ?headers ?max ?headers_timeout url =
     let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
@@ -75,9 +78,9 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
                        parts)
                 in
                 s_ret (App.Resp.text desc)
-            | Error (`Body `Too_large) ->
+            | Error (`Body (`Too_large _)) ->
                 s_ret (App.Resp.text ~status:413 "too large")
-            | Error (`Body (`Ended _)) ->
+            | Error (`Body (`Timeout | `Closed _)) ->
                 s_ret (App.Resp.text ~status:400 "ended")
             | Error `Bad_media_type ->
                 s_ret (App.Resp.text ~status:415 "bad ct")
@@ -87,9 +90,10 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
             match res with
             | Ok s ->
                 s_ret (App.Resp.text ("len=" ^ string_of_int (String.length s)))
-            | Error `Too_large ->
+            | Error (`Too_large _) ->
                 s_ret (App.Resp.text ~status:413 "stream too large")
-            | Error (`Ended _) -> s_ret (App.Resp.text ~status:400 "ended"));
+            | Error (`Timeout | `Closed _) ->
+                s_ret (App.Resp.text ~status:400 "ended"));
         App.get "/peer" (fun ctx ->
             s_ret
               (App.Resp.text
@@ -198,11 +202,12 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
         ~headers:[ ("If-None-Match", "W/\"h1\"") ]
         `GET "/hello/alice"
         (fun resp ->
-          let* b = C.Body.to_string resp.body in
-          c_ret
-            ( resp.status,
-              Headers.mem resp.headers "set-cookie",
-              Result.value b ~default:"ERR" ))
+          ok
+            (let* b = C.Body.to_string resp.body in
+             c_ret
+               ( resp.status,
+                 Headers.mem resp.headers "set-cookie",
+                 Result.value b ~default:"ERR" )))
     in
     (match r304 with
     | Ok (st, has_sc, b) -> print "304: %d set-cookie=%b body=%S" st has_sc b
@@ -224,7 +229,7 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
     let* r_s401 = get_string sess "/secret/data" in
     let* r_sopt =
       Session.with_response sess `OPTIONS "/secret/data" (fun r ->
-          c_ret r.status)
+          ok (c_ret r.status))
     in
     let* r_sok =
       get_string sess
@@ -248,8 +253,9 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
              ])
         `POST "/upload"
         (fun resp ->
-          let* b = C.Body.to_string resp.body in
-          c_ret (resp.status, Result.value b ~default:"ERR"))
+          ok
+            (let* b = C.Body.to_string resp.body in
+             c_ret (resp.status, Result.value b ~default:"ERR")))
     in
     (match r_up with
     | Ok (st, b) -> print "multipart: %d %s" st b
@@ -274,8 +280,9 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
              })
         `POST "/stream"
         (fun resp ->
-          let* b = C.Body.to_string resp.body in
-          c_ret (resp.status, Result.value b ~default:"ERR"))
+          ok
+            (let* b = C.Body.to_string resp.body in
+             c_ret (resp.status, Result.value b ~default:"ERR")))
     in
     (match r_big with
     | Ok (st, b) -> print "stream-limit: %d %s" st b
@@ -291,11 +298,12 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
           ]
         `OPTIONS "/upload"
         (fun r ->
-          c_ret
-            ( r.status,
-              Option.value
-                (Headers.get r.headers "access-control-allow-origin")
-                ~default:"-" ))
+          ok
+            (c_ret
+               ( r.status,
+                 Option.value
+                   (Headers.get r.headers "access-control-allow-origin")
+                   ~default:"-" )))
     in
     let* r_c2 =
       Session.with_response sess
@@ -305,7 +313,7 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
             ("Access-Control-Request-Method", "POST");
           ]
         `OPTIONS "/upload"
-        (fun r -> c_ret r.status)
+        (fun r -> ok (c_ret r.status))
     in
     print "cors: ok=%s denied=%d"
       (match r_c1 with

@@ -34,6 +34,12 @@ module Client = C.Make (Vrun)
 module H = Httpun
 
 let ( let* ) = Vrun.bind
+
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 let verbose = ref false
 
 let trace fmt =
@@ -656,8 +662,9 @@ let request rng client ~id ~https =
     if what = `Leave || Random.State.bool rng then
       Client.with_response client ~attempt_timeout:timeout
         ?total_timeout:deadline ~headers ~body meth url (fun r ->
-          head_timed ();
-          on_response r)
+          ok
+            (head_timed ();
+             on_response r))
     else
       let q =
         Client.send client ~attempt_timeout:timeout ?total_timeout:deadline

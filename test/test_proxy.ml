@@ -718,7 +718,7 @@ let test name ?(proxy = proxy_url) ?(no_proxy = "") ?(tls = C.No_tls)
   check "connections closed once idle"
     (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets);
   check "no timer left" (!Vrun.timers = []);
-  print "  connections opened: %d" (Client.opened client)
+  print "  connections opened: %d" (Client.stats client).Httpc.Client.opened
 
 let () =
   test "http through a proxy: absolute form, Host" (fun client ->

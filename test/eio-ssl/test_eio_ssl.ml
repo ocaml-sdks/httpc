@@ -11,6 +11,9 @@ open Listener
 module C = Httpc.Client
 module H = Httpun
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok v = Ok v
+
 let fetch ?timeout client url =
   match Httpc_eio_ssl.send client ?attempt_timeout:timeout `GET url with
   | Error { reason = `Connect m; _ } ->
@@ -100,10 +103,11 @@ let test_descriptor context (env : Eio_unix.Stdenv.base) =
     ignore
       (Httpc_eio_ssl.with_response client `GET
          (Printf.sprintf "https://127.0.0.1:%d/" port) (fun resp ->
-           ignore (Httpc_eio_ssl.Body.next resp.body);
-           ignore
-             (Eio.Time.with_timeout clock 0.005 (fun () ->
-                  Ok (Httpc_eio_ssl.Body.next resp.body)))));
+           ok
+             (ignore (Httpc_eio_ssl.Body.next resp.body);
+              ignore
+                (Eio.Time.with_timeout clock 0.005 (fun () ->
+                     Ok (Httpc_eio_ssl.Body.next resp.body))))));
     for _ = 1 to i mod 4 do
       Eio.Fiber.yield ()
     done;
@@ -267,14 +271,16 @@ let () =
   List.iter
     (fun p -> print "%s" (fetch client (url l1 "127.0.0.1" p)))
     [ "/a"; "/b" ];
-  print "connections opened: %d" (Httpc_eio_ssl.opened client);
+  print "connections opened: %d"
+    (Httpc_eio_ssl.stats client).Httpc.Client.opened;
   print "== HTTP/2, four at once";
   Eio.Fiber.List.map
     (fun p -> fetch client (url l2 "127.0.0.1" p))
     [ "/1"; "/2"; "/3"; "/4" ]
   |> List.sort compare
   |> List.iter (print "%s");
-  print "connections opened: %d" (Httpc_eio_ssl.opened client);
+  print "connections opened: %d"
+    (Httpc_eio_ssl.stats client).Httpc.Client.opened;
   print "== HTTP/2: a timeout, then no answer to the PING";
   let pinging =
     Httpc_eio_ssl.create
@@ -286,7 +292,7 @@ let () =
       print "%s" (fetch ?timeout pinging (url l2 "127.0.0.1" p)))
     [ (None, "/before"); (Some 0.3, "/silent"); (None, "/after") ];
   print "connections opened: %d, open: %d"
-    (Httpc_eio_ssl.opened pinging)
+    (Httpc_eio_ssl.stats pinging).Httpc.Client.opened
     (Httpc_eio_ssl.connections pinging);
   Httpc_eio_ssl.close pinging;
   print "== a CA that the client does not know";
@@ -379,7 +385,7 @@ let () =
     (fun (l, p) -> print "%s" (fetch proxied (url l "127.0.0.1" p)))
     [ (l1, "/a"); (l1, "/b"); (l2, "/1"); (l2, "/2") ];
   print "tunnels: %d, connections opened: %d" (List.length r.requests)
-    (Httpc_eio_ssl.opened proxied);
+    (Httpc_eio_ssl.stats proxied).Httpc.Client.opened;
   print "== through a proxy's tunnel, a name that the certificate does not give";
   print "%s" (fetch proxied (url l1 "localhost" "/a"));
   Httpc_eio_ssl.close proxied;

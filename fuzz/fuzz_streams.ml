@@ -44,6 +44,11 @@ module Client = C.Make (Vrun)
 
 let ( let* ) = Vrun.bind
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 (* With SHOW set, what happens; with FRAMES too, each frame the client
    sends. *)
 let show = Sys.getenv_opt "SHOW" <> None
@@ -800,13 +805,14 @@ let start client ~https r =
       | Read_all | Read_one | Read_none | Iter_all | Iter_raise -> (
           let* res =
             Client.with_response client ~headers ~body meth url (fun resp ->
-                on_response r resp;
-                match r.mode with
-                | Read_all -> read_rest r resp.body
-                | Read_one -> read_next r resp.body
-                | Iter_all -> read_iter r resp.body
-                | Iter_raise -> read_iter_raise r resp.body
-                | _ -> Vrun.return ())
+                ok
+                  (on_response r resp;
+                   match r.mode with
+                   | Read_all -> read_rest r resp.body
+                   | Read_one -> read_next r resp.body
+                   | Iter_all -> read_iter r resp.body
+                   | Iter_raise -> read_iter_raise r resp.body
+                   | _ -> Vrun.return ()))
           in
           r.body_done <- true;
           match res with

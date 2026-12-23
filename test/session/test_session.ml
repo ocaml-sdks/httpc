@@ -8,6 +8,11 @@ module Session = Httpc_session.Make (Client)
 let return = Vrun.return
 let ( let* ) = Vrun.bind
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 (* Whether the body was given up before its end. *)
 let is_aborted body =
   let* r = Client.Body.next body in
@@ -85,7 +90,7 @@ let () =
             [ ("X-Dup", "first"); ("X-Case", "Val"); ("X-Dup", "second") ]
           ~body:(Stream { length = Some 4L; next; release = ignore })
           `PUT "http://sig.example.test:8080/a/./b//c%2Fd?z=1&a=2|3#ignored"
-          (fun resp -> Client.Body.to_string resp.body)
+          (fun resp -> ok (Client.Body.to_string resp.body))
       in
       (match r with
       | Ok (Ok b) -> print "h1 resp: %s" b
@@ -119,7 +124,7 @@ let () =
           ~headers:[ ("X-Dup", "first"); ("X-Dup", "second") ]
           ~body:(String "body") `POST
           "http://sig.example.test:8080/a/./b//c%2Fd?z=1&a=2|3#frag"
-          (fun resp -> Client.Body.to_string resp.body)
+          (fun resp -> ok (Client.Body.to_string resp.body))
       in
       (match r with
       | Ok (Ok b) -> print "h2 resp: %s" b
@@ -183,17 +188,18 @@ let () =
           ~body:(Form [ ("k", "v 1") ])
           `POST "form"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            let next_link =
-              Option.value
-                (Link.find ~rel:"next" (Session.links resp))
-                ~default:"-"
-            in
-            let ct =
-              Option.fold ~none:"-" ~some:Media_type.to_string
-                (Session.content_type resp)
-            in
-            return (resp.status, ct, next_link, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               let next_link =
+                 Option.value
+                   (Link.find ~rel:"next" (Session.links resp))
+                   ~default:"-"
+               in
+               let ct =
+                 Option.fold ~none:"-" ~some:Media_type.to_string
+                   (Session.content_type resp)
+               in
+               return (resp.status, ct, next_link, b)))
       in
       (match r3 with
       | Ok (st, ct, nl, Ok b) -> print "form: %d ct=%s next=%s %s" st ct nl b
@@ -212,8 +218,9 @@ let () =
                ])
           `POST "upload"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
       in
       (match r4 with
       | Ok (st, Ok b) -> print "multipart: %d %S" st b
@@ -307,8 +314,9 @@ let () =
       let* r1 =
         Session.with_response s ~body:(Json "{}") `POST "/redir-303"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.url, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.url, b)))
       in
       (match r1 with
       | Ok (url, Ok b) -> print "303 cross: url=%s %s" url b
@@ -317,8 +325,9 @@ let () =
       let* r2 =
         Session.with_response s ~body:(Json "{\"a\":1}") `POST "/redir-same"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.url, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.url, b)))
       in
       (match r2 with
       | Ok (url, Ok b) -> print "307 same: url=%s %s" url b
@@ -350,7 +359,7 @@ let () =
                  release = ignore;
                })
           `POST "/redir-same"
-          (fun resp -> return resp.status)
+          (fun resp -> ok (return resp.status))
       in
       (match r5 with
       | Error e -> print "stream-307: %s" (Session.error_to_string e)
@@ -541,8 +550,9 @@ let () =
           ~body:(Form [ ("a", "1") ])
           `POST "/echo-ct"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
       in
       (match r_form with
       | Ok (st, Ok b) -> print "form ct overrides default: %d %s" st b
@@ -571,7 +581,7 @@ let () =
         Session.with_response s_prep
           ~headers:[ ("Content-Length", "999") ]
           (`Other "PROPFIND") "/echo-ct"
-          (fun _ -> return ())
+          (fun _ -> ok (return ()))
       in
       print "prepare PROPFIND CL: %s" !saw_cl;
       (* Permanent local Invalid_request is not retried *)
@@ -676,9 +686,10 @@ let () =
       let* r_pref =
         Client.with_response client `GET "http://api.example.test/prefix"
           (fun resp ->
-            let* p = Client.Body.to_string_prefix ~max:10 resp.body in
-            let* aborted = is_aborted resp.body in
-            return (p, aborted))
+            ok
+              (let* p = Client.Body.to_string_prefix ~max:10 resp.body in
+               let* aborted = is_aborted resp.body in
+               return (p, aborted)))
       in
       (match r_pref with
       | Ok (Ok (s, trunc), ab) ->
@@ -687,9 +698,10 @@ let () =
       let* r_full =
         Client.with_response client `GET "http://api.example.test/prefix"
           (fun resp ->
-            let* p = Client.Body.to_string_prefix ~max:16 resp.body in
-            let* aborted = is_aborted resp.body in
-            return (p, aborted))
+            ok
+              (let* p = Client.Body.to_string_prefix ~max:16 resp.body in
+               let* aborted = is_aborted resp.body in
+               return (p, aborted)))
       in
       (match r_full with
       | Ok (Ok (s, trunc), ab) ->
@@ -704,7 +716,7 @@ let () =
       in
       print "deadline during body: %s"
         (match r_dl with
-        | Ok (Error { reason = `Timeout _; _ }) -> "timeout"
+        | Error { reason = `Timeout _; _ } -> "timeout"
         | _ -> "other");
 
       let s = Session.create ~base_url:"http://api.example.test" client in
@@ -713,14 +725,18 @@ let () =
         (match slow with
         | Ok (_, b) -> b
         | Error e -> Session.error_to_string e);
+      let calls = ref 0 in
       let* slow =
         Session.with_response s ~headers_timeout:0.1 ~total_timeout:0.5 `GET
-          "/slow-body" (fun resp -> Client.Body.to_string resp.body)
+          "/slow-body" (fun resp ->
+            incr calls;
+            Client.Body.to_string resp.body)
       in
-      print "body with separate deadline: %s"
+      print "body with separate deadline: %s, calls: %d"
         (match slow with
-        | Ok (Error { reason = `Timeout _; _ }) -> "timeout"
-        | _ -> "other");
+        | Error (`Http { reason = `Timeout _; _ }) -> "timeout"
+        | _ -> "other")
+        !calls;
 
       (* Session.with_, auth `Headers cross-origin stripping, hooks, retry-after-ms, idempotent:true *)
       let resp_statuses = ref [] in
@@ -750,8 +766,9 @@ let () =
       let* r_post =
         Session.with_response derived ~idempotent:true `POST "/post-retry-ms"
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
       in
       (match r_post with
       | Ok (st, Ok b) ->
@@ -1089,8 +1106,9 @@ let () =
       let post ?(s = s) label path =
         let* r =
           Session.with_response s ~body:form `POST path (fun resp ->
-              let* b = Client.Body.to_string resp.body in
-              return (resp.status, Result.value b ~default:"ERR"))
+              ok
+                (let* b = Client.Body.to_string resp.body in
+                 return (resp.status, Result.value b ~default:"ERR")))
         in
         show label r;
         return ()
@@ -1532,7 +1550,7 @@ let () =
             match how with
             | `Request ->
                 Session.with_response s ~body ?headers_timeout:timeout
-                  ~idempotent:true `POST url (fun r -> return r.status)
+                  ~idempotent:true `POST url (fun r -> ok (return r.status))
             | `Send ->
                 let* r =
                   Session.send s ~body ?headers_timeout:timeout ~idempotent:true

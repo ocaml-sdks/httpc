@@ -12,6 +12,11 @@ module App = Httpd_router.Make (S)
 let return = Vrun.return
 let ( let* ) = Vrun.bind
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 (* The status and the body, for the tests that need no more. *)
 let get_string s ?query ?headers ?max ?headers_timeout url =
   let* r = Session.request s ?query ?headers ?max ?headers_timeout `GET url in
@@ -383,8 +388,9 @@ let () =
             ~headers:[ ("Accept-Encoding", "zstd, gzip") ]
             `GET "http://z.test/str"
             (fun resp ->
-              let* b = Client.Body.to_string resp.body in
-              return (resp.status, resp.headers, Result.value b ~default:""))
+              ok
+                (let* b = Client.Body.to_string resp.body in
+                 return (resp.status, resp.headers, Result.value b ~default:"")))
         in
         (match r_raw with
         | Ok (st, hs, raw_body) ->
@@ -401,8 +407,9 @@ let () =
         (* 3. Client with only gzip still negotiates gzip cleanly *)
         let* r_gz =
           Client.with_response gzip_client `GET "http://z.test/str" (fun resp ->
-              let* b = Client.Body.to_string resp.body in
-              return (resp.status, Result.value b ~default:""))
+              ok
+                (let* b = Client.Body.to_string resp.body in
+                 return (resp.status, Result.value b ~default:"")))
         in
         (match r_gz with
         | Ok (st, b) -> print "gzip fallback: %d ok=%b" st (b = big)

@@ -20,9 +20,10 @@
     {1 TLS}
 
     For https, give {!create} a TLS configuration, made with
-    [Tls.Config.server]. To support both HTTP/2 and HTTP/1.1, its
-    [alpn_protocols] must be [["h2"; "http/1.1"]]. Clients that come back can
-    open a connection faster, by resuming their TLS 1.3 session. For this,
+    [Tls.Config.server]. If it has no
+    [alpn_protocols], the server offers those of its [config]. Clients that come
+    back can open a connection faster, by resuming their TLS 1.3 session. For
+    this,
     {!create} adds a {!Httpd.Server.ticket_cache} if the configuration has none.
     For OpenSSL, see
     {{:../../navette-eio-ssl/Httpd_eio_ssl/index.html}[Httpd_eio_ssl]}.

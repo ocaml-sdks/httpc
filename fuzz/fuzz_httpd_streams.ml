@@ -593,7 +593,7 @@ let run input =
       let buf = Buffer.create 64 in
       let rec loop () =
         let* use_slice = wait_srv_step sr in
-        if sr.aborted then return (Error (`Ended "aborted"))
+        if sr.aborted then return (Error (`Closed "aborted"))
         else if use_slice then
           let* r = S.Body.next_slice req.body in
           match r with
@@ -622,8 +622,8 @@ let run input =
               return [ ("x-echo-len", string_of_int (String.length s)) ]
             in
             return (S.response ~trailers 200 (String s))
-        | Error `Too_large -> return (S.response 413 Empty)
-        | Error (`Ended _) -> return (S.response 400 Empty))
+        | Error (`Too_large _) -> return (S.response 413 Empty)
+        | Error (`Timeout | `Closed _) -> return (S.response 400 Empty))
     | "/large" ->
         let* _ = S.Body.to_string ~max:65536 req.body in
         return (S.response 200 (String large_payload))
@@ -641,8 +641,8 @@ let run input =
         let* b = S.Body.to_string ~max:16 req.body in
         match b with
         | Ok s -> return (S.response 200 (String s))
-        | Error `Too_large -> return (S.response 413 (String "too large"))
-        | Error (`Ended _) -> return (S.response 400 Empty))
+        | Error (`Too_large _) -> return (S.response 413 (String "too large"))
+        | Error (`Timeout | `Closed _) -> return (S.response 400 Empty))
     | "/upgrade" when req.protocol = `Http1 ->
         let* _ = S.Body.to_string ~max:1024 req.body in
         return
@@ -676,8 +676,8 @@ let run input =
         let* b = S.Body.to_string ~max:65536 req.body in
         match b with
         | Ok s -> return (S.response 200 (String s))
-        | Error `Too_large -> return (S.response 413 Empty)
-        | Error (`Ended _) -> return (S.response 400 Empty))
+        | Error (`Too_large _) -> return (S.response 413 Empty)
+        | Error (`Timeout | `Closed _) -> return (S.response 400 Empty))
   in
   let server =
     S.create ~config ~on_error:(fun _ _ _ -> incr errors) () handler

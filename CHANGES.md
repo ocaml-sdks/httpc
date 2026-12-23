@@ -22,7 +22,8 @@ extend them.
   its time ran out. Requests can be cancelled.
 - `request` returns the whole response. `with_response` gives the
   response to a function, and frees the connection when the function
-  returns, even if the body was not read. `send` returns the response
+  returns, even if the body was not read. Its result is the function's.
+  `send` returns the response
   before its body is read. A body read once it was given up fails with
   `` `Aborted ``.
 - The bodies of requests and responses can be sent and read piece by

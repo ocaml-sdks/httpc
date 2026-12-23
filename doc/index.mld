@@ -47,7 +47,8 @@ Three functions send a request:
   status;
 - [with_response] gives the response to a function, which can read the
   body piece by piece. When the function returns, [with_response] frees
-  the connection, even if the body was not read to its end;
+  the connection, even if the body was not read to its end, and returns
+  the function's result;
 - [send] returns the response before its body is read. You must then read
   the body to its end, or abort it, to free the connection.
 

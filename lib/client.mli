@@ -619,7 +619,8 @@ val is_retryable_unsent : error -> bool
 (** Whether it makes sense to send the request again, whatever its method. This
     is [true] if the server did not process the request ([e.sent] is [false]),
     unless it would fail again: the request itself is not valid ([`Url _] and
-    [`Invalid_request _]), or the client is closed ([`Client_closed]). *)
+    [`Invalid_request _]), the client is closed ([`Client_closed]), or the
+    program gave the request up ([`Aborted]). *)
 
 (** {1 Counters} *)
 
@@ -833,13 +834,19 @@ module type S = sig
     ?body:body ->
     meth ->
     string ->
-    (response -> 'a io) ->
+    (response -> ('a, error) result io) ->
     ('a, error) result io
   (** [with_response t meth url f] sends a request, and gives its response to
-      [f] once the status and the headers have arrived. When [f] returns, raises
-      or is cancelled, httpc ends the body if [f] did not read all of it, so
-      that the connection never waits for a reader that has gone. A body read
-      after [f] returns fails with [`Aborted], unless [f] read it to its end.
+      [f] once the status and the headers have arrived. The result is [f]'s, or
+      the error if there was no response. A function that reads the body can
+      thus return what {!Body.fold}, {!Body.iter} or {!Body.to_string} gave.
+      For errors of its own, it can return a result in the [Ok]:
+      [Ok (Error my_error)].
+
+      When [f] returns, raises or is cancelled, httpc ends the body if [f] did
+      not read all of it, so that the connection never waits for a reader that
+      has gone. A body read after [f] returns fails with [`Aborted], unless [f]
+      read it to its end.
 
       [url] is an absolute http or https URL. [headers] are sent as they are.
       httpc adds [Host], the body's length, and with [decompress],
@@ -992,9 +999,6 @@ module type S = sig
 
   val connections : t -> int
   (** Connections open or opening, for all hosts. *)
-
-  val opened : t -> int
-  (** Connections opened so far: [(stats t).opened]. *)
 
   val stats : t -> stats
   (** What happened so far, for all hosts. *)

@@ -30,7 +30,11 @@ module Make (S : Httpd.Server.S) : sig
         {!val-route}). *)
 
     val param : t -> string -> string option
+
     val query_params : t -> (string * string) list
+    (** The parameters of the query, decoded. One whose percent-encoding is not
+        valid is left out ({!Navette_kit.Query.of_target}). *)
+
     val query : t -> string -> string option
     val query_all : t -> string -> string list
     val headers : t -> Navette_kit.Headers.t

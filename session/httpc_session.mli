@@ -132,7 +132,7 @@ module Make (C : Httpc.Client.S) : sig
     ?base_url:string ->
     ?headers:(string * string) list ->
     ?auth:auth ->
-    ?cookies:Navette_kit.Cookie.Jar.jar ->
+    ?cookies:Navette_kit.Cookie.Jar.t ->
     ?redirects:Navette_kit.Redirect.policy ->
     ?retry:retry ->
     ?headers_timeout:float ->
@@ -365,11 +365,13 @@ module Make (C : Httpc.Client.S) : sig
     ?decompress:bool ->
     Httpc.Client.meth ->
     string ->
-    (response -> 'a C.io) ->
+    (response -> ('a, Httpc.Client.error) result C.io) ->
     ('a, error) result C.io
   (** [with_response t meth url f] is like {!val-request}, but gives the final
       response to [f], which can read its body piece by piece. When [f] returns,
       the session frees the connection, even if [f] did not read the whole body.
+      The result is [f]'s: an error that it returns, such as one of
+      {!C.Body.to_string}, becomes [`Http e], and is never retried.
       It does not use the cache.
 
       [query] is added after the query that [url] may already have.

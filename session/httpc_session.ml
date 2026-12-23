@@ -106,7 +106,7 @@ module Make (C : Httpc.Client.S) = struct
     base_url : string option;
     headers : Headers.t;
     auth : auth option;
-    cookies : Cookie.Jar.jar option;
+    cookies : Cookie.Jar.t option;
     redirects : Redirect.policy;
     retry : retry;
     headers_timeout : float option;
@@ -845,7 +845,9 @@ module Make (C : Httpc.Client.S) = struct
        handle ->
     C.with_response t.client ?attempt_timeout ?headers_timeout ?response_timeout
       ?read_timeout ?total_timeout ~idempotent ?decompress ~headers ~body meth
-      url handle
+      url (fun resp ->
+        let* outcome = handle resp in
+        return (Ok outcome))
 
   (* The final response goes to the caller, who frees it. The others are
      aborted. *)
@@ -923,7 +925,10 @@ module Make (C : Httpc.Client.S) = struct
                                   url = prepared.url;
                                 }
                             in
-                            return (`Done (Ok v)))
+                            (* Not an [Error] of the exchange, which could be
+                               retried: [f] has had the response. *)
+                            return
+                              (`Done (Result.map_error (fun e -> `Http e) v)))
                   in
                   match outcome with
                   | Ok (`Done res) -> return res
@@ -975,17 +980,12 @@ module Make (C : Httpc.Client.S) = struct
     run t ?idempotent ~release
       ~exchange:
         (handed_over t ?attempt_timeout ?response_timeout ?read_timeout
-           ?decompress ()) meth setup (fun ~described:_ resp -> return resp)
+           ?decompress ()) meth setup (fun ~described:_ resp ->
+        return (Ok resp))
 
   let buffered ?max (resp : response) =
     let* body = C.Body.to_string ?max resp.body in
     return (Result.map (fun body -> { resp with body }) body)
-
-  let buffered_result res =
-    match res with
-    | Error _ as e -> return e
-    | Ok (Ok (resp : string response_of)) -> return (Ok resp)
-    | Ok (Error e) -> return (Error (`Http e))
 
   (* Reuse the same setup so the cache lookup and any preparation count
      towards the call's original time budget. *)
@@ -1006,14 +1006,11 @@ module Make (C : Httpc.Client.S) = struct
         in
         match cache with
         | None ->
-            let* res =
-              run t ?idempotent ~release
-                ~exchange:
-                  (scoped t ?attempt_timeout ?response_timeout ?read_timeout
-                     ?decompress ()) meth setup (fun ~described:_ resp ->
-                  buffered ?max resp)
-            in
-            buffered_result res
+            run t ?idempotent ~release
+              ~exchange:
+                (scoped t ?attempt_timeout ?response_timeout ?read_timeout
+                   ?decompress ()) meth setup (fun ~described:_ resp ->
+                buffered ?max resp)
         | Some cache ->
             (* The jar's cookies tell users apart as credentials do. *)
             let for_cookie = jar_cookie t ~url:url' in
@@ -1060,43 +1057,36 @@ module Make (C : Httpc.Client.S) = struct
               | Some e -> Conditional.validators e.headers
               | None -> []
             in
-            let* res =
-              run t ?idempotent ~conditional:{ for_cookie; validators } ~release
-                ~exchange:
-                  (scoped t ?attempt_timeout ?response_timeout ?read_timeout
-                     ?decompress ()) meth setup (fun ~described resp ->
-                  match entry with
-                  | Some e when resp.status = 304 && described ->
-                      let e =
-                        {
-                          e with
-                          headers =
-                            Conditional.refresh ~stored:e.headers resp.headers;
-                        }
-                      in
-                      Cache.add cache key e;
-                      return
-                        (Ok
-                           {
-                             status = e.status;
-                             headers = e.headers;
-                             body = e.body;
-                             url = resp.url;
-                           })
-                  | _ ->
-                      let* res = buffered ?max resp in
-                      (match res with
-                      | Ok { body; _ } when described && keep resp ->
-                          Cache.add cache key
-                            {
-                              status = resp.status;
-                              headers = resp.headers;
-                              body;
-                            }
-                      | _ -> ());
-                      return res)
-            in
-            buffered_result res)
+            run t ?idempotent ~conditional:{ for_cookie; validators } ~release
+              ~exchange:
+                (scoped t ?attempt_timeout ?response_timeout ?read_timeout
+                   ?decompress ()) meth setup (fun ~described resp ->
+                match entry with
+                | Some e when resp.status = 304 && described ->
+                    let e =
+                      {
+                        e with
+                        headers =
+                          Conditional.refresh ~stored:e.headers resp.headers;
+                      }
+                    in
+                    Cache.add cache key e;
+                    return
+                      (Ok
+                         {
+                           status = e.status;
+                           headers = e.headers;
+                           body = e.body;
+                           url = resp.url;
+                         })
+                | _ ->
+                    let* res = buffered ?max resp in
+                    (match res with
+                    | Ok { body; _ } when described && keep resp ->
+                        Cache.add cache key
+                          { status = resp.status; headers = resp.headers; body }
+                    | _ -> ());
+                    return res))
 
   let header (resp : _ response_of) name = Headers.get resp.headers name
 

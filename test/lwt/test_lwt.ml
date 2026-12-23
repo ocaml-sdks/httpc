@@ -8,6 +8,9 @@ open Lwt_listener
 module C = Httpc.Client
 module H = Httpun
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p = Lwt.map Result.ok p
+
 let fetch ?timeout ?(label = "") client url =
   let* r = Httpc_lwt.send client ?attempt_timeout:timeout `GET url in
   match r with
@@ -31,7 +34,9 @@ let config =
    and those the listener accepted. *)
 let counted ?(note = "") l clients f =
   let opened () =
-    List.fold_left (fun n c -> n + Httpc_lwt.opened c) 0 clients
+    List.fold_left
+      (fun n c -> n + (Httpc_lwt.stats c).Httpc.Client.opened)
+      0 clients
   in
   let opened_before = opened () and accepted_before = l.accepted in
   let* () = f () in
@@ -181,7 +186,7 @@ let main () =
         let one p =
           Httpc_lwt.with_response picky `GET
             (Printf.sprintf "https://127.0.0.1:%d/%s%d" l3.port p i)
-            (fun resp -> Httpc_lwt.Body.to_string resp.body)
+            (fun resp -> ok (Httpc_lwt.Body.to_string resp.body))
         in
         let* _ = Lwt.pick [ one "a"; one "b" ] in
         Lwt_unix.sleep 0.05)
@@ -199,7 +204,8 @@ let main () =
   let* () = fetch pinging (u2 "/before") in
   let* () = fetch ~timeout:0.3 pinging (u2 "/silent") in
   let* () = fetch pinging (u2 "/after") in
-  print "connections opened: %d, open: %d" (Httpc_lwt.opened pinging)
+  print "connections opened: %d, open: %d"
+    (Httpc_lwt.stats pinging).Httpc.Client.opened
     (Httpc_lwt.connections pinging);
   print "== through a SOCKS5 proxy, http and https";
   let* sr = socks_relay () in
@@ -262,12 +268,14 @@ let main () =
   let check_big label c url =
     let* r =
       Httpc_lwt.with_response c ~body:(String big) `POST url (fun resp ->
-          let buf = Buffer.create 150_000 in
-          let* res =
-            Httpc_lwt.Body.iter_slices resp.body (fun { buf = b; off; len } ->
-                Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
-          in
-          Lwt.return (resp.status, res, Buffer.contents buf))
+          ok
+            (let buf = Buffer.create 150_000 in
+             let* res =
+               Httpc_lwt.Body.iter_slices resp.body
+                 (fun { buf = b; off; len } ->
+                   Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+             in
+             Lwt.return (resp.status, res, Buffer.contents buf)))
     in
     (match r with
     | Ok (st, Ok (), s) ->

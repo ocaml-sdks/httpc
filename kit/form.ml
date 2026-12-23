@@ -1,5 +1,5 @@
 let content_type = "application/x-www-form-urlencoded"
-let encode params = Query.encode ~space:`Plus params
+let encode params = Query.encode ~space_as_plus:true params
 
 let decode s =
   if s = "" then Some []

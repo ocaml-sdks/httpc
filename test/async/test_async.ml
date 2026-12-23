@@ -8,6 +8,9 @@ open Async_listener
 module C = Httpc.Client
 module H = Httpun
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p = Deferred.map p ~f:Result.ok
+
 let fetch ?timeout ?(print = print "%s") client url =
   let* r = Httpc_async.send client ?attempt_timeout:timeout `GET url in
   match r with
@@ -35,7 +38,9 @@ let config =
    and those the listener accepted. *)
 let counted ?(note = "") l clients f =
   let opened () =
-    List.fold_left (fun n c -> n + Httpc_async.opened c) 0 clients
+    List.fold_left
+      (fun n c -> n + (Httpc_async.stats c).Httpc.Client.opened)
+      0 clients
   in
   let opened_before = opened () and accepted_before = l.accepted in
   let* () = f () in
@@ -278,7 +283,7 @@ let main () =
   let* () = fetch ~timeout:0.3 pinging (u2 "/silent") in
   let* () = fetch pinging (u2 "/after") in
   print "connections opened: %d, open: %d"
-    (Httpc_async.opened pinging)
+    (Httpc_async.stats pinging).Httpc.Client.opened
     (Httpc_async.connections pinging);
   print "== large (>128 KiB) upload & iter_slices (HTTP/1.1 and HTTP/2)";
   let big = String.init 150_000 (fun i -> Char.chr (65 + (i mod 26))) in
@@ -313,12 +318,14 @@ let main () =
   let check_big label c url =
     let* r =
       Httpc_async.with_response c ~body:(String big) `POST url (fun resp ->
-          let buf = Buffer.create 150_000 in
-          let* res =
-            Httpc_async.Body.iter_slices resp.body (fun { buf = b; off; len } ->
-                Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
-          in
-          return (resp.status, res, Buffer.contents buf))
+          ok
+            (let buf = Buffer.create 150_000 in
+             let* res =
+               Httpc_async.Body.iter_slices resp.body
+                 (fun { buf = b; off; len } ->
+                   Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+             in
+             return (resp.status, res, Buffer.contents buf)))
     in
     (match r with
     | Ok (st, Ok (), s) ->

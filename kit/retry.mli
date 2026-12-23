@@ -1,13 +1,6 @@
 (** When to send a request again after a failure: whether its method allows it,
     how long the server asks to wait, and how long to wait otherwise. *)
 
-val idempotent : Method.t -> bool
-(** Whether a request with this method can be sent again when the server may
-    already have processed it ({!Method.is_idempotent}). *)
-
-val retry_after : now:float -> string -> float option
-(** The same as {!Date.retry_after}. *)
-
 val retry_after_ms : string -> float option
 (** The delay in the value of a [retry-after-ms] header, converted from
     milliseconds to seconds. [None] if it is negative or not a number. *)

@@ -5,6 +5,8 @@
 open Httpc_test_support
 module C = Httpc.Client
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok v = Ok v
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
@@ -564,7 +566,7 @@ let () =
     (match
        Httpc_eio.with_response c ~body:(String big) `POST
          (Printf.sprintf "http://127.0.0.1:%d/echo" port) (fun resp ->
-           (resp.status, Httpc_eio.Body.to_string resp.body))
+           ok (resp.status, Httpc_eio.Body.to_string resp.body))
      with
     | Ok (st, Ok s) ->
         print "%s: %d len=%d match=%b" label st (String.length s) (s = big)

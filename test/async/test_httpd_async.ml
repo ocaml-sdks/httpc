@@ -7,6 +7,8 @@ module C = Httpc.Client
 module Deferred = Async_kernel.Deferred
 module Socket = Async_unix.Unix.Socket
 
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p = Deferred.map p ~f:Result.ok
 let ( let* ) d f = Deferred.bind d ~f
 let return = Deferred.return
 let print fmt = Printf.printf (fmt ^^ "\n%!")
@@ -578,8 +580,9 @@ let main () =
     let* r =
       Httpc_async.with_response c ~body:(String big) `POST
         (Printf.sprintf "http://127.0.0.1:%d/echo" port) (fun resp ->
-          let* b = Httpc_async.Body.to_string resp.body in
-          return (resp.status, b))
+          ok
+            (let* b = Httpc_async.Body.to_string resp.body in
+             return (resp.status, b)))
     in
     (match r with
     | Ok (st, Ok s) ->

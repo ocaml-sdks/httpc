@@ -88,7 +88,8 @@ let main ca_file =
   print "== HTTP/1.1, one after the other";
   let* () = show client (url l1 "127.0.0.1" "/a") in
   let* () = show client (url l1 "127.0.0.1" "/b") in
-  print "connections opened: %d" (Httpc_lwt_ssl.opened client);
+  print "connections opened: %d"
+    (Httpc_lwt_ssl.stats client).Httpc.Client.opened;
   print "== HTTP/2, four at once";
   let* lines =
     Lwt_list.map_p
@@ -96,7 +97,8 @@ let main ca_file =
       [ "/1"; "/2"; "/3"; "/4" ]
   in
   List.iter (print "%s") (List.sort compare lines);
-  print "connections opened: %d" (Httpc_lwt_ssl.opened client);
+  print "connections opened: %d"
+    (Httpc_lwt_ssl.stats client).Httpc.Client.opened;
   print "== HTTP/2: a timeout, then no answer to the PING";
   let pinging =
     Httpc_lwt_ssl.create ~config:{ config with ping_timeout = 0.5 } ~context ()
@@ -105,7 +107,7 @@ let main ca_file =
   let* () = show ~timeout:0.3 pinging (url l2 "127.0.0.1" "/silent") in
   let* () = show pinging (url l2 "127.0.0.1" "/after") in
   print "connections opened: %d, open: %d"
-    (Httpc_lwt_ssl.opened pinging)
+    (Httpc_lwt_ssl.stats pinging).Httpc.Client.opened
     (Httpc_lwt_ssl.connections pinging);
   print "== a CA that the client does not know";
   let stranger = Httpc_lwt_ssl.create () in
@@ -285,13 +287,14 @@ let main ca_file =
     let* r =
       Httpc_lwt_ssl.with_response c_big ~body:(String big) `POST
         (url l "127.0.0.1" "/echo") (fun resp ->
-          let buf = Buffer.create 150_000 in
-          let* res =
-            Httpc_lwt_ssl.Body.iter_slices resp.body
-              (fun { buf = b; off; len } ->
-                Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
-          in
-          Lwt.return (resp.status, res, Buffer.contents buf))
+          Lwt.map Result.ok
+            (let buf = Buffer.create 150_000 in
+             let* res =
+               Httpc_lwt_ssl.Body.iter_slices resp.body
+                 (fun { buf = b; off; len } ->
+                   Buffer.add_string buf (Bigstringaf.substring b ~off ~len))
+             in
+             Lwt.return (resp.status, res, Buffer.contents buf)))
     in
     (match r with
     | Ok (st, Ok (), s) ->
@@ -412,10 +415,11 @@ let test_last_record context =
   let* r =
     Httpc_lwt_ssl.with_response client `GET
       (Printf.sprintf "https://127.0.0.1:%d/" port) (fun resp ->
-        Atomic.set ready true;
-        (* Blocks the thread that reads. *)
-        wait sent;
-        Httpc_lwt_ssl.Body.to_string resp.body)
+        Lwt.map Result.ok
+          (Atomic.set ready true;
+           (* Blocks the thread that reads. *)
+           wait sent;
+           Httpc_lwt_ssl.Body.to_string resp.body))
   in
   (match r with
   | Ok (Ok s) -> print "%d bytes" (String.length s)

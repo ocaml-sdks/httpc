@@ -54,7 +54,9 @@ let () =
      may accept a connection after the requests are done). *)
   let counted ?(note = "") l clients f =
     let opened () =
-      List.fold_left (fun n c -> n + Httpc_eio.opened c) 0 clients
+      List.fold_left
+        (fun n c -> n + (Httpc_eio.stats c).Httpc.Client.opened)
+        0 clients
     in
     let opened_before = opened () and accepted_before = l.accepted in
     f ();
@@ -224,7 +226,8 @@ let () =
   fetch pinging (u "/before");
   fetch ~timeout:0.3 pinging (u "/silent");
   fetch pinging (u "/after");
-  print "connections opened: %d, open: %d" (Httpc_eio.opened pinging)
+  print "connections opened: %d, open: %d"
+    (Httpc_eio.stats pinging).Httpc.Client.opened
     (Httpc_eio.connections pinging);
   Httpc_eio.close pinging;
   Httpc_eio.close secure2;
@@ -253,7 +256,7 @@ let () =
       print "the proxy got: %S"
         (Str.global_replace (Str.regexp ":[0-9]+") ":<port>" h))
     (List.rev r.requests);
-  print "connections opened: %d" (Httpc_eio.opened proxied);
+  print "connections opened: %d" (Httpc_eio.stats proxied).Httpc.Client.opened;
   Httpc_eio.close proxied;
   print "== a proxy that wants other credentials";
   r.deny <- true;
@@ -310,7 +313,7 @@ let () =
   List.iter
     (fun h -> print "the proxy got: %S" (no_ports h))
     (List.rev tr.requests);
-  print "connections opened: %d" (Httpc_eio.opened over_tls);
+  print "connections opened: %d" (Httpc_eio.stats over_tls).Httpc.Client.opened;
   Httpc_eio.close over_tls;
   print "== a SOCKS5 proxy, with a user and a password";
   let sr = socks_relay ~auth:("user", "pw") ~sw ~net () in
@@ -323,7 +326,7 @@ let () =
   sr.refuse <- 5;
   fetch_no_ports socks (Printf.sprintf "https://localhost:%d/refused" l2.port);
   List.iter (print "the proxy got: %s") (List.rev sr.socks_requests);
-  print "connections opened: %d" (Httpc_eio.opened socks);
+  print "connections opened: %d" (Httpc_eio.stats socks).Httpc.Client.opened;
   Httpc_eio.close socks;
   print "== a SOCKS5 proxy, the wrong password";
   let wrong =

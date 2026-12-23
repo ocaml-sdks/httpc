@@ -1,6 +1,3 @@
-let idempotent = Method.is_idempotent
-let retry_after = Date.retry_after
-
 let retry_after_ms s =
   let s = String.trim s in
   let len = String.length s in

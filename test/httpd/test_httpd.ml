@@ -11,6 +11,12 @@ module S = Httpd.Server.Make (Vrun)
 
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let ( let* ) = Vrun.bind
+
+(* What [with_response]'s function returned, whatever it is. *)
+let ok p =
+  let* v = p in
+  Vrun.return (Ok v)
+
 let return = Vrun.return
 
 (* Lets the tasks ready now run, then the timers due now. *)
@@ -174,7 +180,22 @@ let () =
     (fun client _ -> fetch client (request "https://example.test/"));
   test "TLS, without ALPN" ~tls:(C.Ocaml_tls authenticator)
     ~protocols:[ `Http1 ] ~server_tls:(server_tls []) echo (fun client _ ->
-      fetch client (request "https://example.test/"))
+      fetch client (request "https://example.test/"));
+  test "TLS, where the server's configuration has no ALPN protocols"
+    ~tls:(C.Ocaml_tls authenticator) ~server_tls:(server_tls [])
+    (fun r ->
+      return
+        (S.response 200
+           (String (if r.protocol = `Http2 then "HTTP/2" else "HTTP/1.1"))))
+    (fun client _ -> fetch client (request "https://example.test/"));
+  test "the same, limited to HTTP/1.1" ~tls:(C.Ocaml_tls authenticator)
+    ~server_tls:(server_tls [])
+    ~config:{ Httpd.Server.default_config with protocols = [ `Http1 ] }
+    (fun r ->
+      return
+        (S.response 200
+           (String (if r.protocol = `Http2 then "HTTP/2" else "HTTP/1.1"))))
+    (fun client _ -> fetch client (request "https://example.test/"))
 
 (* Large bodies both ways, through buffers of 64 KiB. *)
 let big = String.init 1_000_000 (fun i -> Char.chr (97 + (i mod 26)))
@@ -615,7 +636,7 @@ let () =
              [ 30; 10; 20 ])
       in
       print "handled in the order: %s" (Buffer.contents order);
-      print "connections opened: %d" (Client.opened client);
+      print "connections opened: %d" (Client.stats client).Httpc.Client.opened;
       return ())
 
 (* The server closes with a request in progress. *)
@@ -718,8 +739,8 @@ let () =
       print "h2 read after FIN: %s"
         (match b with
         | Ok _ -> "ok?"
-        | Error (`Ended _) -> "ended"
-        | Error `Too_large -> "too large");
+        | Error (`Timeout | `Closed _) -> "ended"
+        | Error (`Too_large _) -> "too large");
       return (S.response 200 Empty))
     (fun _ server ->
       let up : Vrun.pipe =
@@ -749,8 +770,9 @@ let () =
            (String
               (match b with
               | Ok s -> "ok:" ^ s
-              | Error `Too_large -> "too large"
-              | Error (`Ended m) -> "ended:" ^ m))))
+              | Error (`Too_large _) -> "too large"
+              | Error ((`Timeout | `Closed _) as e) ->
+                  "ended:" ^ Httpd.Server.error_to_string e))))
     (fun client _ ->
       fetch client
         (request ~meth:`POST ~body:(Client.String "12345")
@@ -2808,8 +2830,9 @@ let () =
     ~protocols:[ `Http1 ] large_handler (fun client _ ->
       let* r1 =
         Client.with_response client `GET "http://example.test/big" (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, b))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
       in
       (match r1 with
       | Ok (st, Ok s) ->
@@ -2818,12 +2841,13 @@ let () =
       | _ -> print "GET /big: failed");
       let* r2 =
         Client.with_response client `HEAD "http://example.test/big" (fun resp ->
-            let cl =
-              Option.value ~default:"-"
-                (Navette_kit.Headers.get resp.headers "content-length")
-            in
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, cl, b))
+            ok
+              (let cl =
+                 Option.value ~default:"-"
+                   (Navette_kit.Headers.get resp.headers "content-length")
+               in
+               let* b = Client.Body.to_string resp.body in
+               return (resp.status, cl, b)))
       in
       (match r2 with
       | Ok (st, cl, Ok s) ->
@@ -2855,8 +2879,9 @@ let () =
             let* r =
               Client.with_response client `GET
                 (Printf.sprintf "http://example.test/big/%d" k) (fun resp ->
-                  let* b = Client.Body.to_string resp.body in
-                  return b)
+                  ok
+                    (let* b = Client.Body.to_string resp.body in
+                     return b))
             in
             results.(k) <-
               (match r with
@@ -2882,7 +2907,7 @@ let () =
             let* r =
               Client.with_response client `GET
                 (Printf.sprintf "http://example.test/order/%d" (i + 1))
-                (fun resp -> Client.Body.to_string resp.body)
+                (fun resp -> ok (Client.Body.to_string resp.body))
             in
             (match r with
             | Ok (Ok s) -> order := s :: !order
@@ -2950,8 +2975,10 @@ let () =
     let* b = S.Body.to_string ~max r.body in
     match b with
     | Ok s -> return (S.response 200 (String ("ok:" ^ s)))
-    | Error `Too_large -> return (S.response 413 (String "too_large"))
-    | Error (`Ended m) -> return (S.response 400 (String ("ended:" ^ m)))
+    | Error (`Too_large _) -> return (S.response 413 (String "too_large"))
+    | Error ((`Timeout | `Closed _) as e) ->
+        return
+          (S.response 400 (String ("ended:" ^ Httpd.Server.error_to_string e)))
   in
   let run_max_checks client =
     let one max payload =
@@ -3223,13 +3250,16 @@ let () =
             return
               (S.response 200
                  (String (Printf.sprintf "ok:%d" (String.length s))))
-        | Error `Too_large ->
+        | Error (`Too_large _) ->
             let* again = S.Body.next req.body in
-            let sticky = again = Error `Too_large in
+            let sticky =
+              match again with Error (`Too_large _) -> true | _ -> false
+            in
             return
               (S.response 413
                  (String (Printf.sprintf "too_large sticky=%b" sticky)))
-        | Error (`Ended _) -> return (S.response 400 (String "ended")))
+        | Error (`Timeout | `Closed _) ->
+            return (S.response 400 (String "ended")))
     | "/lim12-chunks" -> (
         S.Body.set_limit req.body 12;
         let* r = S.Body.to_string req.body in
@@ -3238,8 +3268,9 @@ let () =
             return
               (S.response 200
                  (String (Printf.sprintf "ok:%d" (String.length s))))
-        | Error `Too_large -> return (S.response 413 (String "too_large"))
-        | Error (`Ended _) -> return (S.response 400 (String "ended")))
+        | Error (`Too_large _) -> return (S.response 413 (String "too_large"))
+        | Error (`Timeout | `Closed _) ->
+            return (S.response 400 (String "ended")))
     | "/lim0" -> (
         S.Body.set_limit req.body 0;
         let* r = S.Body.to_string req.body in
@@ -3248,8 +3279,9 @@ let () =
             return
               (S.response 200
                  (String (Printf.sprintf "ok:%d" (String.length s))))
-        | Error `Too_large -> return (S.response 413 (String "too_large"))
-        | Error (`Ended _) -> return (S.response 400 (String "ended")))
+        | Error (`Too_large _) -> return (S.response 413 (String "too_large"))
+        | Error (`Timeout | `Closed _) ->
+            return (S.response 400 (String "ended")))
     | "/tighten" -> (
         S.Body.set_limit req.body 5;
         S.Body.set_limit req.body 100;
@@ -3259,8 +3291,9 @@ let () =
             return
               (S.response 200
                  (String (Printf.sprintf "ok:%d" (String.length s))))
-        | Error `Too_large -> return (S.response 413 (String "too_large"))
-        | Error (`Ended _) -> return (S.response 400 (String "ended")))
+        | Error (`Too_large _) -> return (S.response 413 (String "too_large"))
+        | Error (`Timeout | `Closed _) ->
+            return (S.response 400 (String "ended")))
     | "/after-read" -> (
         let* first = S.Body.next req.body in
         match first with
@@ -3272,7 +3305,9 @@ let () =
                  (String
                     (Printf.sprintf "first=%d second_too_large=%b"
                        (String.length s)
-                       (second = Error `Too_large))))
+                       (match second with
+                       | Error (`Too_large _) -> true
+                       | _ -> false))))
         | _ -> return (S.response 500 (String "unexpected")))
     | "/neg" ->
         let rejected =
@@ -3290,8 +3325,9 @@ let () =
       let* r =
         Client.with_response client ~body `POST ("http://srv.test" ^ path)
           (fun resp ->
-            let* b = Client.Body.to_string resp.body in
-            return (resp.status, Result.value b ~default:"ERR"))
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, Result.value b ~default:"ERR")))
       in
       match r with
       | Ok (st, b) ->
@@ -3460,7 +3496,7 @@ let () =
       S.Body.abort b;
       let* r = S.Body.to_string b in
       print "aborted: %s, trailers: %d" (show r) (trailers b);
-      let b = pieces ~last:(Error (`Ended "gone")) [ "ab" ] in
+      let b = pieces ~last:(Error (`Closed "gone")) [ "ab" ] in
       let* r = S.Body.to_string b in
       print "failed: %s" (show r);
       S.Body.abort S.Body.empty;

@@ -21,6 +21,11 @@ let rec is_local = function
       | Some a -> is_local (Ipaddr.V4 a)
       | None -> Ipaddr.V6.(compare a localhost = 0 || Prefix.mem a link6))
 
+let is_mapped ~host = function
+  | Some (Ipaddr.V6 a) ->
+      Ipaddr.v4_of_v6 a <> None && not (String.contains host ':')
+  | Some (Ipaddr.V4 _) | None -> false
+
 let is_local_name host =
   let host = String.lowercase_ascii host in
   host = "localhost"

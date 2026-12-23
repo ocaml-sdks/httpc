@@ -972,6 +972,8 @@ family each, in a thread: Eio's own `getaddrinfo` asks for both at once.
 With Eio, the thread is one of httpc's: a wait for one of Eio's cannot be
 cancelled, and a name server that does not answer would hold back the end
 of the switch.
+An IPv4 address mapped to IPv6 in the answer for IPv6, as macOS gives for
+a host without IPv6, is left out: the other query gives it.
 The attempts start with the IPv6 answer, or with the IPv4 one if the
 IPv6 one has not come 50 ms later; an answer that comes later joins the
 addresses not tried yet, ahead of them. The addresses alternate between

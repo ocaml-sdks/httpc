@@ -197,6 +197,18 @@ let () =
       "2001:db8::1";
       "::";
     ];
+  print "== is_mapped";
+  List.iter
+    (fun (host, a) ->
+      print "%s for %s: %b" a host
+        (Httpc.Happy_eyeballs.is_mapped ~host (Some (Ipaddr.of_string_exn a))))
+    [
+      ("127.0.0.1", "::ffff:127.0.0.1");
+      ("example.test", "::ffff:192.0.2.1");
+      ("example.test", "192.0.2.1");
+      ("example.test", "2001:db8::1");
+      ("::ffff:127.0.0.1", "::ffff:127.0.0.1");
+    ];
   print "== is_local_name";
   List.iter
     (fun h -> print "%s %b" h (Httpc.Happy_eyeballs.is_local_name h))

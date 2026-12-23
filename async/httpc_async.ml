@@ -306,7 +306,9 @@ module Make_runner (T : TLS) = struct
       [ AI_FAMILY family; AI_SOCKTYPE SOCK_STREAM ]
     >>= fun addresses ->
     return
-      (List.map (fun (a : Async_unix.Unix.Addr_info.t) -> a.ai_addr) addresses)
+      (List.map (fun (a : Async_unix.Unix.Addr_info.t) -> a.ai_addr) addresses
+      |> List.filter (fun a ->
+          not (Httpc.Happy_eyeballs.is_mapped ~host (ip a))))
 
   let connect_raw scope ~host ~port ~local_only =
     Race.connect_host scope ~resolve:(resolve ~host ~port) ~ip ~local_only

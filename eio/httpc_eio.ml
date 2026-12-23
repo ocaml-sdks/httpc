@@ -233,6 +233,7 @@ module Make_runner (T : TLS) = struct
         Unix.getaddrinfo host (string_of_int port)
           [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ])
     |> List.map (fun a -> Eio_unix.Net.sockaddr_of_unix_stream a.Unix.ai_addr)
+    |> List.filter (fun a -> not (Httpc.Happy_eyeballs.is_mapped ~host (ip a)))
 
   (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
      until one connects (RFC 8305). *)

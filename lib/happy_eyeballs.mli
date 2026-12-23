@@ -32,6 +32,13 @@ val is_local_name : string -> bool
     under [.localhost] (RFC 6761), or a local address ({!is_local}), IPv6
     ones with or without brackets. *)
 
+val is_mapped : host:string -> Ipaddr.t option -> bool
+(** Whether an address that the resolver gave for [host] is an IPv4 one
+    mapped to IPv6 ([::ffff:192.0.2.1]), when [host] is not an IPv6 address
+    itself. macOS answers so when asked for the IPv6 addresses of a host
+    that has only IPv4 ones: the drivers leave these out, as the query for
+    the IPv4 addresses gives them too. *)
+
 val refused_message : string -> Ipaddr.t list -> string
 (** The error of a cleartext request refused for going to these addresses
     of the host. *)

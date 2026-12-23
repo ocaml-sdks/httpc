@@ -196,7 +196,10 @@ module Make_runner (T : TLS) = struct
       match family with `V6 -> Unix.PF_INET6 | `V4 -> Unix.PF_INET
     in
     Lwt.map
-      (List.map (fun a -> a.Unix.ai_addr))
+      (fun l ->
+        List.map (fun a -> a.Unix.ai_addr) l
+        |> List.filter (fun a ->
+            not (Httpc.Happy_eyeballs.is_mapped ~host (ip a))))
       (Lwt_unix.getaddrinfo host (string_of_int port)
          [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ])
 

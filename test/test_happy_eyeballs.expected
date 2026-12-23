@@ -108,6 +108,12 @@ fec0::1 false
 ::ffff:8.8.8.8 false
 2001:db8::1 false
 :: false
+== is_mapped
+::ffff:127.0.0.1 for 127.0.0.1: true
+::ffff:192.0.2.1 for example.test: true
+192.0.2.1 for example.test: false
+2001:db8::1 for example.test: false
+::ffff:127.0.0.1 for ::ffff:127.0.0.1: false
 == is_local_name
 localhost true
 LocalHost true

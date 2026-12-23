@@ -154,6 +154,11 @@ module Checked = struct
         t.ended <- true;
         raise
           (if ended_properly t.ssl then End_of_file else Httpc.Client.Input_cut)
+    | exception
+        Eio_ssl.Exn.Ssl_exception { library_number = 0; reason_code = 0; _ } ->
+        (* The socket's error, such as a reset, and not OpenSSL's. *)
+        t.ended <- true;
+        raise Httpc.Client.Input_cut
     | exception (Eio_ssl.Exn.Ssl_exception e as exn) -> (
         match refusal t.ssl ~heard:t.heard e with
         | Some refused -> raise refused

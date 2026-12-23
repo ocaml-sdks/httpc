@@ -16,8 +16,8 @@ val encode : boundary:string -> part list -> string * string
 (** [encode ~boundary parts] returns [(content_type, body)], where
     [content_type] is ["multipart/form-data; boundary=..."] (quoting
     [boundary] if it is not an HTTP token). Raises [Invalid_argument] if
-    [boundary] is empty, longer than 70 characters, or contains invalid
-    characters, if a part's [content_type] is not a valid header value, or if
+    [boundary] is empty, longer than 70 characters, ends with a space or contains
+    invalid characters, if a part's [content_type] is not a valid header value, or if
     any part's [data] contains ["--"] followed by [boundary].
 
     Names and filenames are written as browsers write them: ['"'], CR and LF

@@ -1372,3 +1372,45 @@ let () =
     ("text\r\n--B\r\n" ^ part ^ "--B--\r\n");
   show_body "such a line in the data" ("--B\r\n" ^ part ^ "--Bx\r\n--B--\r\n");
   show_body "no part" "--B--\r\n"
+
+let () =
+  print "== multipart, a boundary with spaces, and a part without headers";
+  List.iter
+    (fun ct ->
+      print "%S: %s" ct
+        (match Multipart.boundary_of_content_type ct with
+        | Some b -> Printf.sprintf "%S" b
+        | None -> "none"))
+    [
+      "multipart/form-data; boundary=\"a b:c\"";
+      "multipart/form-data; boundary=\"a \"";
+      "multipart/form-data; boundary=\" \"";
+    ];
+  let boundary = "a b:c" in
+  let part =
+    { Multipart.name = "f"; filename = None; content_type = None; data = "v" }
+  in
+  let ct, body = Multipart.encode ~boundary [ part ] in
+  print "%s: %b, %b" ct
+    (Multipart.boundary_of_content_type ct = Some boundary)
+    (Multipart.parse ~boundary body = Ok [ part ]);
+  List.iter
+    (fun body ->
+      let p = Multipart.Parser.create ~boundary:"B" () in
+      let by_piece =
+        String.fold_left
+          (fun r c ->
+            match r with
+            | Error _ -> r
+            | Ok () ->
+                Result.map ignore (Multipart.Parser.feed p (String.make 1 c)))
+          (Ok ()) body
+      in
+      let show = function Ok _ -> "accepted" | Error m -> m in
+      print "%S: %s; by piece: %s" body
+        (show (Multipart.parse ~boundary:"B" body))
+        (show (Result.bind by_piece (fun () -> Multipart.Parser.finish p))))
+    [
+      "--B\r\n\r\ny\r\n--B--\r\n";
+      "--B\r\n\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--B--\r\n";
+    ]

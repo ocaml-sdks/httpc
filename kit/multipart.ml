@@ -5,16 +5,18 @@ type part = {
   data : string;
 }
 
+(* RFC 2046 §5.1.1: a space may be anywhere but at the end. *)
 let valid_boundary b =
   let n = String.length b in
   n > 0 && n <= 70
+  && b.[n - 1] <> ' '
   && String.for_all
        (function
          | 'a' .. 'z'
          | 'A' .. 'Z'
          | '0' .. '9'
          | '\'' | '(' | ')' | '+' | '_' | ',' | '-' | '.' | '/' | ':' | '='
-         | '?' ->
+         | '?' | ' ' ->
              true
          | _ -> false)
        b
@@ -360,13 +362,15 @@ let parse_part_headers raw =
   in
   go [] lines
 
+let missing_disposition = "missing Content-Disposition in part"
+
 (* The name, the filename and the type that a part's headers give. *)
 let part_info raw =
   match parse_part_headers raw with
   | Error _ as e -> e
   | Ok hdrs -> (
       match Headers.get hdrs "content-disposition" with
-      | None -> Error "missing Content-Disposition in part"
+      | None -> Error missing_disposition
       | Some cd -> (
           let params =
             match
@@ -416,6 +420,11 @@ let find_next_delim body blen ~crlf_delim start =
    but here the part that it was to open would be lost without an error. *)
 let bad_opening = "malformed opening multipart boundary"
 
+(* A part that starts with an empty line has no headers: what follows is its
+   data, even if it looks like headers. *)
+let no_headers s i =
+  String.length s >= i + 2 && s.[i] = '\r' && s.[i + 1] = '\n'
+
 let parse ~boundary body =
   if not (valid_boundary boundary) then Error "invalid multipart boundary"
   else
@@ -438,6 +447,8 @@ let parse ~boundary body =
     | Some (Some first_kind) ->
         let rec loop acc = function
           | `End -> Ok (List.rev acc)
+          | `Part part_start when no_headers body part_start ->
+              Error missing_disposition
           | `Part part_start -> (
               match find_next_delim body blen ~crlf_delim part_start with
               | None -> Error "closing multipart boundary not found"
@@ -582,6 +593,7 @@ module Parser = struct
         | `Delim (_, kind) ->
             opened kind;
             run t acc)
+    | Head when no_headers s 0 -> fail missing_disposition
     | Head -> (
         match find_sub ~needle:"\r\n\r\n" s t.scanned with
         | Some i when i <= t.max_header_size -> (

@@ -395,3 +395,10 @@ the same, and another part: malformed opening multipart boundary
 text before the first boundary: [a|none]
 such a line in the data: [a|none]
 no part: 
+== multipart, a boundary with spaces, and a part without headers
+"multipart/form-data; boundary=\"a b:c\"": "a b:c"
+"multipart/form-data; boundary=\"a \"": none
+"multipart/form-data; boundary=\" \"": none
+multipart/form-data; boundary="a b:c": true, true
+"--B\r\n\r\ny\r\n--B--\r\n": missing Content-Disposition in part; by piece: missing Content-Disposition in part
+"--B\r\n\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--B--\r\n": missing Content-Disposition in part; by piece: missing Content-Disposition in part

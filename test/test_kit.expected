@@ -372,3 +372,26 @@ GET [Range: bytes=0-9; If-Range: W/"v1"]: all
 == the headers that a proxy passes on
 [Host: a; Content-Length: 3; X-Two: 2]
 [Trailer: x; Accept: */*]
+== multipart, from other clients
+multipart/form-data; boundary===a=b: ==a=b
+multipart/form-data; charset=utf-8; Boundary=a=b; x=y: a=b
+multipart/form-data; boundary="==a=b": ==a=b
+multipart/form-data; x="; boundary=a=b"; boundary=c: c
+multipart/form-data; boundary=a b: none
+multipart/form-data; boundary=: none
+name="a\"b": [a"b|none]
+name="a\"b"; filename="f": [a"b|f]
+name="f"; filename="a\"; name=\"x.txt": [f|a"; name="x.txt]
+name="a\"b"; filename="C:\\f": [a"b|C:\f]
+name="f"; filename="C:\\f": [f|C:\\f]
+name="f"; filename="\\server\x": [f|\\server\x]
+name="f"; filename="dir\": [f|dir\]
+name="dir\"; filename="f": [dir\|f]
+name="dir\"; filename="dir\": [dir\|dir\]
+name=a; filename="b\"c": [a|b"c]
+name="a\"b" x: [a\|none]
+text after the first boundary: malformed opening multipart boundary
+the same, and another part: malformed opening multipart boundary
+text before the first boundary: [a|none]
+such a line in the data: [a|none]
+no part: 

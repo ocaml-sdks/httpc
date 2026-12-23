@@ -56,7 +56,8 @@ val closing : boundary:string -> string
 val boundary_of_content_type : string -> string option
 (** Extracts the [boundary] parameter from a [multipart/*] [Content-Type]
     header value. Returns [None] if the media type is not [multipart/*] or
-    has no valid non-empty boundary. *)
+    has no valid non-empty boundary. A boundary that contains [=] is accepted
+    without the quotes that it should have, since some clients send it so. *)
 
 val parse : boundary:string -> string -> (part list, string) result
 (** Parses a [multipart/form-data] body delimited by [boundary]. Returns
@@ -66,7 +67,15 @@ val parse : boundary:string -> string -> (part list, string) result
     backslash is a character, not an escape, and [%22], [%0D] and [%0A] are
     decoded, but no other escape. A literal [%22] in a name thus reads as
     ['"'], as it does for browsers. [filename*], which RFC 7578 forbids, is
-    ignored. *)
+    ignored.
+
+    Some clients write a quote as a backslash and a quote instead, and a
+    backslash as two. If a part's [Content-Disposition] has such a quote, and is
+    well formed when read so, its values are read so. What browsers write never
+    is.
+
+    Text before the first boundary is ignored, but text after it, on the same
+    line, is an error. *)
 
 (** A parser that takes the body piece by piece, for files too large to hold in
     memory. It accepts the same bodies as {!parse}, except that it limits the

@@ -210,6 +210,30 @@ let check input =
          then abort "Multipart name roundtrip failed for input %S" input
      | _ -> abort "Multipart data roundtrip failed for input %S" input
    with Invalid_argument _ -> ());
+  (* A client that writes quotes and backslashes with a backslash. *)
+  (if not (String.exists (fun c -> c = '%' || c = '\r' || c = '\n') input) then
+     let escaped =
+       String.concat ""
+         (List.map
+            (function
+              | ('"' | '\\') as c -> Printf.sprintf "\\%c" c
+              | c -> String.make 1 c)
+            (List.of_seq (String.to_seq input)))
+     in
+     match
+       Multipart.parse ~boundary:"BOUND"
+         (Printf.sprintf
+            "--BOUND\r\n\
+             Content-Disposition: form-data; name=\"\\\"\"; filename=\"%s\"\r\n\
+             \r\n\
+             v\r\n\
+             --BOUND--\r\n"
+            escaped)
+     with
+     | Ok [ { name = "\""; filename = Some f; data = "v"; _ } ] when f = input
+       ->
+         ()
+     | _ -> abort "Multipart: escaped filename lost for %S" input);
   (* The parser that takes pieces finds the parts that [parse] finds. *)
   (let whole = Multipart.parse ~boundary:"BOUND" input in
    let p =

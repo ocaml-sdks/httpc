@@ -147,8 +147,56 @@ let encode ~boundary parts =
   Buffer.add_string buf (closing ~boundary);
   (content_type ~boundary, Buffer.contents buf)
 
+let skip_ows s i =
+  let len = String.length s in
+  let rec go i =
+    if i < len && (s.[i] = ' ' || s.[i] = '\t') then go (i + 1) else i
+  in
+  go i
+
+(* Where the token at [i] ends. *)
+let token_end s i =
+  let len = String.length s in
+  let rec go i =
+    if i < len && Headers.is_name (String.make 1 s.[i]) then go (i + 1) else i
+  in
+  go i
+
+(* RFC 2045 §5.1 wants quotes around a boundary with a "=", and some clients
+   leave them out: [ct] with them, if the first boundary is so. *)
+let quote_boundary ct =
+  let len = String.length ct in
+  let rec value_end i =
+    let j = token_end ct i in
+    if j < len && ct.[j] = '=' then value_end (j + 1) else j
+  in
+  let rec go i in_quotes =
+    if i >= len then ct
+    else
+      match ct.[i] with
+      | '\\' when in_quotes -> go (i + 2) true
+      | '"' -> go (i + 1) (not in_quotes)
+      | ';' when not in_quotes ->
+          let i = skip_ows ct (i + 1) in
+          let j = i + String.length "boundary=" in
+          if
+            j < len
+            && String.lowercase_ascii (String.sub ct i (j - i)) = "boundary="
+          then
+            let k = value_end j in
+            if k = j then ct
+            else
+              String.sub ct 0 j ^ "\""
+              ^ String.sub ct j (k - j)
+              ^ "\""
+              ^ String.sub ct k (len - k)
+          else go i false
+      | _ -> go (i + 1) in_quotes
+  in
+  go 0 false
+
 let boundary_of_content_type ct =
-  match Media_type.parse ct with
+  match Media_type.parse (quote_boundary ct) with
   | Some mt when mt.typ = "multipart" -> (
       match List.assoc_opt "boundary" mt.params with
       | Some b when valid_boundary b -> Some b
@@ -157,12 +205,7 @@ let boundary_of_content_type ct =
 
 let parse_disp_params v =
   let len = String.length v in
-  let skip_ows i =
-    let rec go i =
-      if i < len && (v.[i] = ' ' || v.[i] = '\t') then go (i + 1) else i
-    in
-    go i
-  in
+  let skip_ows i = skip_ows v i in
   let rec skip_to_semi i =
     if i >= len then len
     else
@@ -226,6 +269,67 @@ let parse_disp_params v =
   in
   List.rev (go [] 0)
 
+(* The same for the clients that write a quote in a value as ["\\\""], and then
+   a backslash as two, such as Go's: [None] if no quote is written so, or if the
+   header is not whole when read so. A browser's backslash is only itself, and
+   it may be the last character of a value: read so, its quote would not end
+   the value, and what follows would not be a parameter. *)
+let parse_escaped_disp_params v =
+  let len = String.length v in
+  let skip i = skip_ows v i in
+  let escaped_quote = ref false in
+  let quoted i =
+    let buf = Buffer.create 16 in
+    let rec go i =
+      if i >= len then None
+      else
+        match v.[i] with
+        | '"' -> Some (Buffer.contents buf, i + 1)
+        | '\\' when i + 1 < len && (v.[i + 1] = '"' || v.[i + 1] = '\\') ->
+            if v.[i + 1] = '"' then escaped_quote := true;
+            Buffer.add_char buf v.[i + 1];
+            go (i + 2)
+        | c ->
+            Buffer.add_char buf c;
+            go (i + 1)
+    in
+    go i
+  in
+  (* At the end of a value, or of the type. *)
+  let rec params acc i =
+    let i = skip i in
+    if i >= len then Some (List.rev acc)
+    else if v.[i] <> ';' then None
+    else
+      let i = skip (i + 1) in
+      if i >= len || v.[i] = ';' then params acc i
+      else
+        let e = token_end v i in
+        let name = String.sub v i (e - i) in
+        if name = "" then None
+        else
+          let i = skip e in
+          if i >= len || v.[i] <> '=' then None
+          else
+            let i = skip (i + 1) in
+            let value =
+              if i < len && v.[i] = '"' then quoted (i + 1)
+              else
+                let stop =
+                  Option.value (String.index_from_opt v i ';') ~default:len
+                in
+                let value = String.trim (String.sub v i (stop - i)) in
+                if String.contains value '"' then None else Some (value, stop)
+            in
+            match value with
+            | None -> None
+            | Some (value, i) ->
+                params ((String.lowercase_ascii name, value) :: acc) i
+  in
+  match params [] (token_end v (skip 0)) with
+  | Some l when !escaped_quote -> Some l
+  | Some _ | None -> None
+
 let parse_part_headers raw =
   let lines =
     let rec split acc i =
@@ -264,7 +368,14 @@ let part_info raw =
       match Headers.get hdrs "content-disposition" with
       | None -> Error "missing Content-Disposition in part"
       | Some cd -> (
-          let params = parse_disp_params cd in
+          let params =
+            match
+              if String.contains cd '\\' then parse_escaped_disp_params cd
+              else None
+            with
+            | Some params -> params
+            | None -> parse_disp_params cd
+          in
           match List.assoc_opt "name" params with
           | None -> Error "missing name in Content-Disposition"
           | Some name ->
@@ -301,6 +412,10 @@ let find_next_delim body blen ~crlf_delim start =
   in
   go start
 
+(* Text after the first boundary, on its line. In a part, such a line is data,
+   but here the part that it was to open would be lost without an error. *)
+let bad_opening = "malformed opening multipart boundary"
+
 let parse ~boundary body =
   if not (valid_boundary boundary) then Error "invalid multipart boundary"
   else
@@ -311,14 +426,16 @@ let parse ~boundary body =
     (* Locate opening delimiter (at start of body or after preamble CRLF). *)
     let first =
       if blen >= delim_len && String.sub body 0 delim_len = delim then
-        match classify_after_delim body blen delim_len with
-        | Some kind -> Some kind
-        | None -> Option.map snd (find_next_delim body blen ~crlf_delim 0)
-      else Option.map snd (find_next_delim body blen ~crlf_delim 0)
+        Some delim_len
+      else
+        Option.map
+          (fun i -> i + String.length crlf_delim)
+          (find_sub ~needle:crlf_delim body 0)
     in
-    match first with
+    match Option.map (classify_after_delim body blen) first with
     | None -> Error "opening multipart boundary not found"
-    | Some first_kind ->
+    | Some None -> Error bad_opening
+    | Some (Some first_kind) ->
         let rec loop acc = function
           | `End -> Ok (List.rev acc)
           | `Part part_start -> (
@@ -453,7 +570,14 @@ module Parser = struct
         t.pending <- "";
         acc
     | Preamble -> (
+        (* Whether a line before [i] starts as a delimiter. *)
+        let bad i =
+          match find_sub ~needle:t.delim s 0 with
+          | Some j -> j < i
+          | None -> false
+        in
         match next_delim t s with
+        | (`More i | `Delim (i, _)) when bad i -> fail bad_opening
         | `More i -> keep i acc
         | `Delim (_, kind) ->
             opened kind;

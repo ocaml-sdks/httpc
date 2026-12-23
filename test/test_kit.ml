@@ -1293,3 +1293,82 @@ let () =
         ("Accept", "*/*");
       ];
     ]
+
+let () =
+  print "== multipart, from other clients";
+  List.iter
+    (fun ct ->
+      print "%s: %s" ct
+        (Option.value (Multipart.boundary_of_content_type ct) ~default:"none"))
+    [
+      "multipart/form-data; boundary===a=b";
+      "multipart/form-data; charset=utf-8; Boundary=a=b; x=y";
+      "multipart/form-data; boundary=\"==a=b\"";
+      "multipart/form-data; x=\"; boundary=a=b\"; boundary=c";
+      "multipart/form-data; boundary=a b";
+      "multipart/form-data; boundary=";
+    ];
+  let whole body =
+    match Multipart.parse ~boundary:"B" body with
+    | Error m -> m
+    | Ok l ->
+        String.concat " "
+          (List.map
+             (fun (p : Multipart.part) ->
+               Printf.sprintf "[%s|%s]" p.name
+                 (Option.value p.filename ~default:"none"))
+             l)
+  in
+  let by_piece body =
+    let p = Multipart.Parser.create ~boundary:"B" () in
+    let rec go i acc =
+      if i = String.length body then
+        match Multipart.Parser.finish p with
+        | Ok () -> String.concat " " (List.rev acc)
+        | Error m -> m
+      else
+        match Multipart.Parser.feed p (String.make 1 body.[i]) with
+        | Error m -> m
+        | Ok l ->
+            go (i + 1)
+              (List.fold_left
+                 (fun acc -> function
+                   | Multipart.Parser.Part { name; filename; _ } ->
+                       Printf.sprintf "[%s|%s]" name
+                         (Option.value filename ~default:"none")
+                       :: acc
+                   | Data _ | Part_end -> acc)
+                 acc l)
+    in
+    go 0 []
+  in
+  let show_body label body =
+    let a = whole body and b = by_piece body in
+    print "%s: %s%s" label a (if a = b then "" else ", but by piece: " ^ b)
+  in
+  List.iter
+    (fun params ->
+      show_body params
+        ("--B\r\nContent-Disposition: form-data; " ^ params
+       ^ "\r\n\r\nv\r\n--B--\r\n"))
+    [
+      {|name="a\"b"|};
+      {|name="a\"b"; filename="f"|};
+      {|name="f"; filename="a\"; name=\"x.txt"|};
+      {|name="a\"b"; filename="C:\\f"|};
+      {|name="f"; filename="C:\\f"|};
+      {|name="f"; filename="\\server\x"|};
+      {|name="f"; filename="dir\"|};
+      {|name="dir\"; filename="f"|};
+      {|name="dir\"; filename="dir\"|};
+      {|name=a; filename="b\"c"|};
+      {|name="a\"b" x|};
+    ];
+  let part = "Content-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n" in
+  show_body "text after the first boundary" ("--Bx\r\n" ^ part ^ "--B--\r\n");
+  show_body "the same, and another part"
+    ("--Bx\r\n" ^ part ^ "--B\r\n" ^ part ^ "--B--\r\n");
+  show_body "text before the first boundary"
+    ("text\r\n--B\r\n" ^ part ^ "--B--\r\n");
+  show_body "such a line in the data" ("--B\r\n" ^ part ^ "--Bx\r\n--B--\r\n");
+  show_body "no part" "--B--\r\n"

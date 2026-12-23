@@ -63,10 +63,10 @@ val context :
 (* For the tests: not for programs, and it may change in any version. *)
 
 val secured :
+  fd:Eio_unix.Fd.t ->
   Eio.Flow.two_way_ty Eio.Resource.t ->
-  Ssl.socket ->
   Eio.Flow.two_way_ty Eio.Resource.t
-(** The flow that the server uses, over eio-ssl's. *)
+(** The flow that the server uses, over eio-ssl's, on the socket [fd]. *)
 
 val write_record : _ Eio.Flow.sink -> Cstruct.t list -> int
 (** As [Httpc_eio_ssl]'s. *)

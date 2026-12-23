@@ -81,6 +81,7 @@ module Runner = struct
     mutable wbuf : Cstruct.t option;
     mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
+    mutable waits : Eio.Cancel.t list; (* See [interruptible]. *)
   }
 
   let set_nodelay flow =
@@ -107,6 +108,7 @@ module Runner = struct
       wbuf = None;
       ended = false;
       closed = false;
+      waits = [];
     }
 
   let message = function
@@ -119,7 +121,7 @@ module Runner = struct
      open meanwhile, even if the socket is closed. Such a TLS as eio-ssl
      waits for the descriptor, and then reads or writes it by its number,
      which would be that of another file by then. The shutdown that comes
-     before the close wakes it. *)
+     before the close wakes it, or [interrupt]. *)
   let hold tcp f =
     match Eio_unix.Resource.fd_opt tcp with
     | None -> f ()
@@ -128,8 +130,33 @@ module Runner = struct
           (fun _ -> f ())
           ~if_closed:(fun () -> failwith "the connection closed")
 
+  (* Whether shutting a socket down wakes what waits for it: not on Windows,
+     where Eio waits with [select]. *)
+  let shutdown_wakes = not Sys.win32
+
+  (* Runs [f], a use of the socket, which [close] interrupts. *)
+  let interruptible s f =
+    if shutdown_wakes then f ()
+    else
+      match
+        Eio.Cancel.sub (fun c ->
+            s.waits <- c :: s.waits;
+            Fun.protect f ~finally:(fun () ->
+                s.waits <- List.filter (fun c' -> c' != c) s.waits))
+      with
+      | v -> v
+      | exception Eio.Cancel.Cancelled _ when s.closed ->
+          Eio.Fiber.check ();
+          failwith "the connection closed"
+
+  let interrupt s =
+    let waits = s.waits in
+    s.waits <- [];
+    List.iter (fun c -> Eio.Cancel.cancel c Exit) waits
+
   let with_flow s f =
-    if s.flow == s.tcp then f s.flow else hold s.tcp (fun () -> f s.flow)
+    interruptible s (fun () ->
+        if s.flow == s.tcp then f s.flow else hold s.tcp (fun () -> f s.flow))
 
   let write_flow s bufs = with_flow s (fun flow -> Eio.Flow.write flow bufs)
 
@@ -270,7 +297,8 @@ module Runner = struct
           let shutdown flow = try Eio.Flow.shutdown flow `All with _ -> () in
           (if s.tcp != s.flow && not s.ended then
              try with_flow s shutdown with _ -> ());
-          shutdown s.tcp))
+          shutdown s.tcp;
+          interrupt s))
 end
 
 module S = Httpd.Server.Make (Runner)

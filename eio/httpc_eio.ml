@@ -134,6 +134,7 @@ module Make_runner (T : TLS) = struct
     mutable wbuf : Cstruct.t option;
     mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
+    mutable waits : Eio.Cancel.t list; (* See [interruptible]. *)
   }
 
   let message = function
@@ -280,6 +281,7 @@ module Make_runner (T : TLS) = struct
       wbuf = None;
       ended = false;
       closed = false;
+      waits = [];
     }
 
   (* For SOCKS5: IPv6 addresses first, then IPv4 ones, resolved concurrently. *)
@@ -298,7 +300,7 @@ module Make_runner (T : TLS) = struct
      open meanwhile, even if the socket is closed. Such a TLS as eio-ssl
      waits for the descriptor, and then reads or writes it by its number,
      which would be that of another file by then. The shutdown that comes
-     before the close wakes it. *)
+     before the close wakes it, or [interrupt]. *)
   let hold tcp f =
     match Eio_unix.Resource.fd_opt tcp with
     | None -> f ()
@@ -307,8 +309,33 @@ module Make_runner (T : TLS) = struct
           (fun _ -> f ())
           ~if_closed:(fun () -> failwith "the connection closed")
 
+  (* Whether shutting a socket down wakes what waits for it: not on Windows,
+     where Eio waits with [select]. *)
+  let shutdown_wakes = not Sys.win32
+
+  (* Runs [f], a use of the socket, which [close] interrupts. *)
+  let interruptible s f =
+    if shutdown_wakes then f ()
+    else
+      match
+        Eio.Cancel.sub (fun c ->
+            s.waits <- c :: s.waits;
+            Fun.protect f ~finally:(fun () ->
+                s.waits <- List.filter (fun c' -> c' != c) s.waits))
+      with
+      | v -> v
+      | exception Eio.Cancel.Cancelled _ when s.closed ->
+          Eio.Fiber.check ();
+          failwith "the connection closed"
+
+  let interrupt s =
+    let waits = s.waits in
+    s.waits <- [];
+    List.iter (fun c -> Eio.Cancel.cancel c Exit) waits
+
   let with_flow s f =
-    if s.flow == s.tcp then f s.flow else hold s.tcp (fun () -> f s.flow)
+    interruptible s (fun () ->
+        if s.flow == s.tcp then f s.flow else hold s.tcp (fun () -> f s.flow))
 
   let write_flow s bufs = with_flow s (fun flow -> Eio.Flow.write flow bufs)
 
@@ -473,16 +500,18 @@ module Make_runner (T : TLS) = struct
               in
               (if s.tcp != s.flow && not s.ended then
                  try with_flow s shutdown with _ -> ());
-              shutdown s.tcp)))
+              shutdown s.tcp;
+              interrupt s)))
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls scope s ~host ~port ~alpn =
     match
-      hold s.tcp (fun () -> T.connect scope.tls ~host ~port ~alpn s.stream)
+      interruptible s (fun () ->
+          hold s.tcp (fun () -> T.connect scope.tls ~host ~port ~alpn s.stream))
     with
     | tls, chosen ->
         if s.closed then failwith "the connection closed"
-        else ({ s with flow = tls; closed = false }, chosen)
+        else ({ s with flow = tls; closed = false; waits = [] }, chosen)
     | exception e ->
         s.closed <- true;
         ignore (Eio.Promise.try_resolve s.release () : bool);

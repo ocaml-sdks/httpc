@@ -252,7 +252,7 @@ let write_record flow bufs =
 module Secured = struct
   type t = {
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
-    ssl : Ssl.socket;
+    fd : Eio_unix.Fd.t;
     mutable ended : bool;
   }
 
@@ -274,14 +274,16 @@ module Secured = struct
     match Eio.Flow.shutdown t.flow cmd with
     | () -> ()
     | exception Ssl.Connection_error Ssl.Error_want_write when cmd = `Send ->
-        Eio_unix.await_writable (Ssl.file_descr_of_socket t.ssl);
+        (* Not [Ssl.file_descr_of_socket]'s, which is no descriptor on
+           Windows. *)
+        Eio_unix.Fd.use_exn "close_notify" t.fd Eio_unix.await_writable;
         shutdown t cmd
 end
 
 let secured =
   let handler = Eio.Flow.Pi.two_way (module Secured) in
-  fun flow ssl : Eio.Flow.two_way_ty Eio.Resource.t ->
-    Eio.Resource.T ({ Secured.flow; ssl; ended = false }, handler)
+  fun ~fd flow : Eio.Flow.two_way_ty Eio.Resource.t ->
+    Eio.Resource.T ({ Secured.flow; fd; ended = false }, handler)
 
 let shutdown_flow flow = try Eio.Flow.shutdown flow `All with _ -> ()
 
@@ -365,7 +367,8 @@ let serve_openssl ?next ?peer t ctx socket =
             | Some protocol ->
                 let sock =
                   Httpd_eio.Runner.of_flow ~clock:t.clock ~tcp
-                    (secured (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl)
+                    (secured ~fd:(Eio_unix.Net.fd stream)
+                       (flow :> Eio.Flow.two_way_ty Eio.Resource.t))
                 in
                 S.serve_tls ~started ?peer ~place t.server ~protocol sock))
 

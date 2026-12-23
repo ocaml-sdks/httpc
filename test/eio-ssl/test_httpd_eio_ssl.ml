@@ -623,9 +623,8 @@ let () =
     in
     let flow = Eio_ssl.accept c in
     let flow =
-      Httpd_eio_ssl.secured
+      Httpd_eio_ssl.secured ~fd:(Eio_unix.Net.fd tcp)
         (flow :> Eio.Flow.two_way_ty Eio.Resource.t)
-        (Eio_ssl.Context.ssl_socket c)
     in
     (tcp, R.of_flow ~clock ~tcp flow, Eio.Promise.await_exn peer)
   in

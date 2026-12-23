@@ -138,6 +138,7 @@ module Checked = struct
   type t = {
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
     ssl : Ssl.socket;
+    fd : Eio_unix.Fd.t;
     mutable heard : bool;
     mutable ended : bool;
   }
@@ -173,14 +174,17 @@ module Checked = struct
     match Eio.Flow.shutdown t.flow cmd with
     | () -> ()
     | exception Ssl.Connection_error Ssl.Error_want_write when cmd = `Send ->
-        Eio_unix.await_writable (Ssl.file_descr_of_socket t.ssl);
+        (* Not [Ssl.file_descr_of_socket]'s, which is no descriptor on
+           Windows. *)
+        Eio_unix.Fd.use_exn "close_notify" t.fd Eio_unix.await_writable;
         shutdown t cmd
 end
 
 let checked =
   let handler = Eio.Flow.Pi.two_way (module Checked) in
-  fun flow ssl : Eio.Flow.two_way_ty Eio.Resource.t ->
-    Eio.Resource.T ({ Checked.flow; ssl; heard = false; ended = false }, handler)
+  fun ~fd flow ssl : Eio.Flow.two_way_ty Eio.Resource.t ->
+    Eio.Resource.T
+      ({ Checked.flow; ssl; fd; heard = false; ended = false }, handler)
 
 module Openssl = struct
   type tag = [ `Generic | `Unix ]
@@ -199,7 +203,9 @@ module Openssl = struct
       if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
       let flow = patiently (fun () -> Eio_ssl.connect c) in
       check_peer ssl;
-      ( checked (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl,
+      ( checked ~fd:(Eio_unix.Net.fd socket)
+          (flow :> Eio.Flow.two_way_ty Eio.Resource.t)
+          ssl,
         Ssl.get_negotiated_alpn_protocol ssl )
     with
     | res -> res

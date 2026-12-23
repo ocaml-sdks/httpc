@@ -101,6 +101,40 @@ jobs:
         with:
           path: site
 
+  # The same packages and tests on macOS.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.4"
+      - run: opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
+      - run: opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./httpc-session.opam ./httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
+      - run: opam exec -- dune build @install
+      - run: opam exec -- dune runtest
+
+  # And on Windows, but for navette-async: Jane Street's core does not
+  # build there.
+  windows:
+    runs-on: windows-latest
+    env:
+      PACKAGES: navette-kit,navette-wire,httpc,httpd,httpc-session,httpd-router,navette-zstd,navette-ws,navette-eio,navette-eio-ssl,navette-lwt,navette-lwt-ssl
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.4"
+      # Strawberry Perl's pkg-config, a Perl script, comes first in PATH
+      # and fails in opam's Cygwin.
+      - run: Remove-Item C:\Strawberry\perl\bin\pkg-config* -Force
+      - run: opam pin add -n --yes eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(Get-Content vendor/EIO_SSL_VERSION)"
+      - run: opam install --yes --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./httpc-session.opam ./httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam
+      # Quoted: in PowerShell, @name is a splat, and expands to nothing.
+      - run: opam exec -- dune build --only-packages $env:PACKAGES '@install'
+      - run: opam exec -- dune build --only-packages $env:PACKAGES '@runtest'
+
   # The API documentation (built by the test job) on GitHub Pages, once
   # the tests have passed on main.
   pages:

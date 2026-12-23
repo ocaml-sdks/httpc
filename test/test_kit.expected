@@ -223,7 +223,7 @@ draft: remaining=12 reset=now+30 exhausted=false
 field, two policies: remaining=0 reset=now+20 exhausted=true
 field, quoted ; and ,: remaining=5 reset=now+1 exhausted=false
 dictionary, the middle drafts: remaining=50 reset=now+30 exhausted=false
-reset in milliseconds: remaining=0 reset=now+6.467e+07 exhausted=true
+reset in milliseconds: remaining=0 reset=now+64670030 exhausted=true
 not decimal: remaining=- reset=- exhausted=false
 none: remaining=- reset=- exhausted=false
 reported: x-ratelimit-limit, anthropic-ratelimit-tokens-remaining, retry-after, x-github-request-id, cf-ray

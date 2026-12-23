@@ -852,10 +852,10 @@ let () =
   let print fmt = Printf.printf (fmt ^^ "\n%!") in
   let now = 1_700_000_000. in
   let show (t : Rate_limit.t) =
-    let f = function Some x -> Printf.sprintf "%g" x | None -> "-" in
+    let f = function Some x -> Printf.sprintf "%.12g" x | None -> "-" in
     Printf.sprintf "remaining=%s reset=%s" (f t.remaining)
       (match t.reset with
-      | Some r -> Printf.sprintf "now+%g" (r -. now)
+      | Some r -> Printf.sprintf "now+%.12g" (r -. now)
       | None -> "-")
   in
   print "== Rate_limit";

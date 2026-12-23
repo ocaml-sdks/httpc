@@ -202,7 +202,10 @@ let () =
     ~show:(fun b ->
       Printf.sprintf "the same bytes back: %b" (String.ends_with ~suffix:sent b));
   print "== a handshake in many segments";
-  through_segments ~size:3 ~meth:`GET ~body:Empty ~path:"/small" ~show:Fun.id;
+  (* Windows sleeps for 15 ms at least, between two segments. *)
+  through_segments
+    ~size:(if Sys.win32 then 15 else 3)
+    ~meth:`GET ~body:Empty ~path:"/small" ~show:Fun.id;
   (* A write that gives up, as a record that leaves in many segments may, goes
      on with the same bytes. *)
   print "== a write that gives up twice";
@@ -572,6 +575,8 @@ let () =
     print "reported: %b, without a busy loop: %b" (!errors > 0) (!errors <= 10);
     let s, p = tcp_socket () in
     Unix.dup2 ~cloexec:true s udp;
+    (* On Windows, the copy is a blocking socket. *)
+    Unix.set_nonblock udp;
     Unix.close s;
     let c = Httpc_eio.create ~sw ~net ~clock () in
     (match

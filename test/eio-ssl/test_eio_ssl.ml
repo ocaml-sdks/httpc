@@ -73,14 +73,18 @@ let ssl_read_all ssl =
 
 let backend = Option.value ~default:"" (Sys.getenv_opt "EIO_BACKEND")
 
-(* On Eio's default backend, and on eio_posix. *)
+(* On Eio's default backend, and on eio_posix. Windows has only one, which
+   runs twice. *)
 let on_backends f =
   List.iter
     (fun (name, b) ->
       print "%s:" name;
       Unix.putenv "EIO_BACKEND" b;
       Eio_main.run f)
-    [ ("the default backend", backend); ("eio_posix", "posix") ];
+    [
+      ("the default backend", backend);
+      ("eio_posix", if Sys.win32 then backend else "posix");
+    ];
   Unix.putenv "EIO_BACKEND" backend
 
 (* A read of a body given up, which closes the connection, and files

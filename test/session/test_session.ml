@@ -47,6 +47,9 @@ let make_client ?(protocols = [ `Http1 ]) () =
       { C.default_config with protocols; cleartext = C.Cleartext_anywhere }
     ()
 
+(* The raw requests have their own ends of lines. *)
+let () = set_binary_mode_out stdout true
+
 let () =
   (* 1. Wire guarantees: exact path/query, header order/case/duplicates,
         explicit Host, and sized stream Content-Length over HTTP/1.1 & HTTP/2. *)

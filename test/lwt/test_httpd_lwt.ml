@@ -730,6 +730,8 @@ let test_accept_errors () =
   print "reported: %b, without a busy loop: %b" (!errors > 0) (!errors <= 10);
   let s, p = tcp_socket () in
   Unix.dup2 ~cloexec:true s udp;
+  (* On Windows, the copy is a blocking socket. *)
+  Unix.set_nonblock udp;
   Unix.close s;
   let c = Httpc_lwt.create () in
   let* () = fetch c (Printf.sprintf "http://127.0.0.1:%d/" p) in

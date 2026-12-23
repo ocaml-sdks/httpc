@@ -557,6 +557,8 @@ let () =
       let s, p = tcp_socket () in
       port := p;
       Unix.dup2 ~cloexec:true s udp;
+      (* On Windows, the copy is a blocking socket. *)
+      Unix.set_nonblock udp;
       Unix.close s;
       get "/");
   print "== a client leaves while the handler waits";

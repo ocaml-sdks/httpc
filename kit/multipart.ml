@@ -461,9 +461,15 @@ module Parser = struct
     | Head -> (
         match find_sub ~needle:"\r\n\r\n" s t.scanned with
         | Some i when i <= t.max_header_size -> (
-            match part_info (String.sub s 0 i) with
-            | Error m -> fail m
-            | Ok (name, filename, content_type) ->
+            (* A delimiter among the headers ends the part, though its line may
+               read as a header: ["--boundary--x: y"]. *)
+            match
+              ( next_delim t (String.sub s 0 (i + 2)),
+                part_info (String.sub s 0 i) )
+            with
+            | `Delim _, _ -> fail "missing blank line in multipart part"
+            | `More _, Error m -> fail m
+            | `More _, Ok (name, filename, content_type) ->
                 t.pending <- from s (i + 2);
                 t.state <- Body { skip = 2 };
                 run t (Part { name; filename; content_type } :: acc))

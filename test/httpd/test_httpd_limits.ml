@@ -1274,3 +1274,49 @@ let () =
       summary (Buffer.contents out);
       print "  connections: %d" (connections c);
       return ())
+
+(* {1 What [on_response] says of streams that are reset} *)
+
+let () =
+  print "== on_response, and streams reset";
+  Vrun.reset ();
+  (* Room for all that the window lets through: only the window holds it back. *)
+  let capacity = !Vrun.pipe_capacity in
+  Vrun.pipe_capacity := 200_000;
+  let server =
+    S.create ()
+      ~on_response:(fun r sent ->
+        print "%s: %d, %d bytes, complete: %b" r.target sent.status sent.bytes
+          sent.complete)
+      (fun r ->
+        return
+          (S.response 200
+             (String
+                (String.make (if r.target = "/large" then 100_000 else 5) 'x'))))
+  in
+  let pipe () : Vrun.pipe =
+    { data = Buffer.create 256; eof = false; gone = false }
+  in
+  let up = pipe () and down = pipe () in
+  Vrun.spawn () (fun () ->
+      S.serve server
+        { server = Server.raw ignore; closed = false; link = Some (up, down) });
+  let c = { up; down; server } in
+  Vrun.run ~max_time:1e6 (fun () ->
+      send c
+        (start ()
+        ^ headers_frame ~end_stream:true ~stream:1 (h2_get ~path:"/large" ()));
+      let* () = sleep 0.1 in
+      ignore (received c : string);
+      print "the client resets the stream, which waits for its window";
+      send c (rst_stream_frame ~stream:1 8);
+      let* () = sleep 0.1 in
+      print "a response before the end of an upload";
+      send c (window_update_frame ~stream:0 100_000l);
+      send c
+        (headers_frame ~end_stream:false ~stream:3 (h2_get ~path:"/early" ()));
+      let* () = sleep 0.1 in
+      print_frames (received c);
+      up.eof <- true;
+      sleep 10.);
+  Vrun.pipe_capacity := capacity

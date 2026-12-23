@@ -374,3 +374,11 @@ at 10.1 s: connections 0
   handlers started: 100, bytes left unread by the server: 0
   RST_STREAM(FLOW_CONTROL_ERROR) x 96
   connections: 1
+== on_response, and streams reset
+the client resets the stream, which waits for its window
+a response before the end of an upload
+/large: 200, 65535 bytes, complete: false
+/early: 200, 5 bytes, complete: true
+  HEADERS 3: 200
+  DATA 3: 5 bytes, the end
+  RST_STREAM 3: NO_ERROR

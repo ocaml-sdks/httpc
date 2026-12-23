@@ -426,6 +426,7 @@ module type S = sig
       (unit -> (string option, error) result io) ->
       t
 
+    val is_empty : t -> bool
     val next : t -> (string option, error) result io
     val next_slice : t -> (slice option, error) result io
     val abort : t -> unit
@@ -617,6 +618,11 @@ module Make (R : RUNNER) = struct
       of_pieces ~final:(Ok None) ~abort:ignore
         ~trailers:(fun () -> [])
         (fun () -> return (Ok None))
+
+    let is_empty b =
+      match b.source with
+      | Wire r -> not (Connection.has_body r)
+      | Pieces _ -> b == empty
 
     let of_string s =
       if s = "" then empty
@@ -2400,7 +2406,12 @@ module Make (R : RUNNER) = struct
       let conn_mode = ref None_ in
       let mode_since = ref started in
       let conn_deadline = ref Float.infinity in
+      (* When to look for the client's end, during a request over HTTP/1.1. It
+         has a timer of its own, which is left to fire: with the other one, it
+         would cancel the long time of an idle connection at each firing, and
+         some event loops keep a cancelled timer until its time comes. *)
       let watch_deadline = ref Float.infinity in
+      let watch_armed = ref false and watch_cancel = ref ignore in
       let write_deadline = ref Float.infinity in
       let write_on_timeout = ref ignore in
       let linger_until = ref None in
@@ -2414,6 +2425,8 @@ module Make (R : RUNNER) = struct
         scheduled_at := Float.infinity;
         conn_deadline := Float.infinity;
         watch_deadline := Float.infinity;
+        !watch_cancel ();
+        watch_cancel := ignore;
         write_deadline := Float.infinity;
         write_on_timeout := ignore;
         conn_mode := None_;
@@ -2458,6 +2471,24 @@ module Make (R : RUNNER) = struct
               if Connection.ended r = None then start_request r;
               start_waiting ()
       in
+      let watch_end_ref = ref ignore in
+      let rec arm_watch d =
+        watch_armed := true;
+        watch_cancel :=
+          R.timer t.scope d (fun () ->
+              watch_armed := false;
+              watch_cancel := ignore;
+              if Float.is_finite !watch_deadline then
+                let left = !watch_deadline -. R.now () in
+                if left > 0. then arm_watch (Float.max 0.001 left)
+                else (
+                  watch_deadline := Float.infinity;
+                  !watch_end_ref ()))
+      in
+      let start_watch () =
+        watch_deadline := R.now () +. watch_after;
+        if not (!watch_armed || !closed) then arm_watch watch_after
+      in
       let c =
         Connection.create ?tls:t.tls ?external_tls ~protocols:config.protocols
           ~max_concurrent:config.max_concurrent_streams
@@ -2470,8 +2501,7 @@ module Make (R : RUNNER) = struct
               ~allowance:config.write_timeout)
           ~on_request:(fun r ->
             requests_seen := !requests_seen + 1;
-            if Connection.request_protocol r = `Http1 then
-              watch_deadline := R.now () +. watch_after;
+            if Connection.request_protocol r = `Http1 then start_watch ();
             if
               !in_flight < max_in_flight
               || Connection.request_protocol r = `Http1
@@ -2482,6 +2512,7 @@ module Make (R : RUNNER) = struct
               Queue.push r waiting))
           ()
       in
+      (watch_end_ref := fun () -> Connection.watch_end c);
       (* The socket closes once the writing is over: a read that waits then
          ends. *)
       let close () =
@@ -2523,8 +2554,7 @@ module Make (R : RUNNER) = struct
         if not !closed then
           let next =
             Float.min
-              (Float.min !write_deadline
-                 (Float.min !conn_deadline !watch_deadline))
+              (Float.min !write_deadline !conn_deadline)
               (Float.min
                  (Deadlines.next read_deadlines)
                  (Deadlines.next window_deadlines))
@@ -2547,9 +2577,6 @@ module Make (R : RUNNER) = struct
           let windows = Deadlines.take_due window_deadlines ~now in
           List.iter (fun f -> f ()) reads;
           List.iter (fun f -> f ()) windows;
-          if now >= !watch_deadline then (
-            watch_deadline := Float.infinity;
-            Connection.watch_end c);
           if not !closed then
             if now >= !write_deadline then (
               let f = !write_on_timeout in
@@ -2658,7 +2685,6 @@ module Make (R : RUNNER) = struct
                        (linger_idle (Connection.protocol c))
                        config.read_timeout));
           ensure_timer ());
-        if !watch_deadline < !scheduled_at then ensure_timer ();
         match mode with
         | (Idle | Initial) when Pool.has_waiters t.pool -> Pool.make_room t.pool
         | _ -> ()

@@ -944,3 +944,19 @@ drained, connections: 0
 17.0 s: f has its place: 1 + 0 = 1
 28.0 s: at the end: 1 + 0 = 1
 28.0 s: closed: 0 + 0 = 0
+== the timers of a busy connection
+long timers in 5 s: 1
+timers left: 0
+== Body.is_empty
+HTTP/1.1
+  /get: empty: true, then true, 0 bytes
+  /length-0: empty: true, then true, 0 bytes
+  /length-3: empty: false, then false, 3 bytes
+  /no-chunk: empty: false, then false, 0 bytes
+HTTP/2, the end with the headers, then with DATA
+  /: empty: true, then true, 0 bytes
+  /: empty: false, then false, 0 bytes
+empty: true
+of_string, nothing: true
+of_string: false
+of_stream: false

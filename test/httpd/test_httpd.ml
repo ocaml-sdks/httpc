@@ -4778,3 +4778,88 @@ let () =
   S.close s1;
   Vrun.settle ();
   state "closed"
+
+(* A busy connection leaves its long timer alone: some event loops keep a
+   cancelled one until its time comes. *)
+let () =
+  print "== the timers of a busy connection";
+  Vrun.reset ();
+  let server = S.create () (fun _ -> return (S.response 200 Empty)) in
+  let s, up = raw_connect server in
+  ignore (s : Vrun.socket);
+  let long () =
+    List.filter_map
+      (fun (at, id, _) -> if at -. Vrun.now () > 1. then Some id else None)
+      !Vrun.timers
+  in
+  Vrun.run (fun () ->
+      let ids = Hashtbl.create 10 in
+      let rec go n =
+        if n = 0 then return ()
+        else (
+          Buffer.add_string up.data "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+          let* () = sleep 0.01 in
+          List.iter (fun id -> Hashtbl.replace ids id ()) (long ());
+          go (n - 1))
+      in
+      let* () = go 500 in
+      print "long timers in 5 s: %d" (Hashtbl.length ids);
+      up.eof <- true;
+      sleep 10.);
+  S.close server;
+  Vrun.settle ();
+  print "timers left: %d" (List.length !Vrun.timers)
+
+(* Requests with a body, and without. *)
+let () =
+  let handler (r : S.request) =
+    let before = S.Body.is_empty r.body in
+    let* b = S.Body.to_string r.body in
+    print "  %s: empty: %b, then %b, %s" r.target before
+      (S.Body.is_empty r.body)
+      (match b with
+      | Ok s -> Printf.sprintf "%d bytes" (String.length s)
+      | Error e -> Httpd.Server.error_to_string e);
+    return (S.response 200 Empty)
+  in
+  print "== Body.is_empty";
+  Vrun.reset ();
+  let server = S.create () handler in
+  let ask data =
+    let s, up = raw_connect server in
+    let* () = Vrun.write s [ data ] in
+    let* () = sleep 1. in
+    up.eof <- true;
+    sleep 1.
+  in
+  let post path rest =
+    Printf.sprintf "POST /%s HTTP/1.1\r\nHost: a\r\n%s" path rest
+  in
+  let h2 frames =
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ^ "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+    ^ frames
+  in
+  Vrun.run (fun () ->
+      print "HTTP/1.1";
+      let* () = ask "GET /get HTTP/1.1\r\nHost: a\r\n\r\n" in
+      let* () = ask (post "length-0" "Content-Length: 0\r\n\r\n") in
+      let* () = ask (post "length-3" "Content-Length: 3\r\n\r\nabc") in
+      let* () =
+        ask (post "no-chunk" "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      in
+      print "HTTP/2, the end with the headers, then with DATA";
+      let* () = ask (h2 "\x00\x00\x03\x01\x05\x00\x00\x00\x01\x82\x84\x86") in
+      let* () =
+        ask
+          (h2
+             ("\x00\x00\x03\x01\x04\x00\x00\x00\x01\x82\x84\x86"
+            ^ "\x00\x00\x00\x00\x01\x00\x00\x00\x01"))
+      in
+      return ());
+  let show name b = print "%s: %b" name (S.Body.is_empty b) in
+  show "empty" S.Body.empty;
+  show "of_string, nothing" (S.Body.of_string "");
+  show "of_string" (S.Body.of_string "a");
+  show "of_stream" (S.Body.of_stream (fun () -> return (Ok None)));
+  S.close server;
+  Vrun.settle ()

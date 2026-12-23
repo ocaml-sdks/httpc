@@ -358,7 +358,18 @@ let check_response p ~status ~headers body =
      match Hashtbl.find_opt reports p.id with
      | None -> violation "request %d: not reported" p.id
      | Some { status = status'; bytes; complete } ->
-         if status' <> status || bytes <> String.length body || not complete
+         (* The server may stop between the last byte and the stream's end. *)
+         let end_not_seen = !stopping && p.shape = Pieces_of_length in
+         (* Or have ended the request before the handler's response. *)
+         let ended_before =
+           (Hashtbl.find conns p.conn).h2 && status = 500 && body = ""
+           && bytes = 0 && not complete
+         in
+         if
+           (not ended_before)
+           && (status' <> status
+              || bytes <> String.length body
+              || not (complete || end_not_seen))
          then
            violation "request %d: %d, %d bytes, reported as %d, %d, %b" p.id
              status (String.length body) status' bytes complete);

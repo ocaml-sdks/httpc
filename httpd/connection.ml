@@ -601,6 +601,7 @@ let watch r k =
 
 let finished r = r.finished
 let responded r = r.responded
+let has_body r = r.has_body
 let version r = r.version
 let client_ended r = r.conn.eof
 let meth r = r.meth
@@ -1643,7 +1644,7 @@ let request_of_h2 t q =
       on_sent = None;
       h1_0 = false;
       must_close = false;
-      has_body = false;
+      has_body = not (H2.Body.Reader.is_closed (H2.Reqd.request_body q));
       reader = R2 (H2.Reqd.request_body q);
       continued = false;
       no_drain = false;

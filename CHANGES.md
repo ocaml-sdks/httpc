@@ -107,6 +107,7 @@ extend them.
   middleware leaves data for the handler.
 - `request` and `Body.of_stream` make requests and bodies, to test a
   handler without a server, or to replace a request's body.
+- `Body.is_empty` says that a request came without a body.
 - `push_stream` is a body whose pieces the program pushes, for
   Server-Sent Events: each write says whether the piece was sent.
 - `watch_client` tells a handler that the client has left while it waits,

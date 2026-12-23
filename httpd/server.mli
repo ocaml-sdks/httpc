@@ -409,6 +409,10 @@ type refusal =
 
 type sent = {
   status : int;
+      (** That of the handler's response, or 500 if it failed. If the request had
+          ended before the response, as when a read of its body timed out, the
+          response did not go, and [complete] is [false]: over HTTP/2, the
+          client got a 500 or a reset instead. *)
   bytes : int;
       (** The bytes of the body that the system took, compressed if the server
           compressed them. Neither the headers nor what HTTP adds around the
@@ -416,7 +420,9 @@ type sent = {
           missing from the count. *)
   complete : bool;
       (** Whether all of the response went. It can still be lost on its way:
-          only an answer of the client's could tell. *)
+          only an answer of the client's could tell. For a stream, it is [false]
+          until the stream has said that it is over, even if all the bytes of
+          its length went. *)
 }
 (** What became of a response. *)
 
@@ -588,6 +594,14 @@ module type S = sig
         ]} *)
 
     (** {2 Reading a body} *)
+
+    val is_empty : t -> bool
+    (** Whether the request came without a body, for a proxy that must not send
+        one in its place, for instance. It does not wait, and reading the body
+        does not change it. [false] does not say that there is something to read:
+        over HTTP/2, or with chunks, a client can start a body and send nothing
+        in it. A body made by {!of_stream} is never empty in this sense, and one
+        made by {!of_string} is if the string is. *)
 
     val next : t -> (string option, error) result io
     (** The next piece of the body, or [None] at its end. The connection

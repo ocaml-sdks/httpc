@@ -1176,12 +1176,30 @@ next request, each read of a request's body, each write. With OpenSSL,
 the driver does the handshake, and tells the server when it started, so
 that the handshake and the first head share their time. These limits are
 for each step: a client that reads a few bytes now and then keeps a
-response going for long, and `server.mli` says what is left to a proxy
-in front, or to the handler. The server takes at most `max_connections`
-connections at once. Over HTTP/2, token buckets bound the resets and the
+response going for long, unless `min_data_rate` sets a least speed, and
+`server.mli` says what is left to a proxy in front, or to the handler.
+Only the time spent waiting for the client counts, against an allowance
+that never goes over the timeout, so that a fast start does not pay for
+hours of trickle. A large response is written 64 KiB at a time, so that
+`write_timeout` is not for the whole of it. Over HTTP/2, token buckets bound the resets and the
 control frames that a connection may send, as in the "rapid reset" and
 flood attacks; a client that goes over gets a GOAWAY with
 ENHANCE_YOUR_CALM, and is disconnected.
+
+The server takes at most `max_connections` connections at once. A
+driver holds the next one, already accepted, until there is room
+(`wait_for_room`), and the others wait in the system's queue: a client
+that waits a little is better off than one that is turned away.
+Meanwhile, the server closes the oldest connection that waits for a
+request. It is only done when another connection wants the place, and
+spares those that have waited for less than a second: under load, those
+that have just been let in would go first otherwise, before their
+request is read. The handshakes of OpenSSL, which the drivers do, count
+too, and can be stopped in the same way.
+
+`set_config` replaces the configuration, but each connection keeps the
+one it started with, except for `max_connections`: the timers of a
+connection are in queues that rely on equal durations.
 
 The server also limits the work and the memory that a client can cost:
 

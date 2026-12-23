@@ -168,17 +168,17 @@
     write, and over HTTP/2 it starts again each time the client accepts more of
     the response. A client that accepts a few kilobytes every half minute can
     keep a large response in progress for days, with its connection and
-    everything that the handler holds for it. The server has no minimum speed,
-    and no limit on the total time of a response. If you need one, end the
-    stream from the handler after some time.
+    everything that the handler holds for it. [min_data_rate] sets a least
+    speed, which is off by default. There is no limit on the total time of a
+    response. If you need one, end the stream from the handler after some time.
 
     [max_connections] limits the total number of connections, but one client can
     take them all. A connection that sends nothing stays open for
-    [header_timeout], 10 seconds by default. So a client that opens a hundred
-    connections a second and sends nothing can occupy the 1024 connections that
-    a server accepts by default, and the server then closes the connections of
-    other clients as they arrive. If your server is open to the Internet, put a
-    proxy in front of it, or limit the number of connections from each address.
+    [header_timeout], 10 seconds by default, unless the server needs its place
+    for another (see [max_connections]). But a client that keeps enough requests
+    in progress leaves no room for the others. If your server is open to the
+    Internet, put a proxy in front of it, or limit the number of connections
+    from each address.
 
     {1 How connections close}
 
@@ -264,8 +264,15 @@ type config = {
           was reading then waits again. If [read_timeout] is [infinity], the
           server does not end these requests. *)
   max_connections : int;
-      (** The most connections open at once, 1024 by default. The server closes
-          any further connection as soon as it accepts it. *)
+      (** The most connections open at once, 1024 by default. Past that, the
+          [listen] function of the drivers stops accepting: it holds one more
+          connection, and the others wait in the system's queue. To make room,
+          the server closes the connection that has waited for a request for the
+          longest, among those that have waited for one second or more, or whose
+          TLS handshake has lasted as long. If all are busy, the new ones wait.
+
+          [serve], which gets a connection that the program accepted, closes it
+          at once if there is no room. *)
   header_timeout : float;
       (** Seconds that a client has to complete the TLS handshake and send the
           headers of its first request, together. For the next requests, this is
@@ -283,11 +290,30 @@ type config = {
           response is complete, before it closes the connection. 30 by default.
           [infinity] turns the limit off. *)
   write_timeout : float;
-      (** Seconds that each write to a client's socket may take. After that, the
+      (** Seconds that each write to a client's socket may take, for 64 KiB at
+          most: a large response is written in several times. After that, the
           connection fails. Over HTTP/2, this is also how long a response may
           wait until the client accepts more data. The time starts again
           whenever the client accepts some, and when it runs out, the stream is
           reset. 30 by default. [infinity] turns the limit off. *)
+  min_data_rate : int;
+      (** The least speed of a client, in bytes per second, for the bodies of
+          requests and for responses. [0] by default, which sets no limit.
+
+          Only the time that the server waits for the client counts: a handler,
+          or the stream of a response, may take as long as it wants. A client
+          has an allowance, which is [read_timeout] for the body of a request,
+          and [write_timeout] for what it receives. It goes down as the server
+          waits, and up, to its first value at most, by one second for each
+          [min_data_rate] bytes that go through. Once it is used up, the request
+          ends as if the timeout had passed. This is checked as bytes come or
+          go, so a client can last for one more timeout. If a timeout is
+          [infinity], there is no limit on that side.
+
+          A client that sends or accepts a few bytes at a time, just before each
+          timeout, can hold its request for days otherwise. But a body that is
+          slow on purpose, such as the messages of a gRPC stream, counts as
+          slow too. *)
   tls_proxy : tls_proxy;
       (** Whether a proxy in front of the server runs TLS with the clients.
           [No_tls_proxy] by default. If there is one, clients must not be able
@@ -825,7 +851,26 @@ module type S = sig
       there is one. It leaves out the query, which may hold secrets. *)
 
   val connections : t -> int
-  (** The connections being served. *)
+  (** The connections being served, or in their TLS handshake. *)
+
+  val config : t -> config
+  (** The server's configuration. *)
+
+  val set_config : t -> config -> unit
+  (** Changes the configuration of a running server, for instance when the
+      program reloads its settings:
+
+      {[
+        S.set_config server { (S.config server) with read_timeout = 10. }
+      ]}
+
+      [max_connections] applies at once: if it goes down, the connections in
+      excess stay, and no other is accepted until there is room. The rest
+      applies to the connections accepted from now on: those that are open keep
+      the settings that they started with. With OpenSSL, the protocols offered
+      to the clients are those of the context, which this does not change.
+
+      Raises [Invalid_argument] as [create] does. *)
 
   val drain : ?timeout:float -> t -> unit io
   (** Stops the server, but lets the requests in progress finish. The server
@@ -920,16 +965,39 @@ module Make (R : RUNNER) : sig
       - [stream_window] or [connection_window] is smaller than 65535 or larger
         than [Int32.max_int];
       - [max_connections] is smaller than 1;
-      - a timeout is [nan], zero or negative. *)
+      - a timeout is [nan], zero or negative;
+      - [min_data_rate] is negative. *)
 
   val serve : ?peer:Unix.sockaddr -> t -> R.socket -> unit R.io
   (** Serves a connection that the driver accepted, until it closes, then closes
-      the socket. It never fails. [peer] is the address given to the handler. *)
+      the socket. It never fails. [peer] is the address given to the handler. If
+      the server has [max_connections] connections, the socket is closed at once:
+      call {!wait_for_room} first. *)
+
+  val wait_for_room : t -> unit R.io
+  (** Waits until the server has less than [max_connections] connections, or
+      {!S.drain} or {!S.close} is called. The server closes unused connections
+      to make room. A driver's [listen] calls it for each connection that it has
+      accepted, before {!serve}, and accepts the next one after that. *)
+
+  type handshake
+  (** A connection whose TLS handshake the driver is doing. It counts in
+      {!S.connections}. *)
+
+  val start_handshake : t -> stop:(unit -> unit) -> handshake
+  (** Counts a connection. The server calls [stop] if it needs its place for
+      another: the driver should then end the handshake, and close the
+      connection. *)
+
+  val end_handshake : t -> handshake -> unit
+  (** Says that the connection has closed. Does nothing if it was given to
+      {!serve_tls}, or the second time. *)
 
   val serve_tls :
     ?started:float ->
     ?peer:Unix.sockaddr ->
     ?client_certificate:X509.Certificate.t ->
+    ?handshake:handshake ->
     t ->
     protocol:protocol ->
     R.socket ->
@@ -943,6 +1011,8 @@ module Make (R : RUNNER) : sig
       [header_timeout], as they do with ocaml-tls. The driver must also apply
       [header_timeout] to the handshake itself. Without [started], the headers
       have all of [header_timeout].
+
+      With [handshake], the connection takes its place in the count.
 
       Raises [Invalid_argument] if [t] was created with [~tls], or if
       [protocol] is not in [config.protocols]. *)

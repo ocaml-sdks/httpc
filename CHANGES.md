@@ -79,6 +79,10 @@ extend them.
   headers, the handlers that run at once, the unread bodies kept in
   memory, the output that waits, and the rate of HTTP/2 resets and
   control frames. `Body.set_limit` limits the size of a body.
+  `min_data_rate` sets a least speed for clients.
+- Past `max_connections`, `listen` lets new connections wait, and the
+  server closes the unused one that is the oldest to make room.
+- `set_config` changes the configuration of a running server.
 - One time limit for the TLS handshake and the headers of the first
   request together, and others for the next steps.
 - Requests whose method, target or host is not valid get a 400.

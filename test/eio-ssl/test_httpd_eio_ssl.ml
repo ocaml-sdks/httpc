@@ -399,8 +399,8 @@ let () =
             Httpc_eio_ssl.send c `GET
               (Printf.sprintf "https://127.0.0.1:%d/excess" port)
           with
-          | Error _ -> print "excess rejected"
-          | Ok _ -> print "excess unexpectedly succeeded");
+          | Error _ -> print "failed"
+          | Ok _ -> print "the handshake that went nowhere gave its place");
       wait_conns ~clock server 0;
       fetch c (Printf.sprintf "https://127.0.0.1:%d/after" port);
       Httpc_eio_ssl.close c);

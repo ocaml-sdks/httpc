@@ -284,6 +284,8 @@ let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
     meth target
 
 let connections t = S.connections t.server
+let config t = S.config t.server
+let set_config t config = S.set_config t.server config
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
@@ -383,9 +385,15 @@ let listen t sock =
                   if !stopped || t.closed || t.draining then (
                     close_fd fd;
                     Lwt.return ())
-                  else (
-                    Lwt.async (fun () -> serve ~peer t fd);
-                    loop ())
+                  else
+                    (* The next one once this one has its place. *)
+                    let admitted, admit = Lwt.task () in
+                    Lwt.async (fun () ->
+                        Lwt.bind (S.wait_for_room t.server) (fun () ->
+                            let served = serve ~peer t fd in
+                            Lwt.wakeup_later admit ();
+                            served));
+                    Lwt.bind admitted loop
               | `Again -> loop ()
               | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop
               | `Stop -> Lwt.return ())

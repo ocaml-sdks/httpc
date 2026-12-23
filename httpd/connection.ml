@@ -79,6 +79,26 @@ type pass = {
   mutable closed : bool;
 }
 
+(* The least speed of a client, over the time that the server waits for it: an
+   allowance of [allowance] seconds, which goes down as the server waits, and up
+   with the bytes that go through, [rate] of them for a second. It never goes
+   over [allowance], so that a client cannot earn hours with a fast start. *)
+module Pace = struct
+  type t = { rate : float; allowance : float; mutable left : float }
+
+  (* [None] without a limit: with no timeout, there is no allowance either. *)
+  let create ~rate ~allowance =
+    if rate > 0 && Float.is_finite allowance then
+      Some { rate = float_of_int rate; allowance; left = allowance }
+    else None
+
+  (* Whether the client keeps up. *)
+  let account p ~waited ~bytes =
+    p.left <-
+      Float.min p.allowance (p.left -. waited +. (float_of_int bytes /. p.rate));
+    p.left >= 0.
+end
+
 (* Why a request or a connection ended early. *)
 type why = [ `Timeout | `Closed of string ]
 
@@ -127,6 +147,13 @@ type request = {
   mutable held_back : int;
   mutable overdue : bool;
   mutable stop_deadline : unit -> unit;
+  (* HTTP/2, with a least speed: the bytes of the response's body so far, those
+     that had gone when the writer was last idle, and since when the client's
+     window holds some back. *)
+  pace : Pace.t option;
+  mutable written : int;
+  mutable gone : int;
+  mutable held_since : float option;
   mutable in_active : bool;
   mutable prev_active : request option;
   mutable next_active : request option;
@@ -143,6 +170,7 @@ and t = {
   ctrl_bucket : bucket;
   on_request : request -> unit;
   on_refused : refusal -> unit;
+  new_pace : unit -> Pace.t option; (* for each response, over HTTP/2 *)
   mutable protocol : protocol option;
   mutable codec : codec option;
   mutable pass : pass option;
@@ -912,6 +940,7 @@ let respond_string r ~status ~headers body =
             H2.Body.Writer.close w
           else (
             H2.Reqd.respond_with_string q resp body;
+            r.written <- String.length body;
             if body <> "" then track r)
         with Failure _ -> ()));
     r.conn.writer_at_yield <- false;
@@ -1079,6 +1108,7 @@ let write_substring r s ~off ~len =
       else H.Body.Writer.write_string w ~off ~len s
   | W2 w ->
       r.conn.writer_at_yield <- false;
+      r.written <- r.written + len;
       H2.Body.Writer.write_string w ~off ~len s
   | W_pass -> (
       match r.conn.pass with
@@ -1100,6 +1130,7 @@ let write r s =
       H.Body.Writer.write_string w s
   | W2 w ->
       r.conn.writer_at_yield <- false;
+      r.written <- r.written + String.length s;
       H2.Body.Writer.write_string w s
   | W_pass -> (
       match r.conn.pass with
@@ -1415,6 +1446,10 @@ let request_of_h1 t q =
       headers;
       expect = parse_expect headers;
       version = (req.version.major, req.version.minor);
+      pace = None;
+      written = 0;
+      gone = 0;
+      held_since = None;
       h1_0;
       must_close = String.equal meth "CONNECT" || has_both_lengths headers;
       has_body = not (H.Body.Reader.is_closed b);
@@ -1520,6 +1555,10 @@ let request_of_h2 t q =
       headers;
       expect = parse_expect headers;
       version = (2, 0);
+      pace = t.new_pace ();
+      written = 0;
+      gone = 0;
+      held_since = None;
       h1_0 = false;
       must_close = false;
       has_body = false;
@@ -2260,6 +2299,21 @@ let write_done t =
    stops it. A response whose time has passed is aborted the next time that
    the writer is idle, as its bytes may only wait for their turn. Whether it
    aborted one: the writer then has more to write. *)
+let keeps_up t r n =
+  match r.pace with
+  | None -> true
+  | Some pace ->
+      let now = t.now () in
+      let waited =
+        match r.held_since with Some since -> now -. since | None -> 0.
+      in
+      let gone = r.written - n in
+      let bytes = gone - r.gone in
+      r.gone <- gone;
+      r.held_since <- (if n > 0 then Some now else None);
+      (* A client that has taken everything is left alone. *)
+      Pace.account pace ~waited ~bytes || n = 0
+
 let check_unsent t ~start =
   let gave_up = ref false in
   let check r =
@@ -2268,7 +2322,9 @@ let check_unsent t ~start =
       | Q2 q when r.ended = None -> H2.Reqd.pending_response_bytes q
       | Q1 _ | Q2 _ -> 0
     in
-    let late = n > 0 && n >= r.held_back && r.overdue in
+    let late =
+      (n > 0 && n >= r.held_back && r.overdue) || not (keeps_up t r n)
+    in
     if late then (
       gave_up := true;
       abort ~reason:`Timeout r)
@@ -2299,6 +2355,16 @@ let check_unsent t ~start =
 
 let has_unsent t = t.unsent <> []
 
+(* Nothing of a request has come, or of what follows the last one, and nothing
+   waits to be written. *)
+let is_quiet t =
+  t.plen = 0 && writer_idle t
+  && (not (has_unsent t))
+  && (match t.tap with
+    | Some tap -> not (H2_tap.in_progress tap)
+    | None -> true)
+  && not (is_closing t)
+
 let write_failed t why =
   if t.failure = None && not (is_closed t) then t.failure <- Some why;
   end_requests t;
@@ -2328,7 +2394,7 @@ let on_writable t k =
 let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
     ?(max_concurrent = 100) ?(window = 1024 * 1024)
     ?(connection_window = 4 * 1024 * 1024) ?(now = fun () -> 0.)
-    ?(on_refused = ignore) ~on_request () =
+    ?(on_refused = ignore) ?(new_pace = fun () -> None) ~on_request () =
   if tls <> None && external_tls <> None then
     invalid_arg "Httpd.Connection.create: both tls and external_tls";
   if protocols = [] then invalid_arg "Httpd.Connection.create: no protocol";
@@ -2374,6 +2440,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       ctrl_bucket = make_bucket ~now ~burst:100. ~rate:20.;
       on_request;
       on_refused;
+      new_pace;
       protocol = None;
       codec = None;
       pass = None;

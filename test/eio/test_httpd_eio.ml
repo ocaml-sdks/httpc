@@ -349,13 +349,18 @@ let () =
           Eio.Promise.resolve set_p1 ());
       Eio.Promise.await held;
       print "while held: conns=%d" (Httpd_eio.connections server);
-      (match Httpc_eio.send c2 `GET (url "/excess") with
-      | Error _ -> print "excess rejected"
-      | Ok _ -> print "excess unexpectedly succeeded");
+      let p2 =
+        Eio.Fiber.fork_promise ~sw (fun () -> fetch c2 (url "/excess"))
+      in
+      Eio.Time.sleep clock 0.1;
+      print "the other waits: %b, conns=%d"
+        (not (Eio.Promise.is_resolved p2))
+        (Httpd_eio.connections server);
       Eio.Promise.resolve set_rel ();
       Eio.Promise.await p1_done;
+      (* The first connection, now idle, is closed for the other. *)
+      Eio.Promise.await_exn p2;
       Httpc_eio.close c1;
-      wait_conns_zero ~clock server;
       fetch c2 (url "/after");
       Httpc_eio.close c2);
   let test_upgrade ~label ?tls scheme =

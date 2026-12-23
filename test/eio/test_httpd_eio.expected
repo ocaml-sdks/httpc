@@ -47,8 +47,9 @@ write_timeout closed: conns=0
 listen stopped
 == max_connections
 while held: conns=1
-excess rejected
+the other waits: true, conns=1
 200 http1 https=false held
+200 http1 https=false /excess
 200 http1 https=false /after
 listen stopped
 == upgrade ws:// (cleartext)

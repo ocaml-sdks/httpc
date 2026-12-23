@@ -143,13 +143,11 @@ module Io = S.Io
 
 type t = {
   server : S.t;
-  config : Httpd.Server.config;
   ssl : Ssl.context option;
   on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   on_refused : Unix.sockaddr option -> Httpd.Server.refusal -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
-  mutable handshaking : int;
   mutable draining : bool;
   mutable closed : bool;
 }
@@ -161,7 +159,9 @@ let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
     ?server:(Option.map (fun t -> t.server) server)
     meth target
 
-let connections t = S.connections t.server + t.handshaking
+let connections t = S.connections t.server
+let config t = S.config t.server
+let set_config t config = S.set_config t.server config
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
@@ -222,13 +222,11 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
   let server = S.create ?tls ~config ~on_error ~on_refused () handler in
   {
     server;
-    config;
     ssl = context;
     on_error;
     on_refused;
     stops = [];
     next_stop = 0;
-    handshaking = 0;
     draining = false;
     closed = false;
   }
@@ -354,11 +352,11 @@ let ssl_flow fd ssl =
   }
 
 let serve_openssl ?peer t ctx fd =
-  if t.closed || t.draining || connections t >= t.config.max_connections then (
+  if t.closed || t.draining || connections t >= (config t).max_connections then (
     close_fd fd;
     Lwt.return ())
-  else (
-    t.handshaking <- t.handshaking + 1;
+  else
+    let header_timeout = (config t).header_timeout in
     let stopped = ref false and cancel_hs = ref ignore in
     let stop () =
       if not !stopped then (
@@ -368,11 +366,12 @@ let serve_openssl ?peer t ctx fd =
         !cancel_hs ())
     in
     let unregister = register_stop t stop in
+    let handshake = S.start_handshake t.server ~stop in
     (* The handshake and the first request's head share [header_timeout]. *)
     let started = Httpd_lwt.Runner.now () in
     let timeout_p =
-      if Float.is_finite t.config.header_timeout then (
-        let p = Lwt_unix.sleep t.config.header_timeout in
+      if Float.is_finite header_timeout then (
+        let p = Lwt_unix.sleep header_timeout in
         Lwt.on_success p stop;
         Some p)
       else None
@@ -406,38 +405,45 @@ let serve_openssl ?peer t ctx fd =
           Option.iter Lwt.cancel timeout_p;
           cancel_hs := ignore;
           unregister ();
-          t.handshaking <- t.handshaking - 1;
           Lwt.return ())
     in
-    Lwt.bind hs (function
-      | None ->
-          (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
-           with Unix.Unix_error _ -> ());
-          close_fd fd;
-          Lwt.return ()
-      | Some (_s, ssl) -> (
-          if t.closed || t.draining then (
-            (try ignore (Ssl.close_notify ssl : bool)
-             with _ -> drain_errors ());
-            (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
-             with Unix.Unix_error _ -> ());
-            close_fd fd;
-            Lwt.return ())
-          else
-            match negotiated_protocol t.config.protocols ssl with
-            | None ->
-                refused t ~peer
-                  "TLS: the client did not negotiate a protocol that the \
-                   server speaks";
+    Lwt.finalize
+      (fun () ->
+        Lwt.bind hs (function
+          | None ->
+              (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+               with Unix.Unix_error _ -> ());
+              close_fd fd;
+              Lwt.return ()
+          | Some (_s, ssl) -> (
+              if t.closed || t.draining then (
                 (try ignore (Ssl.close_notify ssl : bool)
                  with _ -> drain_errors ());
                 (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
                  with Unix.Unix_error _ -> ());
                 close_fd fd;
-                Lwt.return ()
-            | Some protocol ->
-                let sock = Httpd_lwt.Runner.of_fd ~flow:(ssl_flow fd ssl) fd in
-                S.serve_tls ~started ?peer t.server ~protocol sock)))
+                Lwt.return ())
+              else
+                match negotiated_protocol (config t).protocols ssl with
+                | None ->
+                    refused t ~peer
+                      "TLS: the client did not negotiate a protocol that the \
+                       server speaks";
+                    (try ignore (Ssl.close_notify ssl : bool)
+                     with _ -> drain_errors ());
+                    (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
+                     with Unix.Unix_error _ -> ());
+                    close_fd fd;
+                    Lwt.return ()
+                | Some protocol ->
+                    let sock =
+                      Httpd_lwt.Runner.of_fd ~flow:(ssl_flow fd ssl) fd
+                    in
+                    S.serve_tls ~started ?peer ~handshake t.server ~protocol
+                      sock)))
+      (fun () ->
+        S.end_handshake t.server handshake;
+        Lwt.return ())
 
 let serve ?peer t fd =
   if t.closed || t.draining then (
@@ -472,9 +478,15 @@ let listen t sock =
                   if !stopped || t.closed || t.draining then (
                     close_fd fd;
                     Lwt.return ())
-                  else (
-                    Lwt.async (fun () -> serve ~peer t fd);
-                    loop ())
+                  else
+                    (* The next one once this one has its place. *)
+                    let admitted, admit = Lwt.task () in
+                    Lwt.async (fun () ->
+                        Lwt.bind (S.wait_for_room t.server) (fun () ->
+                            let served = serve ~peer t fd in
+                            Lwt.wakeup_later admit ();
+                            served));
+                    Lwt.bind admitted loop
               | `Again -> loop ()
               | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop
               | `Stop -> Lwt.return ())

@@ -300,8 +300,8 @@ let main ca_file cert_file key_file =
             (Printf.sprintf "https://127.0.0.1:%d/excess" port)
         in
         (match r with
-        | Error _ -> print "excess rejected"
-        | Ok _ -> print "excess unexpectedly succeeded");
+        | Error _ -> print "failed"
+        | Ok _ -> print "the handshake that went nowhere gave its place");
         let* () = Lwt_unix.close fd in
         let* () = wait_conns server 0 100 in
         let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/after" port) in

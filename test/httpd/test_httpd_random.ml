@@ -1180,6 +1180,7 @@ let run_seed seed =
       idle_timeout = seconds ();
       read_timeout = seconds ();
       write_timeout = seconds ();
+      min_data_rate = pick [ 0; 0; 1; 100; 10_000 ];
     };
   let cfg = !config in
   trace
@@ -1198,6 +1199,8 @@ let run_seed seed =
       stopped_reading = true;
     };
   let flood = chance 0.03 in
+  (* As a driver's [listen] does: connections wait for room. *)
+  let waits = (not flood) && chance 0.5 in
   let server =
     S.create ~config:cfg
       ~on_error:(fun _ e _ -> trace "on_error: %s" (Printexc.to_string e))
@@ -1248,7 +1251,9 @@ let run_seed seed =
     and ours : Vrun.socket =
       { server = placeholder; closed = false; link = Some (down, up) }
     in
-    let refused = !stopping || S.connections server >= cfg.max_connections in
+    let refused =
+      !stopping || ((not waits) && S.connections server >= cfg.max_connections)
+    in
     trace "client %d: HTTP/%s, %s%s" n
       (if conn.h2 then "2" else "1.1")
       (if conn.clean then "clean" else "hostile")
@@ -1267,7 +1272,9 @@ let run_seed seed =
              violation "connection %d: closed with %d bytes not read" n
                (Buffer.length up.data))
          else on_close s);
-    Vrun.spawn () (fun () -> S.serve server theirs);
+    Vrun.spawn () (fun () ->
+        let* () = if waits then S.wait_for_room server else return () in
+        S.serve server theirs);
     if refused then (
       let* () = sleep 0.001 in
       if not up.gone then violation "connection %d: not refused" n;
@@ -1291,6 +1298,16 @@ let run_seed seed =
             decr pending;
             return ()))
   done;
+  (* For the connections that come next. *)
+  if chance 0.2 then
+    Vrun.after (float 10.) (fun () ->
+        S.set_config server
+          {
+            cfg with
+            read_timeout = seconds ();
+            write_timeout = seconds ();
+            idle_timeout = seconds ();
+          });
   (* Drained or closed, sometimes. *)
   if chance 0.25 then
     Vrun.after (float 10.) (fun () ->

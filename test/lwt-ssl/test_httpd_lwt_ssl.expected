@@ -35,7 +35,7 @@ openssl handshake timeout: empty=true conns=0
 listen stopped
 == OpenSSL max_connections includes handshaking
 while handshaking: conns=1
-excess rejected
+the handshake that went nowhere gave its place
 200 http2 https=true peer=true /after
 listen stopped
 == OpenSSL graceful drain cancels handshake and finishes HTTP/2

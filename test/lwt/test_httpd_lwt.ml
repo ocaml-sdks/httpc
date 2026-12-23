@@ -446,14 +446,15 @@ let main () =
         let p1 = fetch c1 (url "/hold") in
         let* () = held in
         print "while held: conns=%d" (Httpd_lwt.connections server);
-        let* r2 = Httpc_lwt.send c2 `GET (url "/excess") in
-        (match r2 with
-        | Error _ -> print "excess rejected"
-        | Ok _ -> print "excess unexpectedly succeeded");
+        let p2 = fetch c2 (url "/excess") in
+        let* () = Lwt_unix.sleep 0.1 in
+        print "the other waits: %b, conns=%d" (Lwt.is_sleeping p2)
+          (Httpd_lwt.connections server);
         Lwt.wakeup_later set_rel ();
         let* () = p1 in
+        (* The first connection, now idle, is closed for the other. *)
+        let* () = p2 in
         Httpc_lwt.close c1;
-        let* () = wait_conns_zero server 100 in
         let* () = fetch c2 (url "/after") in
         Httpc_lwt.close c2;
         Lwt.return ())

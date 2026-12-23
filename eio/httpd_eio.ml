@@ -343,6 +343,8 @@ let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
     meth target
 
 let connections t = S.connections t.server
+let config t = S.config t.server
+let set_config t config = S.set_config t.server config
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
@@ -429,12 +431,17 @@ let listen t listening_socket =
                     (fun () ->
                       if !stopped || t.closed || t.draining then raise Exit
                       else
+                        let admitted, admit = Eio.Promise.create () in
                         Eio.Net.accept_fork ~sw:t.sw listening_socket
                           ~on_error:(fun e -> report t e)
                           (fun flow addr ->
+                            Fun.protect ~finally:(Eio.Promise.resolve admit)
+                              (fun () -> S.wait_for_room t.server);
                             serve
                               ~peer:(Eio_unix.Net.sockaddr_to_unix addr)
-                              t flow)))
+                              t flow);
+                        (* The next one once this one has its place. *)
+                        Eio.Promise.await admitted))
             with
             | () -> loop ()
             | exception Exit when !stopped -> ()

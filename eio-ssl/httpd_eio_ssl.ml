@@ -127,13 +127,11 @@ type t = {
   server : S.t;
   sw : Eio.Switch.t;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
-  config : Httpd.Server.config;
   ssl : Ssl.context option;
   on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   on_refused : Unix.sockaddr option -> Httpd.Server.refusal -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
-  mutable handshaking : int;
   mutable draining : bool;
   mutable closed : bool;
 }
@@ -145,7 +143,9 @@ let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
     ?server:(Option.map (fun t -> t.server) server)
     meth target
 
-let connections t = S.connections t.server + t.handshaking
+let connections t = S.connections t.server
+let config t = S.config t.server
+let set_config t config = S.set_config t.server config
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
@@ -204,13 +204,11 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     server;
     sw;
     clock;
-    config;
     ssl = context;
     on_error;
     on_refused;
     stops = [];
     next_stop = 0;
-    handshaking = 0;
     draining = false;
     closed = false;
   }
@@ -282,10 +280,10 @@ let serve_openssl ?peer t ctx socket =
     (socket :> Eio_unix.Net.stream_socket_ty Eio.Net.stream_socket)
   in
   let tcp = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
-  if t.closed || t.draining || connections t >= t.config.max_connections then
+  if t.closed || t.draining || connections t >= (config t).max_connections then
     shutdown_flow tcp
-  else (
-    t.handshaking <- t.handshaking + 1;
+  else
+    let header_timeout = (config t).header_timeout in
     let stopped = ref false and cancel_ctx = ref None in
     let stop () =
       if not !stopped then (
@@ -294,13 +292,14 @@ let serve_openssl ?peer t ctx socket =
         Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_ctx)
     in
     let unregister = register_stop t stop in
+    let handshake = S.start_handshake t.server ~stop in
+    Fun.protect ~finally:(fun () -> S.end_handshake t.server handshake)
+    @@ fun () ->
     (* The handshake and the first request's head share [header_timeout]. *)
     let started = Httpd_eio.Runner.now () in
     let accepted =
       Fun.protect
-        ~finally:(fun () ->
-          t.handshaking <- t.handshaking - 1;
-          unregister ())
+        ~finally:(fun () -> unregister ())
         (fun () ->
           if !stopped || t.closed || t.draining then None
           else
@@ -317,9 +316,9 @@ let serve_openssl ?peer t ctx socket =
                     ~finally:(fun () -> cancel_ctx := None)
                     (fun () ->
                       if !stopped || t.closed || t.draining then raise Exit;
-                      if Float.is_finite t.config.header_timeout then
+                      if Float.is_finite header_timeout then
                         match
-                          Eio.Time.with_timeout t.clock t.config.header_timeout
+                          Eio.Time.with_timeout t.clock header_timeout
                             (fun () -> Ok (run_accept ()))
                         with
                         | Ok res -> Some res
@@ -346,7 +345,7 @@ let serve_openssl ?peer t ctx socket =
           shutdown_flow (flow :> Eio.Flow.two_way_ty Eio.Resource.t);
           shutdown_flow tcp)
         else
-          match negotiated_protocol t.config.protocols ssl with
+          match negotiated_protocol (config t).protocols ssl with
           | None ->
               refused t ~peer
                 "TLS: the client did not negotiate a protocol that the server \
@@ -358,7 +357,7 @@ let serve_openssl ?peer t ctx socket =
                 Httpd_eio.Runner.of_flow ~clock:t.clock ~tcp
                   (secured (flow :> Eio.Flow.two_way_ty Eio.Resource.t) ssl)
               in
-              S.serve_tls ~started ?peer t.server ~protocol sock))
+              S.serve_tls ~started ?peer ~handshake t.server ~protocol sock)
 
 let serve ?peer t socket =
   if t.closed || t.draining then shutdown_flow socket
@@ -394,12 +393,17 @@ let listen t listening_socket =
                     (fun () ->
                       if !stopped || t.closed || t.draining then raise Exit
                       else
+                        let admitted, admit = Eio.Promise.create () in
                         Eio.Net.accept_fork ~sw:t.sw listening_socket
                           ~on_error:(fun e -> report t e)
                           (fun flow addr ->
+                            Fun.protect ~finally:(Eio.Promise.resolve admit)
+                              (fun () -> S.wait_for_room t.server);
                             serve
                               ~peer:(Eio_unix.Net.sockaddr_to_unix addr)
-                              t flow)))
+                              t flow);
+                        (* The next one once this one has its place. *)
+                        Eio.Promise.await admitted))
             with
             | () -> loop ()
             | exception Exit when !stopped -> ()

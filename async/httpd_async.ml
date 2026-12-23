@@ -286,6 +286,8 @@ let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
     meth target
 
 let connections t = S.connections t.server
+let config t = S.config t.server
+let set_config t config = S.set_config t.server config
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
@@ -376,9 +378,15 @@ let listen t sock =
                 if stopped () then (
                   close_fd fd;
                   Deferred.return ())
-                else (
-                  Deferred.don't_wait_for (serve ~peer t fd);
-                  loop ())
+                else
+                  (* The next one once this one has its place. *)
+                  let admitted = Ivar.create () in
+                  Deferred.don't_wait_for
+                    ( S.wait_for_room t.server >>= fun () ->
+                      let served = serve ~peer t fd in
+                      Ivar.fill_if_empty admitted ();
+                      served );
+                  Ivar.read admitted >>= loop
             | `Again -> loop ()
             | `Later ->
                 Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.05)

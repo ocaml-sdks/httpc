@@ -13,6 +13,7 @@ let ( let* ) d f = Deferred.bind d ~f
 let return = Deferred.return
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
+let sleep d = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec d)
 
 let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_async.request)
     =
@@ -442,14 +443,16 @@ let main () =
         let p1 = fetch c1 (url "/hold") in
         let* () = Async_kernel.Ivar.read held in
         print "while held: conns=%d" (Httpd_async.connections server);
-        let* r2 = Httpc_async.send c2 `GET (url "/excess") in
-        (match r2 with
-        | Error _ -> print "excess rejected"
-        | Ok _ -> print "excess unexpectedly succeeded");
+        let p2 = fetch c2 (url "/excess") in
+        let* () = sleep 0.1 in
+        print "the other waits: %b, conns=%d"
+          (not (Deferred.is_determined p2))
+          (Httpd_async.connections server);
         Async_kernel.Ivar.fill_if_empty rel ();
         let* () = p1 in
+        (* The first connection, now idle, is closed for the other. *)
+        let* () = p2 in
         Httpc_async.close c1;
-        let* () = wait_conns_zero server 100 in
         let* () = fetch c2 (url "/after") in
         Httpc_async.close c2;
         return ())
@@ -611,8 +614,6 @@ let passive fd =
   Socket.of_fd
     (Async_unix.Fd.create (Socket `Passive) fd (Core.Info.of_string "test"))
     Socket.Type.tcp
-
-let sleep d = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec d)
 
 (* What the accept loop keeps of each connection, once it has closed. *)
 let test_memory () =

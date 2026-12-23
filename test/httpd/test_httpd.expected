@@ -264,6 +264,7 @@ c4: 200 ok
 client connections: 2, server connections: 2
 == config validation
 max_connections=0: rejected
+min_data_rate=-1: rejected
 header_timeout=0: rejected
 header_timeout=-1: rejected
 header_timeout=nan: rejected
@@ -746,3 +747,86 @@ body: failed
 /bad-trailers
 body: failed
 client connections: 1, server connections: 1
+== a full server: the oldest idle connection gives its place
+  0.0 s: a: 200
+  2.0 s: b: 200
+  2.5 s: a: 200
+  4.5 s: c: 200
+  connections: 2
+  4.5 s: a: 200
+  5.5 s: b: 200
+connections: 0
+== a full server: all busy
+  connections: 2
+  10.0 s: a: 200
+  10.0 s: b: 200
+  11.0 s: c: 200
+  11.0 s: d: 200
+connections: 0
+== a full server: clients that say nothing
+  1.0 s: a: 200
+connections: 0
+== a full server: set_config
+  2 s: connections: 2
+  3 s: connections: 3
+  10.0 s: a: 200
+  10.0 s: b: 200
+  12.0 s: c: 200
+  13.0 s: d: 200
+  connections: 1
+  connections: 0
+Httpd.Server.set_config: max_connections must be >= 1
+connections: 0
+== a full server: the server closes while a connection waits
+  2.0 s: c: closed before the response
+  5.0 s: b: closed before the response
+  5.0 s: a: closed before the response
+connections: 0
+== at least 0 bytes/s, HTTP/1.1
+  read 4000 bytes
+a trickle: 200, 220 s
+  read 2000000 bytes
+fast enough: 200, 220 s
+  read 1000020 bytes
+a trickle after a fast start: 200
+a slow handler: xxx
+client connections: 1, server connections: 1
+== at least 5000 bytes/s, HTTP/1.1
+  timeout: the client was too slow
+a trickle: failed, 40 s
+  read 2000000 bytes
+fast enough: 200, 220 s
+a trickle after a fast start: failed
+  timeout: the client was too slow
+a slow handler: xxx
+client connections: 1, server connections: 1
+== at least 0 bytes/s, HTTP/2
+  read 4000 bytes
+a trickle: 200, 220 s
+  read 2000000 bytes
+fast enough: 200, 220 s
+  read 1000020 bytes
+a trickle after a fast start: 200
+a slow handler: xxx
+client connections: 1, server connections: 1
+== at least 5000 bytes/s, HTTP/2
+  timeout: the client was too slow
+a trickle: 500, 40 s
+  read 2000000 bytes
+fast enough: 200, 220 s
+a trickle after a fast start: 500
+  timeout: the client was too slow
+a slow handler: xxx
+client connections: 1, server connections: 1
+== downloads over HTTP/1.1, at least 0 bytes/s
+  4000 bytes/s: all of it, 250 s
+  10000 bytes/s: all of it, 100 s
+== downloads over HTTP/1.1, at least 5000 bytes/s
+  4000 bytes/s: cut after 589824 bytes, 150 s
+  10000 bytes/s: all of it, 100 s
+== downloads over HTTP/2, at least 0 bytes/s
+  4000 bytes/s: all of it, 242 s
+  10000 bytes/s: all of it, 101 s
+== downloads over HTTP/2, at least 5000 bytes/s
+  4000 bytes/s: cut after 666062 bytes, 162 s
+  10000 bytes/s: all of it, 101 s

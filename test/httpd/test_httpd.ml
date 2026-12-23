@@ -1458,6 +1458,7 @@ let () =
   in
   let dc = Httpd.Server.default_config in
   check_invalid "max_connections=0" { dc with max_connections = 0 };
+  check_invalid "min_data_rate=-1" { dc with min_data_rate = -1 };
   check_invalid "header_timeout=0" { dc with header_timeout = 0. };
   check_invalid "header_timeout=-1" { dc with header_timeout = -1. };
   check_invalid "header_timeout=nan" { dc with header_timeout = Float.nan };
@@ -4071,3 +4072,350 @@ let () =
           let* () = get "/bad-status" in
           get "/bad-trailers"))
     [ ("HTTP/1.1", [ `Http1 ]); ("HTTP/2", [ `Http2_cleartext ]) ]
+
+(* What a driver's [listen] does with a connection that it has accepted. *)
+let listen_on server =
+  let held = ref [] and busy = ref false in
+  let rec next () =
+    match !held with
+    | socket :: rest when not !busy ->
+        busy := true;
+        held := rest;
+        Vrun.spawn () (fun () ->
+            let* () = S.wait_for_room server in
+            Vrun.spawn () (fun () -> S.serve server socket);
+            busy := false;
+            next ();
+            return ())
+    | _ -> ()
+  in
+  Vrun.hosts :=
+    fun _ ->
+      Vrun.Pipe
+        (fun socket ->
+          held := !held @ [ socket ];
+          next ())
+
+let sleep d =
+  Vrun.wait (fun k ->
+      Vrun.after d k;
+      ignore)
+
+(* A task, and the wait for its end. *)
+let start f =
+  let over = ref false and waiter = ref ignore in
+  Vrun.spawn () (fun () ->
+      let* () = f () in
+      over := true;
+      !waiter ();
+      return ());
+  fun () ->
+    if !over then return ()
+    else
+      Vrun.wait (fun k ->
+          waiter := k;
+          ignore)
+
+(* Connections past the limit. *)
+let () =
+  let handler (r : S.request) =
+    let* () =
+      match r.target with "/slow" -> S.Io.sleep r 10. | _ -> return ()
+    in
+    return (S.response 200 (String "ok"))
+  in
+  let config = { Httpd.Server.default_config with max_connections = 2 } in
+  let run name f =
+    print "== a full server: %s" name;
+    Vrun.reset ();
+    let server = S.create ~config () handler in
+    listen_on server;
+    let t0 = Vrun.now () in
+    let client name =
+      let c = Client.create ~tls:C.No_tls () in
+      fun path ->
+        let* r = Client.request c `GET ("http://example.test" ^ path) in
+        print "  %.1f s: %s: %s"
+          (Vrun.now () -. t0)
+          name
+          (match r with Ok r -> string_of_int r.status | Error e -> kind e);
+        return ()
+    in
+    Vrun.run (fun () -> f server client);
+    S.close server;
+    Vrun.settle ();
+    print "connections: %d" (S.connections server)
+  in
+  run "the oldest idle connection gives its place" (fun server client ->
+      let a = client "a" and b = client "b" and c = client "c" in
+      let* () = a "/" in
+      let* () = sleep 2. in
+      let* () = b "/" in
+      let* () = sleep 0.5 in
+      let* () = a "/" in
+      let* () = sleep 2. in
+      (* b has waited the longest. *)
+      let* () = c "/" in
+      print "  connections: %d" (S.connections server);
+      let* () = a "/" in
+      (* On a new connection, in the place of c or a, a second later. *)
+      b "/");
+  run "all busy" (fun server client ->
+      let a = start (fun () -> client "a" "/slow")
+      and b = start (fun () -> client "b" "/slow") in
+      let* () = sleep 1. in
+      let c = start (fun () -> client "c" "/")
+      and d = start (fun () -> client "d" "/") in
+      let* () = sleep 1. in
+      print "  connections: %d" (S.connections server);
+      let* () = a () in
+      let* () = b () in
+      let* () = c () in
+      d ());
+  run "clients that say nothing" (fun server client ->
+      let silent () =
+        Vrun.spawn () (fun () ->
+            let pipe () : Vrun.pipe =
+              { data = Buffer.create 10; eof = false; gone = false }
+            in
+            S.serve server
+              {
+                server = Server.raw ignore;
+                closed = false;
+                link = Some (pipe (), pipe ());
+              })
+      in
+      silent ();
+      silent ();
+      client "a" "/");
+  run "set_config" (fun server client ->
+      let a = start (fun () -> client "a" "/slow")
+      and b = start (fun () -> client "b" "/slow") in
+      let* () = sleep 1. in
+      let c = start (fun () -> client "c" "/slow") in
+      let* () = sleep 1. in
+      print "  2 s: connections: %d" (S.connections server);
+      S.set_config server { (S.config server) with max_connections = 3 };
+      let* () = sleep 1. in
+      print "  3 s: connections: %d" (S.connections server);
+      S.set_config server
+        { (S.config server) with max_connections = 1; idle_timeout = 2. };
+      let d = start (fun () -> client "d" "/") in
+      let* () = a () in
+      let* () = b () in
+      let* () = c () in
+      let* () = d () in
+      print "  connections: %d" (S.connections server);
+      (* d's connection has the new timeout. *)
+      let* () = sleep 3. in
+      print "  connections: %d" (S.connections server);
+      (match S.set_config server { config with max_connections = 0 } with
+      | () -> print "accepted"
+      | exception Invalid_argument m -> print "%s" m);
+      return ());
+  run "the server closes while a connection waits" (fun server client ->
+      let a = start (fun () -> client "a" "/slow")
+      and b = start (fun () -> client "b" "/slow") in
+      let* () = sleep 1. in
+      let c = start (fun () -> client "c" "/") in
+      let* () = sleep 1. in
+      let* () = S.drain ~timeout:3. server in
+      let* () = a () in
+      let* () = b () in
+      c ())
+
+(* Clients that are too slow. *)
+let () =
+  let handler (r : S.request) =
+    match r.target with
+    | "/upload" ->
+        let* b = S.Body.to_string r.body in
+        (match b with
+        | Ok s -> print "  read %d bytes" (String.length s)
+        | Error e -> print "  %s" (Httpd.Server.error_to_string e));
+        return (S.response 200 Empty)
+    | "/download" ->
+        return (S.response 200 (String (String.make 1_000_000 'x')))
+    | "/slow-handler" ->
+        let n = ref 0 in
+        return
+          (S.response 200
+             (S.stream (fun () ->
+                  incr n;
+                  let* () = S.Io.sleep r 50. in
+                  return (if !n > 3 then None else Some "x"))))
+    | _ -> return (S.response 404 Empty)
+  in
+  List.iter
+    (fun (name, protocols) ->
+      List.iter
+        (fun min_data_rate ->
+          test (Printf.sprintf "at least %d bytes/s, %s" min_data_rate name)
+            ~protocols
+            ~config:{ Httpd.Server.default_config with min_data_rate } handler
+            (fun client _ ->
+              let upload what size every n =
+                let left = ref n in
+                let t0 = Vrun.now () in
+                let* r =
+                  Req.send client ~attempt_timeout:infinity
+                    (request ~meth:`POST
+                       ~body:
+                         (Stream
+                            {
+                              length = None;
+                              next =
+                                (fun () ->
+                                  let* () = sleep every in
+                                  decr left;
+                                  return
+                                    (if !left < 0 then None
+                                     else Some (String.make size 'x')));
+                              release = ignore;
+                            })
+                       "http://example.test/upload")
+                in
+                print "%s: %s, %.0f s" what
+                  (match r with
+                  | Ok r -> string_of_int r.status
+                  | Error _ -> "failed")
+                  (Vrun.now () -. t0);
+                return ()
+              in
+              (* 20 bytes/s, 10000 bytes/s, then a fast start. *)
+              let* () = upload "a trickle" 400 20. 10 in
+              let* () = upload "fast enough" 200_000 20. 10 in
+              let first = ref true in
+              let left = ref 20 in
+              let* r =
+                Req.send client ~attempt_timeout:infinity
+                  (request ~meth:`POST
+                     ~body:
+                       (Stream
+                          {
+                            length = None;
+                            next =
+                              (fun () ->
+                                if !first then (
+                                  first := false;
+                                  return (Some (String.make 1_000_000 'x')))
+                                else
+                                  let* () = sleep 20. in
+                                  decr left;
+                                  return (if !left < 0 then None else Some "x"));
+                            release = ignore;
+                          })
+                     "http://example.test/upload")
+              in
+              print "a trickle after a fast start: %s"
+                (match r with
+                | Ok r -> string_of_int r.status
+                | Error _ -> "failed");
+              let* r =
+                Req.send client ~read_timeout:infinity
+                  (request "http://example.test/slow-handler")
+              in
+              match r with
+              | Error e ->
+                  print "%s" (kind e);
+                  return ()
+              | Ok r ->
+                  let* b = Client.Body.to_string r.body in
+                  print "a slow handler: %s"
+                    (match b with Ok s -> s | Error e -> kind e);
+                  return ()))
+        [ 0; 5000 ])
+    [ ("HTTP/1.1", [ `Http1 ]); ("HTTP/2", [ `Http2_cleartext ]) ]
+
+(* Clients that read a response of 1 MB at a given speed. *)
+let () =
+  let size = 1_000_000 in
+  let handler _ = return (S.response 200 (String (String.make size 'x'))) in
+  let download server ~h2 speed =
+    let pipe () : Vrun.pipe =
+      { data = Buffer.create 10; eof = false; gone = false }
+    in
+    let up = pipe () and down = pipe () in
+    let sock link : Vrun.socket =
+      { server = Server.raw ignore; closed = false; link = Some link }
+    in
+    let ours = sock (down, up) in
+    Vrun.spawn () (fun () -> S.serve server (sock (up, down)));
+    let buf = Bigstringaf.create 65536 in
+    let got = ref 0 and over = ref false in
+    (* At most [n] bytes. *)
+    let rec take n =
+      if n = 0 then return ()
+      else
+        let* k = Vrun.read ours buf ~off:0 ~len:(min n 65536) in
+        got := !got + k;
+        if k = 0 then (
+          over := true;
+          return ())
+        else take (n - k)
+    in
+    let t0 = Vrun.now () in
+    let* () =
+      if h2 then (
+        let update stream n =
+          let b = Bytes.make 13 '\000' in
+          Bytes.set_int32_be b 0 0x00000408l;
+          Bytes.set_int32_be b 5 stream;
+          Bytes.set_int32_be b 9 n;
+          Bytes.to_string b
+        in
+        let* () =
+          Vrun.write ours
+            [
+              "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+              "\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+              "\x00\x00\x03\x01\x05\x00\x00\x00\x01\x82\x84\x86";
+            ]
+        in
+        Vrun.spawn () (fun () -> take max_int);
+        (* The first window holds 65535 bytes. *)
+        let rec loop () =
+          let* () = sleep 10. in
+          let before = !got in
+          let n = Int32.of_int (speed * 10) in
+          let* () = Vrun.write ours [ update 0l n; update 1l n ] in
+          let* () = sleep 0.1 in
+          (* Nothing comes once the stream is reset. *)
+          if !over || !got >= size || !got - before < 1000 then return ()
+          else loop ()
+        in
+        loop ())
+      else
+        let* () =
+          Vrun.write ours [ "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n" ]
+        in
+        let rec loop () =
+          let* () = sleep 10. in
+          let* () = take (speed * 10) in
+          if !over || !got >= size then return () else loop ()
+        in
+        loop ()
+    in
+    print "  %d bytes/s: %s, %.0f s" speed
+      (if !got >= size then "all of it"
+       else Printf.sprintf "cut after %d bytes" !got)
+      (Vrun.now () -. t0);
+    up.eof <- true;
+    return ()
+  in
+  List.iter
+    (fun (h2, min_data_rate) ->
+      print "== downloads over %s, at least %d bytes/s"
+        (if h2 then "HTTP/2" else "HTTP/1.1")
+        min_data_rate;
+      Vrun.reset ();
+      let server =
+        S.create
+          ~config:{ Httpd.Server.default_config with min_data_rate }
+          () handler
+      in
+      Vrun.run (fun () ->
+          let* () = download server ~h2 4000 in
+          download server ~h2 10_000);
+      Vrun.settle ())
+    [ (false, 0); (false, 5000); (true, 0); (true, 5000) ]

@@ -16,6 +16,8 @@ jobs:
   fuzz:
     strategy:
       fail-fast: false
+      # GitHub runs 20 jobs at once: some are left for the CI of a push.
+      max-parallel: 16
       matrix:
         target: [h1, h2, h1_server, h2_server, hpack, h2_tap, url, kit, client, streams, happy_eyeballs, httpd, httpd_streams, gunzip, zstd, ws, proxy, x509, tls_client, tls_server, tls_reader]
     runs-on: ubuntu-24.04

@@ -4954,3 +4954,51 @@ let () =
     [ "/string"; "/raises"; "/bad-header"; "/interim"; "/cut"; "/left"; "/no" ];
   print "without on_response";
   run (S.create () ~on_error handler) [ "/string"; "/no" ]
+
+(* A client pipelines requests and does not read: the server stops taking those
+   that it has read, and some are still in its buffer when it closes. No handler
+   gets the next: its stream would fail once the connection is over. *)
+let () =
+  print "== a request left in a pipeline, and close";
+  Vrun.reset ();
+  let capacity = !Vrun.pipe_capacity in
+  Vrun.pipe_capacity := 4096;
+  let closed = ref false in
+  let handler (r : S.request) =
+    if !closed then (
+      print "  a handler gets a request, after close";
+      return
+        (S.response 200
+           (S.stream (fun () ->
+                let* () = sleep 0.1 in
+                failwith "it fails"))))
+    else
+      (* The others come meanwhile, all in one read. *)
+      let* () = if r.target = "/0" then sleep 0.2 else return () in
+      let* _ = S.Body.to_string r.body in
+      return (S.response 200 (String (String.make 100_000 'x')))
+  in
+  let server =
+    S.create ()
+      ~on_error:(fun _ e _ -> print "  error: %s" (Printexc.to_string e))
+      handler
+  in
+  let s, up = raw_connect server in
+  Vrun.run (fun () ->
+      let* () =
+        Vrun.write s
+          (List.init 20 (fun i ->
+               Printf.sprintf
+                 "POST /%d HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc"
+                 i))
+      in
+      let* () = sleep 0.5 in
+      closed := true;
+      S.close server;
+      let* () = sleep 10. in
+      up.eof <- true;
+      sleep 1.);
+  Vrun.settle ();
+  Vrun.pipe_capacity := capacity;
+  print "connections: %d, timers: %d" (S.connections server)
+    (List.length !Vrun.timers)

@@ -996,3 +996,5 @@ without on_response
 /string
   on_sent: 200, 5 bytes, complete: true
 /no
+== a request left in a pipeline, and close
+connections: 0, timers: 0

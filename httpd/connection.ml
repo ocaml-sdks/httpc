@@ -457,6 +457,15 @@ let end_writing t =
     end_requests t;
     end_reading t)
 
+(* Whether the connection is over, for a request that has just come: it then
+   ends at once, and no handler gets it. When httpun shuts down, it wakes its
+   reader, which finds the next request of a pipeline among the bytes already
+   read. *)
+let too_late t =
+  let over = t.shut || t.failure <> None || t.writing_ended in
+  if over then end_requests t;
+  over
+
 let shutdown t =
   t.shut <- true;
   end_requests t;
@@ -1265,12 +1274,17 @@ let close_body ?(trailers = []) r =
 
 let abort ?(reason = `Closed "the response was aborted") r =
   if r.ended = None then (
+    (* Whether httpun has the response: if it could not take it, it would now
+       try to send a 500, and raise. *)
+    let started =
+      r.responded && match r.writer with Dropped -> false | _ -> true
+    in
     end_early r reason;
     if r.conn.pass <> None then shutdown r.conn
     else
       match r.q with
       | Q1 q ->
-          if r.responded then
+          if started then
             after_codec r.conn (fun () -> H.Reqd.report_exn q Aborted)
           else shutdown r.conn
       | Q2 q -> after_codec r.conn (fun () -> H2.Reqd.report_exn q Aborted))
@@ -1812,6 +1826,7 @@ let h1_codec t =
           | None, Ok () -> (checked, None, None)
         in
         match checked with
+        | _ when too_late t -> ()
         | Ok () -> after_codec t (fun () -> t.on_request r)
         | Error status ->
             (* What follows may not be a request either. *)
@@ -1890,6 +1905,7 @@ let h2_codec t =
         let checked, r = request_of_h2 t q in
         add_active r;
         match checked with
+        | _ when too_late t -> ()
         | Ok () -> after_codec t (fun () -> t.on_request r)
         | Error status ->
             refused t

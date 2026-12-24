@@ -652,7 +652,12 @@ type event_kind =
     (** An HTTP/2 server closes it. New requests go on another connection, and
         those in progress carry on. A server may send several. Before
         [`Connected], it makes the connection fail. *)
-  | `Ping_sent  (** The client sent an HTTP/2 PING. *)
+  | `Ping_sent of [ `Busy | `Idle | `Check ]
+    (** The client sent an HTTP/2 PING: [`Busy] for [http2_busy_ping], [`Idle]
+        for [http2_idle_ping], and [`Check] after a request that timed out or
+        was cancelled, to know whether the server is still there. A connection
+        has one PING at a time: no other is sent, whatever the reason, until
+        the answer. *)
   | `Ping_acked of float  (** The answer came, that many seconds later. *)
   | `Closed of string option
     (** It is closed, and this is its last event. The message says why it

@@ -3929,7 +3929,9 @@ let events name ?(tls = C.Runner_tls) ?(config = C.default_config) f =
           Printf.sprintf "GOAWAY, last stream %d, code %d, %d bytes: %S"
             last_stream code (String.length debug)
             (String.sub debug 0 (min 8 (String.length debug)))
-      | `Ping_sent -> "PING"
+      | `Ping_sent `Busy -> "PING, busy"
+      | `Ping_sent `Idle -> "PING, idle"
+      | `Ping_sent `Check -> "PING, check"
       | `Ping_acked d -> Printf.sprintf "answered in %gs" d
       | `Closed None -> "closed"
       | `Closed (Some m) -> "closed: " ^ m)
@@ -3995,6 +3997,22 @@ let () =
           stream2 reqd [ (0., "a"); (100., "b") ];
           Vrun.after 30. (fun () -> server.silent <- true));
       stream_get client "  " "https://example.test/")
+
+let () =
+  events "a PING after a timeout, and after a cancel" (fun client ->
+      serve2 (fun _ _ reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/slow" -> ()
+          | _ -> respond2 reqd `OK "ok");
+      let* () =
+        fetch ~timeout:1. ~label:"  " client "https://example.test/slow"
+      in
+      let* () = sleep 1. in
+      let p = Client.request client `GET "https://example.test/slow" in
+      let* () = sleep 1. in
+      Vrun.cancel p;
+      let* () = sleep 1. in
+      fetch ~label:"  " client "https://example.test/")
 
 let () =
   events "no connection" ~tls:C.No_tls (fun client ->

@@ -260,7 +260,7 @@ type event_kind =
   [ `Connected of [ `Http1 | `Http2 ]
   | `Connect_failed of string
   | `Goaway of goaway
-  | `Ping_sent
+  | `Ping_sent of [ `Busy | `Idle | `Check ]
   | `Ping_acked of float
   | `Closed of string option ]
 
@@ -1283,10 +1283,10 @@ module Make (R : RUNNER) = struct
      connection fails, and its requests with it. The PING comes before the end
      of the request that timed out, which frees a place on the connection: a
      request waiting for a place would get it, and be lost with it. *)
-  and check_alive ?(busy = false) t h conn =
+  and check_alive ?(why = `Check) t h conn =
     if
       conn.suspect = None
-      && (busy || ((not conn.gone) && not t.closing))
+      && (why = `Busy || ((not conn.gone) && not t.closing))
       && not conn.shut
     then
       let going_away = Connection.is_going_away conn.c in
@@ -1321,7 +1321,7 @@ module Make (R : RUNNER) = struct
           else ignore
         in
         conn.suspect <- Some cancel;
-        event t conn `Ping_sent)
+        event t conn (`Ping_sent why))
 
   and idle t h conn =
     cancel_busy_timer conn;
@@ -1368,7 +1368,7 @@ module Make (R : RUNNER) = struct
             conn.idle_ping <- ignore;
             if conn.is_idle && unused conn then (
               if conn.suspect = None then (
-                check_alive t h conn;
+                check_alive ~why:`Idle t h conn;
                 if conn.suspect <> None then
                   count t (fun s -> { s with idle_pings = s.idle_pings + 1 }));
               idle_ping_later t h conn t.config.http2_idle_ping_interval))
@@ -1399,7 +1399,7 @@ module Make (R : RUNNER) = struct
              else if now < due then busy_ping_later t h conn (due -. now)
              else (
                if conn.suspect = None then (
-                 check_alive ~busy:true t h conn;
+                 check_alive ~why:`Busy t h conn;
                  if conn.suspect <> None then
                    count t (fun s -> { s with busy_pings = s.busy_pings + 1 }));
                (* Counted from the PING: no byte comes while it waits. *)

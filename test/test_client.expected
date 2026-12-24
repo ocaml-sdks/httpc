@@ -841,11 +841,11 @@ connections opened: 1, open: 0, failures: 1, requests: 1
   at 5s, 1 (example.test:443): closed
   "b" at 5s
   end at 5s, trailers: none
-  at 22s, 2 (example.test:443): PING
+  at 22s, 2 (example.test:443): PING, idle
   at 22s, 2 (example.test:443): answered in 0s
-  at 52s, 2 (example.test:443): PING
+  at 52s, 2 (example.test:443): PING, idle
   at 52s, 2 (example.test:443): answered in 0s
-  at 82s, 2 (example.test:443): PING
+  at 82s, 2 (example.test:443): PING, idle
   at 82s, 2 (example.test:443): answered in 0s
   at 92s, 2 (example.test:443): closed
   listed at the end: 0
@@ -857,11 +857,27 @@ connections opened: 1, open: 0, failures: 1, requests: 1
 == events: PINGs, then a server that is gone
   at 0s, 1 (example.test:443): connected, HTTP/2
   "a" at 0s
-  at 20s, 1 (example.test:443): PING
+  at 20s, 1 (example.test:443): PING, busy
   at 20s, 1 (example.test:443): answered in 0s
-  at 40s, 1 (example.test:443): PING
+  at 40s, 1 (example.test:443): PING, busy
   at 45s, 1 (example.test:443): closed: no answer to a PING within 5 s
   body: no answer to a PING within 5 s at 45s, trailers: none
+  listed at the end: 0
+== events: a PING after a timeout, and after a cancel
+  at 0s, 1 (example.test:443): connected, HTTP/2
+  at 1s, 1 (example.test:443): PING, check
+  at 1s, 1 (example.test:443): answered in 0s
+  timeout while waiting for the response
+  at 3s, 1 (example.test:443): PING, check
+  at 3s, 1 (example.test:443): answered in 0s
+  200 ok (at 4s)
+  at 24s, 1 (example.test:443): PING, idle
+  at 24s, 1 (example.test:443): answered in 0s
+  at 54s, 1 (example.test:443): PING, idle
+  at 54s, 1 (example.test:443): answered in 0s
+  at 84s, 1 (example.test:443): PING, idle
+  at 84s, 1 (example.test:443): answered in 0s
+  at 94s, 1 (example.test:443): closed
   listed at the end: 0
 == events: no connection
   at 0s, 1 (example.test:80): failed to connect: connection refused

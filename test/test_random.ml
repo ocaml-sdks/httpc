@@ -833,8 +833,13 @@ let run_seed seed =
   (* The connections' events, in an order that makes sense: numbers that
      follow one another, connected once, one last event. *)
   let events = Hashtbl.create 16 and failed = ref 0 in
+  let idle_pings = ref 0 and busy_pings = ref 0 in
   let on_event (e : C.event) =
     let id = e.connection in
+    (match e.what with
+    | `Ping_sent `Idle -> incr idle_pings
+    | `Ping_sent `Busy -> incr busy_pings
+    | _ -> ());
     let state = Option.value (Hashtbl.find_opt events id) ~default:`Opening in
     let next =
       match (state, e.what) with
@@ -844,7 +849,7 @@ let run_seed seed =
           `Over
       | (`Opening | `Open), `Closed _ -> `Over
       | ((`Opening | `Open) as s), `Goaway _ -> s
-      | `Open, (`Ping_sent | `Ping_acked _) -> `Open
+      | `Open, (`Ping_sent _ | `Ping_acked _) -> `Open
       | (`Opening | `Open | `Over), _ ->
           violation "connection %d: an event out of order" id;
           state
@@ -928,6 +933,9 @@ let run_seed seed =
   if !failed <> stats.connect_failures then
     violation "%d events for %d failures to connect" !failed
       stats.connect_failures;
+  if (!idle_pings, !busy_pings) <> (stats.idle_pings, stats.busy_pings) then
+    violation "PINGs: %d idle and %d busy in the events, %d and %d counted"
+      !idle_pings !busy_pings stats.idle_pings stats.busy_pings;
   if Client.connection_list client <> [] then
     violation "connections listed once idle";
   if live () > 0 then

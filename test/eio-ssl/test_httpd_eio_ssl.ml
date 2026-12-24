@@ -662,14 +662,23 @@ let () =
   let filled =
     Eio_unix.Fd.use_exn "fill" (Eio_unix.Net.fd tcp) (fun ufd ->
         let junk = Bytes.make 65536 'x' in
-        let rec fill n =
-          match Unix.write ufd junk 0 65536 with
-          | k -> fill (n + k)
+        let rec fill len n =
+          match Unix.write ufd junk 0 len with
+          | k -> fill len (n + k)
           | exception Unix.Unix_error ((EAGAIN | EWOULDBLOCK), _, _) -> n
         in
-        let filled = fill 0 in
-        Eio.Time.sleep clock 0.01;
-        fill filled)
+        (* Until it takes nothing for 50 ms: the bytes go on moving to the
+           peer's side for a while. Byte by byte at the end: macOS refuses a long
+           write when there is little room, but takes a short one, such as
+           close_notify. *)
+        let rec settle n quiet =
+          if quiet = 5 then n
+          else (
+            Eio.Time.sleep clock 0.01;
+            let n' = fill 1 (fill 65536 n) in
+            settle n' (if n' = n then quiet + 1 else 0))
+        in
+        settle 0 0)
   in
   let ending = Eio.Fiber.fork_promise ~sw (fun () -> R.shutdown_write t) in
   Eio.Time.sleep clock 0.02;

@@ -906,7 +906,9 @@ let () =
   write "b-ca.pem" (X509.Certificate.encode_pem Certs.ca);
   write "c-notes.txt" "not PEM at all";
   let no_store = Error (`Msg "no system store") in
-  Unix.putenv "SSL_CERT_DIR" (empty ^ ":" ^ dir);
+  (* Separated as OpenSSL reads them: ; on Windows. *)
+  let sep = if Sys.win32 then ";" else ":" in
+  Unix.putenv "SSL_CERT_DIR" (empty ^ sep ^ dir);
   test "Httpc.Ca: SSL_CERT_DIR without a system store"
     ~tls:(ca_tls ~store:no_store) (fun client ->
       plain_and_tls ();

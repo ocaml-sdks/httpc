@@ -17,7 +17,8 @@ open Httpc_test_support
    - a POST is processed at most once;
    - a request's stream is not pulled after its end, and at most once more
      after the request has ended or the socket's writes fail;
-   - a request is never given a connection that waits for a PING's answer;
+   - a request is given a connection that waits for a PING's answer only
+     less than a second after a request that was timed out or cancelled;
    - a host never has more connections than the cap;
    - a request opens at most two connections, and the queue a few more;
    - an HTTP/1.1 connection closes a second before the server's own timeout
@@ -109,12 +110,28 @@ let focus : [ `Any | `Shared | `Behind ] ref = ref `Any
 (* Whether the HTTP/2 servers take one request at a time. *)
 let one_stream = ref false
 
+(* When each request started, by its number; and when the PINGs went, and
+   whether after a request's end. *)
+let started : (int, float) Hashtbl.t = Hashtbl.create 16
+let pings : (float * bool) list ref = ref []
+let ping_timeout = ref 0.
+
 (* A connection that takes one request gets a PING once that request ends, or
-   when idle: no request is on it while the answer is awaited, and so none
-   fails for want of one. *)
+   when idle: no request fails for want of its answer, but those that came
+   less than a second after the one that ended went. *)
 let check_ping id (e : C.error) =
+  let allowed () =
+    let start = Option.value (Hashtbl.find_opt started id) ~default:0. in
+    List.exists
+      (fun (at, check) ->
+        check
+        && Float.abs (at +. !ping_timeout -. Vrun.now ()) < 0.001
+        && start < at +. 1.001)
+      !pings
+  in
   match e.reason with
-  | `Failed m when !one_stream && is_prefix "no answer to a PING" m ->
+  | `Failed m
+    when !one_stream && is_prefix "no answer to a PING" m && not (allowed ()) ->
       violation "request %d: given a connection that waits for a PING" id
   | _ -> ()
 
@@ -629,6 +646,7 @@ let request rng client ~id ~https =
   in
   let over = ref false in
   let start = Vrun.now () in
+  Hashtbl.replace started id start;
   let url = (if https then "https" else "http") ^ "://example.test/" in
   let headers = [ ("x-id", string_of_int id) ] in
   let body : Client.body =
@@ -834,8 +852,13 @@ let run_seed seed =
      follow one another, connected once, one last event. *)
   let events = Hashtbl.create 16 and failed = ref 0 in
   let idle_pings = ref 0 and busy_pings = ref 0 in
+  pings := [];
+  ping_timeout := config.ping_timeout;
   let on_event (e : C.event) =
     let id = e.connection in
+    (match e.what with
+    | `Ping_sent why -> pings := (Vrun.now (), why = `Check) :: !pings
+    | _ -> ());
     (match e.what with
     | `Ping_sent `Idle -> incr idle_pings
     | `Ping_sent `Busy -> incr busy_pings

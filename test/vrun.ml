@@ -329,6 +329,9 @@ and read_server s buf ~off ~len =
    the client closes the socket, and then fail. *)
 let stall_writes = ref false
 
+(* Seconds that the client's bytes take to come to the server. *)
+let latency = ref 0.
+
 (* The writes that wait, the last first, with their bytes. *)
 let stalled : (socket * string list * ((unit, exn) result -> unit)) list ref =
   ref []
@@ -400,7 +403,8 @@ and write_server s strings =
         stalled := (s, strings, resolve p) :: !stalled;
         p
     | None ->
-        List.iter (Server.input s.server) strings;
+        let input () = List.iter (Server.input s.server) strings in
+        if !latency > 0. then after !latency input else input ();
         return ()
 
 (* Takes the writes of [s] that wait out of [stalled], the first first. *)
@@ -536,6 +540,7 @@ let reset () =
   faults := [];
   resets := [];
   partial := [];
+  latency := 0.;
   connects := 0;
   connects_stopped := 0;
   sockets := [];

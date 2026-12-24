@@ -879,6 +879,155 @@ connections opened: 1, open: 0, failures: 1, requests: 1
   at 84s, 1 (example.test:443): answered in 0s
   at 94s, 1 (example.test:443): closed
   listed at the end: 0
+== events: after a cancel, the next request does not wait
+  at 0.05s, 1 (e.test:443): connected, HTTP/2
+  first: 200 conn 1 (at 0.1s)
+    in 100 ms
+  at 1.12s, 1 (e.test:443): PING, check
+  at 1.17s, 1 (e.test:443): answered in 0.05s
+  next: 200 conn 1 (at 1.17s)
+    in 50 ms
+  at 21.17s, 1 (e.test:443): PING, idle
+  at 21.22s, 1 (e.test:443): answered in 0.05s
+  at 51.17s, 1 (e.test:443): PING, idle
+  at 51.22s, 1 (e.test:443): answered in 0.05s
+  at 81.17s, 1 (e.test:443): PING, idle
+  at 81.22s, 1 (e.test:443): answered in 0.05s
+  at 91.17s, 1 (e.test:443): closed
+  listed at the end: 0
+== events: after a cancel, after a second of silence, it waits
+  at 0.05s, 1 (e.test:443): connected, HTTP/2
+  first: 200 conn 1 (at 0.1s)
+    in 100 ms
+  at 2.6s, 1 (e.test:443): PING, check
+  at 2.65s, 1 (e.test:443): answered in 0.05s
+  next: 200 conn 1 (at 2.7s)
+    in 100 ms
+  at 22.7s, 1 (e.test:443): PING, idle
+  at 22.75s, 1 (e.test:443): answered in 0.05s
+  at 52.7s, 1 (e.test:443): PING, idle
+  at 52.75s, 1 (e.test:443): answered in 0.05s
+  at 82.7s, 1 (e.test:443): PING, idle
+  at 82.75s, 1 (e.test:443): answered in 0.05s
+  at 92.7s, 1 (e.test:443): closed
+  listed at the end: 0
+== events: after a cancel, a server that is gone
+  at 0.05s, 1 (e.test:443): connected, HTTP/2
+  first: 200 conn 1 (at 0.1s)
+    in 100 ms
+  at 1.12s, 1 (e.test:443): PING, check
+  at 6.12s, 1 (e.test:443): closed: no answer to a PING within 5 s
+  at once: no answer to a PING within 5 s (on a reused connection)
+    in 5000 ms
+  at 6.17s, 2 (e.test:443): connected, HTTP/2
+  later: 200 conn 2 (at 6.22s)
+    in 3600 ms
+  at 26.22s, 2 (e.test:443): PING, idle
+  at 26.27s, 2 (e.test:443): answered in 0.05s
+  at 56.22s, 2 (e.test:443): PING, idle
+  at 56.27s, 2 (e.test:443): answered in 0.05s
+  at 86.22s, 2 (e.test:443): PING, idle
+  at 86.27s, 2 (e.test:443): answered in 0.05s
+  at 96.22s, 2 (e.test:443): closed
+  listed at the end: 0
+== events: after a cancel, a byte ends the wait, not the PING's answer
+  at 0.05s, 1 (e.test:443): connected, HTTP/2
+  first: 200 conn 1 (at 0.1s)
+    in 100 ms
+  at 1.12s, 1 (e.test:443): PING, check
+  next: 200 conn 1 (at 2.7s)
+    in 480 ms
+  at 6.12s, 1 (e.test:443): closed: no answer to a PING within 5 s
+  listed at the end: 0
+== events: after a cancel, no PING if the server has sent something since
+  at 0.05s, 1 (e.test:443): connected, HTTP/2
+  first: 200 conn 1 (at 0.1s)
+    in 100 ms
+  "x" at 1.65s
+  "x" at 2.15s
+  "x" at 2.65s
+  "x" at 3.15s
+  "x" at 3.65s
+  next: 200 conn 1 (at 3.75s)
+    in 50 ms
+  "x" at 4.15s
+  end at 4.15s, trailers: none
+  at 24.15s, 1 (e.test:443): PING, idle
+  at 24.2s, 1 (e.test:443): answered in 0.05s
+  at 54.15s, 1 (e.test:443): PING, idle
+  at 54.2s, 1 (e.test:443): answered in 0.05s
+  at 84.15s, 1 (e.test:443): PING, idle
+  at 84.2s, 1 (e.test:443): answered in 0.05s
+  at 94.15s, 1 (e.test:443): closed
+  listed at the end: 0
+== events: after a cancel, three PINGs at most without a response
+  at 0.05s, 1 (e.test:443): connected, HTTP/2
+  first: 200 conn 1 (at 0.1s)
+    in 100 ms
+  "a" at 1.15s
+  at 2.12s, 1 (e.test:443): PING, check
+  at 2.17s, 1 (e.test:443): answered in 0.05s
+  at 3.14s, 1 (e.test:443): PING, check
+  at 3.19s, 1 (e.test:443): answered in 0.05s
+  at 4.16s, 1 (e.test:443): PING, check
+  at 4.21s, 1 (e.test:443): answered in 0.05s
+  a response
+  next: 200 conn 1 (at 7.25s)
+    in 50 ms
+  at 7.27s, 1 (e.test:443): PING, check
+  at 7.32s, 1 (e.test:443): answered in 0.05s
+  at 8.29s, 1 (e.test:443): PING, check
+  at 8.34s, 1 (e.test:443): answered in 0.05s
+  at 9.31s, 1 (e.test:443): PING, check
+  at 9.36s, 1 (e.test:443): answered in 0.05s
+  a second of silence
+  at 12.88s, 2 (e.test:443): connected, HTTP/2
+  next: 200 conn 2 (at 12.93s)
+    in 100 ms
+  listed: 1 (e.test:443), HTTP/2, requests: 1, age: 12.93s, leaving
+  listed: 2 (e.test:443), HTTP/2, requests: 0, age: 0.1s
+  "b" at 31.15s
+  at 31.15s, 1 (e.test:443): closed
+  end at 31.15s, trailers: none
+  at 32.93s, 2 (e.test:443): PING, idle
+  at 32.98s, 2 (e.test:443): answered in 0.05s
+  at 62.93s, 2 (e.test:443): PING, idle
+  at 62.98s, 2 (e.test:443): answered in 0.05s
+  at 92.93s, 2 (e.test:443): PING, idle
+  at 92.98s, 2 (e.test:443): answered in 0.05s
+  at 102.93s, 2 (e.test:443): closed
+  listed at the end: 0
+== events: after a cancel, the idle PINGs count too
+  at 0.05s, 1 (e.test:443): connected, HTTP/2
+  first: 200 conn 1 (at 0.1s)
+    in 100 ms
+  at 1.12s, 1 (e.test:443): PING, check
+  at 1.17s, 1 (e.test:443): answered in 0.05s
+  at 21.12s, 1 (e.test:443): PING, idle
+  at 21.17s, 1 (e.test:443): answered in 0.05s
+  at 51.12s, 1 (e.test:443): PING, idle
+  at 51.17s, 1 (e.test:443): answered in 0.05s
+  at 91.12s, 1 (e.test:443): closed
+  listed at the end: 0
+== events: after a cancel, unless the configuration asks for more
+  at 0.05s, 1 (e.test:443): connected, HTTP/2
+  first: 200 conn 1 (at 0.1s)
+    in 100 ms
+  at 1.12s, 1 (e.test:443): PING, check
+  at 1.17s, 1 (e.test:443): answered in 0.05s
+  at 21.12s, 1 (e.test:443): PING, idle
+  at 21.17s, 1 (e.test:443): answered in 0.05s
+  at 51.12s, 1 (e.test:443): PING, idle
+  at 51.17s, 1 (e.test:443): answered in 0.05s
+  at 81.12s, 1 (e.test:443): PING, idle
+  at 81.17s, 1 (e.test:443): answered in 0.05s
+  at 111.12s, 1 (e.test:443): PING, idle
+  at 111.17s, 1 (e.test:443): answered in 0.05s
+  at 141.12s, 1 (e.test:443): PING, idle
+  at 141.17s, 1 (e.test:443): answered in 0.05s
+  at 171.12s, 1 (e.test:443): PING, idle
+  at 171.12s, 1 (e.test:443): closed
+  listed at the end: 0
 == events: no connection
   at 0s, 1 (example.test:80): failed to connect: connection refused
   cannot connect: connection refused (the request was not sent)

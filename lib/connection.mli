@@ -224,6 +224,10 @@ val ping : t -> (bool -> unit) -> bool
     false, and sends nothing, over HTTP/1.1 or on a connection that
     failed or closed. *)
 
+val messages : t -> int
+(** How many HEADERS and DATA frames an HTTP/2 server has sent, 0 over
+    HTTP/1.1. *)
+
 val shutdown : t -> unit
 (** Closes the connection: HTTP/2's GOAWAY, TLS's close_notify, if any,
     then the end of the writing. The requests in progress fail. *)

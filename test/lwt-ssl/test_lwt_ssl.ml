@@ -104,7 +104,7 @@ let main ca_file =
     Httpc_lwt_ssl.create ~config:{ config with ping_timeout = 0.5 } ~context ()
   in
   let* () = show pinging (url l2 "127.0.0.1" "/before") in
-  let* () = show ~timeout:0.3 pinging (url l2 "127.0.0.1" "/silent") in
+  let* () = show ~timeout:1.1 pinging (url l2 "127.0.0.1" "/silent") in
   let* () = show pinging (url l2 "127.0.0.1" "/after") in
   print "connections opened: %d, open: %d"
     (Httpc_lwt_ssl.stats pinging).Httpc.Client.opened

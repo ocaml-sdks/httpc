@@ -224,7 +224,7 @@ let () =
   in
   let u p = Printf.sprintf "https://127.0.0.1:%d%s" l2.port p in
   fetch pinging (u "/before");
-  fetch ~timeout:0.3 pinging (u "/silent");
+  fetch ~timeout:1.1 pinging (u "/silent");
   fetch pinging (u "/after");
   print "connections opened: %d, open: %d"
     (Httpc_eio.stats pinging).Httpc.Client.opened

@@ -4014,6 +4014,103 @@ let () =
       let* () = sleep 1. in
       fetch ~label:"  " client "https://example.test/")
 
+(* After a cancel: see [check_alive]. *)
+let after_cancel name ?config f =
+  events ("after a cancel, " ^ name) ?config (fun client ->
+      Vrun.latency := 0.05;
+      serve2 (fun server conn reqd ->
+          match (H2.Reqd.request reqd).target with
+          | "/slow" -> ()
+          | "/dead" -> server.silent <- true
+          | "/deaf" ->
+              (* It loses the PING, then sends something. *)
+              server.silent <- true;
+              Vrun.after 1.5 (fun () ->
+                  server.silent <- false;
+                  Server.inject server
+                    (Server.frame ~typ:8 ~flags:0 ~stream:0 "\000\000\000\001"))
+          | "/stream" -> stream2 reqd (List.init 6 (fun _ -> (0.5, "x")))
+          | "/quiet" -> stream2 reqd [ (0., "a"); (30., "b") ]
+          | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn));
+      let call label =
+        let start = Vrun.now () in
+        let* () = fetch ~label:("  " ^ label ^ ": ") client "https://e.test/" in
+        print "    in %.0f ms" ((Vrun.now () -. start) *. 1000.);
+        Vrun.return ()
+      in
+      let cancelled ?(after = 0.02) path =
+        let p = Client.request client `GET ("https://e.test" ^ path) in
+        let* () = sleep after in
+        Vrun.cancel p;
+        Vrun.return ()
+      in
+      let* () = call "first" in
+      let* () = sleep 1. in
+      f client ~call ~cancelled)
+
+let () =
+  after_cancel "the next request does not wait" (fun _ ~call ~cancelled ->
+      let* () = cancelled "/slow" in
+      call "next")
+
+let () =
+  after_cancel "after a second of silence, it waits" (fun _ ~call ~cancelled ->
+      let* () = cancelled ~after:1.5 "/slow" in
+      call "next")
+
+let () =
+  after_cancel "a server that is gone" (fun _ ~call ~cancelled ->
+      let* () = cancelled "/dead" in
+      Vrun.spawn () (fun () -> call "at once");
+      let* () = sleep 1.5 in
+      call "later")
+
+let () =
+  after_cancel "a byte ends the wait, not the PING's answer"
+    (fun _ ~call ~cancelled ->
+      let* () = cancelled "/deaf" in
+      let* () = sleep 1.1 in
+      let* () = call "next" in
+      sleep 10.)
+
+let () =
+  after_cancel "no PING if the server has sent something since"
+    (fun client ~call ~cancelled ->
+      Vrun.spawn () (fun () -> stream_get client "  " "https://e.test/stream");
+      let* () = sleep 0.6 in
+      let* () = cancelled ~after:2. "/slow" in
+      let* () = call "next" in
+      sleep 10.)
+
+let () =
+  after_cancel "three PINGs at most without a response"
+    (fun client ~call ~cancelled ->
+      Vrun.spawn () (fun () -> stream_get client "  " "https://e.test/quiet");
+      let* () = sleep 1. in
+      let rec go n =
+        if n = 0 then Vrun.return ()
+        else
+          let* () = cancelled "/slow" in
+          let* () = sleep 1. in
+          go (n - 1)
+      in
+      let* () = go 5 in
+      print "  a response";
+      let* () = call "next" in
+      let* () = go 4 in
+      print "  a second of silence";
+      let* () = cancelled ~after:1.5 "/slow" in
+      let* () = call "next" in
+      list client;
+      sleep 40.)
+
+let () =
+  after_cancel "the idle PINGs count too" (fun _ ~call:_ ~cancelled ->
+      cancelled "/slow");
+  after_cancel "unless the configuration asks for more"
+    ~config:{ C.default_config with http2_idle_timeout = 170. }
+    (fun _ ~call:_ ~cancelled -> cancelled "/slow")
+
 let () =
   events "no connection" ~tls:C.No_tls (fun client ->
       (Vrun.hosts :=

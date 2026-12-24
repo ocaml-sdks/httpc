@@ -202,7 +202,7 @@ let main () =
     Httpc_lwt.create ~tls ~config:{ config with ping_timeout = 0.5 } ()
   in
   let* () = fetch pinging (u2 "/before") in
-  let* () = fetch ~timeout:0.3 pinging (u2 "/silent") in
+  let* () = fetch ~timeout:1.1 pinging (u2 "/silent") in
   let* () = fetch pinging (u2 "/after") in
   print "connections opened: %d, open: %d"
     (Httpc_lwt.stats pinging).Httpc.Client.opened

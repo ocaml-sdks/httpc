@@ -34,6 +34,7 @@ type t = {
   mutable ending : int;
       (* the stream whose END_STREAM was seen, until its last byte, or -1 *)
   mutable ends_here : bool; (* that last byte is this frame's last *)
+  mutable messages : int; (* the HEADERS and DATA frames *)
 }
 
 let create ?(preface = false) ~max_block () =
@@ -49,6 +50,7 @@ let create ?(preface = false) ~max_block () =
     stream = 0;
     ending = -1;
     ends_here = false;
+    messages = 0;
   }
 
 (* The end of a frame's payload. *)
@@ -132,6 +134,7 @@ let feed_from t n ~blit ~add =
         t.stream <-
           u32_to_int (Int32.logand (Bytes.get_int32_be t.head 5) 0x7FFF_FFFFl);
         t.skip <- len;
+        if t.typ = 0 || t.typ = 1 then t.messages <- t.messages + 1;
         (* DATA or HEADERS with END_STREAM: the stream ends at the end of
            this frame, or for a block of headers, at the end of the frame
            with END_HEADERS. Ignore interleaved frames of other streams while
@@ -186,4 +189,5 @@ let feed_bigstring ?(off = 0) t buf ~len =
     ~add:(fun b pos k ->
       Buffer.add_string b (Bigstringaf.substring buf ~off:(off + pos) ~len:k))
 
+let messages t = t.messages
 let in_progress t = t.block >= 0 || t.hfill > 0 || t.skip > 0

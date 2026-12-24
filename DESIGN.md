@@ -493,12 +493,30 @@ the request's stream: the connection carries other requests. If its
 server is gone, though, the connection would take every request until
 TCP gives up. So after a timeout, or a cancellation before the response
 (how openapi-gen's runners time requests out), the client sends a PING,
-before it frees the request's place, and gives the connection no request
-until the answer; requests wait for it as they wait for a connection
-that opens. A `GOAWAY` counts as an answer. Without one within
-`ping_timeout` (5 s), the connection fails with its requests, and the
-next requests go to a new one. A body whose read times out sends one
-too. A body given up sends none: that is routine, after a redirect for
+unless something has come from the server since the request went. Go's
+client does the same.
+
+The connection then takes no request until the answer; requests wait for
+it as they wait for a connection that opens. But a cancellation is
+routine, for gRPC among others, and each would cost the next requests a
+round trip, or more when the PING's answer comes behind a long response.
+So this begins only once the server has left the request without a byte
+for a second, and any byte ends it. The price: the requests sent within
+that second to a server that is gone fail with the connection, where they
+would have waited and gone to a new one. The PING goes, and the wait
+begins, before the request's place is freed.
+
+gRPC's servers close a connection that sends a fourth PING without a
+`HEADERS` or `DATA` frame from them in between, so the client stops at
+three, idle PINGs included. When a silent second would call for another,
+the connection leaves the pool instead: its requests go on, and the next
+ones open a new one. Idle PINGs go past three only if the configuration
+asks for as many without any cancellation.
+
+A `GOAWAY` counts as an answer. Without one within `ping_timeout` (5 s),
+the connection fails with its requests, and the next requests go to a new
+one. A body whose read times out sends a PING too, if nothing has come
+from the server for as long as the read waited. A body given up sends none: that is routine, after a redirect for
 instance, and the next request's timeout catches a server that is gone.
 
 Long streams, such as gRPC's, may have no timeout at all. For them,

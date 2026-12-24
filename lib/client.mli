@@ -351,11 +351,23 @@ type config = {
 
           - to an idle HTTP/2 connection ([http2_idle_ping]);
           - to a busy one that has been silent ([http2_busy_ping]);
-          - after a request on an HTTP/2 connection shared with other
-            requests times out, or is cancelled before its response. Until
-            the answer, the connection takes no new request, and requests
-            wait for it, up to [ping_timeout], before their own timeouts
-            start.
+          - after a request on an HTTP/2 connection times out, or is
+            cancelled before its response, if nothing has come from the
+            server since the request went, or for as long as the read of a
+            body waited.
+
+          Until the answer, the connection takes no new request, and requests
+          wait for it, up to [ping_timeout], before their own timeouts start.
+          After a request's timeout or cancel, this begins only once the
+          server has been silent for a second, and any byte from it ends it:
+          a cancel does not delay the next requests. Those sent in that
+          second fail with the connection if the server is gone.
+
+          The PINGs that follow a timeout or a cancel stop at three, idle
+          ones included, until the server sends a part of a response: gRPC's
+          servers close a connection at the fourth. Past that, if the server
+          has been silent for a second, the next requests go to a new
+          connection, and those in progress carry on.
 
           A connection has at most one PING waiting for its answer. *)
   max_lifetime : float;
@@ -655,7 +667,8 @@ type event_kind =
   | `Ping_sent of [ `Busy | `Idle | `Check ]
     (** The client sent an HTTP/2 PING: [`Busy] for [http2_busy_ping], [`Idle]
         for [http2_idle_ping], and [`Check] after a request that timed out or
-        was cancelled, to know whether the server is still there. A connection
+        was cancelled, to know whether the server is still there (see
+        [ping_timeout]). A connection
         has one PING at a time: no other is sent, whatever the reason, until
         the answer. *)
   | `Ping_acked of float  (** The answer came, that many seconds later. *)

@@ -294,7 +294,7 @@ let () =
   List.iter
     (fun (timeout, p) ->
       print "%s" (fetch ?timeout pinging (url l2 "127.0.0.1" p)))
-    [ (None, "/before"); (Some 0.3, "/silent"); (None, "/after") ];
+    [ (None, "/before"); (Some 1.1, "/silent"); (None, "/after") ];
   print "connections opened: %d, open: %d"
     (Httpc_eio_ssl.stats pinging).Httpc.Client.opened
     (Httpc_eio_ssl.connections pinging);

@@ -483,6 +483,9 @@ let ping t k =
       true
   | _ -> false
 
+let messages t =
+  match t.proto with P2 h2 -> H2_tap.messages h2.tap | Pending | P1 _ -> 0
+
 let shutdown t =
   if not t.shut then (
     t.shut <- true;

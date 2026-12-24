@@ -565,9 +565,19 @@ module Make (R : RUNNER) = struct
     mutable shut : bool; (* closed by us *)
     mutable gone : bool; (* out of the pool *)
     mutable suspect : (unit -> unit) option;
-        (* HTTP/2, after a request's timeout: a PING waits for its
-           acknowledgement, and the connection takes no request meanwhile.
-           Cancels the PING's timer. *)
+        (* HTTP/2: a PING waits for its acknowledgement. Cancels the PING's
+           timer. *)
+    mutable hold : [ `No | `Ping | `Silence ];
+        (* HTTP/2: the connection takes no request, until the PING's
+           acknowledgement, or for [`Silence] any byte from the server *)
+    mutable hold_at : float; (* when [hold_timer] goes off, or [infinity] *)
+    mutable hold_timer : unit -> unit;
+        (* cancels the timer that starts [`Silence] *)
+    mutable last_read : float; (* when bytes last came from the server *)
+    mutable pings : int;
+        (* the PINGs sent since the server's last HEADERS or DATA frame,
+           which was the one numbered [pings_after] *)
+    mutable pings_after : int;
     mutable idle_timeout : float;
         (* the configuration's, or less if the server says it closes
            sooner (HTTP/1.1's [Keep-Alive: timeout=N]) *)
@@ -919,7 +929,14 @@ module Make (R : RUNNER) = struct
         cancel ()
     | None -> ()
 
+  let release_hold conn =
+    conn.hold <- `No;
+    conn.hold_at <- infinity;
+    conn.hold_timer ();
+    conn.hold_timer <- ignore
+
   let cancel_suspect conn =
+    release_hold conn;
     match conn.suspect with
     | Some cancel ->
         conn.suspect <- None;
@@ -1008,6 +1025,14 @@ module Make (R : RUNNER) = struct
       Queue.transfer live h.waiters)
 
   let max_hosts = 256
+
+  (* How long an HTTP/2 server may leave a request without a byte before its
+     timeout or cancel makes others wait for a PING's answer. *)
+  let max_silence = 1.
+
+  (* The PINGs sent without a HEADERS or DATA frame from the server in
+     between (see [may_ping]). *)
+  let max_pings = 3
 
   (* The bytes of a GOAWAY's debug data that an event gives: a server may
      send a whole frame of them. *)
@@ -1150,7 +1175,7 @@ module Make (R : RUNNER) = struct
         let available =
           List.filter
             (fun conn ->
-              conn.connected && conn.suspect = None
+              conn.connected && conn.hold = `No
               && Connection.capacity conn.c > conn.reserved)
             h.conns
         in
@@ -1200,12 +1225,12 @@ module Make (R : RUNNER) = struct
             give (Ok conn);
             place ~may_open t h
         | None -> (
-            (* A suspect connection counts as one opening: its PING's
-               answer comes before a new connection would be ready. *)
+            (* A connection on hold counts as one opening: its PING's answer
+               comes before a new connection would be ready. *)
             let opening =
               List.length
                 (List.filter
-                   (fun conn -> (not conn.ready_once) || conn.suspect <> None)
+                   (fun conn -> (not conn.ready_once) || conn.hold <> `No)
                    h.conns)
             in
             let wanted =
@@ -1277,13 +1302,56 @@ module Make (R : RUNNER) = struct
         | None -> ());
     leave t h conn
 
-  (* After a request's timeout on an HTTP/2 connection: a PING tells a slow
-     request from a connection whose server is gone, which takes every
-     request until TCP gives up. Without an acknowledgement in time, the
-     connection fails, and its requests with it. The PING comes before the end
-     of the request that timed out, which frees a place on the connection: a
-     request waiting for a place would get it, and be lost with it. *)
-  and check_alive ?(why = `Check) t h conn =
+  (* After a request's timeout or cancel on an HTTP/2 connection: a PING
+     tells a slow request from a connection whose server is gone, which takes
+     every request until TCP gives up. [since] is when the server should have
+     answered from: any byte after it shows that the server is there. Once it
+     has been silent for [max_silence], the connection takes no request until
+     the answer; before that, it goes on, as a cancel is routine and would
+     cost the next requests a round trip. This comes before the end of the
+     request, which frees a place on the connection: a request waiting for a
+     place would get it, and be lost with it. *)
+  and check_alive t h conn ~since =
+    if
+      Connection.protocol conn.c = Some `Http2
+      && (not conn.gone) && (not conn.shut) && (not t.closing)
+      && conn.last_read <= since
+    then (
+      (* The timers may go off a little early. *)
+      let silent = R.now () -. since >= max_silence -. 0.01 in
+      if conn.suspect = None then
+        if may_ping conn then ping ~why:`Check t h conn
+        else if silent then (
+          (* No PING left to tell. *)
+          leave t h conn;
+          if unused conn then shutdown conn);
+      if conn.suspect <> None && conn.hold = `No then
+        let hold () =
+          release_hold conn;
+          conn.hold <- `Silence
+        in
+        let at = since +. max_silence in
+        if silent then hold ()
+        else if at < conn.hold_at then (
+          conn.hold_timer ();
+          conn.hold_at <- at;
+          conn.hold_timer <- R.timer t.scope (at -. R.now ()) hold))
+
+  (* Bytes came from the server. *)
+  and heard t h conn =
+    if conn.hold = `Silence then (
+      release_hold conn;
+      dispatch t h)
+    else if conn.hold = `No then release_hold conn
+
+  (* gRPC's servers close a connection that sends a fourth PING without a
+     HEADERS or DATA frame from them in between. *)
+  and may_ping conn =
+    conn.pings < max_pings || Connection.messages conn.c <> conn.pings_after
+
+  (* Sends a PING. Without an acknowledgement in time, the connection fails,
+     and its requests with it. *)
+  and ping ~why t h conn =
     if
       conn.suspect = None
       && (why = `Busy || ((not conn.gone) && not t.closing))
@@ -1296,6 +1364,7 @@ module Make (R : RUNNER) = struct
         | Some cancel ->
             conn.suspect <- None;
             cancel ();
+            release_hold conn;
             if acked then (
               event t conn (`Ping_acked (R.now () -. sent_at));
               dispatch t h)
@@ -1309,6 +1378,7 @@ module Make (R : RUNNER) = struct
                    connection finishes its requests. *)
                 if conn.suspect <> None then (
                   conn.suspect <- None;
+                  release_hold conn;
                   if going_away || not (Connection.is_going_away conn.c) then (
                     count t (fun s ->
                         { s with unanswered_pings = s.unanswered_pings + 1 });
@@ -1321,6 +1391,14 @@ module Make (R : RUNNER) = struct
           else ignore
         in
         conn.suspect <- Some cancel;
+        (* Nothing has come for long, or no request waits for the server:
+           those that come wait for the answer. *)
+        if why <> `Check then conn.hold <- `Ping;
+        let messages = Connection.messages conn.c in
+        if messages <> conn.pings_after then (
+          conn.pings_after <- messages;
+          conn.pings <- 0);
+        conn.pings <- conn.pings + 1;
         event t conn (`Ping_sent why))
 
   and idle t h conn =
@@ -1356,19 +1434,29 @@ module Make (R : RUNNER) = struct
       if conn.idle_timer = None && Float.is_finite d then arm d;
       if http2 then idle_ping_later t h conn t.config.http2_idle_ping)
 
+  (* Whether the configuration asks by itself for more idle PINGs than
+     [max_pings]. *)
+  and many_idle_pings t =
+    let c = t.config in
+    c.http2_idle_ping +. (float max_pings *. c.http2_idle_ping_interval)
+    < c.http2_idle_timeout
+
   (* An idle HTTP/2 connection is checked with a PING, after
      [http2_idle_ping] seconds, then every [http2_idle_ping_interval]
      seconds: a connection that a NAT or a load balancer dropped without a
      word fails then, rather than with the request that comes next. The
-     PING also keeps such a middlebox from dropping it. *)
+     PING also keeps such a middlebox from dropping it. Those that follow a
+     cancel count in [max_pings]: this stops there too, unless the
+     configuration asks for more of them by itself. *)
   and idle_ping_later t h conn d =
     if Float.is_finite d then
       conn.idle_ping <-
         R.timer t.scope d (fun () ->
             conn.idle_ping <- ignore;
             if conn.is_idle && unused conn then (
-              if conn.suspect = None then (
-                check_alive ~why:`Idle t h conn;
+              if conn.suspect = None && (may_ping conn || many_idle_pings t)
+              then (
+                ping ~why:`Idle t h conn;
                 if conn.suspect <> None then
                   count t (fun s -> { s with idle_pings = s.idle_pings + 1 }));
               idle_ping_later t h conn t.config.http2_idle_ping_interval))
@@ -1399,7 +1487,7 @@ module Make (R : RUNNER) = struct
              else if now < due then busy_ping_later t h conn (due -. now)
              else (
                if conn.suspect = None then (
-                 check_alive ~why:`Busy t h conn;
+                 ping ~why:`Busy t h conn;
                  if conn.suspect <> None then
                    count t (fun s -> { s with busy_pings = s.busy_pings + 1 }));
                (* Counted from the PING: no byte comes while it waits. *)
@@ -1609,6 +1697,12 @@ module Make (R : RUNNER) = struct
         shut = false;
         gone = false;
         suspect = None;
+        hold = `No;
+        hold_at = infinity;
+        hold_timer = ignore;
+        last_read = neg_infinity;
+        pings = 0;
+        pings_after = 0;
         idle_timeout = t.config.idle_timeout;
         last_used = R.now ();
         lifetime_timer = ignore;
@@ -1844,7 +1938,7 @@ module Make (R : RUNNER) = struct
                  the request, which would open another one otherwise, and so
                  on. *)
               Connection.early c early;
-              let* () = read_loop conn in
+              let* () = read_loop t h conn in
               cancel_connect_timer ();
               return ()))
           (fun e ->
@@ -1995,7 +2089,7 @@ module Make (R : RUNNER) = struct
     in
     loop ()
 
-  and read_loop conn =
+  and read_loop t h conn =
     let in_read = ref false in
     let rec loop () =
       match Connection.next_read conn.c with
@@ -2018,8 +2112,11 @@ module Make (R : RUNNER) = struct
           in_read := false;
           if was_pinned && Connection.has_pinned conn.c then
             conn.yield_on_handover <- true;
-          if n > 0 then conn.last_heard <- R.now ();
+          if n > 0 then (
+            conn.last_heard <- R.now ();
+            conn.last_read <- conn.last_heard);
           Connection.read_done conn.c n;
+          if n > 0 then heard t h conn;
           let head_handed = Connection.response_head_handed conn.c in
           let slice_handed = Connection.handed_over conn.c in
           if head_handed || (slice_handed && conn.yield_on_handover) then
@@ -3018,6 +3115,7 @@ module Make (R : RUNNER) = struct
                   !cancel_progress_timer ();
                   k v)
               in
+              let asked_at = R.now () in
               let r =
                 Connection.request conn.c ~upgrade:(upgrade <> None)
                   ?body:inline_body ~meth:(meth_to_string req.meth) ~target
@@ -3036,7 +3134,7 @@ module Make (R : RUNNER) = struct
                     release ())
               in
               busy t h conn;
-              let b =
+              let rec b : Body.t =
                 {
                   Body.conn;
                   r;
@@ -3054,7 +3152,11 @@ module Make (R : RUNNER) = struct
                   on_body_timeout = None;
                   release_upload = release;
                   timer = deadline t;
-                  stalled = (fun () -> check_alive t h conn);
+                  stalled =
+                    (fun () ->
+                      (* The read has waited that long. *)
+                      let d = Float.min b.read_timeout b.idle_timeout in
+                      check_alive t h conn ~since:(R.now () -. d));
                   decoder = None;
                   max_decompressed = t.config.max_decompressed;
                   decompressed = 0;
@@ -3074,7 +3176,7 @@ module Make (R : RUNNER) = struct
               in
               let timed_out () =
                 let sent = Connection.sent r in
-                check_alive t h conn;
+                check_alive t h conn ~since:asked_at;
                 fail_with { sent; reused; reason = `Timeout `Response }
               in
               (* [response_timeout]: no progress for that long before the
@@ -3237,7 +3339,7 @@ module Make (R : RUNNER) = struct
                 settled := true;
                 !cancel_timer ();
                 !cancel_progress_timer ();
-                if before_response then check_alive t h conn;
+                if before_response then check_alive t h conn ~since:asked_at;
                 Body.abort b)
         in
         match (result, !body_ref) with

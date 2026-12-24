@@ -101,22 +101,8 @@ jobs:
         with:
           path: site
 
-  # The same packages and tests on macOS.
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ocaml/setup-ocaml@v3
-        with:
-          ocaml-compiler: "5.4"
-      - run: opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
-      - run: opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./httpc-session.opam ./httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
-      - run: opam exec -- dune build @install
-      - run: opam exec -- dune runtest
-
-  # And on Windows, but for navette-async: Jane Street's core does not
-  # build there.
+  # The same packages and tests on Windows, but for navette-async: Jane
+  # Street's core does not build there. macOS has its own workflow, macos.yml.
   windows:
     runs-on: windows-latest
     timeout-minutes: 60

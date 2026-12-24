@@ -470,7 +470,14 @@ let main ca_file cert_file key_file =
       let* () = fetch_otls url in
       let* () = fetch_otls url in
       let* () = fetch_otls url in
-      print "cert checks: %d" !cert_checks;
+      (* OpenSSL 4.1 gives tickets only to a client that announces that it takes
+         them, which ocaml-tls 2.1.5 does not do before it has one: each
+         connection then has its certificate checked. *)
+      let { Ssl.major; minor; _ } = Ssl.native_library_version in
+      let resumed =
+        !cert_checks = 1 || (!cert_checks = 3 && (major, minor) >= (4, 1))
+      in
+      print "sessions resumed, if ocaml-tls can: %b" resumed;
       Httpc_lwt.close c;
       Lwt.return ())
 

@@ -60,7 +60,7 @@ listen stopped
 200 http1 https=true peer=true close
 200 http1 https=true peer=true close
 200 http1 https=true peer=true close
-cert checks: 1
+sessions resumed, if ocaml-tls can: true
 listen stopped
 == memory after many connections
 nothing kept

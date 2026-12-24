@@ -126,6 +126,7 @@ type config = {
   http2_idle_ping : float;
   http2_idle_ping_interval : float;
   http2_busy_ping : float;
+  http2_stream_window : int;
   connect_timeout : float;
   protocols : protocol list;
   ping_timeout : float;
@@ -152,6 +153,7 @@ let default_config =
     http2_idle_ping = 20.;
     http2_idle_ping_interval = 30.;
     http2_busy_ping = infinity;
+    http2_stream_window = Connection.default_stream_window;
     connect_timeout = 20.;
     protocols = [ `Http1; `Http2 ];
     ping_timeout = 5.;
@@ -715,6 +717,13 @@ module Make (R : RUNNER) = struct
     then
       invalid_arg
         "Httpc.Client.create: http2_idle_ping_interval must be positive";
+    if
+      config.http2_stream_window < 65535
+      || Int64.compare (Int64.of_int config.http2_stream_window) 0x7FFF_FFFFL
+         > 0
+    then
+      invalid_arg
+        "Httpc.Client.create: http2_stream_window must be from 65535 to 2^31-1";
     let accept_encoding = validate_and_build_accept_encoding config.decoders in
     {
       config;
@@ -1659,18 +1668,16 @@ module Make (R : RUNNER) = struct
     let sensitive n = List.exists (contains n) t.sensitive in
     (* An https connection whose TLS cannot be configured fails before it
        connects: it never goes in clear. *)
+    let create =
+      Connection.create ~sensitive ~stream_window:t.config.http2_stream_window
+    in
     let c, tls_error =
       match tls with
       | _ when runner_tls ->
-          ( Connection.create ~sensitive ~https:true ~protocol:`Chosen_later (),
-            None )
-      | Some (Ok tls) -> (Connection.create ~sensitive ~http1 ~tls (), None)
-      | Some (Error m) -> (Connection.create ~sensitive ~https:true (), Some m)
-      | None ->
-          ( Connection.create ~sensitive
-              ~protocol:(if http1 then `Http1 else `Http2)
-              (),
-            None )
+          (create ~https:true ~protocol:`Chosen_later (), None)
+      | Some (Ok tls) -> (create ~http1 ~tls (), None)
+      | Some (Error m) -> (create ~https:true (), Some m)
+      | None -> (create ~protocol:(if http1 then `Http1 else `Http2) (), None)
     in
     let conn =
       {

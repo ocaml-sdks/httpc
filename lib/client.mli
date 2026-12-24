@@ -353,6 +353,17 @@ type config = {
           grpc-go's servers close a connection that sends them more often
           than every 5 minutes while the server sends nothing (a GOAWAY
           with [ENHANCE_YOUR_CALM] and "too_many_pings"). *)
+  http2_stream_window : int;
+      (** How many bytes of a response's body an HTTP/2 server may send before
+          the program reads them, from 65535 to 2{^31}-1. Any other value
+          makes a driver's [create] raise [Invalid_argument].
+
+          A response can come no faster than this number of bytes for each
+          round trip to the server: with a round trip of 100 ms, 4 MiB allows
+          about 40 MB/s, and 64 KiB about 0.6 MB/s. But each response that the
+          program reads slowly may keep as much in memory, and nothing else
+          limits their total for a connection: a lower value suits a program
+          that reads many slowly. *)
   connect_timeout : float;
       (** Seconds to open a connection: TCP, a proxy's tunnel, and TLS,
           together. *)
@@ -546,6 +557,7 @@ val default_config : config
     - [http2_idle_ping = 20.]
     - [http2_idle_ping_interval = 30.]
     - [http2_busy_ping = infinity]: no PINGs while busy
+    - [http2_stream_window = 4 * 1024 * 1024]: 4 MiB
     - [connect_timeout = 20.]
     - [protocols = [`Http1; `Http2]]
     - [ping_timeout = 5.]

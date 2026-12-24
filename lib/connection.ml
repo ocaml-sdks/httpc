@@ -198,6 +198,7 @@ and pass = {
 }
 
 and t = {
+  stream_window : int; (* HTTP/2: each stream's *)
   sensitive : string -> bool; (* headers never indexed by HPACK *)
   https : bool;
   http1 : bool; (* whether ALPN may settle on HTTP/1.1 *)
@@ -255,10 +256,10 @@ and t = {
       (* what waits for the codec to return, the last first *)
 }
 
-(* Each stream may hold this many bytes of a response body not read yet;
-   the connection's window, shared by its streams, is the largest, so that
-   streams whose bodies are not read do not hold back the others. *)
-let stream_window = 4 * 1024 * 1024
+(* Each stream may hold this many bytes of a response body not read yet, by
+   default; the connection's window, shared by its streams, is the largest,
+   so that streams whose bodies are not read do not hold back the others. *)
+let default_stream_window = 4 * 1024 * 1024
 let connection_window = Int32.max_int
 
 (* The largest response head, status line and headers, or HTTP/2 block of
@@ -649,7 +650,7 @@ let start_codec t protocol =
           let config =
             {
               H2.Config.default with
-              initial_window_size = Int32.of_int stream_window;
+              initial_window_size = Int32.of_int t.stream_window;
               initial_connection_window_size = Some connection_window;
             }
           in
@@ -695,7 +696,8 @@ let choose t protocol =
 
 let create
     ?(sensitive = fun n -> n = "authorization" || n = "proxy-authorization")
-    ?tls ?https ?(http1 = true) ?(protocol = `Http1) () =
+    ?tls ?https ?(http1 = true) ?(protocol = `Http1)
+    ?(stream_window = default_stream_window) () =
   let out = Queue.create () in
   let tls_state =
     match tls with
@@ -708,6 +710,7 @@ let create
   let t =
     {
       sensitive;
+      stream_window;
       https = Option.value https ~default:(tls <> None);
       http1;
       proto = Pending;

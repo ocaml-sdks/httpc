@@ -39,6 +39,8 @@ extend them.
   code of an HTTP/2 stream's reset. `stats` counts what happened,
   `on_event` tells what happens to each connection, and `connection_list`
   lists them.
+- Over HTTP/2, `config.http2_stream_window` sets how much of a response a
+  server may send before it is read.
 - After `close`, new requests fail, and those in progress finish.
 - TLS with ocaml-tls or OpenSSL, and client certificates. RSA keys must
   have at least 2048 bits.

@@ -552,6 +552,14 @@ late and out of step with the requests' results; so it must not use the
 client, but to read its counters. `connection_list` also gives the
 connections that have left the pool, which `connections` does not count.
 
+**Windows.** `http2_stream_window` is how much of a response's body a
+server may send before the program reads it: more is faster far from the
+server, less takes less memory when many bodies are read slowly. It is at
+least 65535, HTTP/2's default, which a server uses until it reads the
+client's settings. The connection's window is the largest there is, and not
+configurable: a few bodies that nobody reads would fill a smaller one, and
+hold back every other response of the connection.
+
 **Data before an error.** Over HTTP/2, what the server sent goes on
 arriving while the caller does something else, up to the stream's window.
 If the stream is then reset, or the connection lost, the caller gets that

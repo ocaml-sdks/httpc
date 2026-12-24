@@ -333,6 +333,24 @@ connections opened: 2, open: 1, goaways: 1, requests: 3, reused: 1, sent again: 
 1: INTERNAL_ERROR (0x2)
 2: 200 sent again, conn 2 (at 1s)
 connections opened: 2, open: 1, failures: 1, requests: 3, reused: 1, sent again: 1
+== HTTP/2: a body not read, with a window of 65535
+the server sent the window, and little more: true
+200 small (at 0s)
+then all of it: true
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a body not read, with a window of 1048576
+the server sent the window, and little more: true
+200 small (at 0s)
+then all of it: true
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a body not read, with a window of 4194304
+the server sent the window, and little more: true
+200 small (at 0s)
+then all of it: true
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: the largest window
+200 ok (at 0s)
+connections opened: 1, open: 1, requests: 1
 == HTTP/2: a streamed body larger than the stream's window
 200 got 200000 bytes
 connections opened: 1, open: 1, requests: 1
@@ -458,6 +476,7 @@ connections opened: 1, open: 1, requests: 4, reused: 3
 == invalid config rejected
 max_connections = 0: Httpc.Client.create: max_connections must be positive
 http2_idle_ping_interval = 0: Httpc.Client.create: http2_idle_ping_interval must be positive
+http2_stream_window = 65534: Httpc.Client.create: http2_stream_window must be from 65535 to 2^31-1
 == non_idempotent_reuse = 0 does not loop on a new connection
 conn 1
 conn 2

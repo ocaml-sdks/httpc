@@ -806,6 +806,9 @@ let run_seed seed =
       http2_idle_ping = 0.;
       http2_idle_ping_interval = 0.;
       http2_busy_ping = infinity;
+      (* Without a draw of its own, so that the seeds keep their runs. *)
+      http2_stream_window =
+        (if seed mod 3 = 0 then 65535 else C.default_config.http2_stream_window);
       connect_timeout = 0.5 +. Random.State.float rng 3.;
       protocols =
         (if !focus <> `Any || Random.State.int rng 4 > 0 then [ `Http1; `Http2 ]

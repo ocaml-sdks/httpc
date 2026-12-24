@@ -1473,6 +1473,51 @@ let () =
       at_once client
         [ ("1: ", "https://example.test/0"); ("2: ", "https://example.test/1") ])
 
+(* The server sends no more than the window until the body is read; another
+   request on the connection goes on meanwhile. *)
+let () =
+  let size = 6_000_000 in
+  List.iter
+    (fun window ->
+      test
+        (Printf.sprintf "HTTP/2: a body not read, with a window of %d" window)
+        ~tls:C.Runner_tls
+        ~config:{ C.default_config with http2_stream_window = window }
+        (fun client ->
+          let server = ref None in
+          let sent () = (Option.get !server : Server.t).sent in
+          serve2 (fun s _ reqd ->
+              server := Some s;
+              match (H2.Reqd.request reqd).target with
+              | "/big" -> respond2 reqd `OK (String.make size 'x')
+              | _ -> respond2 reqd `OK "small");
+          let* r = get client "https://example.test/big" in
+          match r with
+          | Error e ->
+              print "%s" (C.error_to_string e);
+              Vrun.return ()
+          | Ok resp ->
+              let* () = tick () in
+              let n = sent () in
+              (* The frames' headers, 9 bytes for 16 KiB, come on top. *)
+              print "the server sent the window, and little more: %b"
+                (n >= window && n < window + (window / 1000) + 1000);
+              let* () = fetch client "https://example.test/small" in
+              let* b = Client.Body.to_string resp.body in
+              (match b with
+              | Ok b -> print "then all of it: %b" (String.length b = size)
+              | Error e -> print "body: %s" (C.error_to_string e));
+              Vrun.return ()))
+    [ 65535; 1024 * 1024; C.default_config.http2_stream_window ]
+
+let () =
+  test "HTTP/2: the largest window" ~tls:C.Runner_tls
+    ~config:
+      { C.default_config with http2_stream_window = Int32.to_int Int32.max_int }
+    (fun client ->
+      serve2 (fun _ _ reqd -> respond2 reqd `OK "ok");
+      fetch client "https://example.test/")
+
 let () =
   test "HTTP/2: a streamed body larger than the stream's window"
     ~tls:C.Runner_tls (fun client ->
@@ -2118,6 +2163,8 @@ let () =
       ("max_connections = 0", { C.default_config with max_connections = 0 });
       ( "http2_idle_ping_interval = 0",
         { C.default_config with http2_idle_ping_interval = 0. } );
+      ( "http2_stream_window = 65534",
+        { C.default_config with http2_stream_window = 65534 } );
     ]
 
 let () =

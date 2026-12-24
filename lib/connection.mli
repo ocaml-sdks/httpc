@@ -30,12 +30,15 @@
 type t
 type protocol = [ `Http1 | `Http2 ]
 
+val default_stream_window : int
+
 val create :
   ?sensitive:(string -> bool) ->
   ?tls:Tls.Config.client ->
   ?https:bool ->
   ?http1:bool ->
   ?protocol:[ protocol | `Chosen_later ] ->
+  ?stream_window:int ->
   unit ->
   t
 (** A connection, with TLS if [tls] is given. [tls] gives the server's name for
@@ -44,7 +47,8 @@ val create :
     [`Chosen_later] with {!choose}. Without [http1] (true by default), a TLS
     handshake whose ALPN does not choose [h2] fails the connection, with
     {!not_http2}'s message. [https] (by default, whether there is [tls]) is the
-    scheme of HTTP/2's requests. Over HTTP/2, the headers whose name, in
+    scheme of HTTP/2's requests. [stream_window] is HTTP/2's window of each
+    stream, from 65535 to 2{^31}-1 bytes, 4 MiB by default. Over HTTP/2, the headers whose name, in
     lowercase, is [sensitive] are never indexed by HPACK: by default,
     [authorization] and [proxy-authorization]. *)
 

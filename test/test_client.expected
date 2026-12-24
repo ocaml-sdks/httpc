@@ -157,6 +157,35 @@ connections opened: 1, open: 1, requests: 1
 200 over ocaml-tls (at 0s)
 200 over ocaml-tls (at 0s)
 connections opened: 1, open: 1, requests: 2, reused: 1
+== ocaml-tls deferred: made at the first https connection, once
+200 in clear (at 0s)
+made: 0
+200 over ocaml-tls (at 0s)
+200 over ocaml-tls (at 0s)
+made: 1
+connections opened: 3, open: 0, requests: 3
+== ocaml-tls deferred: an error fails the https requests only
+200 in clear (at 0s)
+cannot connect: TLS: no CA certificates here (the request was not sent)
+cannot connect: TLS: no CA certificates here (the request was not sent)
+200 in clear (at 0s)
+made: 1
+connections opened: 4, open: 0, connect failures: 2, requests: 2
+== Httpc.Ca: SSL_CERT_DIR without a system store
+200 over ocaml-tls (at 0s)
+connections opened: 1, open: 0, requests: 1
+== Httpc.Ca: SSL_CERT_DIR and a store, other CAs
+200 over ocaml-tls (at 0s)
+connections opened: 1, open: 0, requests: 1
+== Httpc.Ca: an empty SSL_CERT_DIR without a system store
+cannot connect: TLS: no system store, and none in SSL_CERT_DIR (ca-empty) (the request was not sent)
+connections opened: 1, open: 0, connect failures: 1
+== Httpc.Ca: a store without the CA
+cannot connect: TLS: no CA certificate in the system's store (the request was not sent)
+connections opened: 1, open: 0, connect failures: 1
+== Httpc.Ca: the store's CA
+200 over ocaml-tls (at 0s)
+connections opened: 1, open: 0, requests: 1
 == https with ocaml-tls, sessions resumed
 200 ok (at 0s)
 200 ok (at 0s)

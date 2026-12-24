@@ -14,5 +14,6 @@ module Happy_eyeballs = Happy_eyeballs
 (* For httpc's drivers and tests, not for programs: they may change in any
    version. *)
 
+module Ca = Ca
 module Connection = Connection
 module Proxy = Proxy

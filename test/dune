@@ -52,6 +52,7 @@
   ptime
   ptime.clock.os
   mirage-crypto-rng.unix
+  unix
   str
   decompress.de
   decompress.gz))

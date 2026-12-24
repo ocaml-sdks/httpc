@@ -157,12 +157,20 @@ type tls =
   | Ocaml_tls of X509.Authenticator.t
       (** TLS by ocaml-tls. The authenticator checks the servers'
           certificates. [Ca_certs.authenticator ()] returns one that trusts
-          the system's CA certificates, which is the default of [Httpc_eio],
-          [Httpc_lwt] and [Httpc_async]. Like OpenSSL at its security level
+          the system's CA certificates. Like OpenSSL at its security level
           2, httpc refuses RSA keys under 2048 bits, and before TLS 1.3, key
           exchanges whose parameters the server chooses (finite-field
           Diffie-Hellman). With TLS 1.3, a later connection to the same
           host resumes the TLS session when the server allows it. *)
+  | Ocaml_tls_deferred of
+      (unit -> (X509.Authenticator.t, [ `Msg of string ]) result)
+      (** As [Ocaml_tls], with an authenticator made at the first
+          connection that needs TLS, so that a client that never does
+          need not read CA certificates. The function is called once. If it
+          gives an error, or raises an exception, each connection that needs
+          TLS fails with [`Connect] and [sent = false], saying why. It is the
+          default of [Httpc_eio], [Httpc_lwt] and [Httpc_async], with the
+          system's CA certificates. *)
   | Runner_tls
       (** The driver's own TLS, such as OpenSSL in [Httpc_eio_ssl] and
           [Httpc_lwt_ssl]. *)
@@ -496,7 +504,7 @@ type config = {
           proxy; with OpenSSL, though, the driver's context serves the
           proxy too, certificate included. An https request then runs TLS
           with the host inside the TLS with the proxy. That needs
-          [Ocaml_tls]: with [Runner_tls], such requests fail with
+          ocaml-tls ([Ocaml_tls] or [Ocaml_tls_deferred]): with [Runner_tls], such requests fail with
           [`Connect] and [sent = false], while http and ws requests go
           through. With [No_tls], every request through an https:// proxy
           fails.

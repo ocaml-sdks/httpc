@@ -33,7 +33,12 @@ type meth = Navette_kit.Method.t
 let meth_to_string = Navette_kit.Method.to_string
 let meth_of_string = Navette_kit.Method.of_string
 
-type tls = Ocaml_tls of X509.Authenticator.t | Runner_tls | No_tls
+type tls =
+  | Ocaml_tls of X509.Authenticator.t
+  | Ocaml_tls_deferred of
+      (unit -> (X509.Authenticator.t, [ `Msg of string ]) result)
+  | Runner_tls
+  | No_tls
 
 (* Whether [s] contains [sub]. *)
 let contains s sub =
@@ -670,6 +675,8 @@ module Make (R : RUNNER) = struct
     sensitive : string list; (* [config.sensitive_headers] in lowercase *)
     accept_encoding : string;
     tls : tls;
+    authenticator : (X509.Authenticator.t, string) result Lazy.t option;
+        (* ocaml-tls's, made at the first connection that needs it *)
     certificate : certificate option;
     proxy : https:bool -> host:string -> (Proxy.t option, string) result;
     scope : R.scope;
@@ -730,6 +737,17 @@ module Make (R : RUNNER) = struct
       sensitive = List.map String.lowercase_ascii config.sensitive_headers;
       accept_encoding;
       tls;
+      authenticator =
+        (match tls with
+        | Ocaml_tls a -> Some (Lazy.from_val (Ok a))
+        | Ocaml_tls_deferred make ->
+            Some
+              (lazy
+                (match make () with
+                | Ok a -> Ok a
+                | Error (`Msg m) -> Error m
+                | exception e -> Error (Printexc.to_string e)))
+        | Runner_tls | No_tls -> None);
       certificate;
       proxy = Proxy.resolve config.proxy;
       scope;
@@ -1641,9 +1659,10 @@ module Make (R : RUNNER) = struct
     let tls =
       if not h.https then None
       else
-        match t.tls with
-        | No_tls | Runner_tls -> None
-        | Ocaml_tls authenticator -> (
+        match Option.map Lazy.force t.authenticator with
+        | None -> None
+        | Some (Error m) -> Some (Error ("TLS: " ^ m))
+        | Some (Ok authenticator) -> (
             let certificates =
               Option.map
                 (fun { chain; key } -> `Single (chain, key))
@@ -1771,20 +1790,24 @@ module Make (R : RUNNER) = struct
        CONNECT over HTTP/2 is not supported, no client certificate, which
        is the host's, and no ticket; or the runner's. *)
     let proxy_tls =
-      match (proxy, t.tls) with
-      | Some ({ kind = Https; _ } as p), Ocaml_tls authenticator ->
-          Some
-            (match
-               ocaml_tls_config authenticator ~host:p.host ~alpn:[ "http/1.1" ]
-                 ()
-             with
-            | Ok c -> `Ocaml_tls c
-            | Error (`Name m | `Certificate m) -> `Error ("TLS: " ^ m))
-      | Some { kind = Https; _ }, Runner_tls -> Some `Runner
-      | Some { kind = Https; _ }, No_tls ->
-          Some
-            (`Error
-               "an https:// proxy needs TLS, and the client has none (No_tls)")
+      match proxy with
+      | Some ({ kind = Https; _ } as p) -> (
+          match (Option.map Lazy.force t.authenticator, t.tls) with
+          | Some (Error m), _ -> Some (`Error ("TLS: " ^ m))
+          | Some (Ok authenticator), _ ->
+              Some
+                (match
+                   ocaml_tls_config authenticator ~host:p.host
+                     ~alpn:[ "http/1.1" ] ()
+                 with
+                | Ok c -> `Ocaml_tls c
+                | Error (`Name m | `Certificate m) -> `Error ("TLS: " ^ m))
+          | None, Runner_tls -> Some `Runner
+          | None, _ ->
+              Some
+                (`Error
+                   "an https:// proxy needs TLS, and the client has none \
+                    (No_tls)"))
       | _ -> None
     in
     (* Until the tunnel is open, a failure is the proxy's. *)

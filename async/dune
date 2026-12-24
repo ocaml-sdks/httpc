@@ -25,6 +25,7 @@
   bigstringaf
   unix
   ca-certs
+  ptime.clock.os
   mirage-crypto-rng
   mirage-crypto-rng.unix))
 

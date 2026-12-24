@@ -386,11 +386,18 @@ let seed_rng =
       | _ -> ()
       | exception _ -> Mirage_crypto_rng_unix.use_default ())
 
-(* ocaml-tls, with the system's CA certificates. *)
+(* ocaml-tls, with the system's CA certificates, read at the first
+   connection that needs them. *)
 let system_tls () =
-  match Ca_certs.authenticator () with
-  | Ok a -> Httpc.Client.Ocaml_tls a
-  | Error (`Msg m) -> failwith ("Httpc_lwt: the system's CA certificates: " ^ m)
+  Httpc.Client.Ocaml_tls_deferred
+    (fun () ->
+      match
+        Httpc.Ca.authenticator ~trust_anchors:Ca_certs.trust_anchors
+          ~now:(fun () -> Some (Ptime_clock.now ()))
+          ()
+      with
+      | Ok a -> Ok a
+      | Error (`Msg m) -> Error (`Msg ("the system's CA certificates: " ^ m)))
 
 let create ?tls ?certificate ?config ?on_error ?on_event () =
   ignore_sigpipe ();

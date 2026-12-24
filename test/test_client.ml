@@ -834,6 +834,107 @@ let () =
       let* () = fetch client "https://example.test/" in
       fetch client "https://example.test/")
 
+(* Ocaml_tls_deferred: the authenticator is made at the first connection
+   that needs TLS, and once; if it cannot be, the https requests fail, but
+   not the http ones. Each response closes its connection. *)
+let plain_and_tls () =
+  Vrun.hosts :=
+    fun (host, _) ->
+      Vrun.Serve
+        (fun () ->
+          let close = [ ("Connection", "close") ] in
+          if host = "plain.test" then
+            Server.create (fun reqd ->
+                respond ~headers:close reqd `OK "in clear")
+          else
+            Server.create ~tls:server_tls (fun reqd ->
+                respond ~headers:close reqd `OK "over ocaml-tls"))
+
+let () =
+  let made = ref 0 in
+  test "ocaml-tls deferred: made at the first https connection, once"
+    ~tls:
+      (C.Ocaml_tls_deferred
+         (fun () ->
+           incr made;
+           Ok authenticator))
+    (fun client ->
+      plain_and_tls ();
+      let* () = fetch client "http://plain.test/" in
+      print "made: %d" !made;
+      let* () = fetch client "https://example.test/" in
+      let* () = fetch client "https://example.test/" in
+      print "made: %d" !made;
+      Vrun.return ())
+
+let () =
+  let made = ref 0 in
+  test "ocaml-tls deferred: an error fails the https requests only"
+    ~tls:
+      (C.Ocaml_tls_deferred
+         (fun () ->
+           incr made;
+           Error (`Msg "no CA certificates here")))
+    (fun client ->
+      plain_and_tls ();
+      let* () = fetch client "http://plain.test/" in
+      let* () = fetch client "https://example.test/" in
+      let* () = fetch client "https://example.test/" in
+      let* () = fetch client "http://plain.test/" in
+      print "made: %d" !made;
+      Vrun.return ())
+
+(* Httpc.Ca: the certificates of the store and of SSL_CERT_DIR's
+   directories, skipping what is not a certificate. *)
+let ca_tls ~store =
+  C.Ocaml_tls_deferred
+    (Httpc.Ca.authenticator
+       ~trust_anchors:(fun () -> store)
+       ~now:(fun () -> Some (Ptime_clock.now ())))
+
+let () =
+  let dir = "ca-dir" and empty = "ca-empty" in
+  List.iter
+    (fun d -> if not (Sys.file_exists d) then Sys.mkdir d 0o755)
+    [ dir; empty; Filename.concat dir "sub" ];
+  let write name s =
+    Out_channel.with_open_bin (Filename.concat dir name) (fun oc ->
+        output_string oc s)
+  in
+  write "a-junk.pem"
+    "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydA==\n-----END CERTIFICATE-----\n";
+  write "b-ca.pem" (X509.Certificate.encode_pem Certs.ca);
+  write "c-notes.txt" "not PEM at all";
+  let no_store = Error (`Msg "no system store") in
+  Unix.putenv "SSL_CERT_DIR" (empty ^ ":" ^ dir);
+  test "Httpc.Ca: SSL_CERT_DIR without a system store"
+    ~tls:(ca_tls ~store:no_store) (fun client ->
+      plain_and_tls ();
+      fetch client "https://example.test/");
+  test "Httpc.Ca: SSL_CERT_DIR and a store, other CAs"
+    ~tls:
+      (ca_tls
+         ~store:
+           (Ok (X509.Certificate.encode_pem (fst (Certs.make_ca "Other CA")))))
+    (fun client ->
+      plain_and_tls ();
+      fetch client "https://example.test/");
+  Unix.putenv "SSL_CERT_DIR" empty;
+  test "Httpc.Ca: an empty SSL_CERT_DIR without a system store"
+    ~tls:(ca_tls ~store:no_store) (fun client ->
+      plain_and_tls ();
+      fetch client "https://example.test/");
+  Unix.putenv "SSL_CERT_DIR" "";
+  test "Httpc.Ca: a store without the CA" ~tls:(ca_tls ~store:(Ok ""))
+    (fun client ->
+      plain_and_tls ();
+      fetch client "https://example.test/");
+  test "Httpc.Ca: the store's CA"
+    ~tls:(ca_tls ~store:(Ok (X509.Certificate.encode_pem Certs.ca)))
+    (fun client ->
+      plain_and_tls ();
+      fetch client "https://example.test/")
+
 (* A server that gives TLS 1.3 tickets, and counts the connections that
    offer one it gave. *)
 let tickets = Hashtbl.create 8

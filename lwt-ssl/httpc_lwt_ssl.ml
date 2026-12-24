@@ -312,6 +312,8 @@ let make_context ~tls ~certificate ctx =
 let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?on_error
     ?on_event ?context:ctx () =
   Httpc_lwt.ignore_sigpipe ();
-  (match tls with Ocaml_tls _ -> Httpc_lwt.seed_rng () | _ -> ());
+  (match tls with
+  | Ocaml_tls _ | Ocaml_tls_deferred _ -> Httpc_lwt.seed_rng ()
+  | _ -> ());
   create ~tls ?certificate ?config ?on_error ?on_event
     { Runner.tls = { ctx = make_context ~tls ~certificate ctx } }

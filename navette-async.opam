@@ -29,7 +29,7 @@ depends: [
   "navette-kit" {with-test & = version}
   "navette-wire" {with-test & = version}
   "x509" {with-test}
-  "ptime" {with-test}
+  "ptime"
   "odoc" {with-doc}
 ]
 build: [

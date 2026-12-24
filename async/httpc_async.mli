@@ -103,8 +103,12 @@ val create :
 (** [create ()] makes a client.
 
     - [tls] secures https connections. By default, ocaml-tls checks the
-      servers' certificates against the system's CA certificates, and
-      [create] raises [Failure] if it cannot read them.
+      servers' certificates against the system's CA certificates
+      ([Ocaml_tls_deferred]), which it reads at the first https
+      connection: a client that only uses http needs none. If it cannot
+      read them, the https requests fail with [`Connect]. Besides the
+      system's store, or the file in [SSL_CERT_FILE], it trusts the
+      certificates in the directories of [SSL_CERT_DIR], as OpenSSL does.
     - [certificate] is the client certificate, for the servers that ask for
       one.
     - [config] defaults to {!Httpc.Client.default_config}.

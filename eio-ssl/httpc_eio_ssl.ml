@@ -234,7 +234,9 @@ let make_context ~tls ~certificate ctx =
 
 let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?on_error
     ?on_event ?context:ctx ~sw ~net ~clock () =
-  (match tls with Ocaml_tls _ -> Httpc_eio.seed_rng () | _ -> ());
+  (match tls with
+  | Ocaml_tls _ | Ocaml_tls_deferred _ -> Httpc_eio.seed_rng ()
+  | _ -> ());
   create ~tls ?certificate ?config ?on_error ?on_event
     {
       Runner.sw;

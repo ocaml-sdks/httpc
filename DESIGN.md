@@ -654,7 +654,13 @@ without I/O could feed. So with OpenSSL, the runner secures the socket
 connection sees plain HTTP. The client chooses when it is made
 (`create ~tls`): `Ocaml_tls` with an authenticator, or `Runner_tls`.
 Each driver has its default, ocaml-tls with the system's CA
-certificates, or OpenSSL for the `-ssl` drivers. TLS is not in the
+certificates, or OpenSSL for the `-ssl` drivers. The system's
+certificates are read at the first connection that needs them
+(`Ocaml_tls_deferred`): a program that only speaks http, to an emulator
+in a container without a CA store, must not fail for want of one. The
+store is ca-certs's, which reads `SSL_CERT_FILE` but not `SSL_CERT_DIR`;
+the drivers add the directories of `SSL_CERT_DIR` (`Httpc.Ca`), as
+OpenSSL reads them. TLS is not in the
 configuration record, so that `{ default_config with ... }`, the way to
 change one setting, is right with every driver.
 

@@ -44,6 +44,11 @@ extend them.
 - After `close`, new requests fail, and those in progress finish.
 - TLS with ocaml-tls or OpenSSL, and client certificates. RSA keys must
   have at least 2048 bits.
+- By default, the system's CA certificates are read at the first https
+  connection (`Ocaml_tls_deferred`), so that a program that only uses
+  http, such as one that talks to a local emulator, needs none. Besides
+  the system's store, or the file in `SSL_CERT_FILE`, the certificates of
+  the directories in `SSL_CERT_DIR` are trusted, as OpenSSL does.
 - http URLs only work for this machine and for link-local addresses by
   default (`Cleartext_local`), so that a URL written `http://` by
   mistake does not send credentials unencrypted across the network.

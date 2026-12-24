@@ -166,7 +166,7 @@
     :with-test
     (= :version)))
   (x509 :with-test)
-  (ptime :with-test)
+  ptime
   (eio_main :with-test)))
 
 (package
@@ -213,7 +213,7 @@
     :with-test
     (= :version)))
   (x509 :with-test)
-  (ptime :with-test)))
+  ptime))
 
 (package
  (name navette-async)
@@ -265,7 +265,7 @@
     :with-test
     (= :version)))
   (x509 :with-test)
-  (ptime :with-test)))
+  ptime))
 
 (package
  (name navette-eio-ssl)

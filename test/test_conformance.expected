@@ -410,7 +410,7 @@
 == 2^63 - 1 bytes announced, then the connection closes
   RFC 9112 §8: a message cut short is incomplete
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Content-Length: "9223372036854775807"], body: error: malformed response: unexpected eof
+  1. GET /: 200 [Content-Length: "9223372036854775807"], body: error: the connection closed
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0
@@ -474,7 +474,7 @@
 == a body shorter than announced, then the connection closes
   RFC 9112 §8: a message cut short is incomplete
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Content-Length: "5"], body: error: malformed response: unexpected eof
+  1. GET /: 200 [Content-Length: "5"], body: error: the connection closed
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0
@@ -648,7 +648,7 @@
 == a chunk size of 2^63 - 1, then the connection closes
   RFC 9112 §8: a message cut short is incomplete
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: unexpected eof
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: the connection closed
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0
@@ -744,7 +744,7 @@
 == no last chunk, then the connection closes
   RFC 9112 §8: a message cut short is incomplete
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: unexpected eof
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: the connection closed
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0
@@ -752,7 +752,7 @@
 == no empty line after the last chunk, then the connection closes
   RFC 9112 §8: a message cut short is incomplete
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: malformed response: unexpected eof
+  1. GET /: 200 [Transfer-Encoding: "chunked"], body: error: the connection closed
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0
@@ -1070,7 +1070,7 @@
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Content-Length: "2"] "ok"
   conn 1 <- GET /next HTTP/1.1
-  2. GET /next: error: malformed response: unexpected eof (on a reused connection)
+  2. GET /next: error: the connection closed (on a reused connection)
   conn 1 closed; opened 1, reused 1, sent again 0
   conforms
 == the same, with a POST
@@ -1078,7 +1078,7 @@
   conn 1 <- GET / HTTP/1.1
   1. GET /: 200 [Content-Length: "2"] "ok"
   conn 1 <- POST / HTTP/1.1
-  2. POST /: error: malformed response: unexpected eof (on a reused connection)
+  2. POST /: error: the connection closed (on a reused connection)
   conn 1 closed; opened 1, reused 1, sent again 0
   conforms
 == the server closes as the first GET comes
@@ -1092,7 +1092,7 @@
 == the server closes after the head
   RFC 9112 §8: a message cut short is incomplete
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Content-Length: "2"], body: error: malformed response: unexpected eof
+  1. GET /: 200 [Content-Length: "2"], body: error: the connection closed
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed; conn 2 open; opened 2, reused 0, sent again 0

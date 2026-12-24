@@ -1786,6 +1786,9 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
               match t.write_failure with
               | Some m -> `Lost m
               | None -> `Closed_before_response)
+          (* The connection ended: the response is not malformed. *)
+          | `Malformed_response "unexpected eof" ->
+              `Failed (Option.value t.failure ~default:"the connection closed")
           | `Malformed_response m -> `Malformed_response (parse_error m)
           | `Invalid_response_body_length resp ->
               `Malformed_response

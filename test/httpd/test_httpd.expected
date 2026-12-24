@@ -42,7 +42,7 @@ client connections: 1, server connections: 1
 client connections: 1, server connections: 1
 == a handler that fails, over HTTP/1.1
 raise: 500 
-body: body: malformed response
+body: body: failed
 after: 500 
 client connections: 1, server connections: 1
 == a handler that fails, over HTTP/2
@@ -159,7 +159,7 @@ client connections: 1, server connections: 1
 200  trailers: grpc-status=3
 client connections: 1, server connections: 1
 == mismatched stream length is aborted
-body: malformed response
+body: failed
 client connections: 0, server connections: 0
 == HTTP/1.1 GET with client half-close still gets response
 got 200 and body: true
@@ -579,21 +579,21 @@ client connections: 1, server connections: 1
   /a?token=1: Failure("handler"), a backtrace: true
 500 
   /stream?secret=1: Failure("stream"), a backtrace: true
-body: malformed response
+body: failed
   /release: Failure("release"), a backtrace: true
 200 
 == on_error by default
 httpd: GET /a: exception Failure("handler")
 500 
 httpd: GET /stream: exception Failure("stream")
-body: malformed response
+body: failed
 httpd: GET /release: exception Failure("release")
 200 
 == push_stream, HTTP/1.1
   written: ok, ok, ok
 200 one, two, three
 200 
-body: malformed response
+body: failed
 200 ab
 503 timeout
 200 quick
@@ -749,9 +749,9 @@ abcdef, length 6
   released
 200 
 /short
-body: malformed response
+body: failed
 /long
-body: malformed response
+body: failed
 /bad-string
 500 
 /bad-stream
@@ -760,7 +760,7 @@ body: malformed response
 /bad-status
 500 
 /bad-trailers
-body: malformed response
+body: failed
 client connections: 0, server connections: 0
 == a pushed stream's length, HTTP/2
 abcdef, length 6

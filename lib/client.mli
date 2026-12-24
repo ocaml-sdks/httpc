@@ -598,8 +598,8 @@ type error = {
       (** The response breaks HTTP: a bad status line or header, a body
           shorter than its length, or headers too large, for instance. *)
     | `Failed of string
-      (** The connection failed after it opened: it was lost, or the server
-          broke HTTP/2. *)
+      (** The connection failed after it opened: it was lost, it closed before
+          the response's end, or the server broke HTTP/2. *)
     | `Reset of int
       (** An HTTP/2 server reset the request's stream before the response's
           end, with this error code (RFC 9113, section 7): 2 is

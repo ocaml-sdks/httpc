@@ -28,7 +28,7 @@ cancelled
 == a timeout
 timeout while waiting for the response (on a reused connection)
 == the server closes in the middle of a response
-body: malformed response: unexpected eof
+body: the connection closed
 200 HTTP/1.1, you asked for /after
 == sessions not resumed, a connection for each request
 200 once

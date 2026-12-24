@@ -5,7 +5,7 @@
   error: malformed response: : string
   read 15 bytes, at 0s
 == a status line, then the connection closes
-  error: malformed response: unexpected eof
+  error: the connection closed
   read 17 bytes, at 0s
 == headers that never end
   error: malformed response: a head larger than 256 KiB

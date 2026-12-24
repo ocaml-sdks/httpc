@@ -200,7 +200,7 @@
   connections opened: 1, open: 0
 == a Content-Length that the connection does not reach
   asked: GET, Accept-Encoding: gzip
-  200 [], body: malformed response: unexpected eof
+  200 [], body: the connection closed
   connections opened: 1, open: 0
 == a large body, read slowly (HTTP/2)
   300000 bytes, as sent; slices kept: true

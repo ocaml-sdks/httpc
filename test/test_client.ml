@@ -3844,3 +3844,33 @@ let () =
       | Ok resp ->
           let* () = sleep 10. in
           read_chunks "" resp)
+
+let () =
+  test "HTTP/2, PINGs while busy: none for a slow reader" ~tls:C.Runner_tls
+    ~config:busy (fun client ->
+      (* More than the stream's window: the server waits for the reader. *)
+      serve2 (fun _ _ reqd -> respond2 reqd `OK (String.make 6_000_000 'x'));
+      let* r = get client "https://example.test/" in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let rec go n =
+            let* c = Client.Body.next resp.body in
+            match c with
+            | Ok (Some s) ->
+                let before = n / 1_000_000 and n = n + String.length s in
+                let* () =
+                  if n / 1_000_000 > before then sleep 90. else Vrun.return ()
+                in
+                go n
+            | Ok None ->
+                print "%d bytes at %gs, busy pings: %d" n (Vrun.now ())
+                  (Client.stats client).busy_pings;
+                Vrun.return ()
+            | Error e ->
+                print "%d bytes, %s" n (C.error_to_string e);
+                Vrun.return ()
+          in
+          go 0)

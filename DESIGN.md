@@ -511,9 +511,13 @@ timeout, so a connection has one PING at a time waiting for its answer,
 and takes no new request until then. Unlike those, they are also sent to
 a connection that has left the pool, after a `GOAWAY` or past its
 lifetime, since its streams go on; a `GOAWAY` then counts as an answer
-only when it comes after the PING. One timer per busy connection checks
-when the last bytes came, rather than a timer set again at each read. It
-is off by default, where gcloud's is on: servers punish frequent PINGs
+only when it comes after the PING. The time counts only while a request
+waits for the server: for its response, for more of a body that the
+caller reads, or for room to send its own. The server of a caller that
+reads slowly is silent because the stream's window is full, or because
+it has sent everything. One timer per busy connection checks when the
+last bytes came, rather than a timer set again at each read. It is off
+by default, where gcloud's is on: servers punish frequent PINGs
 (grpc-go's close a connection with `GOAWAY` `ENHANCE_YOUR_CALM`,
 "too_many_pings", when it keeps sending them more often than every 5
 minutes while the server sends nothing), and a request with a timeout,

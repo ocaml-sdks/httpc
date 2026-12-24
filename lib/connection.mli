@@ -127,6 +127,10 @@ val on_readable : t -> (unit -> unit) -> unit
 (** After [`Yield] from {!next_read}: the function is called once reading
     should go on. *)
 
+val awaiting : t -> bool
+(** Whether a request waits for the server: for its response, for more of
+    the response's body, asked for by a read, or for its own body to go. *)
+
 val next_write : t -> [ `Write of string list | `Yield | `Close ]
 (** [`Write strings]: write them all, in order, then call {!write_done}.
     [`Yield]: wait for {!on_writable}. [`Close]: the writing is over. *)

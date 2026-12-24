@@ -784,3 +784,6 @@ released at 3s
 "one" at 10s
 body: INTERNAL_ERROR (0x2) at 10s, trailers: none
 connections opened: 1, open: 1, requests: 1
+== HTTP/2, PINGs while busy: none for a slow reader
+6000000 bytes at 540s, busy pings: 0
+connections opened: 1, open: 1, requests: 1

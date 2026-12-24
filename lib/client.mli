@@ -320,10 +320,13 @@ type config = {
           (grpc-go) close a connection that sends a fourth without a
           response in between. *)
   http2_busy_ping : float;
-      (** Seconds without a byte from the server, while an HTTP/2
-          connection has requests in progress, after which the client sends
-          a PING. If no answer comes within [ping_timeout], the server is
-          taken as gone, and the connection fails with its requests.
+      (** Seconds without a byte from the server, while a request of an
+          HTTP/2 connection waits for it, after which the client sends a
+          PING. A request whose response has begun waits only while the
+          program reads its body, or sends the request's: a server is silent
+          too when the program reads slowly. If no answer comes within
+          [ping_timeout], the server is taken as gone, and the connection
+          fails with its requests.
           Otherwise such a connection fails only when TCP gives up, which
           can take many minutes. Long streams that may stay quiet, such as
           gRPC's, need it. The connection takes no new request until the

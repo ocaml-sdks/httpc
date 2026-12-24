@@ -1287,7 +1287,9 @@ module Make (R : RUNNER) = struct
      server is gone then fails with its requests, rather than wait for TCP
      to give up. A timer checks when the last bytes came, rather than one
      set again at each read. The connection takes no new request until the
-     answer, as after a timeout. *)
+     answer, as after a timeout. The time when no request waits for the
+     server does not count: a server whose windows are full, or that has
+     sent everything, is silent because the caller reads slowly. *)
   and busy_ping_later t h conn d =
     conn.busy_ping <-
       Some
@@ -1299,6 +1301,9 @@ module Make (R : RUNNER) = struct
              let due = conn.last_heard +. interval in
              let now = R.now () in
              if conn.socket_closed || Connection.active conn.c = 0 then ()
+             else if not (Connection.awaiting conn.c) then (
+               conn.last_heard <- now;
+               busy_ping_later t h conn interval)
              else if now < due then busy_ping_later t h conn (due -. now)
              else (
                if conn.suspect = None then (

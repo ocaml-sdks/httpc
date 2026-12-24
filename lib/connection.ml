@@ -1200,6 +1200,16 @@ let rec next_read t =
               if t.plain_len < before then next_read t else read_from_socket t)
             else read_from_socket t)
 
+(* Whether a request waits for the server: for its response, for more of the
+   response's body, or for room to send its own. A request whose caller has
+   not asked for what comes next does not: the server may have sent all it
+   can. *)
+let awaiting t =
+  Hashtbl.fold
+    (fun _ r found ->
+      found || (not r.responded) || r.pending_eof <> None || r.flushes <> [])
+    t.active false
+
 let on_readable t k =
   match t.codec with Some c -> c.yield_reader k | None -> k ()
 

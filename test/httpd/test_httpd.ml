@@ -78,6 +78,7 @@ let kind (e : C.error) =
   | `Closed_before_response -> "closed before the response"
   | `Malformed_response _ -> "malformed response"
   | `Failed _ -> "failed"
+  | `Reset _ -> "reset"
   | `Refused -> "refused"
   | `Body _ -> "the request's body failed"
   | `Decompression _ -> "decompression"

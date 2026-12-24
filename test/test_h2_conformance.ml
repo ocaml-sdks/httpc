@@ -322,6 +322,7 @@ let short_error (e : C.error) =
   | `Timeout _ -> "timeout"
   | `Connect _ -> "connect"
   | `Failed m -> "failed:" ^ m
+  | `Reset code -> Printf.sprintf "reset:0x%x" code
   | `Too_large _ -> "too large"
   | `Decompression _ -> "decompression"
   | `Body _ -> "body failed"

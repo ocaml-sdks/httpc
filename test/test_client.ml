@@ -3874,3 +3874,43 @@ let () =
                 Vrun.return ()
           in
           go 0)
+
+(* The code of a reset, apart from the connection's own errors. *)
+let () =
+  let goaway = Server.goaway ~last:1 ~code:2 in
+  let bad_ping = h2_frame ~typ:6 (String.make 8 '\000') in
+  let part = head_frame () ^ data_frame "one" in
+  List.iter
+    (fun (label, sent, close) ->
+      test ("HTTP/2: the reason, " ^ label) ~tls:C.Runner_tls (fun client ->
+          serve2 (fun server _ _ ->
+              Server.inject server sent;
+              if close then Vrun.after 1. (fun () -> Server.close server));
+          let* r = get client "https://example.test/" in
+          let* r =
+            match r with
+            | Error _ as e -> Vrun.return e
+            | Ok resp -> Client.Body.to_string resp.body
+          in
+          (match r with
+          | Ok s -> print "%S" s
+          | Error e ->
+              print "%s, sent: %b, may go again: %b"
+                (match e.reason with
+                | `Reset code -> Printf.sprintf "`Reset %d" code
+                | `Failed m -> Printf.sprintf "`Failed %S" m
+                | `Refused -> "`Refused"
+                | _ -> "another")
+                e.sent (C.is_retryable_unsent e);
+              print "%s" (C.error_to_string e));
+          Vrun.return ()))
+    [
+      ("reset with CANCEL before the response", reset_frame 8, false);
+      ("reset with INTERNAL_ERROR in the body", part ^ reset_frame 2, false);
+      ("reset with NO_ERROR before the response", reset_frame 0, false);
+      ("reset with REFUSED_STREAM in the body", part ^ reset_frame 7, false);
+      ("reset with an unknown code", h2_frame ~typ:3 "\xff\xff\xff\xf0", false);
+      ("GOAWAY with INTERNAL_ERROR", part ^ goaway, false);
+      ("a frame that breaks HTTP/2", part ^ bad_ping, false);
+      ("the connection closes in the body", part, true);
+    ]

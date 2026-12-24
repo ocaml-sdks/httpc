@@ -247,6 +247,7 @@ type error = {
     | `Closed_before_response
     | `Malformed_response of string
     | `Failed of string
+    | `Reset of int
     | `Refused
     | `Body of string
     | `Decompression of string
@@ -300,6 +301,7 @@ let error_to_string e =
     | `Closed_before_response -> "the connection closed before the response"
     | `Malformed_response m -> "malformed response: " ^ m
     | `Failed m -> m
+    | `Reset code -> Connection.reset_to_string code
     | `Refused -> "the server refused the request, without processing it"
     | `Body m -> "the request's body failed: " ^ m
     | `Decompression m -> "the response's body cannot be decompressed: " ^ m
@@ -316,7 +318,8 @@ let is_retryable_unsent e =
   match e.reason with
   | `Url _ | `Invalid_request _ | `Client_closed | `Aborted -> false
   | `Connect _ | `Timeout _ | `Closed_before_response | `Malformed_response _
-  | `Failed _ | `Refused | `Body _ | `Decompression _ | `Too_large _ ->
+  | `Failed _ | `Reset _ | `Refused | `Body _ | `Decompression _ | `Too_large _
+    ->
       true
 
 module type S = sig
@@ -2115,6 +2118,7 @@ module Make (R : RUNNER) = struct
         | `Lost m -> `Failed m
         | `Malformed_response m -> `Malformed_response m
         | `Failed m -> `Failed m
+        | `Reset code -> `Reset code
         | `Refused -> `Refused
         | `Handshake_refused m -> `Connect m
         | `Aborted -> `Aborted);

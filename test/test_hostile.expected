@@ -269,10 +269,10 @@
   200, body: malformed response: trailers larger than 256 KiB (on a reused connection)
   read 40112 bytes, at 0s
 == trailers whose block never ends, then the end of the connection (HTTP/2)
-  200, body: malformed response: unexpected eof
+  200, body: the connection closed
   read 82 bytes, at 0s
 == a DATA frame with END_STREAM cut short, then the end (HTTP/2)
-  200, body: malformed response: unexpected eof
+  200, body: the connection closed
   read 39 bytes, at 0s
 == a DATA frame with END_STREAM cut short, then silence (HTTP/2)
   200, body: no answer to a PING within 1 s

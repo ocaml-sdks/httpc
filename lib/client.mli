@@ -598,8 +598,15 @@ type error = {
       (** The response breaks HTTP: a bad status line or header, a body
           shorter than its length, or headers too large, for instance. *)
     | `Failed of string
-      (** The connection failed after it opened, or, over HTTP/2, the
-          request's stream did. *)
+      (** The connection failed after it opened: it was lost, or the server
+          broke HTTP/2. *)
+    | `Reset of int
+      (** An HTTP/2 server reset the request's stream before the response's
+          end, with this error code (RFC 9113, section 7): 2 is
+          INTERNAL_ERROR, 8 CANCEL, 11 ENHANCE_YOUR_CALM. A server may send
+          codes that the RFC does not define. The connection carries on. The
+          server may have processed the request, unlike with [`Refused], which
+          stands for the code 7, REFUSED_STREAM. *)
     | `Refused
       (** An HTTP/2 server declined the request before processing it. It
           can be sent again. *)

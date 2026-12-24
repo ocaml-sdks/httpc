@@ -533,6 +533,13 @@ until the caller has read to the error, or gives the body up, as for a
 response that came in full, but the rest of its own body is not sent. A
 `GOAWAY` that says the request was not processed fails it at once.
 
+A reset has a reason of its own, `` `Reset ``, with HTTP/2's code, since
+callers act on it: gRPC gives CANCEL and ENHANCE_YOUR_CALM statuses of
+their own. `` `Failed `` is for the connection. h2 reports both in the same
+way, so `H2_tap` notes the code of a reset before h2 reads the frame.
+REFUSED_STREAM stays `` `Refused ``, as the server did not process the
+request.
+
 **Trailers.** A response's trailers, the fields that come after its
 body, are given once the body has ended (`Body.trailers`), over both
 protocols. Over HTTP/1.1, they are the trailer section of a chunked

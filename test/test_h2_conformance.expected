@@ -248,7 +248,7 @@
 == RST_STREAM CANCEL mid-body
   RFC 9113 §6.4: RST_STREAM(CANCEL) mid-body fails stream, keeps connection
   CONFORMS
-  1: 200 body-error(failed:CANCEL (0x8))
+  1: 200 body-error(reset:0x8)
   2: 200 "next"
   opened=1 reused=1 retried=0
 == RST_STREAM on idle stream 99
@@ -320,6 +320,6 @@
 == TCP EOF mid-body
   RFC 9113 §8.1: TCP EOF mid-body fails body read and closes connection
   CONFORMS
-  1: 200 body-error(malformed response)
+  1: 200 body-error(failed:the connection closed)
   2: 200 "next"
   opened=2 reused=0 retried=0

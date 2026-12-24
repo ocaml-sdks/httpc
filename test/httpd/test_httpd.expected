@@ -47,7 +47,7 @@ after: 500
 client connections: 1, server connections: 1
 == a handler that fails, over HTTP/2
 raise: 500 
-body: body: failed
+body: body: reset
 after: 500 
 client connections: 1, server connections: 1
 == an unread request body, over HTTP/1.1
@@ -606,7 +606,7 @@ client connections: 0, server connections: 0
   written: ok, ok, ok
 200 one, two, three
 200 
-body: failed
+body: reset
 200 ab
 503 timeout
 200 quick
@@ -769,9 +769,9 @@ abcdef, length 6
   released
 200 
 /short
-body: failed
+body: reset
 /long
-body: failed
+body: reset
 /bad-string
 500 
 /bad-stream
@@ -780,7 +780,7 @@ body: failed
 /bad-status
 500 
 /bad-trailers
-body: failed
+body: reset
 client connections: 1, server connections: 1
 == a full server: the oldest idle connection gives its place
   0.0 s: a: 200

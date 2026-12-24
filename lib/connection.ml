@@ -34,11 +34,35 @@ type reason =
   | `Lost of string
   | `Malformed_response of string
   | `Failed of string
+  | `Reset of int
   | `Refused
   | `Handshake_refused of string
   | `Aborted ]
 
 type error = { sent : bool; reason : reason }
+
+(* The codes of RFC 9113 §7. *)
+let reset_to_string code =
+  let name =
+    match code with
+    | 0x0 -> "NO_ERROR"
+    | 0x1 -> "PROTOCOL_ERROR"
+    | 0x2 -> "INTERNAL_ERROR"
+    | 0x3 -> "FLOW_CONTROL_ERROR"
+    | 0x4 -> "SETTINGS_TIMEOUT"
+    | 0x5 -> "STREAM_CLOSED"
+    | 0x6 -> "FRAME_SIZE_ERROR"
+    | 0x7 -> "REFUSED_STREAM"
+    | 0x8 -> "CANCEL"
+    | 0x9 -> "COMPRESSION_ERROR"
+    | 0xa -> "CONNECT_ERROR"
+    | 0xb -> "ENHANCE_YOUR_CALM"
+    | 0xc -> "INADEQUATE_SECURITY"
+    | 0xd -> "HTTP_1_1_REQUIRED"
+    | _ -> "unknown code"
+  in
+  Printf.sprintf
+    "the server reset the stream before the response's end: %s (0x%x)" name code
 
 let error_to_string e =
   match e.reason with
@@ -49,6 +73,7 @@ let error_to_string e =
         | `Closed_before_response -> "the connection closed before the response"
         | `Malformed_response m -> "malformed response: " ^ m
         | `Lost m | `Failed m | `Handshake_refused m -> m
+        | `Reset code -> reset_to_string code
         | `Aborted -> "aborted"
         | `Refused -> assert false
       in
@@ -98,6 +123,9 @@ type request = {
   mutable cut : bool;
       (* HTTP/2: reset with NO_ERROR before END_STREAM, which h2 takes for
          the body's end *)
+  mutable reset : int32 option;
+      (* HTTP/2: the code of the server's reset, seen before h2 reads it: h2
+         reports the errors that it finds itself in the same way *)
   mutable failed : reason option;
       (* HTTP/2: the server's error, that the caller gets once it has read
          what came before it (see [server_error]) *)
@@ -503,11 +531,6 @@ let finish r =
           shutdown r.conn));
     release r)
 
-let cut_short r =
-  `Failed
-    (if r.responded then "the server reset the stream before the response's end"
-     else "the server reset the stream before the response")
-
 (* The requests still open when the reading ends, over HTTP/2: h2 does not
    fail them, and a response the server ended is still read from h2's
    buffer. httpun reports its own, a response cut short, or none, but not a
@@ -578,6 +601,26 @@ let h2_codec h2 =
     yield_writer = H2.Client_connection.yield_writer h2;
     codec_shutdown = (fun () -> H2.Client_connection.shutdown h2);
   }
+
+let h2_error_code : H2.Error_code.t -> int32 = function
+  | NoError -> 0x0l
+  | ProtocolError -> 0x1l
+  | InternalError -> 0x2l
+  | FlowControlError -> 0x3l
+  | SettingsTimeout -> 0x4l
+  | StreamClosed -> 0x5l
+  | FrameSizeError -> 0x6l
+  | RefusedStream -> 0x7l
+  | Cancel -> 0x8l
+  | CompressionError -> 0x9l
+  | ConnectError -> 0xal
+  | EnhanceYourCalm -> 0xbl
+  | InadequateSecurity -> 0xcl
+  | HTTP_1_1_Required -> 0xdl
+  | UnknownError_code code -> code
+
+(* A code takes 32 bits, more than an [int] has on a 32-bit machine. *)
+let unsigned code = Option.value (Int32.unsigned_to_int code) ~default:max_int
 
 let h2_error_to_string (e : H2.Client_connection.error) =
   match e with
@@ -888,7 +931,7 @@ let tap_events t h events =
           (* NO_ERROR: the server needs no more of the request, after a
              complete response; before it, the response is cut short. *)
           match Hashtbl.find_opt t.active stream with
-          | Some r when r.cut -> server_error r (cut_short r)
+          | Some r when r.cut -> server_error r (`Reset 0)
           | Some r ->
               if not r.body_closed then (
                 r.body_closed <- true;
@@ -911,8 +954,8 @@ let tap_events t h events =
     Option.iter (fun c -> c.codec_shutdown ()) t.codec;
     wake_writer t)
 
-(* What the frames say before h2 reads them: whether a reset with NO_ERROR
-   comes before the end of the response. *)
+(* What the frames say before h2 reads them: whether a reset comes before the
+   end of the response, and its code. *)
 let scan t events =
   List.iter
     (function
@@ -920,9 +963,10 @@ let scan t events =
           match Hashtbl.find_opt t.active stream with
           | Some r -> r.server_ended <- true
           | None -> ())
-      | H2_tap.Rst_stream { stream; code = 0l } -> (
+      | H2_tap.Rst_stream { stream; code } -> (
           match Hashtbl.find_opt t.active stream with
-          | Some r when not r.server_ended -> r.cut <- true
+          | Some r when not r.server_ended ->
+              if code = 0l then r.cut <- true else r.reset <- Some code
           | _ -> ())
       | _ -> ())
     events
@@ -1699,6 +1743,7 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
       server_ended = false;
       cut = false;
       flushes = [];
+      reset = None;
       failed = None;
       held = None;
       pending_eof = None;
@@ -1820,9 +1865,15 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
               match t.write_failure with
               | Some m -> `Lost m
               | None -> `Closed_before_response)
+          (* The connection ended: the response is not malformed. *)
+          | `Malformed_response "unexpected eof" ->
+              `Failed (Option.value t.failure ~default:"the connection closed")
           | `Malformed_response m -> `Malformed_response m
           | `Invalid_response_body_length _ ->
               `Malformed_response "invalid body length"
+          | `Protocol_error (code, "") when r.reset = Some (h2_error_code code)
+            ->
+              `Reset (unsigned (h2_error_code code))
           | `Protocol_error _ | `Exn _ -> (
               match t.failure with
               | Some m -> `Failed m
@@ -2039,7 +2090,7 @@ let read_body_slice r ~on_chunk ~on_eof =
           | _ when r.failed <> None -> Option.iter (request_error r) r.failed
           | _ when r.cut ->
               reset_if_uploading ();
-              request_error r (cut_short r)
+              request_error r (`Reset 0)
           | _, R2 _ when not r.server_ended ->
               (* A body that ends without the server's END_STREAM is cut
                  short, whether or not h2 has reported an error for it. *)
@@ -2127,7 +2178,7 @@ let read_body_into r ~on_chunk ~on_eof =
           | _ when r.failed <> None -> Option.iter (request_error r) r.failed
           | _ when r.cut ->
               reset_if_uploading ();
-              request_error r (cut_short r)
+              request_error r (`Reset 0)
           | _, R2 _ when not r.server_ended ->
               reset_if_uploading ();
               request_error r

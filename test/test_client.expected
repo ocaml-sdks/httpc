@@ -727,15 +727,15 @@ connections opened: 1, open: 1, requests: 5, reused: 4
 == HTTP/2: a stream reset after data: in one read, code 0
 "one" at 0s
 "two" at 0s
-body: the server reset the stream before the response's end at 0s, trailers: none
-again: body: the server reset the stream before the response's end at 0s, trailers: none
+body: the server reset the stream before the response's end: NO_ERROR (0x0) at 0s, trailers: none
+again: body: the server reset the stream before the response's end: NO_ERROR (0x0) at 0s, trailers: none
 200 conn 1 (at 0s)
 connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a stream reset after data: in one read, code 2
 "one" at 0s
 "two" at 0s
-body: INTERNAL_ERROR (0x2) at 0s, trailers: none
-again: body: INTERNAL_ERROR (0x2) at 0s, trailers: none
+body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 0s, trailers: none
+again: body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 0s, trailers: none
 200 conn 1 (at 0s)
 connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a stream reset after data: in one read, code 7
@@ -748,42 +748,74 @@ connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a stream reset after data: while a read waits
 "one" at 1s
 "two" at 1s
-body: INTERNAL_ERROR (0x2) at 1s, trailers: none
-again: body: INTERNAL_ERROR (0x2) at 1s, trailers: none
+body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 1s, trailers: none
+again: body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 1s, trailers: none
 200 conn 1 (at 1s)
 connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a stream reset after data: a late reader
 "one" at 5s
 "two" at 5s
-body: INTERNAL_ERROR (0x2) at 5s, trailers: none
-again: body: INTERNAL_ERROR (0x2) at 5s, trailers: none
+body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 5s, trailers: none
+again: body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 5s, trailers: none
 200 conn 1 (at 5s)
 connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a stream reset after data: no data
-body: INTERNAL_ERROR (0x2) at 5s, trailers: none
-again: body: INTERNAL_ERROR (0x2) at 5s, trailers: none
+body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 5s, trailers: none
+again: body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 5s, trailers: none
 200 conn 1 (at 5s)
 connections opened: 1, open: 1, requests: 2, reused: 1
 == HTTP/2: a stream reset after data: iter_slices, to_string, abort
-iter_slices: "one", INTERNAL_ERROR (0x2)
+iter_slices: "one", the server reset the stream before the response's end: INTERNAL_ERROR (0x2)
 200 conn 1 (at 0s)
-to_string: INTERNAL_ERROR (0x2)
+to_string: the server reset the stream before the response's end: INTERNAL_ERROR (0x2)
 200 conn 1 (at 0s)
 abort: aborted by the program
 200 conn 1 (at 0s)
 connections opened: 0, open: 0
 == HTTP/2: a stream reset after data: gzip
-100000 bytes, INTERNAL_ERROR (0x2)
+100000 bytes, the server reset the stream before the response's end: INTERNAL_ERROR (0x2)
 connections opened: 1, open: 1, requests: 1
 == HTTP/2: the connection lost after data, a late reader
 "one" at 5s
-body: malformed response: unexpected eof at 5s, trailers: none
+body: the connection closed at 5s, trailers: none
 connections opened: 1, open: 0, failures: 1, requests: 1
 == HTTP/2: a stream reset after data ends the upload at once
 released at 3s
 "one" at 10s
-body: INTERNAL_ERROR (0x2) at 10s, trailers: none
+body: the server reset the stream before the response's end: INTERNAL_ERROR (0x2) at 10s, trailers: none
 connections opened: 1, open: 1, requests: 1
 == HTTP/2, PINGs while busy: none for a slow reader
 6000000 bytes at 540s, busy pings: 0
 connections opened: 1, open: 1, requests: 1
+== HTTP/2: the reason, reset with CANCEL before the response
+`Reset 8, sent: true, may go again: false
+the server reset the stream before the response's end: CANCEL (0x8)
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: the reason, reset with INTERNAL_ERROR in the body
+`Reset 2, sent: true, may go again: false
+the server reset the stream before the response's end: INTERNAL_ERROR (0x2)
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: the reason, reset with NO_ERROR before the response
+`Reset 0, sent: true, may go again: false
+the server reset the stream before the response's end: NO_ERROR (0x0)
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: the reason, reset with REFUSED_STREAM in the body
+`Refused, sent: false, may go again: true
+the server refused the request, without processing it
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: the reason, reset with an unknown code
+`Reset 4294967280, sent: true, may go again: false
+the server reset the stream before the response's end: unknown code (0xfffffff0)
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: the reason, GOAWAY with INTERNAL_ERROR
+`Failed "INTERNAL_ERROR (0x2)", sent: true, may go again: false
+INTERNAL_ERROR (0x2)
+connections opened: 1, open: 0, failures: 1, requests: 1
+== HTTP/2: the reason, a frame that breaks HTTP/2
+`Failed "PROTOCOL_ERROR (0x1): PING must be associated with stream id 0x0", sent: true, may go again: false
+PROTOCOL_ERROR (0x1): PING must be associated with stream id 0x0
+connections opened: 1, open: 0, failures: 1, requests: 1
+== HTTP/2: the reason, the connection closes in the body
+`Failed "the connection closed", sent: true, may go again: false
+the connection closed
+connections opened: 1, open: 0, failures: 1, requests: 1

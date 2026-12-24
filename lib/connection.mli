@@ -245,7 +245,11 @@ type error = {
           that closes an idle connection while a request comes does either. *)
     | `Malformed_response of string
     | `Failed of string
-      (** The connection failed (TLS, the socket), or the stream (HTTP/2). *)
+      (** The connection failed (TLS, the socket), or the server broke
+          HTTP/2. *)
+    | `Reset of int
+      (** HTTP/2: the server reset the stream before the response's end, with
+          this error code, other than REFUSED_STREAM. *)
     | `Refused
       (** HTTP/2: the server did not process the request (REFUSED_STREAM,
           or GOAWAY before its stream). *)
@@ -259,6 +263,9 @@ type error = {
 }
 
 val error_to_string : error -> string
+
+val reset_to_string : int -> string
+(** The message for [`Reset], with the code's name. *)
 
 type response = { status : int; headers : (string * string) list }
 

@@ -36,7 +36,7 @@ ready: true, capacity: 100, active: 0, going away: false
 flushed: true
 ready: true, capacity: 100, active: 0, going away: false
 == RST_STREAM NO_ERROR before the response's end
-error: the server reset the stream before the response's end
+error: the server reset the stream before the response's end: NO_ERROR (0x0)
 200 the beginning
 ready: true, capacity: 100, active: 0, going away: false
 == a chunk kept while more comes, on two streams

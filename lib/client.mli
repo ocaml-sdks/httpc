@@ -576,7 +576,9 @@ type error = {
           request, or may do so later. [false] means that it did not, and
           will not. Over HTTP/2, [sent] can be [true] even when no byte of
           the request left: one that times out behind a write that waits is
-          still written once the write goes on. *)
+          still written once the write goes on. Nor does it depend on the
+          request's stream: the headers go first, so that [sent] can be [true]
+          when the stream was never asked for a piece. *)
   reused : bool;  (** Whether the connection had carried a request before. *)
   reason :
     [ `Url of string

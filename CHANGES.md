@@ -35,8 +35,10 @@ extend them.
   decompressed size.
 - Requests are sent as given, so that they can be signed. httpc only
   adds `Host`, the length of the body, and `Accept-Encoding: gzip`.
-- Errors say whether the request may have reached the server. `stats`
-  counts what happened.
+- Errors say whether the request may have reached the server, and give the
+  code of an HTTP/2 stream's reset. `stats` counts what happened,
+  `on_event` tells what happens to each connection, and `connection_list`
+  lists them.
 - After `close`, new requests fail, and those in progress finish.
 - TLS with ocaml-tls or OpenSSL, and client certificates. RSA keys must
   have at least 2048 bits.

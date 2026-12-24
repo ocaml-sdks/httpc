@@ -78,6 +78,7 @@ val create :
   ?certificate:Httpc.Client.certificate ->
   ?config:Httpc.Client.config ->
   ?on_error:(exn -> unit) ->
+  ?on_event:(Httpc.Client.event -> unit) ->
   ?context:Ssl.context ->
   unit ->
   t
@@ -92,8 +93,12 @@ val create :
       it at once, so that [create] raises [Failure] if OpenSSL does not
       accept the certificate.
     - [config] defaults to {!Httpc.Client.default_config}.
-    - [on_error] is called when the [release] function of a request's stream
-      raises an exception. By default, these exceptions are ignored.
+    - [on_error] is called when the [release] function of a request's
+      stream, or [on_event], raises an exception. By default, these exceptions
+      are ignored.
+    - [on_event] is called at each {!Httpc.Client.type-event} of a connection.
+      It must return at once, and must not use the client, but for
+      [connection_list], [connections] and [stats].
 
     A context that you give is used as it is, with its own client
     certificate, if any. Giving both [context] and [certificate] with

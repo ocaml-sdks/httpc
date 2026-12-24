@@ -392,8 +392,8 @@ let system_tls () =
   | Ok a -> Httpc.Client.Ocaml_tls a
   | Error (`Msg m) -> failwith ("Httpc_lwt: the system's CA certificates: " ^ m)
 
-let create ?tls ?certificate ?config ?on_error () =
+let create ?tls ?certificate ?config ?on_error ?on_event () =
   ignore_sigpipe ();
   seed_rng ();
   let tls = match tls with Some t -> t | None -> system_tls () in
-  create ~tls ?certificate ?config ?on_error { Runner.tls = () }
+  create ~tls ?certificate ?config ?on_error ?on_event { Runner.tls = () }

@@ -819,3 +819,62 @@ connections opened: 1, open: 0, failures: 1, requests: 1
 `Failed "the connection closed", sent: true, may go again: false
 the connection closed
 connections opened: 1, open: 0, failures: 1, requests: 1
+== events: HTTP/1.1, closed once idle, and by the server
+  at 0s, 1 (example.test:80): connected, HTTP/1.1
+200 conn 1 (at 0s)
+  listed: 1 (example.test:80), HTTP/1.1, requests: 0, age: 0s
+  at 30s, 1 (example.test:80): closed
+  at 100s, 2 (example.test:80): connected, HTTP/1.1
+  at 100s, 2 (example.test:80): closed
+200 conn 2 (at 100s)
+  listed at the end: 0
+== events: HTTP/2, GOAWAY with a stream in progress
+  at 0s, 1 (example.test:443): connected, HTTP/2
+  "a" at 0s
+  at 1s, 1 (example.test:443): GOAWAY, last stream 1, code 0, 1024 bytes: "dddddddd"
+  listed: 1 (example.test:443), HTTP/2, requests: 1, age: 2s, leaving
+  at 2s, 2 (example.test:443): connected, HTTP/2
+  200 next (at 2s)
+  listed: 1 (example.test:443), HTTP/2, requests: 1, age: 2s, leaving
+  listed: 2 (example.test:443), HTTP/2, requests: 0, age: 0s
+  at 5s, 1 (example.test:443): GOAWAY, last stream 1, code 0, 0 bytes: ""
+  at 5s, 1 (example.test:443): closed
+  "b" at 5s
+  end at 5s, trailers: none
+  at 22s, 2 (example.test:443): PING
+  at 22s, 2 (example.test:443): answered in 0s
+  at 52s, 2 (example.test:443): PING
+  at 52s, 2 (example.test:443): answered in 0s
+  at 82s, 2 (example.test:443): PING
+  at 82s, 2 (example.test:443): answered in 0s
+  at 92s, 2 (example.test:443): closed
+  listed at the end: 0
+== events: a server that breaks HTTP/2
+  at 0s, 1 (example.test:443): connected, HTTP/2
+  at 0s, 1 (example.test:443): closed: PROTOCOL_ERROR (0x1): PING must be associated with stream id 0x0
+  PROTOCOL_ERROR (0x1): PING must be associated with stream id 0x0
+  listed at the end: 0
+== events: PINGs, then a server that is gone
+  at 0s, 1 (example.test:443): connected, HTTP/2
+  "a" at 0s
+  at 20s, 1 (example.test:443): PING
+  at 20s, 1 (example.test:443): answered in 0s
+  at 40s, 1 (example.test:443): PING
+  at 45s, 1 (example.test:443): closed: no answer to a PING within 5 s
+  body: no answer to a PING within 5 s at 45s, trailers: none
+  listed at the end: 0
+== events: no connection
+  at 0s, 1 (example.test:80): failed to connect: connection refused
+  cannot connect: connection refused (the request was not sent)
+  at 20s, 2 (slow.test:80): failed to connect: timeout
+  cannot connect: timeout (the request was not sent)
+  listed at the end: 0
+== events: the client closed while a connection opens
+  listed: 1 (example.test:80), opening, requests: 0, age: 1s
+  at 20s, 1 (example.test:80): failed to connect: timeout
+  cannot connect: timeout (the request was not sent)
+  listed at the end: 0
+== events: a function that raises
+  on_error: Failure("on_event")
+  200 ok (at 0s)
+  on_error: Failure("on_event")

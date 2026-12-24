@@ -632,6 +632,63 @@ val is_retryable_unsent : error -> bool
     [`Invalid_request _]), the client is closed ([`Client_closed]), or the
     program gave the request up ([`Aborted]). *)
 
+(** {1 Connection events} *)
+
+type goaway = {
+  last_stream : int;  (** The last stream that the server may process. *)
+  code : int;  (** HTTP/2's error code: 0 is NO_ERROR. *)
+  debug : string;  (** The first 1024 bytes of its debug data. *)
+}
+(** What an HTTP/2 server says when it closes a connection. The server chooses
+    [debug], which may be any bytes at all: do not trust it. *)
+
+type event_kind =
+  [ `Connected of [ `Http1 | `Http2 ]
+    (** The connection can carry requests: TLS is done and, over HTTP/2, the
+        server's settings have come. *)
+  | `Connect_failed of string
+    (** It could not be opened. This is its last event. *)
+  | `Goaway of goaway
+    (** An HTTP/2 server closes it. New requests go on another connection, and
+        those in progress carry on. A server may send several. Before
+        [`Connected], it makes the connection fail. *)
+  | `Ping_sent  (** The client sent an HTTP/2 PING. *)
+  | `Ping_acked of float  (** The answer came, that many seconds later. *)
+  | `Closed of string option
+    (** It is closed, and this is its last event. The message says why it
+        failed. It is [None] if the server or the client closed it in an
+        orderly way, even before [`Connected]. *)
+  ]
+
+type event = {
+  connection : int;
+      (** The connection's number: the client numbers them from 1, in the order
+          that it opens them. *)
+  host : string;
+  port : int;
+      (** Where the connection leads. Through a proxy's tunnel, this is the
+          destination; a connection to a proxy that the http requests of every
+          host share gives the proxy. *)
+  what : event_kind;
+}
+(** What happens to a client's connections, for [on_event] of the drivers'
+    [create]. Every connection ends with one [`Connect_failed] or one
+    [`Closed], also when it carries another protocol ({!S.upgrade}). With Eio,
+    those still open when the switch ends may have none. {!event_kind} may gain
+    cases in later versions. *)
+
+type connection_info = {
+  connection : int;  (** Its number, as in {!type-event}. *)
+  host : string;
+  port : int;
+  protocol : [ `Http1 | `Http2 ] option;  (** [None] while it opens. *)
+  requests : int;  (** The requests in progress. *)
+  age : float;  (** Seconds since it began to open. *)
+  leaving : bool;
+      (** It takes no new request, and closes once those in progress end. *)
+}
+(** A connection, for {!S.connection_list}. *)
+
 (** {1 Counters} *)
 
 type stats = {
@@ -1011,6 +1068,10 @@ module type S = sig
   val connections : t -> int
   (** Connections open or opening, for all hosts. *)
 
+  val connection_list : t -> connection_info list
+  (** The connections, the oldest first. Unlike {!connections}, it includes
+      those that have left the pool and finish their requests. *)
+
   val stats : t -> stats
   (** What happened so far, for all hosts. *)
 
@@ -1169,11 +1230,15 @@ module Make (R : RUNNER) : sig
     ?certificate:certificate ->
     ?config:config ->
     ?on_error:(exn -> unit) ->
+    ?on_event:(event -> unit) ->
     R.scope ->
     t
   (** A client whose https connections are secured by [tls], with the
       client certificate [certificate], if any. [on_error] gets the exceptions
-      raised by the [release] functions of requests' streams. By default, they
-      are ignored. Each driver's [create]
+      raised by the [release] functions of requests' streams, and by
+      [on_event]. By default, they are ignored. [on_event] is called at each
+      {!type-event}, from inside the client: it must return at once, and must
+      not use the client, but for [connection_list], [connections] and
+      [stats]. To do more, it starts a task. Each driver's [create]
       calls it, with defaults for these arguments. *)
 end

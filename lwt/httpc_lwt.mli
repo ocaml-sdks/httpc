@@ -113,6 +113,7 @@ val create :
   ?certificate:Httpc.Client.certificate ->
   ?config:Httpc.Client.config ->
   ?on_error:(exn -> unit) ->
+  ?on_event:(Httpc.Client.event -> unit) ->
   unit ->
   t
 (** [create ()] makes a client.
@@ -123,8 +124,12 @@ val create :
     - [certificate] is the client certificate, for the servers that ask for
       one.
     - [config] defaults to {!Httpc.Client.default_config}.
-    - [on_error] is called when the [release] function of a request's stream
-      raises an exception. By default, these exceptions are ignored.
+    - [on_error] is called when the [release] function of a request's
+      stream, or [on_event], raises an exception. By default, these exceptions
+      are ignored.
+    - [on_event] is called at each {!Httpc.Client.type-event} of a connection.
+      It must return at once, and must not use the client, but for
+      [connection_list], [connections] and [stats].
 
     It also makes the program ignore [SIGPIPE] ({!ignore_sigpipe}). *)
 

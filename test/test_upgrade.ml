@@ -75,7 +75,11 @@ let test name ?(tls = C.No_tls) ?certificate ?(config = C.default_config) f =
   print "== %s" name;
   Vrun.reset ();
   heads := [];
-  let client = Client.create ~tls ?certificate ~config () in
+  let last = ref 0 in
+  let on_event (e : C.event) =
+    match e.what with `Closed _ | `Connect_failed _ -> incr last | _ -> ()
+  in
+  let client = Client.create ~tls ?certificate ~config ~on_event () in
   (match Vrun.run (fun () -> f client) with
   | () -> ()
   | exception e -> print "the run failed: %s" (Printexc.to_string e));
@@ -92,7 +96,8 @@ let test name ?(tls = C.No_tls) ?certificate ?(config = C.default_config) f =
   Vrun.settle ~d:100. ();
   print "  sockets closed: %b, timers left: %d, opened: %d"
     (List.for_all (fun s -> s.Vrun.closed) !Vrun.sockets)
-    (List.length !Vrun.timers) (Client.stats client).Httpc.Client.opened
+    (List.length !Vrun.timers) (Client.stats client).Httpc.Client.opened;
+  if !last <> (Client.stats client).opened then print "  last events: %d" !last
 
 let upgrade client ?read_timeout ?(meth = `GET)
     ?(headers = [ ("Sec-WebSocket-Version", "13") ]) ~protocol url =

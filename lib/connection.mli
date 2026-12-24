@@ -209,6 +209,11 @@ val set_on_change : t -> (unit -> unit) -> unit
     request ends, when the server's settings change what it takes, when it
     goes away, and when it fails or closes. *)
 
+val set_on_goaway : t -> (last:int -> code:int -> debug:string -> unit) -> unit
+(** The function called for each GOAWAY of an HTTP/2 server, before the
+    connection acts on it: the last stream that the server may process, the
+    error code, and the debug data as sent. *)
+
 val fail : t -> string -> unit
 (** Fails the connection, and its requests in progress, such as when the
     server stopped answering. *)

@@ -3914,3 +3914,117 @@ let () =
       ("a frame that breaks HTTP/2", part ^ bad_ping, false);
       ("the connection closes in the body", part, true);
     ]
+
+(* The connections' events, and the list of the connections. *)
+let events name ?(tls = C.Runner_tls) ?(config = C.default_config) f =
+  print "== events: %s" name;
+  Vrun.reset ();
+  let on_event (e : C.event) =
+    print "  at %gs, %d (%s:%d): %s" (Vrun.now ()) e.connection e.host e.port
+      (match e.what with
+      | `Connected `Http1 -> "connected, HTTP/1.1"
+      | `Connected `Http2 -> "connected, HTTP/2"
+      | `Connect_failed m -> "failed to connect: " ^ m
+      | `Goaway { last_stream; code; debug } ->
+          Printf.sprintf "GOAWAY, last stream %d, code %d, %d bytes: %S"
+            last_stream code (String.length debug)
+            (String.sub debug 0 (min 8 (String.length debug)))
+      | `Ping_sent -> "PING"
+      | `Ping_acked d -> Printf.sprintf "answered in %gs" d
+      | `Closed None -> "closed"
+      | `Closed (Some m) -> "closed: " ^ m)
+  in
+  let client = Client.create ~tls ~config ~on_event () in
+  Vrun.run (fun () -> f client);
+  Vrun.settle ~d:200. ();
+  print "  listed at the end: %d" (List.length (Client.connection_list client))
+
+let list client =
+  List.iter
+    (fun (c : C.connection_info) ->
+      print "  listed: %d (%s:%d), %s, requests: %d, age: %gs%s" c.connection
+        c.host c.port
+        (match c.protocol with
+        | None -> "opening"
+        | Some `Http1 -> "HTTP/1.1"
+        | Some `Http2 -> "HTTP/2")
+        c.requests c.age
+        (if c.leaving then ", leaving" else ""))
+    (Client.connection_list client)
+
+let () =
+  events "HTTP/1.1, closed once idle, and by the server" ~tls:C.No_tls
+    (fun client ->
+      serve (fun _ conn reqd ->
+          respond reqd `OK
+            ~headers:(if conn = 2 then [ ("Connection", "close") ] else [])
+            (Printf.sprintf "conn %d" conn));
+      let* () = fetch client "http://example.test/" in
+      list client;
+      let* () = sleep 100. in
+      fetch client "http://example.test/")
+
+let () =
+  events "HTTP/2, GOAWAY with a stream in progress" (fun client ->
+      serve2 (fun server conn reqd ->
+          if conn = 1 then (
+            stream2 reqd [ (0., "a"); (5., "b") ];
+            Vrun.after 1. (fun () ->
+                Server.inject server
+                  (Server.frame ~typ:7 ~flags:0 ~stream:0
+                     ("\000\000\000\001\000\000\000\000" ^ String.make 2000 'd'))))
+          else respond2 reqd `OK "next");
+      Vrun.spawn () (fun () ->
+          stream_get client "  " "https://example.test/stream");
+      let* () = sleep 2. in
+      list client;
+      let* () = fetch ~label:"  " client "https://example.test/next" in
+      list client;
+      sleep 10.)
+
+let () =
+  events "a server that breaks HTTP/2" (fun client ->
+      serve2 (fun server _ _ ->
+          Server.inject server
+            (Server.frame ~typ:6 ~flags:0 ~stream:1 (String.make 8 '\000')));
+      fetch ~label:"  " client "https://example.test/")
+
+let () =
+  events "PINGs, then a server that is gone" ~config:busy (fun client ->
+      serve2 (fun server _ reqd ->
+          stream2 reqd [ (0., "a"); (100., "b") ];
+          Vrun.after 30. (fun () -> server.silent <- true));
+      stream_get client "  " "https://example.test/")
+
+let () =
+  events "no connection" ~tls:C.No_tls (fun client ->
+      (Vrun.hosts :=
+         fun (host, _) -> if host = "slow.test" then Hang else Refuse);
+      let* () = fetch ~label:"  " client "http://example.test/" in
+      fetch ~label:"  " client "http://slow.test/")
+
+let () =
+  events "the client closed while a connection opens" ~tls:C.No_tls
+    (fun client ->
+      (Vrun.hosts := fun _ -> Hang);
+      Vrun.spawn () (fun () ->
+          fetch ~timeout:2. ~label:"  " client "http://example.test/");
+      let* () = sleep 1. in
+      list client;
+      Client.close client;
+      sleep 50.)
+
+let () =
+  print "== events: a function that raises";
+  Vrun.reset ();
+  let client =
+    Client.create ~tls:C.No_tls
+      ~on_event:(fun _ -> failwith "on_event")
+      ~on_error:(fun e -> print "  on_error: %s" (Printexc.to_string e))
+      ()
+  in
+  Vrun.run (fun () ->
+      serve (fun _ _ reqd -> respond reqd `OK "ok");
+      fetch ~label:"  " client "http://example.test/");
+  Client.close client;
+  Vrun.settle ()

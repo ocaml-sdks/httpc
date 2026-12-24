@@ -254,6 +254,28 @@ type error = {
     | `Too_large of int ];
 }
 
+type goaway = { last_stream : int; code : int; debug : string }
+
+type event_kind =
+  [ `Connected of [ `Http1 | `Http2 ]
+  | `Connect_failed of string
+  | `Goaway of goaway
+  | `Ping_sent
+  | `Ping_acked of float
+  | `Closed of string option ]
+
+type event = { connection : int; host : string; port : int; what : event_kind }
+
+type connection_info = {
+  connection : int;
+  host : string;
+  port : int;
+  protocol : [ `Http1 | `Http2 ] option;
+  requests : int;
+  age : float;
+  leaving : bool;
+}
+
 type stats = {
   opened : int;
   connect_failures : int;
@@ -443,6 +465,7 @@ module type S = sig
     ([ `Upgraded of Upgraded.t | `Response of response ], error) result io
 
   val connections : t -> int
+  val connection_list : t -> connection_info list
   val stats : t -> stats
   val close : t -> unit
   val error_to_string : error -> string
@@ -515,6 +538,13 @@ module Make (R : RUNNER) = struct
 
   type conn = {
     c : Connection.t;
+    id : int; (* the connections are numbered from 1 *)
+    to_host : string; (* whose connection it is, or the proxy's if shared *)
+    to_port : int;
+    opened_at : float;
+    mutable at_end : event_kind -> unit; (* gives its last event, once *)
+    mutable failure_at_shutdown : string option;
+        (* why it failed before the client closed it, if it did *)
     mutable socket : R.socket option;
     mutable socket_closed : bool;
     mutable writing : bool; (* the writing loop runs *)
@@ -637,12 +667,32 @@ module Make (R : RUNNER) = struct
     mutable stats : stats;
     mutable closing : bool;
     on_error : exn -> unit;
+    on_event : event -> unit;
+    all : (int, conn) Hashtbl.t;
+        (* the connections by number, until their last event: those that left
+           the pool too *)
   }
 
   let report t e = try t.on_error e with _ -> ()
 
+  let tell t conn what =
+    try
+      t.on_event
+        { connection = conn.id; host = conn.to_host; port = conn.to_port; what }
+    with e -> report t e
+
+  (* None comes after the last one: the server's answer to the end of a
+     connection may still be read, with a GOAWAY. *)
+  let event t conn what = if Hashtbl.mem t.all conn.id then tell t conn what
+
+  (* The last event of a connection, once. *)
+  let last_event t conn what =
+    if Hashtbl.mem t.all conn.id then (
+      Hashtbl.remove t.all conn.id;
+      tell t conn what)
+
   let create ~tls ?certificate ?(config = default_config) ?(on_error = ignore)
-      scope =
+      ?(on_event = ignore) scope =
     if config.protocols = [] then
       invalid_arg "Httpc.Client.create: no protocol in config.protocols";
     if config.max_connections <= 0 then
@@ -670,6 +720,8 @@ module Make (R : RUNNER) = struct
       stats = no_stats;
       closing = false;
       on_error;
+      on_event;
+      all = Hashtbl.create 8;
     }
 
   let allows t p = List.mem p t.config.protocols
@@ -736,6 +788,25 @@ module Make (R : RUNNER) = struct
 
   let connections t =
     Hashtbl.fold (fun _ h n -> n + List.length h.conns) t.hosts 0
+
+  let connection_list t =
+    let now = R.now () in
+    Hashtbl.fold
+      (fun _ conn l ->
+        {
+          connection = conn.id;
+          host = conn.to_host;
+          port = conn.to_port;
+          protocol =
+            (if conn.ready_once then Connection.protocol conn.c else None);
+          requests = Connection.active conn.c;
+          age = now -. conn.opened_at;
+          leaving = conn.gone || conn.shut;
+        }
+        :: l)
+      t.all []
+    |> List.sort (fun (a : connection_info) (b : connection_info) ->
+        compare a.connection b.connection)
 
   let cancel_idle_deadlines t =
     let empty =
@@ -855,6 +926,13 @@ module Make (R : RUNNER) = struct
         cancel ()
     | None -> ()
 
+  (* One that was never ready ends with [connect_failed], unless the client
+     closed it. *)
+  let closed conn =
+    if conn.shut then conn.at_end (`Closed conn.failure_at_shutdown)
+    else if conn.ready_once then
+      conn.at_end (`Closed (Connection.failure conn.c))
+
   (* The end of a connection, however it ends: its timers go too, or they
      would keep it for up to its lifetime. *)
   let close_socket conn =
@@ -871,8 +949,9 @@ module Make (R : RUNNER) = struct
     match conn.socket with
     | Some s when not conn.socket_closed ->
         conn.socket_closed <- true;
-        R.close s
-    | _ -> ()
+        R.close s;
+        closed conn
+    | _ -> closed conn
 
   (* The socket closes once the writing is over and the connection is
      done: a reading loop waiting for bytes then ends. A write in progress
@@ -889,6 +968,7 @@ module Make (R : RUNNER) = struct
   let shutdown conn =
     if not conn.shut then (
       conn.shut <- true;
+      conn.failure_at_shutdown <- Connection.failure conn.c;
       cancel_idle_timer conn;
       cancel_busy_timer conn;
       cancel_suspect conn;
@@ -928,6 +1008,10 @@ module Make (R : RUNNER) = struct
       Queue.transfer live h.waiters)
 
   let max_hosts = 256
+
+  (* The bytes of a GOAWAY's debug data that an event gives: a server may
+     send a whole frame of them. *)
+  let max_goaway_debug = 1024
 
   let prune_hosts t =
     if Hashtbl.length t.hosts > max_hosts then (
@@ -1171,6 +1255,7 @@ module Make (R : RUNNER) = struct
       count t (fun s -> { s with connect_failures = s.connect_failures + 1 });
       if t.config.fail_fast > 0. then
         h.down <- Some (R.now () +. t.config.fail_fast, msg);
+      conn.at_end (`Connect_failed msg);
       let fail_one w =
         w.done_ <- true;
         let give = w.give in
@@ -1205,15 +1290,18 @@ module Make (R : RUNNER) = struct
       && not conn.shut
     then
       let going_away = Connection.is_going_away conn.c in
+      let sent_at = R.now () in
       let answered acked =
         match conn.suspect with
         | Some cancel ->
             conn.suspect <- None;
             cancel ();
-            if acked then dispatch t h
+            if acked then (
+              event t conn (`Ping_acked (R.now () -. sent_at));
+              dispatch t h)
         | None -> ()
       in
-      if Connection.ping conn.c answered then
+      if Connection.ping conn.c answered then (
         let cancel =
           if Float.is_finite t.config.ping_timeout then
             R.timer t.scope t.config.ping_timeout (fun () ->
@@ -1232,7 +1320,8 @@ module Make (R : RUNNER) = struct
                     close_socket conn)))
           else ignore
         in
-        conn.suspect <- Some cancel
+        conn.suspect <- Some cancel;
+        event t conn `Ping_sent)
 
   and idle t h conn =
     cancel_busy_timer conn;
@@ -1406,7 +1495,9 @@ module Make (R : RUNNER) = struct
                conn.last_used <- R.now ();
                retire_later t h conn;
                match Connection.protocol c with
-               | Some p -> h.protocol <- (p :> [ `Unknown | `Http1 | `Http2 ])
+               | Some p ->
+                   h.protocol <- (p :> [ `Unknown | `Http1 | `Http2 ]);
+                   event t conn (`Connected p)
                | None -> ());
              (* Freed a moment ago, as [idle] would record it: a waiting
                 request that may not be sent twice may take it. *)
@@ -1496,6 +1587,12 @@ module Make (R : RUNNER) = struct
     let conn =
       {
         c;
+        id = t.stats.opened + 1;
+        to_host = h.name;
+        to_port = h.port;
+        opened_at = R.now ();
+        at_end = ignore;
+        failure_at_shutdown = None;
         socket = None;
         socket_closed = false;
         writing = false;
@@ -1530,7 +1627,14 @@ module Make (R : RUNNER) = struct
           R.timer t.scope 1. (fun () -> close_socket conn));
     h.conns <- conn :: h.conns;
     count t (fun s -> { s with opened = s.opened + 1 });
+    Hashtbl.replace t.all conn.id conn;
+    conn.at_end <- last_event t conn;
     Connection.set_on_change c (fun () -> changed t h conn);
+    Connection.set_on_goaway c (fun ~last ~code ~debug ->
+        let debug =
+          String.sub debug 0 (min max_goaway_debug (String.length debug))
+        in
+        event t conn (`Goaway { last_stream = last; code; debug }));
     let proxy =
       match h.route with
       | Direct -> None

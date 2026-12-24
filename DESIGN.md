@@ -524,6 +524,16 @@ minutes while the server sends nothing), and a request with a timeout,
 or cancelled, gets a PING after it anyway. Values under 10 seconds are
 taken as 10, as grpc-go's clients do; gcloud has no floor.
 
+**Events.** `stats` counts what happens to the connections; `on_event`
+tells it as it happens, for logs, metrics and checks, as gcloud's channels
+do. Each connection has a number and ends with one `` `Connect_failed `` or
+one `` `Closed ``, however it ends, and nothing comes after: the random test
+checks that. The function is called from inside the client, in the middle
+of its changes, rather than from a task of its own, which would tell things
+late and out of step with the requests' results; so it must not use the
+client, but to read its counters. `connection_list` also gives the
+connections that have left the pool, which `connections` does not count.
+
 **Data before an error.** Over HTTP/2, what the server sent goes on
 arriving while the caller does something else, up to the stream's window.
 If the stream is then reset, or the connection lost, the caller gets that

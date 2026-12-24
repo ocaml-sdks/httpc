@@ -830,8 +830,31 @@ let run_seed seed =
     (if https then "https" else "http")
     (List.mem `Http2 config.protocols)
     config.max_connections config.idle_timeout config.max_lifetime;
+  (* The connections' events, in an order that makes sense: numbers that
+     follow one another, connected once, one last event. *)
+  let events = Hashtbl.create 16 and failed = ref 0 in
+  let on_event (e : C.event) =
+    let id = e.connection in
+    let state = Option.value (Hashtbl.find_opt events id) ~default:`Opening in
+    let next =
+      match (state, e.what) with
+      | `Opening, `Connected _ -> `Open
+      | `Opening, `Connect_failed _ ->
+          incr failed;
+          `Over
+      | (`Opening | `Open), `Closed _ -> `Over
+      | ((`Opening | `Open) as s), `Goaway _ -> s
+      | `Open, (`Ping_sent | `Ping_acked _) -> `Open
+      | (`Opening | `Open | `Over), _ ->
+          violation "connection %d: an event out of order" id;
+          state
+    in
+    Hashtbl.replace events id next
+  in
   let client =
-    Client.create ~tls:(if https then Runner_tls else No_tls) ~config ()
+    Client.create
+      ~tls:(if https then Runner_tls else No_tls)
+      ~config ~on_event ()
   in
   (* An HTTP/2 server that takes one request at a time makes the others
      wait for its end. *)
@@ -894,6 +917,19 @@ let run_seed seed =
      again), and the pool a few ahead for the queue. *)
   if !Vrun.connects > (2 * n) + config.max_connections then
     violation "%d connections for %d requests" !Vrun.connects n;
+  let stats = Client.stats client in
+  for id = 1 to stats.opened do
+    if Hashtbl.find_opt events id <> Some `Over then
+      violation "connection %d: no last event" id
+  done;
+  if Hashtbl.length events <> stats.opened then
+    violation "events for %d connections of %d" (Hashtbl.length events)
+      stats.opened;
+  if !failed <> stats.connect_failures then
+    violation "%d events for %d failures to connect" !failed
+      stats.connect_failures;
+  if Client.connection_list client <> [] then
+    violation "connections listed once idle";
   if live () > 0 then
     violation "%d connection(s) still open once idle" (live ());
   if Client.connections client > 0 then

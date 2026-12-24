@@ -242,6 +242,7 @@ and t = {
   mutable writer_waiter : (unit -> unit) option;
   mutable codec_writer_waiting : bool;
   mutable on_change : unit -> unit;
+  mutable on_goaway : last:int -> code:int -> debug:string -> unit;
   mutable shut : bool;
   mutable unsent_failed : bool;
       (* A request was reported [sent = false], on HTTP/1.1 or on a connection
@@ -271,6 +272,7 @@ let failure t = t.failure
 let handshake_refused t = t.handshake_refused
 let is_closed t = t.reading_ended
 let set_on_change t f = t.on_change <- f
+let set_on_goaway t f = t.on_goaway <- f
 
 let protocol t =
   match t.proto with
@@ -737,6 +739,7 @@ let create
       writer_waiter = None;
       codec_writer_waiting = false;
       on_change = ignore;
+      on_goaway = (fun ~last:_ ~code:_ ~debug:_ -> ());
       shut = false;
       unsent_failed = false;
       pass = None;
@@ -955,7 +958,8 @@ let tap_events t h events =
     wake_writer t)
 
 (* What the frames say before h2 reads them: whether a reset comes before the
-   end of the response, and its code. *)
+   end of the response, and its code; and a GOAWAY, told before what follows
+   from it. *)
 let scan t events =
   List.iter
     (function
@@ -968,6 +972,8 @@ let scan t events =
           | Some r when not r.server_ended ->
               if code = 0l then r.cut <- true else r.reset <- Some code
           | _ -> ())
+      | H2_tap.Goaway { last; code; debug } ->
+          t.on_goaway ~last ~code:(unsigned code) ~debug
       | _ -> ())
     events
 

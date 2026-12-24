@@ -724,3 +724,63 @@ a piece read: aborted by the program (on a reused connection); aborted by the pr
 all read: ""; the end; the end; ""
 aborted: aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection); aborted by the program (on a reused connection)
 connections opened: 1, open: 1, requests: 5, reused: 4
+== HTTP/2: a stream reset after data: in one read, code 0
+"one" at 0s
+"two" at 0s
+body: the server reset the stream before the response's end at 0s, trailers: none
+again: body: the server reset the stream before the response's end at 0s, trailers: none
+200 conn 1 (at 0s)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a stream reset after data: in one read, code 2
+"one" at 0s
+"two" at 0s
+body: INTERNAL_ERROR (0x2) at 0s, trailers: none
+again: body: INTERNAL_ERROR (0x2) at 0s, trailers: none
+200 conn 1 (at 0s)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a stream reset after data: in one read, code 7
+"one" at 0s
+"two" at 0s
+body: the server refused the request, without processing it at 0s, trailers: none
+again: body: the server refused the request, without processing it at 0s, trailers: none
+200 conn 1 (at 0s)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a stream reset after data: while a read waits
+"one" at 1s
+"two" at 1s
+body: INTERNAL_ERROR (0x2) at 1s, trailers: none
+again: body: INTERNAL_ERROR (0x2) at 1s, trailers: none
+200 conn 1 (at 1s)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a stream reset after data: a late reader
+"one" at 5s
+"two" at 5s
+body: INTERNAL_ERROR (0x2) at 5s, trailers: none
+again: body: INTERNAL_ERROR (0x2) at 5s, trailers: none
+200 conn 1 (at 5s)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a stream reset after data: no data
+body: INTERNAL_ERROR (0x2) at 5s, trailers: none
+again: body: INTERNAL_ERROR (0x2) at 5s, trailers: none
+200 conn 1 (at 5s)
+connections opened: 1, open: 1, requests: 2, reused: 1
+== HTTP/2: a stream reset after data: iter_slices, to_string, abort
+iter_slices: "one", INTERNAL_ERROR (0x2)
+200 conn 1 (at 0s)
+to_string: INTERNAL_ERROR (0x2)
+200 conn 1 (at 0s)
+abort: aborted by the program
+200 conn 1 (at 0s)
+connections opened: 0, open: 0
+== HTTP/2: a stream reset after data: gzip
+100000 bytes, INTERNAL_ERROR (0x2)
+connections opened: 1, open: 1, requests: 1
+== HTTP/2: the connection lost after data, a late reader
+"one" at 5s
+body: malformed response: unexpected eof at 5s, trailers: none
+connections opened: 1, open: 0, failures: 1, requests: 1
+== HTTP/2: a stream reset after data ends the upload at once
+released at 3s
+"one" at 10s
+body: INTERNAL_ERROR (0x2) at 10s, trailers: none
+connections opened: 1, open: 1, requests: 1

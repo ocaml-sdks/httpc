@@ -2122,6 +2122,9 @@ module Make (R : RUNNER) = struct
       mutable error : error option; (* the response failed *)
       mutable ended : bool;
       mutable aborted : bool;
+      mutable undecoded : bool;
+          (* [error] came from the connection: what the decoder holds came
+             before it, and goes to the caller first *)
       mutable complete : bool; (* the end given to the caller, no error *)
       reused : bool;
       read_timeout : float;
@@ -2343,8 +2346,8 @@ module Make (R : RUNNER) = struct
     let rec next_slice b =
       match (b.decoder, b.error) with
       | None, _ -> raw_slice b
-      | Some _, Some e -> failed b e
-      | Some d, None -> (
+      | Some _, Some e when b.aborted || not b.undecoded -> failed b e
+      | Some d, _ -> (
           match d.next () with
           | `Output (buf, off, len) ->
               b.decompressed <- b.decompressed + len;
@@ -2369,7 +2372,8 @@ module Make (R : RUNNER) = struct
 
     let iter_slices b f =
       match (b.decoder, b.error) with
-      | _, Some e -> failed b e
+      | None, Some e -> failed b e
+      | Some _, Some e when b.aborted || not b.undecoded -> failed b e
       | None, None when b.ended -> return (Ok ())
       | None, None when deadline_remaining b <= 0. -> fail b (`Timeout `Body)
       | None, None -> (
@@ -2445,7 +2449,7 @@ module Make (R : RUNNER) = struct
           | `Ok -> return (Ok ())
           | `Error e -> return (Error e)
           | `Exn exn -> R.fail exn)
-      | Some _, None ->
+      | Some _, _ ->
           let rec go () =
             let* chunk = next_slice b in
             match chunk with
@@ -2911,7 +2915,9 @@ module Make (R : RUNNER) = struct
                   ~on_error:(fun e ->
                     let e = of_connection_error ~reused e in
                     (match !body_ref with
-                    | Some (b : Body.t) when b.error = None -> b.error <- Some e
+                    | Some (b : Body.t) when b.error = None ->
+                        b.error <- Some e;
+                        b.undecoded <- true
                     | _ -> ());
                     settle (Error e);
                     release ())
@@ -2924,6 +2930,7 @@ module Make (R : RUNNER) = struct
                   error = None;
                   ended = false;
                   aborted = false;
+                  undecoded = false;
                   complete = false;
                   reused;
                   read_timeout;

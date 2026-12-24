@@ -3671,3 +3671,176 @@ let () =
               Client.Body.abort b;
               Vrun.return ())))
     [ ("HTTP/1.1", None); ("HTTP/2", Some h2_only) ]
+
+(* What came before an error of an HTTP/2 stream goes to the caller first,
+   however late it reads. The first stream of the connection is 1. *)
+
+let h2_frame ~typ ?(flags = 0) payload =
+  let b = Bytes.make 9 '\000' in
+  Bytes.set_uint16_be b 1 (String.length payload);
+  Bytes.set_uint8 b 3 typ;
+  Bytes.set_uint8 b 4 flags;
+  Bytes.set_uint8 b 8 1;
+  Bytes.to_string b ^ payload
+
+(* [:status: 200], then [content-encoding: gzip] as a literal. *)
+let head_frame ?(gzip = false) () =
+  h2_frame ~typ:1 ~flags:4
+    (if gzip then "\x88\x00\x10content-encoding\x04gzip" else "\x88")
+
+let data_frame = h2_frame ~typ:0
+let reset_frame code = Server.rst_stream ~stream:1 ~code
+
+(* The server sends [sends], each at its time. *)
+let sending sends =
+  serve2 (fun server conn reqd ->
+      match (H2.Reqd.request reqd).target with
+      | "/" ->
+          List.iter
+            (fun (at, s) ->
+              if at = 0. then Server.inject server s
+              else Vrun.after at (fun () -> Server.inject server s))
+            sends
+      | _ -> respond2 reqd `OK (Printf.sprintf "conn %d" conn))
+
+let () =
+  let case label ?(wait = 0.) sends =
+    test ("HTTP/2: a stream reset after data: " ^ label) ~tls:C.Runner_tls
+      (fun client ->
+        sending sends;
+        let* r = get client "https://example.test/" in
+        match r with
+        | Error e ->
+            print "%s" (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let* () = if wait > 0. then sleep wait else Vrun.return () in
+            let* () = read_chunks "" resp in
+            (* The error stays, and the connection goes on. *)
+            let* () = read_chunks "again: " resp in
+            fetch client "https://example.test/next")
+  in
+  let two = data_frame "one" ^ data_frame "two" in
+  List.iter
+    (fun code ->
+      case
+        (Printf.sprintf "in one read, code %d" code)
+        [ (0., head_frame () ^ two ^ reset_frame code) ])
+    [ 0; 2; 7 ];
+  case "while a read waits" [ (0., head_frame ()); (1., two ^ reset_frame 2) ];
+  case "a late reader" ~wait:5.
+    [ (0., head_frame ()); (1., two); (2., reset_frame 2) ];
+  case "no data" ~wait:5. [ (0., head_frame ()); (1., reset_frame 2) ]
+
+let () =
+  test "HTTP/2: a stream reset after data: iter_slices, to_string, abort"
+    ~tls:C.Runner_tls (fun client ->
+      let read label f =
+        sending [ (0., head_frame () ^ data_frame "one" ^ reset_frame 2) ];
+        (* A connection of its own: the stream is 1. *)
+        let client = Client.create ~tls:C.Runner_tls () in
+        let* r = get client "https://example.test/" in
+        match r with
+        | Error e ->
+            print "%s: %s" label (C.error_to_string e);
+            Vrun.return ()
+        | Ok resp ->
+            let* s = f resp.body in
+            print "%s: %s" label s;
+            let* () = fetch client "https://example.test/next" in
+            Client.close client;
+            Vrun.return ()
+      in
+      ignore client;
+      let show = function Ok s -> s | Error e -> C.error_to_string e in
+      let* () =
+        read "iter_slices" (fun b ->
+            let got = Buffer.create 16 in
+            let* r =
+              Client.Body.iter_slices b (fun { buf; off; len } ->
+                  Buffer.add_string got (Bigstringaf.substring buf ~off ~len))
+            in
+            Vrun.return
+              (Printf.sprintf "%S, %s" (Buffer.contents got)
+                 (show (Result.map (fun () -> "the end") r))))
+      in
+      let* () =
+        read "to_string" (fun b ->
+            let* r = Client.Body.to_string b in
+            Vrun.return (show r))
+      in
+      read "abort" (fun b ->
+          Client.Body.abort b;
+          let* r = Client.Body.to_string b in
+          Vrun.return (show r)))
+
+let () =
+  test "HTTP/2: a stream reset after data: gzip" ~tls:C.Runner_tls
+    ~config:{ C.default_config with decompress = true } (fun client ->
+      let z = gzip_compress (String.make 100_000 'x') in
+      (* All of the compressed bytes but the last four: all of the data,
+         in slices that the decoder gives one at a time. *)
+      sending
+        [
+          ( 0.,
+            head_frame ~gzip:true ()
+            ^ data_frame (String.sub z 0 (String.length z - 4)) );
+          (2., reset_frame 2);
+        ];
+      let* r = get client "https://example.test/" in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let rec go n =
+            let* c = Client.Body.next resp.body in
+            match c with
+            | Ok (Some s) ->
+                (* The reset comes after the first slice. *)
+                let* () = if n = 0 then sleep 5. else Vrun.return () in
+                go (n + String.length s)
+            | Ok None ->
+                print "%d bytes, the end" n;
+                Vrun.return ()
+            | Error e ->
+                print "%d bytes, %s" n (C.error_to_string e);
+                Vrun.return ()
+          in
+          go 0)
+
+let () =
+  test "HTTP/2: the connection lost after data, a late reader" ~tls:C.Runner_tls
+    (fun client ->
+      serve2 (fun server _ _ ->
+          Server.inject server (head_frame () ^ data_frame "one");
+          Vrun.after 1. (fun () -> Server.close server));
+      let* r = get client "https://example.test/" in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let* () = sleep 5. in
+          read_chunks "" resp)
+
+let () =
+  test "HTTP/2: a stream reset after data ends the upload at once"
+    ~tls:C.Runner_tls (fun client ->
+      sending [ (0., head_frame () ^ data_frame "one"); (3., reset_frame 2) ];
+      let next () =
+        let* () = sleep 1. in
+        Vrun.return (Some "piece")
+      in
+      let release () = print "released at %gs" (Vrun.now ()) in
+      let* r =
+        Client.send client `POST "https://example.test/"
+          ~body:(Client.Stream { next; length = None; release })
+      in
+      match r with
+      | Error e ->
+          print "%s" (C.error_to_string e);
+          Vrun.return ()
+      | Ok resp ->
+          let* () = sleep 10. in
+          read_chunks "" resp)

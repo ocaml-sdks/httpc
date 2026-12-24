@@ -29,17 +29,16 @@ type proxy_tls = {
   records : string Queue.t;
 }
 
-type error = {
-  sent : bool;
-  reason :
-    [ `Closed_before_response
-    | `Lost of string
-    | `Malformed_response of string
-    | `Failed of string
-    | `Refused
-    | `Handshake_refused of string
-    | `Aborted ];
-}
+type reason =
+  [ `Closed_before_response
+  | `Lost of string
+  | `Malformed_response of string
+  | `Failed of string
+  | `Refused
+  | `Handshake_refused of string
+  | `Aborted ]
+
+type error = { sent : bool; reason : reason }
 
 let error_to_string e =
   match e.reason with
@@ -99,6 +98,11 @@ type request = {
   mutable cut : bool;
       (* HTTP/2: reset with NO_ERROR before END_STREAM, which h2 takes for
          the body's end *)
+  mutable failed : reason option;
+      (* HTTP/2: the server's error, that the caller gets once it has read
+         what came before it (see [server_error]) *)
+  mutable held : (Bigstringaf.t * int * int) option;
+      (* the first of the chunks that came before [failed] *)
   mutable flushes : (unit -> unit) list; (* waiting for [flush] *)
   mutable pending_eof : (unit -> unit) option;
   mutable on_continue : ([ `Continue | `Final ] -> unit) option;
@@ -394,11 +398,33 @@ let request_error r reason =
     | None -> ());
     r.conn.on_change ())
 
-(* An HTTP/2 response that came in full: h2 holds the rest of its body,
-   which the caller reads to its end, whatever becomes of the connection. *)
+(* An error from the server, or of the connection. Over HTTP/2, h2 may hold
+   chunks of the body that came before it and that the caller has not asked
+   for, such as gRPC messages before a reset: the caller gets them first,
+   then the error, however late it reads. The rest of the request's body is
+   not sent meanwhile. A read that waits shows that h2 holds none. *)
+let server_error r reason =
+  match r.reader with
+  | Some (R2 body) when (not r.ended) && r.failed = None && r.pending_eof = None
+    ->
+      (* h2 does not always close the body of a stream that fails. *)
+      H2.Body.Reader.close body;
+      H2.Body.Reader.schedule_read body ~on_eof:ignore
+        ~on_read:(fun buf ~off ~len -> r.held <- Some (buf, off, len));
+      if r.held = None then request_error r reason
+      else (
+        r.failed <- Some reason;
+        r.body_closed <- true;
+        call_flushes r;
+        r.conn.on_change ())
+  | _ -> if r.failed = None then request_error r reason
+
+(* An HTTP/2 response with nothing more to come, in full or up to an error:
+   h2 holds the rest of its body, which the caller reads to its end,
+   whatever becomes of the connection. *)
 let whole_h2 r =
   match r.reader with
-  | Some (R2 _) -> r.server_ended && not r.cut
+  | Some (R2 _) -> (r.server_ended && not r.cut) || r.failed <> None
   | Some (R1 _ | R_pass) | None -> false
 
 (* The requests fail with the connection's first failure, not with what
@@ -411,7 +437,7 @@ let fail t msg =
     if t.handshake_refused then `Handshake_refused msg else `Failed msg
   in
   List.iter
-    (fun r -> if not (whole_h2 r) then request_error r reason)
+    (fun r -> if not (whole_h2 r) then server_error r reason)
     (in_order t);
   t.on_change ()
 
@@ -497,7 +523,7 @@ let end_reading t =
           if r.id > 0 then not (r.server_ended && not r.cut)
           else not r.responded
         then
-          request_error r
+          server_error r
             (match t.write_failure with
             | Some m when not r.responded -> `Lost m
             | _ ->
@@ -764,7 +790,7 @@ let fail_malformed t m =
   if t.failure = None then t.failure <- Some ("malformed response: " ^ m);
   t.head <- None;
   List.iter
-    (fun r -> if not (whole_h2 r) then request_error r (`Malformed_response m))
+    (fun r -> if not (whole_h2 r) then server_error r (`Malformed_response m))
     (in_order t);
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
   end_reading t;
@@ -788,11 +814,11 @@ let codec_raised t e =
   let whole r =
     match r.reader with
     | Some (R1 reader) -> H.Body.Reader.is_closed reader
-    | Some (R2 _) -> r.server_ended && not r.cut
+    | Some (R2 _) -> whole_h2 r
     | Some R_pass | None -> false
   in
   List.iter
-    (fun r -> if not (whole r) then request_error r (`Malformed_response m))
+    (fun r -> if not (whole r) then server_error r (`Malformed_response m))
     (in_order t);
   Option.iter (fun c -> c.codec_shutdown ()) t.codec;
   end_reading t;
@@ -862,7 +888,7 @@ let tap_events t h events =
           (* NO_ERROR: the server needs no more of the request, after a
              complete response; before it, the response is cut short. *)
           match Hashtbl.find_opt t.active stream with
-          | Some r when r.cut -> request_error r (cut_short r)
+          | Some r when r.cut -> server_error r (cut_short r)
           | Some r ->
               if not r.body_closed then (
                 r.body_closed <- true;
@@ -1663,6 +1689,8 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
       server_ended = false;
       cut = false;
       flushes = [];
+      failed = None;
+      held = None;
       pending_eof = None;
       on_continue = None;
       meth;
@@ -1774,7 +1802,7 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
           (H2.Method.of_string meth) target
       in
       let error_handler (e : H2.Client_connection.error) =
-        request_error r
+        server_error r
           (match e with
           | `Protocol_error (H2.Error_code.RefusedStream, _) -> `Refused
           | `Malformed_response "unexpected eof"
@@ -1952,6 +1980,14 @@ let unpin r =
         | _ -> ())
   | None -> ()
 
+(* The chunk that [server_error] took from h2 comes first. *)
+let read_h2 r reader ~on_eof ~on_read =
+  match r.held with
+  | Some (buf, off, len) ->
+      r.held <- None;
+      on_read buf ~off ~len
+  | None -> H2.Body.Reader.schedule_read_in_place reader ~on_eof ~on_read
+
 let read_body_slice r ~on_chunk ~on_eof =
   unpin r;
   match r.reader with
@@ -1990,6 +2026,7 @@ let read_body_slice r ~on_chunk ~on_eof =
       let on_eof () =
         if once () then (
           (match (r.expected, reader) with
+          | _ when r.failed <> None -> Option.iter (request_error r) r.failed
           | _ when r.cut ->
               reset_if_uploading ();
               request_error r (cut_short r)
@@ -2026,7 +2063,7 @@ let read_body_slice r ~on_chunk ~on_eof =
       | R1 reader ->
           H.Body.Reader.schedule_read_in_place reader ~on_eof ~on_read
       | R2 reader ->
-          H2.Body.Reader.schedule_read_in_place reader ~on_eof ~on_read;
+          read_h2 r reader ~on_eof ~on_read;
           wake_writer r.conn
       | R_pass -> (
           match r.conn.pass with
@@ -2077,6 +2114,7 @@ let read_body_into r ~on_chunk ~on_eof =
       let handle_eof () =
         if not !done_ then (
           (match (r.expected, reader) with
+          | _ when r.failed <> None -> Option.iter (request_error r) r.failed
           | _ when r.cut ->
               reset_if_uploading ();
               request_error r (cut_short r)
@@ -2127,8 +2165,7 @@ let read_body_into r ~on_chunk ~on_eof =
             H.Body.Reader.schedule_read_in_place reader ~on_eof:handle_eof
               ~on_read
         | R2 reader ->
-            H2.Body.Reader.schedule_read_in_place reader ~on_eof:handle_eof
-              ~on_read;
+            read_h2 r reader ~on_eof:handle_eof ~on_read;
             wake_writer r.conn
         | R_pass -> (
             match r.conn.pass with
@@ -2160,6 +2197,21 @@ let read_body r ~on_chunk ~on_eof =
 
 let release_slice = unpin
 
+(* The chunks of a body that nobody will read, once its stream is closed:
+   reading them gives their bytes back to the connection's window. *)
+let drop_body r =
+  r.held <- None;
+  match r.reader with
+  | Some (R2 body) when H2.Body.Reader.is_closed body ->
+      let rec go () =
+        let more = ref false in
+        H2.Body.Reader.schedule_read body ~on_eof:ignore
+          ~on_read:(fun _ ~off:_ ~len:_ -> more := true);
+        if !more then go ()
+      in
+      go ()
+  | _ -> ()
+
 (* Over HTTP/2, the stream is reset, and the connection goes on; over
    HTTP/1.1, the connection closes. *)
 let abort ?(keep_slice = false) r =
@@ -2170,6 +2222,7 @@ let abort ?(keep_slice = false) r =
         r.body_closed <- true;
         after_codec r.conn (fun () ->
             H2.Client_connection.cancel_request h.h2 w;
+            drop_body r;
             wake_writer r.conn);
         request_error r `Aborted
     | _ ->

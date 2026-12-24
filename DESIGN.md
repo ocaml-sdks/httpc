@@ -520,6 +520,15 @@ minutes while the server sends nothing), and a request with a timeout,
 or cancelled, gets a PING after it anyway. Values under 10 seconds are
 taken as 10, as grpc-go's clients do; gcloud has no floor.
 
+**Data before an error.** Over HTTP/2, what the server sent goes on
+arriving while the caller does something else, up to the stream's window.
+If the stream is then reset, or the connection lost, the caller gets that
+data first, and the error after it: a gRPC server may send messages, then
+end the call with a reset. The request keeps its place on the connection
+until the caller has read to the error, or gives the body up, as for a
+response that came in full, but the rest of its own body is not sent. A
+`GOAWAY` that says the request was not processed fails it at once.
+
 **Trailers.** A response's trailers, the fields that come after its
 body, are given once the body has ended (`Body.trailers`), over both
 protocols. Over HTTP/1.1, they are the trailer section of a chunked

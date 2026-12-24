@@ -285,7 +285,7 @@
   then: it flows
 == a body without end, not read (HTTP/2)
   200, the client took 8020 KiB in 5 s
-  then: FLOW_CONTROL_ERROR (0x3)
+  then: it flows
 == a body that stops, with a limit on reads
   200, body: timeout while reading the response's body
   read 43 bytes, at 1s

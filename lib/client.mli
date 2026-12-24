@@ -713,8 +713,9 @@ module type S = sig
     (** A response's body, as it arrives. *)
 
     val next : t -> (string option, error) result io
-    (** The next piece of the body, or [None] at its end. The connection
-        waits while no piece is asked for. Each piece is a new string:
+    (** The next piece of the body, or [None] at its end. If the server or the
+        connection fails, the pieces that came before come first, then the
+        error. The connection waits while no piece is asked for. Each piece is a new string:
         {!next_slice} avoids that copy, which matters for large bodies. *)
 
     type slice = { buf : Bigstringaf.t; off : int; len : int }

@@ -109,7 +109,23 @@
       An empty body has no [Content-Length] with GET, HEAD, DELETE, OPTIONS
       or TRACE, which normally have no body.
     - [Accept-Encoding: gzip], when [decompress] is on, unless the request
-      has an [Accept-Encoding] or a [Range] header, or is a HEAD. *)
+      has an [Accept-Encoding] or a [Range] header, or is a HEAD.
+
+    {1:logs Secrets in debug logs}
+
+    httpc writes no logs, but ocaml-tls does, with the [Logs] library. At
+    the [Debug] level, its source ["tls.tracing"] writes everything that
+    TLS protects: requests and responses with their tokens, passwords and
+    bodies, and secrets of the TLS connection itself. A program that turns on
+    [Debug] for every source should leave this one out, after each call to
+    [Logs.set_level], which sets the level of all of them:
+
+    {[
+      Logs.Src.list ()
+      |> List.iter (fun src ->
+             if Logs.Src.name src = "tls.tracing" then
+               Logs.Src.set_level src (Some Logs.Info))
+    ]} *)
 
 (** {1 Methods} *)
 

@@ -114,6 +114,21 @@
     server-sent events, this can be a comment. Otherwise, a client that has
     gone keeps its connection.
 
+    {1 Secrets in debug logs}
+
+    With ocaml-tls, the [Logs] source ["tls.tracing"] writes, at the [Debug]
+    level, everything that TLS protects: requests and responses with their
+    passwords, cookies and bodies, and secrets of the TLS connections. A
+    program that turns on [Debug] for every source should leave this one out,
+    after each call to [Logs.set_level], which sets the level of all of them:
+
+    {[
+      Logs.Src.list ()
+      |> List.iter (fun src ->
+             if Logs.Src.name src = "tls.tracing" then
+               Logs.Src.set_level src (Some Logs.Info))
+    ]}
+
     {1 Limits on what a client can use}
 
     {2 HTTP/2 control frames}

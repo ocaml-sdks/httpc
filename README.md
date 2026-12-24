@@ -100,6 +100,11 @@ Async yet, because async_ssl does not build with OpenSSL 4.
 [Building](#building). The Eio packages need OCaml 5.1 or later; the
 others work from OCaml 4.14.
 
+If your program turns on debug logs for every library, ocaml-tls writes
+the decrypted traffic to them, passwords and tokens included. The
+documentation of `Httpc.Client` and `Httpd.Server` shows how to leave its
+`tls.tracing` source out.
+
 ## The packages
 
 | Package | Contents |

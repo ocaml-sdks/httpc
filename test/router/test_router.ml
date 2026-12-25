@@ -1105,14 +1105,14 @@ let () =
   in
   print "cors rejects neg max_age=%b crlf origin=%b"
     (invalid (fun () -> App.Middleware.cors ~max_age:(-1) ()))
-    (invalid (fun () -> App.Middleware.cors ~origins:(`List [ "https://a\r\nb" ]) ()));
+    (invalid (fun () ->
+         App.Middleware.cors ~origins:(`List [ "https://a\r\nb" ]) ()));
   serve_single (S.create () app);
   Vrun.run (fun () ->
       let client = make_client () in
       let call ?(headers = []) meth path =
         let* r =
-          Client.with_response client ~headers meth
-            ("http://app.test" ^ path)
+          Client.with_response client ~headers meth ("http://app.test" ^ path)
             (fun resp ->
               ok
                 (let* b = Client.Body.to_string resp.body in
@@ -1126,7 +1126,8 @@ let () =
       print "admin 404 protected: %d %s" st body;
       let* st, hs, _ = call `GET "/health" in
       print "cors no-origin acao: %d %s expose=%s" st
-        (Option.value (Navette_kit.Headers.get hs "access-control-allow-origin")
+        (Option.value
+           (Navette_kit.Headers.get hs "access-control-allow-origin")
            ~default:"-")
         (Option.value
            (Navette_kit.Headers.get hs "access-control-expose-headers")

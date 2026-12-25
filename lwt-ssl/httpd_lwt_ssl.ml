@@ -211,7 +211,9 @@ let drain ?timeout t =
       else
         match timeout with
         | Some d when Float.is_finite d ->
-            let rem = Float.max 0. (d -. (Httpd_lwt.Runner.now () -. started)) in
+            let rem =
+              Float.max 0. (d -. (Httpd_lwt.Runner.now () -. started))
+            in
             if rem <= 0. then Lwt.return ()
             else
               let p, r = Lwt.task () in
@@ -337,8 +339,7 @@ let ssl_flow fd ssl =
       if total >= len || !fatal || fd_closed () then total
       else
         match
-          Ssl.Runtime_lock.read_into_bigarray ssl buf (off + total)
-            (len - total)
+          Ssl.Runtime_lock.read_into_bigarray ssl buf (off + total) (len - total)
         with
         | n when n > 0 ->
             let total = total + n in
@@ -485,7 +486,8 @@ let serve_openssl ?next ?peer t ctx fd =
               let ws = t.hs_waiters in
               t.hs_waiters <- [];
               List.iter
-                (fun w -> try Lwt.wakeup_later w () with Invalid_argument _ -> ())
+                (fun w ->
+                  try Lwt.wakeup_later w () with Invalid_argument _ -> ())
                 ws);
             Lwt.return ())
       in
@@ -497,8 +499,8 @@ let serve_openssl ?next ?peer t ctx fd =
             Lwt.return ()
         | Some ssl -> (
             if !stopped || t.closed || t.draining then (
-              if not !stopped then
-                (try ignore (Ssl.close_notify ssl : bool)
+              (if not !stopped then
+                 try ignore (Ssl.close_notify ssl : bool)
                  with _ -> drain_errors ());
               (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
                with Unix.Unix_error _ -> ());

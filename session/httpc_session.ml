@@ -1065,8 +1065,8 @@ module Make (C : Httpc.Client.S) = struct
             let* resolved_auth =
               match t.auth with
               | Some (`Bearer_provider token)
-                when trusted t url' && not (Headers.mem headers' "authorization")
-                -> (
+                when trusted t url'
+                     && not (Headers.mem headers' "authorization") -> (
                   let fetch () =
                     let* tok = token () in
                     return (Some (Auth.bearer tok))
@@ -1094,9 +1094,7 @@ module Make (C : Httpc.Client.S) = struct
                   | Some a -> [ ("authorization", a) ]
                   | None -> []
                 in
-                let key =
-                  Cache.key ~url:url' (headers' @ auth_hdr @ cookie)
-                in
+                let key = Cache.key ~url:url' (headers' @ auth_hdr @ cookie) in
                 (* A [prepare] hook may add credentials that the key cannot
                    hold, as a signer's change at each attempt: then only an
                    [ETag] says that a 304 is about the same representation, and
@@ -1116,13 +1114,12 @@ module Make (C : Httpc.Client.S) = struct
                             Headers.get_all prepared.headers h
                             <> Headers.get_all pre.headers h)
                           vnames
-                       || (has_private_cc resp.headers
-                          && prepared.headers <> pre.headers))
+                       || has_private_cc resp.headers
+                          && prepared.headers <> pre.headers)
                   in
                   Conditional.storable ~status:resp.status resp.headers
                   && (not (List.mem "*" vnames))
-                  && (not varies_on_prepared)
-                  && names_version resp.headers
+                  && (not varies_on_prepared) && names_version resp.headers
                 in
                 let usable (e : Cache.entry) =
                   String.length e.body <= Option.value max ~default:max_int

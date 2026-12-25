@@ -4,7 +4,10 @@ type cstream
 external version_number : unit -> int = "navette_zstd_version_number"
 external min_level : unit -> int = "navette_zstd_min_level"
 external max_level : unit -> int = "navette_zstd_max_level"
-external window_log_bounds : unit -> int * int = "navette_zstd_window_log_bounds"
+
+external window_log_bounds : unit -> int * int
+  = "navette_zstd_window_log_bounds"
+
 external dstream_create : int -> dstream = "navette_zstd_dstream_create"
 external dstream_close : dstream -> unit = "navette_zstd_dstream_close"
 
@@ -97,7 +100,8 @@ module Scan = struct
   (* A field of [n] bytes (n <= 4), once complete. *)
   let field t n c =
     t.acc <-
-      Int32.logor t.acc (Int32.shift_left (Int32.of_int (Char.code c)) (8 * t.got));
+      Int32.logor t.acc
+        (Int32.shift_left (Int32.of_int (Char.code c)) (8 * t.got));
     t.got <- t.got + 1;
     if t.got < n then None
     else
@@ -118,12 +122,13 @@ module Scan = struct
     let n = min 4 (t.got + len) in
     let v = ref t.acc in
     for i = t.got to n - 1 do
-      let c = Int32.of_int (Char.code (Bigstringaf.get buf (off + i - t.got))) in
+      let c =
+        Int32.of_int (Char.code (Bigstringaf.get buf (off + i - t.got)))
+      in
       v := Int32.logor !v (Int32.shift_left c (8 * i))
     done;
     let mask =
-      if n = 4 then 0xFFFF_FFFFl
-      else Int32.sub (Int32.shift_left 1l (8 * n)) 1l
+      if n = 4 then 0xFFFF_FFFFl else Int32.sub (Int32.shift_left 1l (8 * n)) 1l
     in
     let skippable = Int32.logand mask (Int32.lognot 0xFl) in
     !v = Int32.logand 0xFD2FB528l mask
@@ -169,7 +174,9 @@ module Scan = struct
             | 2 -> 4
             | _ -> 8
           in
-          skip t (Int64.of_int (window + dictionary + content_size)) Block_header
+          skip t
+            (Int64.of_int (window + dictionary + content_size))
+            Block_header
       | Block_header ->
           (match field t 3 (Bigstringaf.get buf !i) with
           | Some h32 ->

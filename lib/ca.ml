@@ -85,7 +85,8 @@ let authenticator ~trust_anchors ~now () =
   let dirs = ssl_cert_dirs () in
   let from_dirs =
     List.concat_map
-      (fun d -> List.concat_map (fun path -> certificates (read path)) (files d))
+      (fun d ->
+        List.concat_map (fun path -> certificates (read path)) (files d))
       dirs
   in
   let store = trust_anchors () in

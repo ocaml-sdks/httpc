@@ -3701,7 +3701,8 @@ module Make (R : RUNNER) = struct
                 let h = host ~http1_only:(upgrade <> None) t u route in
                 match h.down with
                 | Some (until, msg)
-                  when check_down && R.now () < until
+                  when check_down
+                       && R.now () < until
                        && not
                             (List.exists
                                (fun c ->
@@ -4054,10 +4055,7 @@ module Make (R : RUNNER) = struct
       else R.with_timeout t.scope d f
 
     module Semaphore = struct
-      type waiter = {
-        mutable cancelled : bool;
-        mutable wake : unit -> unit;
-      }
+      type waiter = { mutable cancelled : bool; mutable wake : unit -> unit }
 
       type t = {
         mutable avail : int;

@@ -886,43 +886,43 @@ module Make (R : RUNNER) = struct
       if u.closed then return (Ok None)
       else
         match (u.stash, u.final) with
-      | Some s, _ ->
-          u.stash <- None;
-          return (Ok (Some s))
-      | None, Some v -> return v
-      | None, None when u.eof || u.closed -> return (Ok None)
-      | None, None ->
-          if u.waiter <> None then
-            invalid_arg "Httpd.Server.Upgraded.read: already reading";
-          R.wait (fun k ->
-              u.waiter <- Some k;
-              let give v =
-                match u.waiter with
-                | Some k ->
-                    u.waiter <- None;
-                    k v
-                | None -> (
-                    match v with
-                    | Ok (Some s) when not u.closed -> u.stash <- Some s
-                    | _ -> ())
-              in
-              if not u.reading then (
-                u.reading <- true;
-                Connection.read_body u.r
-                  ~on_chunk:(fun buf ~off ~len ->
-                    u.reading <- false;
-                    give (Ok (Some { Body.buf; off; len })))
-                  ~on_eof:(fun () ->
-                    u.reading <- false;
-                    u.eof <- true;
-                    let v =
-                      match Connection.ended u.r with
-                      | None -> Ok None
-                      | Some why -> Error (why :> error)
-                    in
-                    u.final <- Some v;
-                    give v));
-              fun () -> u.waiter <- None)
+        | Some s, _ ->
+            u.stash <- None;
+            return (Ok (Some s))
+        | None, Some v -> return v
+        | None, None when u.eof || u.closed -> return (Ok None)
+        | None, None ->
+            if u.waiter <> None then
+              invalid_arg "Httpd.Server.Upgraded.read: already reading";
+            R.wait (fun k ->
+                u.waiter <- Some k;
+                let give v =
+                  match u.waiter with
+                  | Some k ->
+                      u.waiter <- None;
+                      k v
+                  | None -> (
+                      match v with
+                      | Ok (Some s) when not u.closed -> u.stash <- Some s
+                      | _ -> ())
+                in
+                if not u.reading then (
+                  u.reading <- true;
+                  Connection.read_body u.r
+                    ~on_chunk:(fun buf ~off ~len ->
+                      u.reading <- false;
+                      give (Ok (Some { Body.buf; off; len })))
+                    ~on_eof:(fun () ->
+                      u.reading <- false;
+                      u.eof <- true;
+                      let v =
+                        match Connection.ended u.r with
+                        | None -> Ok None
+                        | Some why -> Error (why :> error)
+                      in
+                      u.final <- Some v;
+                      give v));
+                fun () -> u.waiter <- None)
 
     let read u =
       let* s = read_slice u in

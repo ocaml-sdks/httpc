@@ -1443,7 +1443,9 @@ let () =
       [ ("RateLimit-Remaining", "1e400"); ("RateLimit-Reset", "1e400") ]
   in
   print "rl neg remaining=%s exhausted=%b; inf remaining=%b reset=%b"
-    (match rl_neg.remaining with Some x -> Printf.sprintf "%.0f" x | None -> "-")
+    (match rl_neg.remaining with
+    | Some x -> Printf.sprintf "%.0f" x
+    | None -> "-")
     (Rate_limit.exhausted rl_neg)
     (Option.is_some rl_inf.remaining)
     (Option.is_some rl_inf.reset);
@@ -1456,7 +1458,12 @@ let () =
     (match Sse.Parser.retry p with Some n -> string_of_int n | None -> "-");
   (* Multipart: reject CTL in part header value. *)
   let ctl_part =
-    "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Foo: a\x00b\r\n\r\nv\r\n--B--\r\n"
+    "--B\r\n\
+     Content-Disposition: form-data; name=\"a\"\r\n\
+     X-Foo: a\x00b\r\n\
+     \r\n\
+     v\r\n\
+     --B--\r\n"
   in
   print "multipart ctl header rejected=%b"
     (Result.is_error (Multipart.parse ~boundary:"B" ctl_part))

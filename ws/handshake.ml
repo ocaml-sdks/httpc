@@ -147,11 +147,13 @@ let origin_allowed ?(https = false) ~(origins : origins) headers =
         (Navette_kit.Url.parse origin, Navette_kit.Headers.get headers "host")
       with
       | Ok o, Some host -> (
-          (* When the server knows the connection is HTTPS (direct TLS or
+          if
+            (* When the server knows the connection is HTTPS (direct TLS or
              [tls_proxy]), refuse plaintext [http://] origins to prevent
              mixed-scheme CSWSH. Behind an unconfigured TLS-terminating proxy
              ([https = false]), use the origin's scheme for the default port. *)
-          if https && not o.https then false
+            https && not o.https
+          then false
           else
             let scheme = if https || o.https then "https://" else "http://" in
             match Navette_kit.Url.parse (scheme ^ trim_ows host) with
@@ -238,22 +240,24 @@ let check_client_response ~expected_accept ~offered_protocols headers =
     Error "missing or invalid Connection header"
   else
     match Navette_kit.Headers.get_all headers "sec-websocket-accept" with
-  | [ v ] when trim_ows v = expected_accept -> (
-      let ext =
-        List.exists
-          (fun v -> trim_ows v <> "")
-          (Navette_kit.Headers.get_all headers "sec-websocket-extensions")
-      in
-      if ext then Error "unexpected Sec-WebSocket-Extensions"
-      else
-        match Navette_kit.Headers.get_all headers "sec-websocket-protocol" with
-        | [] -> Ok None
-        | [ v ] ->
-            let proto = trim_ows v in
-            if proto = "" then Error "empty Sec-WebSocket-Protocol"
-            else if not (List.mem proto offered_protocols) then
-              Error
-                (Printf.sprintf "server selected unoffered protocol %S" proto)
-            else Ok (Some proto)
-        | _ -> Error "multiple Sec-WebSocket-Protocol headers")
-  | _ -> Error "missing or invalid Sec-WebSocket-Accept"
+    | [ v ] when trim_ows v = expected_accept -> (
+        let ext =
+          List.exists
+            (fun v -> trim_ows v <> "")
+            (Navette_kit.Headers.get_all headers "sec-websocket-extensions")
+        in
+        if ext then Error "unexpected Sec-WebSocket-Extensions"
+        else
+          match
+            Navette_kit.Headers.get_all headers "sec-websocket-protocol"
+          with
+          | [] -> Ok None
+          | [ v ] ->
+              let proto = trim_ows v in
+              if proto = "" then Error "empty Sec-WebSocket-Protocol"
+              else if not (List.mem proto offered_protocols) then
+                Error
+                  (Printf.sprintf "server selected unoffered protocol %S" proto)
+              else Ok (Some proto)
+          | _ -> Error "multiple Sec-WebSocket-Protocol headers")
+    | _ -> Error "missing or invalid Sec-WebSocket-Accept"

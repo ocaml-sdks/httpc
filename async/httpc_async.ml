@@ -378,7 +378,8 @@ module Make_runner (T : TLS) = struct
      closed: it needs no monitor of its own. *)
   let read s buf ~off ~len =
     if s.closed then return 0
-    else if s.plain then plain_read ~is_closed:(fun () -> s.closed) s.fd buf ~off ~len
+    else if s.plain then
+      plain_read ~is_closed:(fun () -> s.closed) s.fd buf ~off ~len
     else
       catch
         (fun () -> s.flow.read buf ~off ~len)

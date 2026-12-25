@@ -1548,7 +1548,8 @@ let () =
       Printf.sprintf
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: websocket\r\n\
-         Sec-WebSocket-Accept: %s\r\n\r\n"
+         Sec-WebSocket-Accept: %s\r\n\
+         \r\n"
         (Handshake.accept_key key))
     ();
   Vrun.run (fun () ->

@@ -72,8 +72,7 @@ let next policy req ~status ~headers =
                 let same_origin = Url.same_origin req.url target_url in
                 let same_authority =
                   match (src_parsed, dst_parsed) with
-                  | Ok s, Ok d ->
-                      s.authority = d.authority && s.port = d.port
+                  | Ok s, Ok d -> s.authority = d.authority && s.port = d.port
                   | _ -> false
                 in
                 let drop_body =

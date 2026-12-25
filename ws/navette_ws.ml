@@ -558,39 +558,40 @@ module Conn (T : TRANSPORT) = struct
           and from_slice bs ~off ~len =
             if t.closed then T.return (ended t)
             else
-            let max_data_len = remaining_budget t in
-            let consumed, ev =
-              Frame.Parser.step_bigstring ~max_data_len t.parser bs ~off ~len
-            in
-            let next_off = off + consumed in
-            let next_len = len - consumed in
-            match ev with
-            | `Need_input -> read_more ()
-            | `Error err -> fail_protocol t err
-            | `Frame ({ opcode = Pong; _ } as frame)
-              when Option.is_some t.on_pong ->
-                (* Kept first: [on_pong] may raise. *)
-                stash_bigstring t bs ~off:next_off ~len:next_len;
-                handle_after_buf frame
-            | `Frame frame -> (
-                match dispatch_frame t frame with
-                | `Continue ->
-                    if next_len > 0 then
-                      from_slice bs ~off:next_off ~len:next_len
-                    else read_more ()
-                | `Message msg ->
-                    stash_bigstring t bs ~off:next_off ~len:next_len;
-                    T.return (Ok (Some msg))
-                | `Close payload -> handle_close_frame t payload
-                | `Fail err -> fail_protocol t err
-                | `Send_pong payload ->
-                    stash_bigstring t bs ~off:next_off ~len:next_len;
-                    let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
-                    let wire =
-                      Frame.encode ~mask { fin = true; opcode = Pong; payload }
-                    in
-                    let* _ = write_raw t wire in
-                    from_buf ())
+              let max_data_len = remaining_budget t in
+              let consumed, ev =
+                Frame.Parser.step_bigstring ~max_data_len t.parser bs ~off ~len
+              in
+              let next_off = off + consumed in
+              let next_len = len - consumed in
+              match ev with
+              | `Need_input -> read_more ()
+              | `Error err -> fail_protocol t err
+              | `Frame ({ opcode = Pong; _ } as frame)
+                when Option.is_some t.on_pong ->
+                  (* Kept first: [on_pong] may raise. *)
+                  stash_bigstring t bs ~off:next_off ~len:next_len;
+                  handle_after_buf frame
+              | `Frame frame -> (
+                  match dispatch_frame t frame with
+                  | `Continue ->
+                      if next_len > 0 then
+                        from_slice bs ~off:next_off ~len:next_len
+                      else read_more ()
+                  | `Message msg ->
+                      stash_bigstring t bs ~off:next_off ~len:next_len;
+                      T.return (Ok (Some msg))
+                  | `Close payload -> handle_close_frame t payload
+                  | `Fail err -> fail_protocol t err
+                  | `Send_pong payload ->
+                      stash_bigstring t bs ~off:next_off ~len:next_len;
+                      let mask = next_mask ~masked:t.masked_send ~rng:t.rng in
+                      let wire =
+                        Frame.encode ~mask
+                          { fin = true; opcode = Pong; payload }
+                      in
+                      let* _ = write_raw t wire in
+                      from_buf ())
           and read_more () =
             if t.closed then T.return (ended t)
             else (
@@ -599,35 +600,35 @@ module Conn (T : TRANSPORT) = struct
               t.read_since <- infinity;
               if t.closed then T.return (ended t)
               else
-              match r with
-              | Ok (Some slice) ->
-                  t.last_heard <- T.now ();
-                  let off = T.slice_off slice in
-                  let len = T.slice_len slice in
-                  if len = 0 then read_more ()
-                  else from_slice (T.slice_buf slice) ~off ~len
-              | Ok None ->
-                  t.frag <- None;
-                  if t.closed || t.closing then (
-                    t.closed <- true;
-                    shut t;
-                    T.return (ended t))
-                  else (
-                    t.closed <- true;
-                    t.broken <- true;
-                    shut t;
-                    T.return (Error `Closed))
-              | Error e ->
-                  t.frag <- None;
-                  if t.closed || t.closing then (
-                    t.closed <- true;
-                    shut t;
-                    T.return (ended t))
-                  else (
-                    t.closed <- true;
-                    t.broken <- true;
-                    shut t;
-                    T.return (Error (`Http e))))
+                match r with
+                | Ok (Some slice) ->
+                    t.last_heard <- T.now ();
+                    let off = T.slice_off slice in
+                    let len = T.slice_len slice in
+                    if len = 0 then read_more ()
+                    else from_slice (T.slice_buf slice) ~off ~len
+                | Ok None ->
+                    t.frag <- None;
+                    if t.closed || t.closing then (
+                      t.closed <- true;
+                      shut t;
+                      T.return (ended t))
+                    else (
+                      t.closed <- true;
+                      t.broken <- true;
+                      shut t;
+                      T.return (Error `Closed))
+                | Error e ->
+                    t.frag <- None;
+                    if t.closed || t.closing then (
+                      t.closed <- true;
+                      shut t;
+                      T.return (ended t))
+                    else (
+                      t.closed <- true;
+                      t.broken <- true;
+                      shut t;
+                      T.return (Error (`Http e))))
           in
           from_buf ())
         ~finally:(fun () ->

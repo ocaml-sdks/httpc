@@ -45,7 +45,7 @@ let in_thread_pool =
   fun task ->
     Mutex.protect mutex (fun () ->
         let need_worker = Queue.length queue + 1 > !idle in
-        if need_worker && !total < max_workers then (
+        if need_worker && !total < max_workers then
           match Thread.create worker () with
           | _ ->
               incr total;
@@ -54,7 +54,7 @@ let in_thread_pool =
               if !total = 0 then raise e
               else (
                 Queue.push task queue;
-                Condition.signal cond))
+                Condition.signal cond)
         else (
           Queue.push task queue;
           Condition.signal cond))

@@ -457,7 +457,8 @@ let test_interrupt_regressions () =
   let outer = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.01) in
   let* r2 =
     Httpc_async.with_interrupt ~interrupt:outer (fun () ->
-        Httpc_async.Io.with_timeout client 1. (fun () -> R.wait (fun _ -> ignore)))
+        Httpc_async.Io.with_timeout client 1. (fun () ->
+            R.wait (fun _ -> ignore)))
   in
   print "outer interrupt over with_timeout: %s"
     (match r2 with

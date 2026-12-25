@@ -1972,8 +1972,8 @@ let handle_tap_events t events =
             t.rsts <- true;
             if not (take_token t.rst_bucket ~now:t.now) then
               enhance_your_calm t "too many HTTP/2 stream resets"
-        | H2_tap.Ping | H2_tap.Ping_ack | H2_tap.Settings
-        | H2_tap.Control_frame ->
+        | H2_tap.Ping | H2_tap.Ping_ack | H2_tap.Settings | H2_tap.Control_frame
+          ->
             if not (take_token t.ctrl_bucket ~now:t.now) then
               enhance_your_calm t "too many HTTP/2 control frames"
         | H2_tap.Goaway _ | H2_tap.Max_concurrent_streams _

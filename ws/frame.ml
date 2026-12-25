@@ -364,8 +364,7 @@ module Parser = struct
                       let v = Bytes.get_uint16_be h.hdr 2 in
                       if v < 126 then
                         Error
-                          (`Protocol_error
-                             "non-minimal 16-bit payload length")
+                          (`Protocol_error "non-minimal 16-bit payload length")
                       else if v > cap_int then Error `Message_too_big
                       else Ok v
                     else if Bytes.get_uint8 h.hdr 2 land 0x80 <> 0 then
@@ -378,8 +377,7 @@ module Parser = struct
                         Error (`Protocol_error "negative 64-bit payload length")
                       else if v64 < 65536L then
                         Error
-                          (`Protocol_error
-                             "non-minimal 64-bit payload length")
+                          (`Protocol_error "non-minimal 64-bit payload length")
                       else if v64 > cap_i64 then Error `Message_too_big
                       else Ok (Int64.to_int v64)
                   in

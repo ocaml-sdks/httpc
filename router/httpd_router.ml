@@ -258,8 +258,8 @@ module Make (S : Httpd.Server.S) = struct
             (fun o ->
               if o = "" || not (Headers.is_value o) then
                 invalid_arg
-                  (Printf.sprintf "Httpd_router.Middleware.cors: invalid origin %S"
-                     o))
+                  (Printf.sprintf
+                     "Httpd_router.Middleware.cors: invalid origin %S" o))
             os);
       List.iter
         (fun h ->
@@ -347,8 +347,8 @@ module Make (S : Httpd.Server.S) = struct
                             "access-control-request-headers"
                           |> List.concat_map (String.split_on_char ',')
                           |> List.filter_map (fun s ->
-                                 let s = String.trim s in
-                                 if Headers.is_name s then Some s else None)
+                              let s = String.trim s in
+                              if Headers.is_name s then Some s else None)
                         in
                         match req_hdrs with
                         | [] -> None
@@ -743,8 +743,7 @@ module Make (S : Httpd.Server.S) = struct
            else best)
          (-1, []) leaves)
 
-  let same_scopes a b =
-    List.compare_lengths a b = 0 && List.for_all2 ( == ) a b
+  let same_scopes a b = List.compare_lengths a b = 0 && List.for_all2 ( == ) a b
 
   (* What answers a request: the scopes to go through, then the handler, or
      [not_found] if no path matches. *)

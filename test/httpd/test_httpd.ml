@@ -5182,7 +5182,8 @@ let () =
       in
       (match r with
       | Ok (st, Ok b) -> print "HEAD 414: %d body_len=%d" st (String.length b)
-      | Ok (st, Error e) -> print "HEAD 414: %d body_err=%s" st (C.error_to_string e)
+      | Ok (st, Error e) ->
+          print "HEAD 414: %d body_err=%s" st (C.error_to_string e)
       | Error e -> print "HEAD 414: err=%s" (C.error_to_string e));
       Client.close client;
       return ());

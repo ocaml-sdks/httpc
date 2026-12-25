@@ -191,8 +191,9 @@ module Runner = struct
                   | [ x ] -> s.flow.write x
                   | _ ->
                       let total =
-                        List.fold_left (fun n x -> n + String.length x) 0
-                          strings
+                        List.fold_left
+                          (fun n x -> n + String.length x)
+                          0 strings
                       in
                       if total <= 65536 then
                         s.flow.write (String.concat "" strings)

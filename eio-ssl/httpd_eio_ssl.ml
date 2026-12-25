@@ -287,9 +287,7 @@ let ssl_write_cstruct ~is_fatal ~mark_fatal fd ssl bufs =
       let off = b.Cstruct.off and len = min (Cstruct.length b) 16384 in
       let rec loop () =
         if is_fatal () then failwith "TLS connection failed";
-        match
-          Ssl.Runtime_lock.write_bigarray ssl b.Cstruct.buffer off len
-        with
+        match Ssl.Runtime_lock.write_bigarray ssl b.Cstruct.buffer off len with
         | n -> n
         | exception Ssl.Write_error Ssl.Error_want_write ->
             Eio_unix.Fd.use_exn "ssl_write" fd Eio_unix.await_writable;
@@ -376,7 +374,8 @@ end
 
 let secured_opt ~fd ?ssl flow : Eio.Flow.two_way_ty Eio.Resource.t =
   let handler = Eio.Flow.Pi.two_way (module Secured) in
-  Eio.Resource.T ({ Secured.flow; ssl; fd; ended = false; fatal = false }, handler)
+  Eio.Resource.T
+    ({ Secured.flow; ssl; fd; ended = false; fatal = false }, handler)
 
 let secured ~fd flow = secured_opt ~fd flow
 

@@ -168,8 +168,7 @@ let feed_from t n ~blit ~add =
             t.block <- -1)
           else if t.flags land 4 <> 0 then t.block <- -1;
         if t.typ = 6 then
-          events :=
-            (if t.flags land 1 = 0 then Ping else Ping_ack) :: !events;
+          events := (if t.flags land 1 = 0 then Ping else Ping_ack) :: !events;
         if
           t.typ = 2 || t.typ > 9
           || (t.typ = 0 && len = 0 && t.flags land 1 = 0)
@@ -178,8 +177,10 @@ let feed_from t n ~blit ~add =
         if
           (t.typ = 3 && len = 4)
           || (t.typ = 7 && t.stream = 0 && len >= 8)
-          || (t.typ = 4 && t.flags land 1 = 0 && t.stream = 0 && len > 0
-            && len mod 6 = 0)
+          || t.typ = 4
+             && t.flags land 1 = 0
+             && t.stream = 0 && len > 0
+             && len mod 6 = 0
         then
           (* Bounded to [max_keep] bytes so an oversized frame cannot force
              unbounded allocation before h2 handles it. *)
@@ -209,5 +210,4 @@ let feed_bigstring ?(off = 0) t buf ~len =
 let messages t = t.messages
 
 let in_progress t =
-  t.block >= 0 || t.hfill > 0 || t.skip > 0
-  || (t.preface > 0 && t.preface < 24)
+  t.block >= 0 || t.hfill > 0 || t.skip > 0 || (t.preface > 0 && t.preface < 24)

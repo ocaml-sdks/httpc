@@ -1709,9 +1709,9 @@ let () =
           ~cache:(Httpc_session.Cache.create ())
           ~auth:
             (`Bearer_provider
-              (fun () ->
-                incr next_tok;
-                return (Printf.sprintf "u%d" !next_tok)))
+               (fun () ->
+                 incr next_tok;
+                 return (Printf.sprintf "u%d" !next_tok)))
           client
       in
       let* () = show rotating "/dated" in
@@ -1758,7 +1758,10 @@ let () =
           ~cache:(Httpc_session.Cache.create ())
           ~prepare:(fun r ->
             return
-              { r with headers = Headers.set r.headers "Authorization" !current })
+              {
+                r with
+                headers = Headers.set r.headers "Authorization" !current;
+              })
           client
       in
       let check path =
@@ -1767,8 +1770,12 @@ let () =
         current := "Bearer bob";
         let* r2 = Session.request s `GET path in
         print "%s: %s / %s" path
-          (match r1 with Ok r -> r.body | Error e -> Session.error_to_string e)
-          (match r2 with Ok r -> r.body | Error e -> Session.error_to_string e);
+          (match r1 with
+          | Ok r -> r.body
+          | Error e -> Session.error_to_string e)
+          (match r2 with
+          | Ok r -> r.body
+          | Error e -> Session.error_to_string e);
         return ()
       in
       let* () = check "/vary" in
@@ -1820,8 +1827,7 @@ let () =
       let s =
         Session.create ~base_url:"http://api.test/"
           ~cache:(Httpc_session.Cache.create ())
-          ~auth:(`Bearer_provider next_token)
-          client
+          ~auth:(`Bearer_provider next_token) client
       in
       let show label =
         let* r = Session.request s `GET "/item" in

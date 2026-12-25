@@ -1808,8 +1808,7 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
         let reason =
           match e with
           | `Malformed_response "unexpected eof"
-            when (not r.responded)
-                 && t.interim = 0
+            when (not r.responded) && t.interim = 0
                  && t.codec_read = r.start_read
                  && not t.cut_at_eof -> (
               match t.write_failure with

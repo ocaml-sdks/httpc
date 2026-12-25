@@ -34,7 +34,8 @@ val default_credentials : string list
 
 val default : policy
 (** [{ max = 5; credentials = default_credentials; cross_origin_body =
-    false }]. *)
+    false }]. Change it with [{ default with max = 10 }]: later versions may add
+    fields. *)
 
 val is_credential : policy -> string -> bool
 (** Whether a header of this name holds a credential, by the policy's

@@ -169,6 +169,41 @@ the query exactly as you wrote them. Rewriting a URL, even into an
 equivalent one, would break requests that are signed, such as those to
 AWS.
 
+{1:compatibility Compatibility}
+
+Until version 1.0, a new minor version, such as 0.2.0, may change the
+interfaces, and CHANGES.md says how. A patch version, such as 0.1.1, does
+not. In both, some types can grow, which does not count as a change. If
+you write your code as follows, it keeps compiling:
+
+- {b Errors and events} can gain cases: {!Httpc.Client.error} and
+  {!Httpc.Client.event_kind}, the errors of the server, of sessions and of
+  WebSockets, and what [on_refused] gets. End a [match] on them with a case
+  for the others.
+- {b Settings} can gain fields. Start from the default ones, as in
+  [{ Httpc.Client.default_config with max_connections = 4 }].
+- {b Records that the libraries make}, such as requests, responses and
+  statistics, can gain fields. Read the fields that you need, and end a
+  pattern with [; _]. To make a request or a response of the server, for a
+  test for instance, call [request] or [response].
+- {b The functions that create} a client, a server or a session can gain
+  optional arguments.
+- {b The signatures that all the drivers share}, {!Httpc.Client.S} and
+  [Httpd.Server.S], can gain functions. Use them as the argument of a
+  functor. A module of your own that implements one, to replace a client in
+  tests for instance, may need the new functions: it is simpler to [include]
+  a driver in it.
+
+These may change in any version:
+
+- [navette-wire];
+- the [RUNNER] signatures, which are for writing a driver;
+- what the documentation of a module says is not for programs.
+
+The types for adding a compression format, {!Httpc.Client.decoder} and
+[Httpd.Server.encoder], do not grow in a patch version, since programs
+build them in full.
+
 The README and DESIGN.md, on
 {{:https://github.com/ocaml-sdks/navette}GitHub}, explain how the packages
 work and how they are tested.

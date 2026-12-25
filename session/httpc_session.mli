@@ -292,7 +292,9 @@ module Make (C : Httpc.Client.S) : sig
     | `Too_many_redirects of string
     | `Redirect_refused of string ]
   (** In [`Http e], [e.sent] is [true] if any attempt was sent: the one that
-      failed, or an earlier one, answered by a redirect or a retried status. *)
+      failed, or an earlier one, answered by a redirect or a retried status.
+      Later versions may add cases, so a match on it should end with a case for
+      the others. *)
 
   val error_to_string : error -> string
   (** A message that can go in a log: the secrets in its URLs are hidden with

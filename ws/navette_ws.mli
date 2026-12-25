@@ -252,6 +252,8 @@ module Client : sig
             sent nothing within [ping_timeout] after a Ping (see
             {{!section-time}Time limits}). *)
       | `Closed ]
+    (** Later versions may add cases, so a match on it should end with a case
+        for the others. *)
 
     val error_to_string : error -> string
 
@@ -439,7 +441,8 @@ module Server : sig
       | `Message_too_big
       | `Timeout
       | `Closed ]
-    (** The same errors as {!Client.Make.error}. *)
+    (** The same errors as {!Client.Make.error}. Later versions may add cases
+        here too. *)
 
     val error_to_string : error -> string
 

@@ -302,6 +302,15 @@ server's speed and memory allocation with each driver and TLS library.
 `bench/run.sh` compares ocaml-tls with OpenSSL against lighttpd, and
 `bench/run_h2.sh` compares HTTP/2 transfers with Go's `net/http`.
 
+## Compatibility
+
+Until version 1.0, a minor version (0.2.0) may change the interfaces, and
+[CHANGES.md](CHANGES.md) says how. A patch version (0.1.1) does not, but
+errors, events, settings and other records can gain cases and fields: end
+a `match` on an error with a case for the others, and start a
+configuration from the default one, as in `{ default_config with ... }`.
+The documentation's front page has the details.
+
 ## Building
 
 httpc and httpd use modified copies of httpun and h2, whose changes have

@@ -799,10 +799,12 @@ type stats = {
       (** PINGs sent to HTTP/2 connections with requests in progress
           ([http2_busy_ping]). *)
 }
+(** Later versions may add fields. *)
 
 (** {1 The client} *)
 
-(** What every driver gives, besides its own [create]. *)
+(** What every driver gives, besides its own [create]. Later versions may add
+    functions. *)
 module type S = sig
   type 'a io
 
@@ -1234,8 +1236,8 @@ exception Input_cut
     For other responses, this is an ordinary end of the connection. *)
 
 (** What a driver gives the client: concurrency, a clock, sockets and,
-    optionally, its own TLS. This signature may gain functions in any 0.x
-    version. *)
+    optionally, its own TLS. It is only for writing a driver, and may change in
+    any version. *)
 module type RUNNER = sig
   include Navette_wire.Runner.S
   (** Promises, tasks, timers and sockets, as httpd's drivers give them

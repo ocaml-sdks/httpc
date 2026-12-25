@@ -360,6 +360,9 @@ type config = {
 }
 
 val default_config : config
+(** The default configuration. To change a setting, start from it:
+    [{ default_config with max_connections = 100 }]. Later versions may add
+    fields. *)
 
 val ticket_cache :
   ?max_tickets:int ->
@@ -398,10 +401,15 @@ type error =
     (** The body is larger than the limit given to {!S.Body.to_string} or
         {!S.Body.set_limit}, in bytes. *)
   ]
+(** Why a request's body could not be read to its end, or a response could not
+    be sent. Later versions may add cases, so a match on it should end with a
+    case for the others. *)
 
 val error_to_string : error -> string
 
-(** What the server turned away itself, without calling the handler. *)
+(** What the server turned away itself, without calling the handler. Later
+    versions may add cases, and fields to these: end a match on it with a case
+    for the others, and each pattern with [; _]. *)
 type refusal =
   | Refused_request of {
       status : int;  (** The status of the server's response. *)
@@ -462,7 +470,7 @@ type sent = {
           until the stream has said that it is over, even if all the bytes of
           its length went. *)
 }
-(** What became of a response. *)
+(** What became of a response. Later versions may add fields. *)
 
 type encoder_stream = {
   feed : string -> string option;
@@ -610,7 +618,7 @@ end
 
 (** {1 The server} *)
 
-(** What every driver gives. *)
+(** What every driver gives. Later versions may add functions. *)
 module type S = sig
   type 'a io
 
@@ -1120,7 +1128,8 @@ end
 
 module type RUNNER = Navette_wire.Runner.S
 (** What a driver provides to the server: promises, tasks, timers and sockets.
-    httpc's drivers provide the same. *)
+    httpc's drivers provide the same. It is only for writing a driver, and may
+    change in any version. *)
 
 (** The server, built from what a driver provides. *)
 module Make (R : RUNNER) : sig

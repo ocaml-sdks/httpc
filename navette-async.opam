@@ -14,7 +14,7 @@ depends: [
   "ocaml" {>= "4.14"}
   "httpc" {= version}
   "httpd" {= version}
-  "tls" {>= "2.0"}
+  "tls" {>= "2.1.5"}
   "async_kernel" {>= "v0.16"}
   "async_unix" {>= "v0.16"}
   "core" {>= "v0.16"}
@@ -28,7 +28,7 @@ depends: [
   "navette-ws" {with-test & = version}
   "navette-kit" {with-test & = version}
   "navette-wire" {with-test & = version}
-  "x509" {with-test}
+  "x509" {with-test & >= "1.2.0"}
   "ptime"
   "odoc" {with-doc}
 ]

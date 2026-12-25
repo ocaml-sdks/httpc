@@ -67,8 +67,9 @@
     :with-test
     (>= 0.8.0)))
   (tls
-   (>= 2.0))
-  x509
+   (>= 2.1.5))
+  (x509
+   (>= 1.2.0))
   mirage-crypto-pk
   domain-name
   ipaddr
@@ -105,7 +106,7 @@
   (bigstringaf
    (>= 0.9.0))
   (tls
-   (>= 2.0))
+   (>= 2.1.5))
   ptime
   (camlzip
    (>= 1.13))
@@ -119,7 +120,8 @@
   (fmt :with-test)
   (domain-name :with-test)
   (mirage-crypto-ec :with-test)
-  x509
+  (x509
+   (>= 1.2.0))
   (ipaddr :with-test)
   (mirage-crypto-rng
    (and
@@ -141,11 +143,11 @@
   (httpd
    (= :version))
   (tls
-   (>= 2.0))
+   (>= 2.1.5))
   (bigstringaf
    (>= 0.9.0))
   (eio
-   (>= 1.0))
+   (>= 1.1))
   ipaddr
   cstruct
   fmt
@@ -172,7 +174,10 @@
    (and
     :with-test
     (= :version)))
-  (x509 :with-test)
+  (x509
+   (and
+    :with-test
+    (>= 1.2.0)))
   ptime
   (eio_main :with-test)))
 
@@ -191,7 +196,7 @@
   (httpd
    (= :version))
   (tls
-   (>= 2.0))
+   (>= 2.1.5))
   (lwt
    (>= 5.6))
   ipaddr
@@ -219,7 +224,10 @@
    (and
     :with-test
     (= :version)))
-  (x509 :with-test)
+  (x509
+   (and
+    :with-test
+    (>= 1.2.0)))
   ptime))
 
 (package
@@ -237,7 +245,7 @@
   (httpd
    (= :version))
   (tls
-   (>= 2.0))
+   (>= 2.1.5))
   (async_kernel
    (>= v0.16))
   (async_unix
@@ -271,7 +279,10 @@
    (and
     :with-test
     (= :version)))
-  (x509 :with-test)
+  (x509
+   (and
+    :with-test
+    (>= 1.2.0)))
   ptime))
 
 (package
@@ -289,13 +300,14 @@
   (navette-eio
    (= :version))
   (tls
-   (>= 2.0))
+   (>= 2.1.5))
   (eio
    (>= 1.4))
   eio-ssl
   (ssl
    (>= 0.8.1))
-  x509
+  (x509
+   (>= 1.2.0))
   (navette-wire
    (and
     :with-test
@@ -324,14 +336,15 @@
   (navette-lwt
    (= :version))
   (tls
-   (>= 2.0))
+   (>= 2.1.5))
   (lwt
    (>= 5.6))
   (lwt_ssl
    (>= 1.2.0))
   (ssl
    (>= 0.8.1))
-  x509
+  (x509
+   (>= 1.2.0))
   (navette-wire
    (and
     :with-test
@@ -365,8 +378,14 @@
     (= :version)))
   (digestif :with-test)
   (ipaddr :with-test)
-  (tls :with-test)
-  (x509 :with-test)
+  (tls
+   (and
+    :with-test
+    (>= 2.1.5)))
+  (x509
+   (and
+    :with-test
+    (>= 1.2.0)))
   (ptime :with-test)
   (mirage-crypto-rng
    (and
@@ -398,8 +417,14 @@
     :with-test
     (= :version)))
   (ipaddr :with-test)
-  (tls :with-test)
-  (x509 :with-test)
+  (tls
+   (and
+    :with-test
+    (>= 2.1.5)))
+  (x509
+   (and
+    :with-test
+    (>= 1.2.0)))
   (ptime :with-test)
   (mirage-crypto-rng
    (and
@@ -441,8 +466,14 @@
     :with-test
     (= :version)))
   (ipaddr :with-test)
-  (tls :with-test)
-  (x509 :with-test)
+  (tls
+   (and
+    :with-test
+    (>= 2.1.5)))
+  (x509
+   (and
+    :with-test
+    (>= 1.2.0)))
   (ptime :with-test)
   (mirage-crypto-rng
    (and
@@ -476,6 +507,12 @@
     :with-test
     (= :version)))
   (ipaddr :with-test)
-  (tls :with-test)
-  (x509 :with-test)
+  (tls
+   (and
+    :with-test
+    (>= 2.1.5)))
+  (x509
+   (and
+    :with-test
+    (>= 1.2.0)))
   (ptime :with-test)))

@@ -14,11 +14,11 @@ depends: [
   "httpc" {= version}
   "httpd" {= version}
   "navette-eio" {= version}
-  "tls" {>= "2.0"}
+  "tls" {>= "2.1.5"}
   "eio" {>= "1.4"}
   "eio-ssl"
   "ssl" {>= "0.8.1"}
-  "x509"
+  "x509" {>= "1.2.0"}
   "navette-wire" {with-test & = version}
   "ptime" {with-test}
   "cstruct" {with-test}

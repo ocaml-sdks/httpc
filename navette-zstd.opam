@@ -22,8 +22,8 @@ depends: [
   "httpc-session" {with-test & = version}
   "httpd-router" {with-test & = version}
   "ipaddr" {with-test}
-  "tls" {with-test}
-  "x509" {with-test}
+  "tls" {with-test & >= "2.1.5"}
+  "x509" {with-test & >= "1.2.0"}
   "ptime" {with-test}
   "mirage-crypto-rng" {with-test & >= "1.2.0"}
   "odoc" {with-doc}

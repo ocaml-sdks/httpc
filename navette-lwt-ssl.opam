@@ -14,11 +14,11 @@ depends: [
   "httpc" {= version}
   "httpd" {= version}
   "navette-lwt" {= version}
-  "tls" {>= "2.0"}
+  "tls" {>= "2.1.5"}
   "lwt" {>= "5.6"}
   "lwt_ssl" {>= "1.2.0"}
   "ssl" {>= "0.8.1"}
-  "x509"
+  "x509" {>= "1.2.0"}
   "navette-wire" {with-test & = version}
   "ptime" {with-test}
   "ipaddr" {with-test}

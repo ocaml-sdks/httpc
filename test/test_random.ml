@@ -110,23 +110,25 @@ let focus : [ `Any | `Shared | `Behind ] ref = ref `Any
 (* Whether the HTTP/2 servers take one request at a time. *)
 let one_stream = ref false
 
-(* When each request started, by its number; and when the PINGs went, and
-   whether after a request's end. *)
+(* When each request started, by its number; and when the PINGs went,
+   whether after a request's end, and when bytes last came on their
+   connection. *)
 let started : (int, float) Hashtbl.t = Hashtbl.create 16
-let pings : (float * bool) list ref = ref []
+let pings : (float * bool * (unit -> float)) list ref = ref []
 let ping_timeout = ref 0.
 
 (* A connection that takes one request gets a PING once that request ends, or
    when idle: no request fails for want of its answer, but those that came
-   less than a second after the one that ended went. *)
+   less than a second after the one that ended went, and those that came once
+   the server had sent bytes after the PING, which show that it is there. *)
 let check_ping id (e : C.error) =
   let allowed () =
     let start = Option.value (Hashtbl.find_opt started id) ~default:0. in
     List.exists
-      (fun (at, check) ->
+      (fun (at, check, last_read) ->
         check
         && Float.abs (at +. !ping_timeout -. Vrun.now ()) < 0.001
-        && start < at +. 1.001)
+        && (start < at +. 1.001 || last_read () > at))
       !pings
   in
   match e.reason with
@@ -386,6 +388,9 @@ type wire = {
 
 let wires : (Vrun.socket * wire) list ref = ref []
 
+(* The one whose bytes came last. *)
+let last_wire : wire option ref = ref None
+
 let wire s =
   match List.assq_opt s !wires with
   | Some w -> w
@@ -425,6 +430,7 @@ let see_bytes s way data =
   | `Read ->
       ignore (gone_silent s : bool);
       w.last_read <- Vrun.now ();
+      last_wire := Some w;
       w.read data
 
 (* The connections open that are still in the pool: not past their
@@ -869,6 +875,7 @@ let run_seed seed =
   Hashtbl.reset released;
   conns := [];
   wires := [];
+  last_wire := None;
   Vrun.reset ();
   Vrun.on_bytes := see_bytes;
   let rng = Random.State.make [| seed |] in
@@ -939,13 +946,22 @@ let run_seed seed =
   (* The connections' events, in an order that makes sense: numbers that
      follow one another, connected once, one last event. *)
   let events = Hashtbl.create 16 and failed = ref 0 in
+  let connected = Hashtbl.create 16 in
   let idle_pings = ref 0 and busy_pings = ref 0 in
   pings := [];
   ping_timeout := config.ping_timeout;
   let on_event (e : C.event) =
     let id = e.connection in
     (match e.what with
-    | `Ping_sent why -> pings := (Vrun.now (), why = `Check) :: !pings
+    (* An HTTP/2 connection is ready once the server's first bytes came. *)
+    | `Connected _ -> Hashtbl.replace connected id !last_wire
+    | `Ping_sent why ->
+        let last_read () =
+          match Hashtbl.find_opt connected id with
+          | Some (Some w) -> w.last_read
+          | _ -> neg_infinity
+        in
+        pings := (Vrun.now (), why = `Check, last_read) :: !pings
     | _ -> ());
     (match e.what with
     | `Ping_sent `Idle -> incr idle_pings

@@ -1192,12 +1192,15 @@ module Make (R : RUNNER) : sig
         a handler that fails: for that one, catch the exceptions in the handler.
         [on_refused] is for the logs, and is called too.
       - [current_config] is called for each connection, before [on_connection].
-        If it gives another configuration than the server's, the server takes
-        it, as with {!S.set_config}. So a program that reloads its settings has
-        nothing to call: [~current_config:(fun () -> !config)]. It must not
-        block. If it raises an exception, or if the configuration is not valid,
-        [on_error] gets the exception, and the server keeps the configuration
-        that it has. Until the first connection, that is [config].
+        If it gives another record than the server's, the server takes it, as
+        with {!S.set_config}. So a program that reloads its settings has
+        nothing to call: [~current_config:(fun () -> !config)]. Give the same
+        record as long as the settings do not change: the server checks a new
+        record at each connection, even if its settings are the same.
+        [current_config] must not block. If it raises an exception, or if the
+        configuration is not valid, [on_error] gets the exception, and the
+        server keeps the configuration that it has. Until the first
+        connection, that is [config].
       - [pool] is a limit on connections that the server shares with others. By
         default, it has its own, [config.max_connections].
       - [on_connection] is called for each connection, with the address at the

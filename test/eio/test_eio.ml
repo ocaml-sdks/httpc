@@ -27,6 +27,47 @@ let runner_scope ~sw ~(net : _ Eio.Net.t) ~(clock : _ Eio.Time.clock) =
     tls = ();
   }
 
+(* A domain ends once its threads have: those of the name lookups too. *)
+let () =
+  let ended = Atomic.make false in
+  ignore
+    (Thread.create
+       (fun () ->
+         let rec wait n =
+           if not (Atomic.get ended) then
+             if n = 0 then (
+               print_endline "a domain that used the client does not end";
+               Unix._exit 1)
+             else (
+               Thread.delay 0.1;
+               wait (n - 1))
+         in
+         wait 200)
+       ()
+      : Thread.t);
+  Domain.join
+    (Domain.spawn (fun () ->
+         Eio_main.run @@ fun env ->
+         Eio.Switch.run @@ fun sw ->
+         let client =
+           Httpc_eio.create ~sw ~net:(Eio.Stdenv.net env)
+             ~clock:(Eio.Stdenv.clock env) ()
+         in
+         (match Httpc_eio.request client `GET "http://localhost:1/" with
+         | Ok _ -> print_endline "a domain: an answer"
+         | Error _ -> print_endline "a domain: no connection");
+         (* More than the threads there are, at once. *)
+         let n = Atomic.make 0 in
+         Eio.Fiber.all
+           (List.init 100 (fun _ () ->
+                Httpc_eio.in_thread (fun () ->
+                    Thread.delay 0.001;
+                    Atomic.incr n)));
+         Printf.printf "a domain: %d functions run in threads\n%!"
+           (Atomic.get n)));
+  Atomic.set ended true;
+  print_endline "a domain: ended"
+
 let () =
   Eio_main.run @@ fun env ->
   let net = Eio.Stdenv.net env and clock = Eio.Stdenv.clock env in

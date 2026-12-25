@@ -352,7 +352,7 @@ GET [If-Match: "v2"; If-None-Match: "v1"]: 412
 "bytes=9223372036854775807-9223372036854775807" of 100: bytes */100
 "bytes=0-" of 0: bytes */0
 "bytes=0-0" of 0: bytes */0
-"bytes=-5" of 0: bytes */0
+"bytes=-5" of 0: all
 "bytes=-0" of 0: bytes */0
 "bytes=-1" of 9223372036854775807: bytes 9223372036854775806-9223372036854775806/9223372036854775807, 1 bytes
 Navette_kit.Range: negative length

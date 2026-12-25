@@ -8,12 +8,12 @@ let catch f h =
     | Ok v -> Deferred.return v
     | Error e -> h e)
 
-(* Interrupts, for the runners of httpc and httpd. Async cannot cancel a deferred: [with_interrupt] runs its
-   function in an execution context that carries an interrupt context,
-   and every wait of the runner started in that context (and in the
-   continuations bound in it) registers there, so that the interrupt can
-   stop it. Background tasks and timers run without it: they serve other
-   requests too. *)
+(* Interrupts, for the runners of httpc and httpd. Async cannot cancel a
+   deferred: [with_interrupt] runs its function in an execution context that
+   carries an interrupt context, and every wait of the runner started in that
+   context (and in the continuations bound in it) registers there, so that
+   the interrupt can stop it. Background tasks and timers run without it:
+   they serve other requests too. *)
 
 type context = {
   mutable fired : bool;  (** Its interrupt is determined. *)
@@ -46,7 +46,11 @@ let fire ctx =
   ctx.fired <- true;
   let stops = Hashtbl.fold (fun _ stop l -> stop :: l) ctx.waits [] in
   List.iter (fun stop -> try stop ctx with _ -> ()) stops;
-  run_cleanups ctx
+  (* Once a wait is stopped, the function does not go on past it, and its
+     finalizers have to run here. Without one, it is waiting for something
+     else, and goes on: what its finalizers free is still in use. They run at
+     its end, or when it comes to a wait, which stops at once. *)
+  if Ivar.is_full ctx.stopped then run_cleanups ctx
 
 let with_interrupt ~interrupt f =
   let ctx =

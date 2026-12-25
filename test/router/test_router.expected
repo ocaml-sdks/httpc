@@ -134,3 +134,7 @@ admin 404 protected: 401 unauthorized
 cors no-origin acao: 200 * expose=X-Req-Id
 cors preflight acah: 204 X-One, X-Two
 405 ct: 405 text/plain; charset=utf-8
+== router: Allow, routes of a path in several scopes
+POST /x: 200, allow: -
+DELETE /x: 405, allow: GET, PUT, HEAD, OPTIONS
+OPTIONS /x: 204, allow: GET, PUT, HEAD, OPTIONS

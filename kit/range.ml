@@ -28,7 +28,11 @@ let parse ~length s =
           and b = String.sub spec (j + 1) (String.length spec - j - 1) in
           match (number a, number b) with
           | None, Some n when a = "" ->
-              if n = 0L || length = 0L then `Unsatisfiable
+              if n = 0L then
+                `Unsatisfiable
+                  (* The last bytes of an empty file are all of it, not an error
+                   (RFC 9110 §14.1.2), and [Content-Range] cannot say none. *)
+              else if length = 0L then `Full
               else `Partial { first = max 0L (Int64.sub length n); last = end_ }
           | Some first, None when b = "" ->
               if first >= length then `Unsatisfiable

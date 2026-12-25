@@ -19,45 +19,48 @@ module No_tls = struct
     failwith "Httpc_eio has no TLS of its own: use Ocaml_tls"
 end
 
-(* [f ()], which blocks, on a bounded pool of worker threads. Unlike
+(* [f ()], which blocks, in one of a bounded number of threads. Unlike
    [Eio_unix.run_in_systhread], which waits for the thread whatever happens,
    the wait can be cancelled: the thread then goes on alone, and its result is
-   dropped. Bounding the pool avoids exhausting OS threads during DNS stalls. *)
-let in_thread_pool =
-  let max_workers = 32 in
-  let mutex = Mutex.create () in
-  let cond = Condition.create () in
-  let queue : (unit -> unit) Queue.t = Queue.create () in
-  let total = ref 0 and idle = ref 0 in
-  let rec worker () =
-    let task =
-      Mutex.protect mutex (fun () ->
-          incr idle;
-          while Queue.is_empty queue do
-            Condition.wait cond mutex
-          done;
-          decr idle;
-          Queue.pop queue)
-    in
-    (try task () with _ -> ());
-    worker ()
+   dropped. The bound keeps a DNS stall from using up the system's threads.
+
+   A thread ends once nothing waits for one, rather than wait for more: a
+   domain ends only once all its threads have. For the same reason each
+   domain has its own threads, and waits for its own lookups only. *)
+type threads = {
+  mutex : Mutex.t;
+  tasks : (unit -> unit) Queue.t;
+  mutable running : int;
+}
+
+let max_threads = 32
+
+let threads =
+  Domain.DLS.new_key (fun () ->
+      { mutex = Mutex.create (); tasks = Queue.create (); running = 0 })
+
+let in_thread_pool task =
+  let t = Domain.DLS.get threads in
+  let rec work () =
+    match
+      Mutex.protect t.mutex (fun () ->
+          let task = Queue.take_opt t.tasks in
+          if task = None then t.running <- t.running - 1;
+          task)
+    with
+    | None -> ()
+    | Some task ->
+        (try task () with _ -> ());
+        work ()
   in
-  fun task ->
-    Mutex.protect mutex (fun () ->
-        let need_worker = Queue.length queue + 1 > !idle in
-        if need_worker && !total < max_workers then
-          match Thread.create worker () with
-          | _ ->
-              incr total;
-              Queue.push task queue
-          | exception e ->
-              if !total = 0 then raise e
-              else (
-                Queue.push task queue;
-                Condition.signal cond)
-        else (
-          Queue.push task queue;
-          Condition.signal cond))
+  Mutex.protect t.mutex (fun () ->
+      (* The new thread waits for the mutex, so for the task. If there cannot
+         be one, those that run take the task. *)
+      (if t.running < max_threads then
+         match Thread.create work () with
+         | (_ : Thread.t) -> t.running <- t.running + 1
+         | exception e -> if t.running = 0 then raise e);
+      Queue.push task t.tasks)
 
 let in_thread f =
   let result, set_result = Eio.Promise.create () in
@@ -268,9 +271,15 @@ module Make_runner (T : TLS) = struct
     let family =
       match family with `V6 -> Unix.PF_INET6 | `V4 -> Unix.PF_INET
     in
-    in_thread (fun () ->
-        Unix.getaddrinfo host (string_of_int port)
-          [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ])
+    let lookup () =
+      Unix.getaddrinfo host (string_of_int port)
+        [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+    in
+    (* An address asks no server: it does not wait for a thread, which names
+       that get no answer may all hold. *)
+    (match Ipaddr.of_string host with
+      | Ok _ -> lookup ()
+      | Error _ -> in_thread lookup)
     |> List.map (fun a -> Eio_unix.Net.sockaddr_of_unix_stream a.Unix.ai_addr)
     |> List.filter (fun a -> not (Httpc.Happy_eyeballs.is_mapped ~host (ip a)))
 

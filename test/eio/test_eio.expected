@@ -1,3 +1,6 @@
+a domain: no connection
+a domain: 100 functions run in threads
+a domain: ended
 == a timer cancelled after it went off
 fired
 cancelled: no effect

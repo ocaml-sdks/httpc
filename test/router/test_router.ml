@@ -1151,3 +1151,39 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* The Allow header tells of the routes behind the same middleware only. *)
+let () =
+  print "== router: Allow, routes of a path in several scopes";
+  Vrun.reset ();
+  let mw next req = next req in
+  let ok_ _ = return (App.Resp.text "ok") in
+  let routes =
+    [
+      App.scope "" ~middlewares:[ mw ]
+        [ App.get "/x" ok_; App.put "/x" ok_; App.get "/y" ok_ ];
+      App.post "/x" ok_;
+    ]
+  in
+  serve_single (S.create () (App.to_handler routes));
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let call meth =
+        let* r = Client.request client meth "http://app.test/x" in
+        (match r with
+        | Ok r ->
+            print "%s /x: %d, allow: %s"
+              (Navette_kit.Method.to_string meth)
+              r.Client.status
+              (Option.value
+                 (Navette_kit.Headers.get r.headers "allow")
+                 ~default:"-")
+        | Error e -> print "%s" (C.error_to_string e));
+        return ()
+      in
+      let* () = call `POST in
+      let* () = call `DELETE in
+      let* () = call `OPTIONS in
+      Client.close client;
+      return ());
+  Vrun.settle ()

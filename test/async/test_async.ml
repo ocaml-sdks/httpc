@@ -453,6 +453,38 @@ let test_interrupt_regressions () =
   print "post-fire protect: %s cleaned=%b"
     (match r1 with `Interrupted -> "interrupted" | `Ok _ -> "ok")
     !cleaned;
+  (* While the function waits for something else, it goes on: its finalizer
+     comes at its end, or when a wait of the runner stops it. *)
+  let elsewhere label after =
+    let iv = Async_kernel.Ivar.create ()
+    and own = Async_kernel.Ivar.create () in
+    let log = ref [] in
+    let say m = log := m :: !log in
+    let result =
+      Httpc_async.with_interrupt ~interrupt:(Async_kernel.Ivar.read iv)
+        (fun () ->
+          R.protect
+            (fun () ->
+              let* () = Async_kernel.Ivar.read own in
+              say "goes on";
+              after ())
+            ~finally:(fun () -> say "finalizer"))
+    in
+    Async_kernel.Ivar.fill_if_empty iv ();
+    let* () = sleep 0.01 in
+    say "after the interrupt";
+    Async_kernel.Ivar.fill_if_empty own ();
+    let* r = result in
+    print "%s: %s: %s" label
+      (String.concat ", " (List.rev !log))
+      (match r with `Interrupted -> "interrupted" | `Ok () -> "ok");
+    return ()
+  in
+  let* () = elsewhere "waiting elsewhere, then the end" return in
+  let* () =
+    elsewhere "waiting elsewhere, then a wait" (fun () ->
+        R.wait (fun _ -> ignore))
+  in
   let client = Httpc_async.create ~tls:C.No_tls () in
   let outer = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.01) in
   let* r2 =

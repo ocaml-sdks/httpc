@@ -106,8 +106,9 @@ module Runner : module type of Make_runner (No_tls)
 (** Without a TLS of its own: [Runner_tls] fails. *)
 
 val in_thread : (unit -> 'a) -> 'a
-(** Runs a function that blocks, as [getaddrinfo], in a thread of its own. The
-    wait for it can be cancelled: the thread then goes on alone. *)
+(** Runs a function that blocks, as [getaddrinfo], in a thread, of which each
+    domain has 32 at most: past that, it waits for one. The wait can be
+    cancelled: the thread then goes on alone. *)
 
 (**/**)
 

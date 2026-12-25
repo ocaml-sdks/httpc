@@ -434,6 +434,11 @@ module Make (S : Httpd.Server.S) : sig
         path in the [Allow] header;
       - other methods get a [405 Method Not Allowed], with the same header.
 
+      Both answers go through the middleware of the first route of the path,
+      and their [Allow] header has only the methods of the routes under that
+      same middleware: a client that this middleware lets through does not
+      learn of routes that another one protects.
+
       If no route matches the path, the router calls [not_found]. By default, it
       sends a [404 Not Found]. *)
 end

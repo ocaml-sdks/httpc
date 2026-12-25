@@ -285,19 +285,24 @@ let ssl_write_cstruct ~is_fatal ~mark_fatal fd ssl bufs =
   | None -> 0
   | Some b ->
       let off = b.Cstruct.off and len = min (Cstruct.length b) 16384 in
+      (* OpenSSL holds a record not all written: if the wait is cancelled, or
+         fails, SSL_shutdown must not be called. *)
+      let await ready =
+        try Eio_unix.Fd.use_exn "ssl_write" fd ready
+        with e ->
+          mark_fatal ();
+          raise e
+      in
       let rec loop () =
         if is_fatal () then failwith "TLS connection failed";
         match Ssl.Runtime_lock.write_bigarray ssl b.Cstruct.buffer off len with
         | n -> n
         | exception Ssl.Write_error Ssl.Error_want_write ->
-            Eio_unix.Fd.use_exn "ssl_write" fd Eio_unix.await_writable;
+            await Eio_unix.await_writable;
             loop ()
         | exception Ssl.Write_error Ssl.Error_want_read ->
-            Eio_unix.Fd.use_exn "ssl_write" fd Eio_unix.await_readable;
+            await Eio_unix.await_readable;
             loop ()
-        | exception (Eio.Cancel.Cancelled _ as e) ->
-            mark_fatal ();
-            raise e
         | exception (Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) as e)
           ->
             mark_fatal ();

@@ -743,6 +743,8 @@ module Make (S : Httpd.Server.S) = struct
            else best)
          (-1, []) leaves)
 
+  (* The [Allow] header is for the routes behind the same middleware: the
+     answer goes through that one only, and must not tell of the others. *)
   let same_scopes a b = List.compare_lengths a b = 0 && List.for_all2 ( == ) a b
 
   (* What answers a request: the scopes to go through, then the handler, or

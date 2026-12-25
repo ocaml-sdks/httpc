@@ -35,7 +35,8 @@ val of_request :
 val parse : length:int64 -> string -> [ `Full | `Partial of t | `Unsatisfiable ]
 (** The same for the value of a [Range] header. The result is [`Full] if the
     value is not valid, is not in bytes, or asks for several ranges, since a
-    server may ignore the header. The range is cut at the end of the file.
+    server may ignore the header. The range is cut at the end of the file. The
+    last bytes of an empty file ([bytes=-5]) are [`Full].
     Raises [Invalid_argument] if [length] is negative. *)
 
 val content_range : length:int64 -> t -> string

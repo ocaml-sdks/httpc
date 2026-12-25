@@ -85,4 +85,6 @@ after: timeout
 still here
 == interrupt regressions
 post-fire protect: interrupted cleaned=true
+waiting elsewhere, then the end: after the interrupt, goes on, finalizer: ok
+waiting elsewhere, then a wait: after the interrupt, goes on, finalizer: interrupted
 outer interrupt over with_timeout: interrupted

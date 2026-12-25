@@ -256,7 +256,7 @@ http://other.test/direct: none; calls: 0
 /dated: Bearer t1; calls: 1
 /dated: Bearer u1; calls: 0
 /dated: Bearer u2; calls: 0
-/: timeout while preparing the request (the request was not sent); calls: 1
+/: timeout while preparing the request (headers_timeout) (the request was not sent); calls: 1
 == auth validation and prepare cache safety
 reject invalid basic=true bearer=true
 /vary: Bearer alice / Bearer bob
@@ -280,8 +280,8 @@ replaced, request: replaced; released: 1
 replaced, send: replaced; released: 1
 prepare fails, request: Failure("prepare"); released: 1
 prepare fails, send: Failure("prepare"); released: 1
-prepare is slow, request: timeout while preparing the request (the request was not sent); released: 1
-prepare is slow, send: timeout while preparing the request (the request was not sent); released: 1
+prepare is slow, request: timeout while preparing the request (headers_timeout) (the request was not sent); released: 1
+prepare is slow, send: timeout while preparing the request (headers_timeout) (the request was not sent); released: 1
 refused, request: cannot connect: connection refused (the request was not sent); released: 1
 refused, send: cannot connect: connection refused (the request was not sent); released: 1
 == a streamed multipart body
@@ -316,5 +316,14 @@ refused: 401 no
   /v1/moved, authorization: Bearer token, cookie: a=1; b=2, x-signed: true
   status 302
 moved: 302 
-events: timeout while preparing the request (the request was not sent)
+events: timeout while preparing the request (headers_timeout) (the request was not sent)
 events: invalid request: cannot resolve URL (the request was not sent)
+== which limit ran out
+client, total: timeout while waiting for the response (total_timeout)
+total: timeout while waiting for the response (total_timeout)
+headers: timeout while waiting for the response (headers_timeout)
+headers first: timeout while waiting for the response (headers_timeout)
+total first: timeout while waiting for the response (total_timeout)
+the session's: timeout while waiting for the response (headers_timeout)
+attempt first: timeout while waiting for the response (attempt_timeout)
+total, slow prepare: timeout while preparing the request (total_timeout) (the request was not sent)

@@ -14,7 +14,7 @@ cancelled
 200 you asked for /after
 connections opened: 1, accepted: 1 (the cancelled one closed)
 == a timeout
-timeout while waiting for the response (on a reused connection)
+timeout while waiting for the response (attempt_timeout) (on a reused connection)
 == idle connections close
 200 you asked for /idle
 open: 1
@@ -35,7 +35,7 @@ after close, open: 0
 cannot connect: 192.0.2.1: not a local address (192.0.2.1): refused in cleartext (http://): use https://, or set cleartext to Cleartext_anywhere (the request was not sent)
 == HTTP/2: a timeout, then no answer to the PING
 200 HTTP/2, you asked for /before
-timeout while waiting for the response (on a reused connection)
+timeout while waiting for the response (attempt_timeout) (on a reused connection)
 200 HTTP/2, you asked for /after
 connections opened: 2, open: 1
 == through a SOCKS5 proxy, http and https

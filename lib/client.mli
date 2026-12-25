@@ -50,7 +50,8 @@
     Two limits cover several steps, from the call: a request's
     [headers_timeout] ends when the response's headers arrive, and its
     [total_timeout] also covers reading the body. A [`Timeout] error says what
-    the request was doing when its time ran out ({!type-phase}).
+    the request was doing when its time ran out ({!type-phase}), and which limit
+    that was ({!type-limit}).
 
     [attempt_timeout], [headers_timeout] and [total_timeout] are arguments of
     the request (see {!S.with_response}). The others are fields of {!config}. A
@@ -374,7 +375,7 @@ type config = {
   connect_timeout : float;
       (** Seconds to open a connection: TCP, a proxy's tunnel, and TLS,
           together. Past it, the requests that wait for the connection fail
-          with [`Timeout `Connect], and [sent = false]. *)
+          with a [`Timeout] in the phase [`Connect], and [sent = false]. *)
   protocols : protocol list;
       (** The protocols that the client speaks. With https, the server
           chooses among those offered, when the connection opens. *)
@@ -422,30 +423,30 @@ type config = {
           spends suspended, so a connection idle since before a suspension
           is not reused. *)
   queue_timeout : float;
-      (** Seconds a request may wait for a connection. It then fails with
-          [`Timeout `Queue], and [sent = false]. A request waits when its host
-          has [max_connections] busy connections, or when an HTTP/2 server takes
-          no more requests at once. The time to open a connection for it does
-          not count: see [connect_timeout]. [0.] never waits for a busy
-          connection, and [infinity] sets no limit. A client cannot be made with
-          a negative value or [nan] ([Invalid_argument]). *)
+      (** Seconds a request may wait for a connection. It then fails with a
+          [`Timeout] in the phase [`Queue], and [sent = false]. A request waits
+          when its host has [max_connections] busy connections, or when an
+          HTTP/2 server takes no more requests at once. The time to open a
+          connection for it does not count: see [connect_timeout]. [0.] never
+          waits for a busy connection, and [infinity] sets no limit. A client
+          cannot be made with a negative value or [nan] ([Invalid_argument]). *)
   response_timeout : float;
-      (** Seconds a request may go without progress before its response's
-          status and headers arrive. It then fails with
-          [`Timeout `Response]. The clock starts when the request gets a
-          connection, and starts again each time a piece of its body is written.
-          So a long upload is not cut off, but one that the server stops reading
-          is. Once the body is written, this is the time the server takes to
-          answer. A server that may think for longer, such as a language
-          model's, needs more. [infinity] turns the limit off, and a request can
-          have its own (see {!S.with_response}). *)
+      (** Seconds a request may go without progress before its response's status
+          and headers arrive. It then fails with a [`Timeout] in the phase
+          [`Response]. The clock starts when the request gets a connection, and
+          starts again each time a piece of its body is written. So a long
+          upload is not cut off, but one that the server stops reading is. Once
+          the body is written, this is the time the server takes to answer. A
+          server that may think for longer, such as a language model's, needs
+          more. [infinity] turns the limit off, and a request can have its own
+          (see {!S.with_response}). *)
   read_timeout : float;
-      (** Seconds that {!S.Body.next} may wait for the next bytes of a
-          body. The body then fails with [`Timeout `Body], and the request
-          ends, as with {!S.Body.abort}. Only the time spent waiting counts. A
-          stream of events that may stay quiet for longer, such as
-          server-sent events, needs more. [infinity] turns the limit off,
-          and a request can have its own (see {!S.with_response}). *)
+      (** Seconds that {!S.Body.next} may wait for the next bytes of a body. The
+          body then fails with a [`Timeout] in the phase [`Body], and the
+          request ends, as with {!S.Body.abort}. Only the time spent waiting
+          counts. A stream of events that may stay quiet for longer, such as
+          server-sent events, needs more. [infinity] turns the limit off, and a
+          request can have its own (see {!S.with_response}). *)
   fail_fast : float;
       (** Seconds during which, after a connection to a host failed to
           open, new requests to that host fail at once with [`Connect] and
@@ -605,12 +606,30 @@ type phase =
   | `Connect
     (** Waiting for a connection that was being opened for it. The
         limit may be the request's, or the connection's own
-        [connect_timeout]. *)
+        [connect_timeout]: see {!type-limit}. *)
   | `Response
     (** The request had a connection, and its response's headers had not
         arrived. This includes sending the request's body. *)
   | `Body  (** Reading the response's body. *) ]
 (** What a request was doing when its time ran out, whichever limit that was. *)
+
+type limit =
+  [ `Queue_timeout  (** [queue_timeout], of {!config}. *)
+  | `Connect_timeout  (** [connect_timeout], of {!config}. *)
+  | `Attempt_timeout  (** The request's [attempt_timeout]. *)
+  | `Response_timeout
+    (** [response_timeout], the request's or the one of {!config}. *)
+  | `Headers_timeout
+    (** The request's [headers_timeout], or the one of its [httpc-session]. *)
+  | `Total_timeout  (** The request's [total_timeout]. *)
+  | `Read_timeout  (** [read_timeout], the request's or the one of {!config}. *)
+  | `Idle_timeout  (** The limit set by {!S.Body.set_idle_timeout}. *) ]
+(** Which limit ran out: the first one reached. *)
+
+type timeout = {
+  phase : phase;  (** What the request was doing. *)
+  limit : limit;  (** Which limit ran out. *)
+}
 
 type error = {
   sent : bool;
@@ -639,16 +658,14 @@ type error = {
       (** The connection could not be opened: TCP or TLS failed, or
           the proxy could not be reached, refused, or would not open the
           tunnel. One that takes longer than [connect_timeout] gives
-          [`Timeout `Connect] instead. *)
+          a [`Timeout] in the phase [`Connect] instead. *)
     | `Client_closed  (** {!S.close} was called before the request. *)
     | `Aborted
       (** The program gave up the response before its end: with
           {!S.Body.abort}, by leaving {!S.with_response}, or by closing the
           client. *)
-    | `Timeout of phase
-      (** A limit passed, during this phase: [queue_timeout],
-          [response_timeout], [read_timeout], or the request's own
-          [attempt_timeout], [headers_timeout] or [total_timeout]. *)
+    | `Timeout of timeout
+      (** A limit passed: which one, and what the request was doing then. *)
     | `Closed_before_response
       (** The connection closed before any byte of the response, or, if it had
           carried a request before, was reset. *)
@@ -903,10 +920,10 @@ module type S = sig
 
     val set_idle_timeout : t -> float -> unit
     (** [set_idle_timeout b d] aborts the body if it gives no piece for [d]
-        seconds. Later reads then fail with [`Timeout `Body]. Unlike
-        [read_timeout], this also counts the time when nobody is reading. So it
-        frees the connection if the program forgets the body. The time starts
-        again with each piece. [infinity] turns the limit off. Raises
+        seconds. Later reads then fail with a [`Timeout] in the phase [`Body].
+        Unlike [read_timeout], this also counts the time when nobody is reading.
+        So it frees the connection if the program forgets the body. The time
+        starts again with each piece. [infinity] turns the limit off. Raises
         [Invalid_argument] if [d] is [nan] or [<= 0.]. *)
 
     val to_string : ?max:int -> t -> (string, error) result io

@@ -35,7 +35,7 @@ connections opened: 1
 connections opened: 2
 == HTTP/2: a timeout, then no answer to the PING
 200 HTTP/2, you asked for /before
-timeout while waiting for the response (on a reused connection)
+timeout while waiting for the response (attempt_timeout) (on a reused connection)
 200 HTTP/2, you asked for /after
 connections opened: 2, open: 1
 == a CA that the client does not know
@@ -51,7 +51,7 @@ configured: 200
 cancelled
 200 HTTP/1.1, you asked for /after
 == a timeout
-timeout while waiting for the response (on a reused connection)
+timeout while waiting for the response (attempt_timeout) (on a reused connection)
 == the server closes in the middle of a response
 body: the connection closed
 200 HTTP/1.1, you asked for /after
@@ -84,7 +84,7 @@ the proxy got: "GET http://127.0.0.1:<port>/plain HTTP/1.1\r\nHost: 127.0.0.1:<p
 the proxy got: a loopback address
 the proxy got: a loopback address
 == a server that never answers the handshake
-timeout while connecting (the request was not sent)
+timeout while connecting (connect_timeout) (the request was not sent)
 the server saw the connection close: true
 == client certificates
 HTTP/1.1, TLS 1.3, the right one:

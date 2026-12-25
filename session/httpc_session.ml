@@ -540,6 +540,12 @@ module Make (C : Httpc.Client.S) = struct
     let effective_budget =
       min_opt (min_opt headers_timeout total_timeout) t.headers_timeout
     in
+    let limit =
+      match (total_timeout, min_opt headers_timeout t.headers_timeout) with
+      | Some _, None -> `Total_timeout
+      | Some total, Some headers when total < headers -> `Total_timeout
+      | _ -> `Headers_timeout
+    in
     let remaining_budget () =
       match effective_budget with
       | None -> None
@@ -610,7 +616,8 @@ module Make (C : Httpc.Client.S) = struct
             initial_headers,
             initial_body,
             remaining_total,
-            remaining_budget )
+            remaining_budget,
+            limit )
 
   let store_cookies t ~url headers =
     match t.cookies with
@@ -751,9 +758,22 @@ module Make (C : Httpc.Client.S) = struct
   let http_error ~sent (e : Httpc.Client.error) =
     Error (`Http { e with sent = sent || e.sent })
 
-  let timeout_error ~sent =
+  let timeout_error ~limit ~sent =
     Error
-      (`Http { Httpc.Client.sent; reused = false; reason = `Timeout `Prepare })
+      (`Http
+         {
+           Httpc.Client.sent;
+           reused = false;
+           reason = `Timeout { phase = `Prepare; limit };
+         })
+
+  (* The client has the call's limit as its [headers_timeout], even when the
+     program gave a [total_timeout]: [limit] is what it gave. *)
+  let name_limit ~limit (e : Httpc.Client.error) =
+    match e.reason with
+    | `Timeout ({ limit = `Headers_timeout; _ } as timeout) ->
+        { e with reason = `Timeout { timeout with limit } }
+    | _ -> e
 
   (* What a stored response needs: the jar's cookies that its key holds, an
      initial bearer token resolved upfront for [Cache.key] (if any), and its
@@ -911,19 +931,20 @@ module Make (C : Httpc.Client.S) = struct
           initial_headers,
           initial_body,
           remaining_total,
-          remaining_budget ) ->
+          remaining_budget,
+          limit ) ->
         let rec step ~sent ~via ~redirects_left ~attempt ~meth ~url ~headers
             ~body =
           match remaining_budget () with
-          | Some d when d <= 0. -> return (timeout_error ~sent)
+          | Some d when d <= 0. -> return (timeout_error ~limit ~sent)
           | _ -> (
               let* result =
                 prepare_attempt t ~initial_url ~via ~attempt ~meth ~url ~headers
                   ~body ~conditional ~remaining_budget
               in
               match (result, remaining_budget ()) with
-              | `Timeout, _ -> return (timeout_error ~sent)
-              | _, Some d when d <= 0. -> return (timeout_error ~sent)
+              | `Timeout, _ -> return (timeout_error ~limit ~sent)
+              | _, Some d when d <= 0. -> return (timeout_error ~limit ~sent)
               | `Ok (pre, prepared, described), headers_timeout -> (
                   let eff_idem =
                     match idempotent with
@@ -976,7 +997,7 @@ module Make (C : Httpc.Client.S) = struct
                         can_retry_error t ~attempt ~orig_body:body
                           ~remaining_budget e
                       with
-                      | None -> return (http_error ~sent e)
+                      | None -> return (http_error ~sent (name_limit ~limit e))
                       | Some wait ->
                           notify_retry t ~attempt:(attempt + 1) ~delay:wait;
                           let* () = C.Io.sleep t.client wait in
@@ -1046,7 +1067,7 @@ module Make (C : Httpc.Client.S) = struct
     in
     match setup with
     | Error _ as e -> return e
-    | Ok (url', headers', _, _, remaining_budget) -> (
+    | Ok (url', headers', _, _, remaining_budget, limit) -> (
         let cache =
           match (meth, body) with
           | `GET, Empty when not (Conditional.revalidates headers') -> t.cache
@@ -1080,7 +1101,7 @@ module Make (C : Httpc.Client.S) = struct
               | _ -> return (`Ok None)
             in
             match resolved_auth with
-            | `Timeout -> return (timeout_error ~sent:false)
+            | `Timeout -> return (timeout_error ~limit ~sent:false)
             | `Ok for_auth ->
                 (* The jar's cookies tell users apart as credentials do. *)
                 let for_cookie = jar_cookie t ~url:url' in
@@ -1195,13 +1216,13 @@ module Make (C : Httpc.Client.S) = struct
         ~total_timeout:None ~target:(http_url target)
     with
     | Error (`Http e) -> return (Error e)
-    | Ok (initial_url, headers, body, _, remaining_budget) -> (
+    | Ok (initial_url, headers, body, _, remaining_budget, limit) -> (
         let timeout () =
           Error
             {
               Httpc.Client.sent = false;
               reused = false;
-              reason = `Timeout `Prepare;
+              reason = `Timeout { phase = `Prepare; limit };
             }
         in
         let* prepared =

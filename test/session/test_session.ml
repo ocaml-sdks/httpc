@@ -678,7 +678,11 @@ let () =
         { C.sent = false; reused = false; reason = `Connect "refused" }
       in
       let e_sent =
-        { C.sent = true; reused = false; reason = `Timeout `Response }
+        {
+          C.sent = true;
+          reused = false;
+          reason = `Timeout { phase = `Response; limit = `Response_timeout };
+        }
       in
       print "retryable_unsent: url=%b conn=%b sent=%b"
         (C.is_retryable_unsent e_url)
@@ -2119,3 +2123,50 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* The error names the limit that the program gave, though a session gives the
+   client all of them as its [headers_timeout]. *)
+let () =
+  print_endline "== which limit ran out";
+  Vrun.reset ();
+  (Vrun.hosts := fun _ -> Vrun.Serve (fun () -> Server.create (fun _ -> ())));
+  Vrun.run (fun () ->
+      let client =
+        Client.create ~tls:C.No_tls
+          ~config:{ C.default_config with cleartext = C.Cleartext_anywhere }
+          ()
+      in
+      let one label ?session_limit ?slow ?attempt_timeout ?headers_timeout
+          ?total_timeout () =
+        let prepare =
+          Option.map
+            (fun d r ->
+              let* () = Client.Io.sleep client d in
+              return r)
+            slow
+        in
+        let s = Session.create ?headers_timeout:session_limit ?prepare client in
+        let* r =
+          Session.request s ?attempt_timeout ?headers_timeout ?total_timeout
+            `GET "http://api.test/"
+        in
+        Printf.printf "%s: %s\n%!" label
+          (match r with
+          | Ok _ -> "answered"
+          | Error e -> Session.error_to_string e);
+        return ()
+      in
+      let* r =
+        Client.request client ~total_timeout:1. `GET "http://api.test/"
+      in
+      Printf.printf "client, total: %s\n%!"
+        (match r with Ok _ -> "answered" | Error e -> C.error_to_string e);
+      let* () = one "total" ~total_timeout:1. () in
+      let* () = one "headers" ~headers_timeout:1. () in
+      let* () = one "headers first" ~headers_timeout:1. ~total_timeout:2. () in
+      let* () = one "total first" ~headers_timeout:2. ~total_timeout:1. () in
+      let* () = one "the session's" ~session_limit:1. ~total_timeout:2. () in
+      let* () = one "attempt first" ~attempt_timeout:1. ~total_timeout:2. () in
+      let* () = one "total, slow prepare" ~slow:5. ~total_timeout:1. () in
+      Client.close client;
+      return ())

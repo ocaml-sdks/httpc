@@ -140,7 +140,7 @@
 == bare LF line endings, the connection kept
   RFC 9112 §2.2: a recipient MAY take a bare LF for a line terminator
   conn 1 <- GET / HTTP/1.1
-  1. GET /: error: timeout while waiting for the response
+  1. GET /: error: timeout while waiting for the response (response_timeout)
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -482,7 +482,7 @@
 == a body shorter than announced, the connection kept
   RFC 9112 §8, and the read timeout
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [Content-Length: "5"], body: error: timeout while reading the response's body
+  1. GET /: 200 [Content-Length: "5"], body: error: timeout while reading the response's body (read_timeout)
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0
@@ -776,7 +776,7 @@
 == no Content-Length, no Transfer-Encoding, the connection kept
   RFC 9112 §6.3 (8), and the read timeout
   conn 1 <- GET / HTTP/1.1
-  1. GET /: 200 [], body: error: timeout while reading the response's body
+  1. GET /: 200 [], body: error: timeout while reading the response's body (read_timeout)
   conn 2 <- GET /next HTTP/1.1
   2. GET /next: 200 [Content-Length: "4"] "next"
   conn 1 closed by the client; conn 2 open; opened 2, reused 0, sent again 0

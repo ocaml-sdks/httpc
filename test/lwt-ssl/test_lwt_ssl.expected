@@ -10,7 +10,7 @@ connections opened: 1
 connections opened: 2
 == HTTP/2: a timeout, then no answer to the PING
 200 HTTP/2, you asked for /before
-timeout while waiting for the response (on a reused connection)
+timeout while waiting for the response (attempt_timeout) (on a reused connection)
 200 HTTP/2, you asked for /after
 connections opened: 2, open: 1
 == a CA that the client does not know
@@ -26,7 +26,7 @@ configured: 200
 cancelled
 200 HTTP/1.1, you asked for /after
 == a timeout
-timeout while waiting for the response (on a reused connection)
+timeout while waiting for the response (attempt_timeout) (on a reused connection)
 == the server closes in the middle of a response
 body: the connection closed
 200 HTTP/1.1, you asked for /after

@@ -215,8 +215,11 @@ let cases () =
 let outcome = function
   | Ok status -> string_of_int status
   | Error
-      { Httpc.Client.reason = `Connect _ | `Timeout `Connect; sent = false; _ }
-    ->
+      {
+        Httpc.Client.reason = `Connect _ | `Timeout { phase = `Connect; _ };
+        sent = false;
+        _;
+      } ->
       "refused"
   | Error (e : Httpc.Client.error) ->
       Printf.sprintf "failed otherwise (sent: %b): %s" e.sent

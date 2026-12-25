@@ -243,6 +243,18 @@ let find_decoder decoders coding =
 
 type phase = [ `Prepare | `Queue | `Connect | `Response | `Body ]
 
+type limit =
+  [ `Queue_timeout
+  | `Connect_timeout
+  | `Attempt_timeout
+  | `Response_timeout
+  | `Headers_timeout
+  | `Total_timeout
+  | `Read_timeout
+  | `Idle_timeout ]
+
+type timeout = { phase : phase; limit : limit }
+
 type error = {
   sent : bool;
   reused : bool;
@@ -252,7 +264,7 @@ type error = {
     | `Connect of string
     | `Client_closed
     | `Aborted
-    | `Timeout of phase
+    | `Timeout of timeout
     | `Closed_before_response
     | `Malformed_response of string
     | `Failed of string
@@ -328,13 +340,26 @@ let error_to_string e =
     | `Connect m -> "cannot connect: " ^ m
     | `Client_closed -> "the client is closed"
     | `Aborted -> "aborted by the program"
-    | `Timeout phase -> (
-        match phase with
-        | `Prepare -> "timeout while preparing the request"
-        | `Queue -> "timeout while waiting for a connection"
-        | `Connect -> "timeout while connecting"
-        | `Response -> "timeout while waiting for the response"
-        | `Body -> "timeout while reading the response's body")
+    | `Timeout { phase; limit } ->
+        let doing =
+          match phase with
+          | `Prepare -> "preparing the request"
+          | `Queue -> "waiting for a connection"
+          | `Connect -> "connecting"
+          | `Response -> "waiting for the response"
+          | `Body -> "reading the response's body"
+        and limit =
+          match limit with
+          | `Queue_timeout -> "queue_timeout"
+          | `Connect_timeout -> "connect_timeout"
+          | `Attempt_timeout -> "attempt_timeout"
+          | `Response_timeout -> "response_timeout"
+          | `Headers_timeout -> "headers_timeout"
+          | `Total_timeout -> "total_timeout"
+          | `Read_timeout -> "read_timeout"
+          | `Idle_timeout -> "idle_timeout"
+        in
+        Printf.sprintf "timeout while %s (%s)" doing limit
     | `Closed_before_response -> "the connection closed before the response"
     | `Malformed_response m -> "malformed response: " ^ m
     | `Failed m -> m
@@ -1204,7 +1229,12 @@ module Make (R : RUNNER) = struct
             let give = w.give in
             w.give <- ignore;
             give
-              (Error { sent = false; reused = false; reason = `Timeout `Queue }))
+              (Error
+                 {
+                   sent = false;
+                   reused = false;
+                   reason = `Timeout { phase = `Queue; limit = `Queue_timeout };
+                 }))
           late;
         compact_waiters h;
         dispatch t h))
@@ -1339,7 +1369,9 @@ module Make (R : RUNNER) = struct
       let last, reason =
         match timeout with
         | None -> (`Connect_failed msg, `Connect msg)
-        | Some timeout -> (`Connect_timeout timeout, `Timeout `Connect)
+        | Some timeout ->
+            ( `Connect_timeout timeout,
+              `Timeout { phase = `Connect; limit = `Connect_timeout } )
       in
       conn.at_end last;
       let fail_one w =
@@ -2500,9 +2532,25 @@ module Make (R : RUNNER) = struct
       let_go b;
       return (Error e)
 
-    let trigger_timeout b =
+    let deadline_remaining b =
+      match b.deadline_at with None -> infinity | Some at -> at -. R.now ()
+
+    let timeout b limit =
+      {
+        sent = true;
+        reused = b.reused;
+        reason = `Timeout { phase = `Body; limit };
+      }
+
+    (* A wait for bytes ended: by [total_timeout] or by [read_timeout]. A
+       timer may come a little early, by rounding. *)
+    let wait_timeout b =
+      timeout b
+        (if deadline_remaining b <= 1e-6 then `Total_timeout else `Read_timeout)
+
+    let trigger_timeout b limit =
       if (not b.ended) && b.error = None then (
-        let e = { sent = true; reused = b.reused; reason = `Timeout `Body } in
+        let e = timeout b limit in
         b.error <- Some e;
         stop ~keep_slice:true b;
         match b.on_body_timeout with
@@ -2515,7 +2563,8 @@ module Make (R : RUNNER) = struct
       match b.deadline_at with
       | Some at when (not b.ended) && b.error = None ->
           let rem = Float.max 0. (at -. R.now ()) in
-          b.cancel_deadline <- b.timer rem (fun () -> trigger_timeout b)
+          b.cancel_deadline <-
+            b.timer rem (fun () -> trigger_timeout b `Total_timeout)
       | _ -> ()
 
     let touch_idle b =
@@ -2523,7 +2572,8 @@ module Make (R : RUNNER) = struct
       b.cancel_idle <- ignore;
       prev ();
       if (not b.ended) && b.error = None && Float.is_finite b.idle_timeout then
-        b.cancel_idle <- b.timer b.idle_timeout (fun () -> trigger_timeout b)
+        b.cancel_idle <-
+          b.timer b.idle_timeout (fun () -> trigger_timeout b `Idle_timeout)
 
     let set_idle_timeout b d =
       if Float.is_nan d || d <= 0. then
@@ -2531,9 +2581,6 @@ module Make (R : RUNNER) = struct
           "Httpc.Client.Body.set_idle_timeout: duration must be positive";
       b.idle_timeout <- d;
       touch_idle b
-
-    let deadline_remaining b =
-      match b.deadline_at with None -> infinity | Some at -> at -. R.now ()
 
     let effective_wait b ~last_progress =
       let by_read =
@@ -2552,9 +2599,7 @@ module Make (R : RUNNER) = struct
       | None ->
           if b.ended then return (Ok None)
           else if deadline_remaining b <= 0. then (
-            let e =
-              { sent = true; reused = b.reused; reason = `Timeout `Body }
-            in
+            let e = timeout b `Total_timeout in
             abort b;
             b.error <- Some e;
             return (Error e))
@@ -2593,13 +2638,7 @@ module Make (R : RUNNER) = struct
                         if not !settled then (
                           settled := true;
                           b.on_body_timeout <- None;
-                          let e =
-                            {
-                              sent = true;
-                              reused = b.reused;
-                              reason = `Timeout `Body;
-                            }
-                          in
+                          let e = wait_timeout b in
                           if deadline_remaining b > 0. then b.stalled ();
                           abort b;
                           b.error <- Some e;
@@ -2679,7 +2718,8 @@ module Make (R : RUNNER) = struct
       | None, Some e -> failed b e
       | Some _, Some e when b.aborted || not b.undecoded -> failed b e
       | None, None when b.ended -> return (Ok ())
-      | None, None when deadline_remaining b <= 0. -> fail b (`Timeout `Body)
+      | None, None when deadline_remaining b <= 0. ->
+          fail b (timeout b `Total_timeout).reason
       | None, None -> (
           let* res =
             R.wait (fun k ->
@@ -2730,13 +2770,7 @@ module Make (R : RUNNER) = struct
                             else (
                               settled := true;
                               b.on_body_timeout <- None;
-                              let e =
-                                {
-                                  sent = true;
-                                  reused = b.reused;
-                                  reason = `Timeout `Body;
-                                }
-                              in
+                              let e = wait_timeout b in
                               if deadline_remaining b > 0. then b.stalled ();
                               abort b;
                               b.error <- Some e;
@@ -2823,7 +2857,8 @@ module Make (R : RUNNER) = struct
         | None, Some e -> failed b e
         | Some _, Some e when b.aborted || not b.undecoded -> failed b e
         | None, None when b.ended -> return (Ok "")
-        | None, None when deadline_remaining b <= 0. -> fail b (`Timeout `Body)
+        | None, None when deadline_remaining b <= 0. ->
+            fail b (timeout b `Total_timeout).reason
         | None, None ->
             let initial_cap =
               match Connection.expected_length b.r with
@@ -2899,13 +2934,7 @@ module Make (R : RUNNER) = struct
                             else (
                               settled := true;
                               b.on_body_timeout <- None;
-                              let e =
-                                {
-                                  sent = true;
-                                  reused = b.reused;
-                                  reason = `Timeout `Body;
-                                }
-                              in
+                              let e = wait_timeout b in
                               if deadline_remaining b > 0. then b.stalled ();
                               abort b;
                               b.error <- Some e;
@@ -3094,7 +3123,10 @@ module Make (R : RUNNER) = struct
 
   (* Both limits run from the call, including any wait for a connection
      and a second attempt. Only the body's limit survives the headers. *)
-  type request_deadlines = { head_at : float option; body_at : float option }
+  type request_deadlines = {
+    head_at : (float * limit) option;
+    body_at : float option;
+  }
 
   let deadlines ~headers_timeout ~total_timeout =
     let check name = function
@@ -3116,9 +3148,10 @@ module Make (R : RUNNER) = struct
         let body_at = Option.map (( +. ) now) body in
         let head_at =
           match (head, body_at) with
-          | None, _ -> body_at
-          | Some d, None -> Some (now +. d)
-          | Some d, Some at -> Some (Float.min (now +. d) at)
+          | None, None -> None
+          | Some d, Some at when at < now +. d -> Some (at, `Total_timeout)
+          | Some d, _ -> Some (now +. d, `Headers_timeout)
+          | None, Some at -> Some (at, `Total_timeout)
         in
         { head_at; body_at }
 
@@ -3128,14 +3161,22 @@ module Make (R : RUNNER) = struct
     let effective_head_timeout =
       match (attempt_timeout, deadlines.head_at) with
       | None, None -> None
-      | Some d, None -> Some d
-      | None, Some at -> Some (Float.max 0. (at -. R.now ()))
-      | Some d, Some at -> Some (Float.min d (Float.max 0. (at -. R.now ())))
+      | Some d, None -> Some (d, `Attempt_timeout)
+      | None, Some (at, limit) -> Some (Float.max 0. (at -. R.now ()), limit)
+      | Some d, Some (at, limit) ->
+          let left = Float.max 0. (at -. R.now ()) in
+          Some (if d < left then (d, `Attempt_timeout) else (left, limit))
     in
     match effective_head_timeout with
-    | Some d when d <= 0. ->
+    | Some (d, limit) when d <= 0. ->
         changed t h conn;
-        return (Error { sent = false; reused; reason = `Timeout `Response })
+        return
+          (Error
+             {
+               sent = false;
+               reused;
+               reason = `Timeout { phase = `Response; limit };
+             })
     | _ -> (
         conn.served <- conn.served + 1;
         count t (fun s ->
@@ -3270,10 +3311,15 @@ module Make (R : RUNNER) = struct
                   b.error <- Some e;
                   Body.stop ~keep_slice:true b)
               in
-              let timed_out () =
+              let timed_out limit =
                 let sent = Connection.sent r in
                 check_alive t h conn ~since:asked_at;
-                fail_with { sent; reused; reason = `Timeout `Response }
+                fail_with
+                  {
+                    sent;
+                    reused;
+                    reason = `Timeout { phase = `Response; limit };
+                  }
               in
               (* [response_timeout]: no progress for that long before the
              response's head, where progress is a piece of the body written
@@ -3283,13 +3329,14 @@ module Make (R : RUNNER) = struct
                   !cancel_progress_timer ();
                   cancel_progress_timer :=
                     deadline t response_timeout (fun () ->
-                        if not !settled then timed_out ()))
+                        if not !settled then timed_out `Response_timeout))
               in
               progress ();
               (match effective_head_timeout with
-              | Some d when Float.is_finite d ->
+              | Some (d, limit) when Float.is_finite d ->
                   cancel_timer :=
-                    deadline t d (fun () -> if not !settled then timed_out ())
+                    deadline t d (fun () ->
+                        if not !settled then timed_out limit)
               | _ -> ());
               (* Nothing takes the rest of the body: the response has ended, the
              server reads no more of the request, or the socket's writes
@@ -3723,15 +3770,19 @@ module Make (R : RUNNER) = struct
                            reason = `Connect (msg ^ ", a moment ago");
                          })
                 | _ -> (
-                    let not_placed phase =
-                      { sent = false; reused = false; reason = `Timeout phase }
-                    in
                     (* Until the request's own deadline: [queue_timeout] is
                        in [queue_clocks]. *)
-                    let left =
+                    let left, limit =
                       match deadlines.head_at with
-                      | Some at -> at -. R.now ()
-                      | None -> infinity
+                      | Some (at, limit) -> (at -. R.now (), limit)
+                      | None -> (infinity, `Headers_timeout)
+                    in
+                    let not_placed phase =
+                      {
+                        sent = false;
+                        reused = false;
+                        reason = `Timeout { phase; limit };
+                      }
                     in
                     let* acquired =
                       if left < 0. then return (Error (not_placed `Queue))

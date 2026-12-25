@@ -306,7 +306,7 @@
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
   connections opened: 1
 == https: the proxy does not answer CONNECT, the connect timeout
-  timeout while connecting (the request was not sent) [sent = false]
+  timeout while connecting (connect_timeout) (the request was not sent) [sent = false]
   the proxy's connection 1 got "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
   connections opened: 1
 == https: an answer to CONNECT that is not HTTP
@@ -536,7 +536,7 @@
   the proxy's connection 1 got "\005\001\000\005\001\000\003\012example.test\000P"
   connections opened: 1
 == socks5h: the proxy does not answer, the connect timeout
-  timeout while connecting (the request was not sent) [sent = false]
+  timeout while connecting (connect_timeout) (the request was not sent) [sent = false]
   the proxy's connection 1 got "\005\001\000"
   connections opened: 1
 == socks5h: malformed answers

@@ -377,7 +377,8 @@ module Make (C : Httpc.Client.S) (S : Httpd.Server.S) = struct
       print "quiet: %s"
         (match r with
         | Ok r -> r.body
-        | Error (`Http { reason = `Timeout `Body; _ }) -> "timeout"
+        | Error (`Http { reason = `Timeout { phase = `Body; _ }; _ }) ->
+            "timeout"
         | Error e -> Session.error_to_string e);
       c_ret ()
     in

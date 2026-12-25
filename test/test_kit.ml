@@ -1466,4 +1466,17 @@ let () =
      --B--\r\n"
   in
   print "multipart ctl header rejected=%b"
-    (Result.is_error (Multipart.parse ~boundary:"B" ctl_part))
+    (Result.is_error (Multipart.parse ~boundary:"B" ctl_part));
+  (* But a name or a filename may have some, as browsers write them. *)
+  let part =
+    {
+      Multipart.name = "a\018b";
+      filename = Some "\000\127";
+      content_type = None;
+      data = "v";
+    }
+  in
+  print "multipart ctl name kept=%b"
+    (Multipart.parse ~boundary:"B"
+       (snd (Multipart.encode ~boundary:"B" [ part ]))
+    = Ok [ part ])

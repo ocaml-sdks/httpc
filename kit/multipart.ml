@@ -332,6 +332,13 @@ let parse_escaped_disp_params v =
   | Some l when !escaped_quote -> Some l
   | Some _ | None -> None
 
+(* Browsers write the control characters of a name or of a filename as they
+   are, but for CR and LF. *)
+let is_part_value name value =
+  if String.lowercase_ascii name = "content-disposition" then
+    not (String.exists (fun c -> c = '\r' || c = '\n') value)
+  else Headers.is_value value
+
 let parse_part_headers raw =
   let lines =
     let rec split acc i =
@@ -358,7 +365,7 @@ let parse_part_headers raw =
             in
             if not (Headers.is_name name) then
               Error "invalid multipart header name"
-            else if not (Headers.is_value value) then
+            else if not (is_part_value name value) then
               Error "invalid multipart header value"
             else go ((name, value) :: acc) rest)
   in

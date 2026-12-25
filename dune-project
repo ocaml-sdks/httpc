@@ -304,6 +304,7 @@
   (eio
    (>= 1.4))
   eio-ssl
+  cstruct
   (ssl
    (>= 0.8.1))
   (x509
@@ -312,8 +313,8 @@
    (and
     :with-test
     (= :version)))
+  (bigstringaf :with-test)
   (ptime :with-test)
-  (cstruct :with-test)
   (ipaddr :with-test)
   (mirage-crypto-rng
    (and
@@ -349,6 +350,7 @@
    (and
     :with-test
     (= :version)))
+  (bigstringaf :with-test)
   (ptime :with-test)
   (ipaddr :with-test)
   (mirage-crypto-rng

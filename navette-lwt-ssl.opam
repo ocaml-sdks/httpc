@@ -20,6 +20,7 @@ depends: [
   "ssl" {>= "0.8.1"}
   "x509" {>= "1.2.0"}
   "navette-wire" {with-test & = version}
+  "bigstringaf" {with-test}
   "ptime" {with-test}
   "ipaddr" {with-test}
   "mirage-crypto-rng" {with-test & >= "1.2.0"}

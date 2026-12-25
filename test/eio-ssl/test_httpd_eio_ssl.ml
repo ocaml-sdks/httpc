@@ -583,6 +583,77 @@ let () =
     | Unix.ADDR_INET (_, p) -> (s, p)
     | _ -> assert false
   in
+  print "== protected from the end of the switch";
+  (* See test/eio/test_protect.ml. *)
+  let failing f =
+    match
+      Eio.Switch.run (fun sw ->
+          Eio.Fiber.fork ~sw (fun () ->
+              Eio.Time.sleep clock 0.3;
+              failwith "the switch failed");
+          f sw)
+    with
+    | () -> print "the switch returned"
+    | exception Failure m -> print "%s" m
+  in
+  let slow_body () =
+    let left = ref 3 in
+    Httpc_eio_ssl.stream (fun () ->
+        decr left;
+        Eio.Time.sleep clock 0.2;
+        if !left < 0 then None else Some "piece;")
+  in
+  let read (req : Httpd_eio_ssl.request) =
+    match Httpd_eio_ssl.Body.to_string req.body with
+    | Ok s -> Httpd_eio_ssl.response 200 (String s)
+    | Error e ->
+        Httpd_eio_ssl.response 500 (String (Httpd.Server.error_to_string e))
+  in
+  let listen sw handler =
+    let server = Httpd_eio_ssl.create ~context:ctx_h2 ~sw ~clock handler in
+    let sock =
+      Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
+        (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0))
+    in
+    Eio.Fiber.fork_daemon ~sw (fun () ->
+        Httpd_eio_ssl.listen server sock;
+        `Stop_daemon);
+    match Eio.Net.listening_addr sock with
+    | `Tcp (_, p) -> Printf.sprintf "https://127.0.0.1:%d/" p
+    | _ -> assert false
+  in
+  let post sw url =
+    let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
+    match Httpc_eio_ssl.request c ~body:(slow_body ()) `POST url with
+    | Ok r -> print "the client got: %d %s" r.status r.body
+    | Error e -> print "the client: %s" (C.error_to_string e)
+  in
+  Eio.Switch.run (fun outer ->
+      let url = listen outer read in
+      failing (fun sw -> Eio.Cancel.protect (fun () -> post sw url));
+      let answered = ref None in
+      failing (fun sw ->
+          let url =
+            listen sw (fun req ->
+                Eio.Cancel.protect (fun () ->
+                    let resp = read req in
+                    (match resp.body with
+                    | String s -> print "the handler read: %s" s
+                    | _ -> ());
+                    resp))
+          in
+          answered :=
+            Some
+              (Eio.Fiber.fork_promise ~sw:outer (fun () ->
+                   let c =
+                     Httpc_eio_ssl.create ~context:client_ctx ~sw:outer ~net
+                       ~clock ()
+                   in
+                   ignore
+                     (Httpc_eio_ssl.request c ~body:(slow_body ()) `POST url
+                       : _ result)));
+          Eio.Fiber.await_cancel ());
+      Eio.Promise.await_exn (Option.get !answered));
   print "== accept fails for a time";
   (* A UDP socket, on which accept fails with EOPNOTSUPP; then a TCP one
      takes its descriptor. *)

@@ -310,7 +310,7 @@ module Eio_bench = struct
           let c =
             H2c_client.create ~tls:client_tls ~config
               {
-                R.sw;
+                R.tasks = Navette_eio_tasks.create sw;
                 net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
                 clock :> float Eio.Time.clock_ty Eio.Resource.t;
                 tls = ();

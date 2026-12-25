@@ -320,7 +320,7 @@ let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?on_error
   | _ -> ());
   create ~tls ?certificate ?config ?on_error ?on_event
     {
-      Runner.sw;
+      Runner.tasks = Navette_eio_tasks.create sw;
       net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
       clock :> float Eio.Time.clock_ty Eio.Resource.t;
       tls = { ctx = make_context ~tls ~certificate ctx };

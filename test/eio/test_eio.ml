@@ -21,7 +21,7 @@ let config =
 (* The runner's scope, as [Httpc_eio.create] makes it. *)
 let runner_scope ~sw ~(net : _ Eio.Net.t) ~(clock : _ Eio.Time.clock) =
   {
-    Httpc_eio.Runner.sw;
+    Httpc_eio.Runner.tasks = Navette_eio_tasks.create sw;
     net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
     clock :> float Eio.Time.clock_ty Eio.Resource.t;
     tls = ();

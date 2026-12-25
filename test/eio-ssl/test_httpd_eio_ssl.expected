@@ -77,6 +77,11 @@ listen stopped
 200 http1 https=true peer=true close
 sessions resumed, if ocaml-tls can: true
 listen stopped
+== protected from the end of the switch
+the client got: 200 piece;piece;piece;
+the switch failed
+the handler read: piece;piece;piece;
+the switch failed
 == accept fails for a time
 reported: true, without a busy loop: true
 accepted at last

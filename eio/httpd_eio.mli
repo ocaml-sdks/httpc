@@ -33,7 +33,11 @@
     Each connection runs in a fiber of the switch given to {!create}. To stop
     the server, call {!drain}, which lets the requests in progress finish, or
     {!close}, which closes all the connections at once. Both make {!listen}
-    return. *)
+    return.
+
+    If the switch is cancelled, so are the handlers, and the connections
+    close. A handler under [Eio.Cancel.protect] goes on, and can still read its
+    request, but its response may not be sent. *)
 
 (**/**)
 
@@ -41,10 +45,18 @@
    it may change in any version. *)
 
 module Runner : sig
-  type scope = {
-    sw : Eio.Switch.t;  (** Owns the background tasks and the connections. *)
-    clock : float Eio.Time.clock_ty Eio.Resource.t;
-  }
+  type scope
+
+  val handler_scope :
+    sw:Eio.Switch.t ->
+    clock:float Eio.Time.clock_ty Eio.Resource.t ->
+    Navette_eio_tasks.t ->
+    scope
+  (** Its tasks are cancelled with the switch. *)
+
+  val connection_scope :
+    clock:float Eio.Time.clock_ty Eio.Resource.t -> Navette_eio_tasks.t -> scope
+  (** Its tasks go on until the switch's other fibers have ended. *)
 
   type socket
 
@@ -62,6 +74,23 @@ module Runner : sig
       with type 'a io = 'a
        and type scope := scope
        and type socket := socket
+end
+
+(** Serves connections so that a handler under [Eio.Cancel.protect] keeps its
+    own when the server's switch is cancelled. *)
+module Serving : sig
+  type t = { sw : Eio.Switch.t; tasks : Navette_eio_tasks.t }
+
+  val create : Eio.Switch.t -> t
+
+  val counted : Httpd.Server.Context.t -> (unit -> 'a) -> 'a
+  (** Runs a part of a handler, for a request with this context. *)
+
+  val run :
+    t ->
+    context:Httpd.Server.Context.t ->
+    (Httpd.Server.Context.t -> unit) ->
+    unit
 end
 
 (**/**)

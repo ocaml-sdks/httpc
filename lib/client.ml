@@ -1401,6 +1401,30 @@ module Make (R : RUNNER) = struct
         | None -> ());
     leave t h conn
 
+  (* The connection's task was stopped, as the driver's scope has ended: with
+     Eio, the client's switch. A request made from elsewhere may still wait
+     for it, and nothing else would answer. *)
+  and abandon t h conn =
+    t.closing <- true;
+    Hashtbl.iter
+      (fun _ h ->
+        let ws = List.of_seq (Queue.to_seq h.waiters) in
+        Queue.clear h.waiters;
+        List.iter
+          (fun w ->
+            if not w.done_ then (
+              w.done_ <- true;
+              let give = w.give in
+              w.give <- ignore;
+              give
+                (Error { sent = false; reused = false; reason = `Client_closed })))
+          ws)
+      t.hosts;
+    if not (unused conn) then
+      Connection.read_failed conn.c "the client has ended";
+    close_socket conn;
+    leave t h conn
+
   (* After a request's timeout or cancel on an HTTP/2 connection: a PING
      tells a slow request from a connection whose server is gone, which takes
      every request until TCP gives up. [since] is when the server should have
@@ -1936,152 +1960,162 @@ module Make (R : RUNNER) = struct
       else conn.socket <- Some secured;
       return (secured, chosen)
     in
+    let over = ref false in
     R.spawn t.scope (fun () ->
-        R.catch
-          (fun () ->
-            let* () =
-              match (tls_error, proxy_tls) with
-              | Some m, _ ->
-                  at_proxy := false;
-                  R.fail (Failure m)
-              | None, Some (`Error m) -> R.fail (Failure m)
-              | None, _ -> return ()
-            in
-            (* SOCKS5: the exchange, ready before the proxy's connection;
+        R.protect ~finally:(fun () -> if not !over then abandon t h conn)
+        @@ fun () ->
+        let* () =
+          R.catch
+            (fun () ->
+              let* () =
+                match (tls_error, proxy_tls) with
+                | Some m, _ ->
+                    at_proxy := false;
+                    R.fail (Failure m)
+                | None, Some (`Error m) -> R.fail (Failure m)
+                | None, _ -> return ()
+              in
+              (* SOCKS5: the exchange, ready before the proxy's connection;
                for socks5://, with the host's address. *)
-            let* socks_exchange =
-              match proxy with
-              | Some ({ kind = Socks5 | Socks5h; _ } as p) -> (
-                  (* The address that the proxy is given must be local, in
+              let* socks_exchange =
+                match proxy with
+                | Some ({ kind = Socks5 | Socks5h; _ } as p) -> (
+                    (* The address that the proxy is given must be local, in
                      cleartext, as a direct connection's. *)
-                  let local a =
-                    if cleartext_local && not (Happy_eyeballs.is_local a) then (
-                      at_proxy := false;
-                      R.fail
-                        (Failure (Happy_eyeballs.refused_message h.name [ a ])))
-                    else return (Some a)
-                  in
-                  let* address =
-                    match (p.kind, Ipaddr.of_string h.name) with
-                    | Socks5, Ok a -> local a
-                    | Socks5, Error _ -> (
+                    let local a =
+                      if cleartext_local && not (Happy_eyeballs.is_local a) then (
                         at_proxy := false;
-                        let* addresses = R.resolve t.scope h.name in
-                        at_proxy := true;
-                        match addresses with
-                        | [] ->
-                            at_proxy := false;
-                            R.fail (Failure (h.name ^ ": no address"))
-                        | a :: _ -> local a)
-                    | Socks5h, _ | (Http | Https), _ -> return None
-                  in
-                  match
-                    Proxy.socks_start p ?address ~host:h.name ~port:h.port ()
-                  with
-                  | Ok x -> return (Some x)
-                  | Error m -> R.fail (Failure m))
-              | _ -> return None
-            in
-            let* () =
-              if stopped () then R.fail (Failure "cancelled") else return ()
-            in
-            let* socket =
-              R.connect t.scope ~host:dial_host ~port:dial_port ~local_only
-                ~on_cancel:(fun stop ->
-                  if stopped () then stop () else conn.stop_connect <- stop)
-            in
-            conn.stop_connect <- ignore;
-            conn.socket <- Some socket;
-            (* What the host sent already, with the proxy's answer: an HTTP/2
+                        R.fail
+                          (Failure (Happy_eyeballs.refused_message h.name [ a ])))
+                      else return (Some a)
+                    in
+                    let* address =
+                      match (p.kind, Ipaddr.of_string h.name) with
+                      | Socks5, Ok a -> local a
+                      | Socks5, Error _ -> (
+                          at_proxy := false;
+                          let* addresses = R.resolve t.scope h.name in
+                          at_proxy := true;
+                          match addresses with
+                          | [] ->
+                              at_proxy := false;
+                              R.fail (Failure (h.name ^ ": no address"))
+                          | a :: _ -> local a)
+                      | Socks5h, _ | (Http | Https), _ -> return None
+                    in
+                    match
+                      Proxy.socks_start p ?address ~host:h.name ~port:h.port ()
+                    with
+                    | Ok x -> return (Some x)
+                    | Error m -> R.fail (Failure m))
+                | _ -> return None
+              in
+              let* () =
+                if stopped () then R.fail (Failure "cancelled") else return ()
+              in
+              let* socket =
+                R.connect t.scope ~host:dial_host ~port:dial_port ~local_only
+                  ~on_cancel:(fun stop ->
+                    if stopped () then stop () else conn.stop_connect <- stop)
+              in
+              conn.stop_connect <- ignore;
+              conn.socket <- Some socket;
+              (* What the host sent already, with the proxy's answer: an HTTP/2
                server need not wait for the client. *)
-            let* early =
-              if stopped () then return ""
-              else
-                match (h.route, proxy_tls) with
-                | Direct, _ -> return ""
-                | Socks _, _ ->
-                    socks (raw_channel socket) (Option.get socks_exchange)
-                | Tunnel p, None ->
-                    tunnel (raw_channel socket) p ~host:h.name ~port:h.port
-                | Forward _, None -> return ""
-                | (Forward p | Tunnel p), Some (`Ocaml_tls config) ->
-                    let* channel, state = proxy_handshake t socket config in
-                    let* early =
+              let* early =
+                if stopped () then return ""
+                else
+                  match (h.route, proxy_tls) with
+                  | Direct, _ -> return ""
+                  | Socks _, _ ->
+                      socks (raw_channel socket) (Option.get socks_exchange)
+                  | Tunnel p, None ->
+                      tunnel (raw_channel socket) p ~host:h.name ~port:h.port
+                  | Forward _, None -> return ""
+                  | (Forward p | Tunnel p), Some (`Ocaml_tls config) ->
+                      let* channel, state = proxy_handshake t socket config in
+                      let* early =
+                        match h.route with
+                        | Tunnel _ when not (stopped ()) ->
+                            tunnel channel p ~host:h.name ~port:h.port
+                        | _ -> return ""
+                      in
+                      Connection.set_proxy_tls c (state ());
+                      return early
+                  | (Forward p | Tunnel p), Some `Runner -> (
+                      let* secured, _ =
+                        start_tls socket ~host:p.host ~port:p.port
+                          ~alpn:[ "http/1.1" ]
+                      in
                       match h.route with
                       | Tunnel _ when not (stopped ()) ->
-                          tunnel channel p ~host:h.name ~port:h.port
-                      | _ -> return ""
-                    in
-                    Connection.set_proxy_tls c (state ());
-                    return early
-                | (Forward p | Tunnel p), Some `Runner -> (
-                    let* secured, _ =
-                      start_tls socket ~host:p.host ~port:p.port
-                        ~alpn:[ "http/1.1" ]
-                    in
-                    match h.route with
-                    | Tunnel _ when not (stopped ()) ->
-                        tunnel (raw_channel secured) p ~host:h.name ~port:h.port
-                    | _ -> return "")
-                | (Forward _ | Tunnel _), Some (`Error m) -> R.fail (Failure m)
-            in
-            let* () =
-              (* With TLS, the client speaks first. *)
-              if early <> "" && h.https then
-                R.fail
-                  (Failure
-                     "bytes after the answer that opens the tunnel, before TLS")
-              else return ()
-            in
-            at_proxy := false;
-            let* () =
-              if runner_tls && not (stopped ()) then
-                let* _, chosen =
-                  start_tls (Option.get conn.socket) ~host:h.name ~port:h.port
-                    ~alpn
-                in
-                if chosen = Some "h2" && http2 then (
-                  Connection.choose c `Http2;
-                  return ())
-                else if http1 then (
-                  Connection.choose c `Http1;
-                  return ())
-                else R.fail (Failure (Connection.not_http2 chosen))
-              else return ()
-            in
-            if stopped () then (
-              close_socket conn;
-              return ())
-            else (
-              conn.writing <- true;
-              conn.connected <- true;
-              R.spawn t.scope (fun () -> write_loop conn);
-              changed t h conn;
-              (* Once a request that waits was given the connection, as if
+                          tunnel (raw_channel secured) p ~host:h.name
+                            ~port:h.port
+                      | _ -> return "")
+                  | (Forward _ | Tunnel _), Some (`Error m) ->
+                      R.fail (Failure m)
+              in
+              let* () =
+                (* With TLS, the client speaks first. *)
+                if early <> "" && h.https then
+                  R.fail
+                    (Failure
+                       "bytes after the answer that opens the tunnel, before \
+                        TLS")
+                else return ()
+              in
+              at_proxy := false;
+              let* () =
+                if runner_tls && not (stopped ()) then
+                  let* _, chosen =
+                    start_tls (Option.get conn.socket) ~host:h.name ~port:h.port
+                      ~alpn
+                  in
+                  if chosen = Some "h2" && http2 then (
+                    Connection.choose c `Http2;
+                    return ())
+                  else if http1 then (
+                    Connection.choose c `Http1;
+                    return ())
+                  else R.fail (Failure (Connection.not_http2 chosen))
+                else return ()
+              in
+              if stopped () then (
+                close_socket conn;
+                return ())
+              else (
+                conn.writing <- true;
+                conn.connected <- true;
+                R.spawn t.scope (fun () -> write_loop conn);
+                changed t h conn;
+                (* Once a request that waits was given the connection, as if
                  they had come just after: bytes that make it useless fail
                  the request, which would open another one otherwise, and so
                  on. *)
-              Connection.early c early;
-              let* () = read_loop t h conn in
+                Connection.early c early;
+                let* () = read_loop t h conn in
+                cancel_connect_timer ();
+                return ()))
+            (fun e ->
               cancel_connect_timer ();
-              return ()))
-          (fun e ->
-            cancel_connect_timer ();
-            close_socket conn;
-            let msg =
-              match e with
-              | Failure m
-                when password_local && Happy_eyeballs.is_refused_message m ->
-                  m
-                  ^ ", as the proxy's URL has a password: use an https:// \
-                     proxy, or set cleartext_proxy_password"
-              | Failure m when Happy_eyeballs.is_refused_message m ->
-                  m ^ cleartext_hint
-              | Failure m -> m
-              | e -> Printexc.to_string e
-            in
-            connect_failed t h conn (failure msg);
-            return ()))
+              close_socket conn;
+              let msg =
+                match e with
+                | Failure m
+                  when password_local && Happy_eyeballs.is_refused_message m ->
+                    m
+                    ^ ", as the proxy's URL has a password: use an https:// \
+                       proxy, or set cleartext_proxy_password"
+                | Failure m when Happy_eyeballs.is_refused_message m ->
+                    m ^ cleartext_hint
+                | Failure m -> m
+                | e -> Printexc.to_string e
+              in
+              connect_failed t h conn (failure msg);
+              return ())
+        in
+        over := true;
+        return ())
 
   (* What the client sends and reads before the connection's loops start:
      a proxy's tunnel, or SOCKS5's exchange. [read] gives [""] at the end of

@@ -120,3 +120,25 @@
     test_ws_eio.output
     (run %{exe:test_ws_eio.exe}))
    (diff test_ws_eio.expected test_ws_eio.output))))
+
+(executable
+ (name test_protect)
+ (modules test_protect)
+ (libraries
+  navette-httpc
+  navette-httpd
+  navette-eio.httpc
+  navette-eio.httpd
+  eio
+  eio_main
+  unix))
+
+(rule
+ (alias runtest)
+ (package navette-eio)
+ (action
+  (progn
+   (with-stdout-to
+    test_protect.output
+    (run %{exe:test_protect.exe}))
+   (diff test_protect.expected test_protect.output))))

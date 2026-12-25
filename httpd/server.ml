@@ -1035,6 +1035,7 @@ module Make (R : RUNNER) = struct
     mutable tls : Tls.Config.server option;
     mutable config : config;
     scope : R.scope;
+    connection_scope : R.scope;
     on_connection : (Unix.sockaddr option -> admission) option;
     on_response : (request -> sent -> unit) option;
     pool : Pool.t;
@@ -1491,7 +1492,8 @@ module Make (R : RUNNER) = struct
 
   let create ?tls ?(config = default_config) ?pool
       ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?refusal_page
-      ?current_config ?on_connection ?on_response scope handler =
+      ?current_config ?on_connection ?on_response ?connection_scope scope
+      handler =
     check_config "create" config;
     {
       handler;
@@ -1505,6 +1507,7 @@ module Make (R : RUNNER) = struct
       tls = own_tls config tls;
       config;
       scope;
+      connection_scope = Option.value connection_scope ~default:scope;
       shared = pool <> None;
       pool =
         (match pool with
@@ -2889,7 +2892,7 @@ module Make (R : RUNNER) = struct
       t.conns <- entry :: t.conns;
       update_conn_timer ~activity:false ();
       let writer_done = ref None and writer_ended = ref false in
-      R.spawn t.scope (fun () ->
+      R.spawn t.connection_scope (fun () ->
           R.catch
             (fun () ->
               R.protect

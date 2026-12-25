@@ -115,7 +115,7 @@ module Make_runner (T : TLS) = struct
             raise e)
 
   type scope = {
-    sw : Eio.Switch.t;
+    tasks : Navette_eio_tasks.t;
     net : T.tag Eio.Net.ty Eio.Resource.t;
     clock : float Eio.Time.clock_ty Eio.Resource.t;
     tls : T.config;
@@ -130,21 +130,17 @@ module Make_runner (T : TLS) = struct
     | Error `Timeout -> `Timeout
 
   let yield = Eio.Fiber.yield
-
-  let spawn { sw; _ } f =
-    Eio.Fiber.fork_daemon ~sw (fun () ->
-        f ();
-        `Stop_daemon)
+  let spawn { tasks; _ } f = Navette_eio_tasks.fork tasks f
 
   (* [context] is the timer's while it sleeps only: Eio refuses to cancel a
      context that has finished, and [f] runs outside it, so that cancelling
      the timer from [f] does not cancel [f]. *)
-  let timer { sw; clock; _ } d f =
+  let timer { tasks; clock; _ } d f =
     if not (Float.is_finite d) then ignore
     else
       let cancelled = ref false in
       let context = ref None in
-      Eio.Fiber.fork_daemon ~sw (fun () ->
+      Navette_eio_tasks.fork tasks (fun () ->
           (try
              Eio.Cancel.sub (fun c ->
                  context := Some c;
@@ -154,8 +150,7 @@ module Make_runner (T : TLS) = struct
                      if not !cancelled then
                        Eio.Time.sleep clock (Float.max 0. d)))
            with Eio.Cancel.Cancelled _ when !cancelled -> Eio.Fiber.check ());
-          if not !cancelled then f ();
-          `Stop_daemon);
+          if not !cancelled then f ());
       fun () ->
         if not !cancelled then (
           cancelled := true;
@@ -184,11 +179,10 @@ module Make_runner (T : TLS) = struct
     | Eio.Io _ as e -> Fmt.str "%a" Eio.Exn.pp e
     | e -> Printexc.to_string e
 
-  (* The socket belongs to a switch of its own, in a fibre of the scope's
-     switch, released when the socket is closed or the scope's switch
-     ends. The function given to [on_cancel] stops the connection while it
+  (* The socket belongs to a switch of its own, in a background fibre,
+     released when the socket is closed or the scope's switch ends. The function given to [on_cancel] stops the connection while it
      is being made. *)
-  let connect_one { sw; net; clock; _ } addr ~on_cancel =
+  let connect_one { tasks; net; clock; _ } addr ~on_cancel =
     let ready, set_ready = Eio.Promise.create () in
     let released, release = Eio.Promise.create () in
     let in_last = ref 0 and last_done = Eio.Condition.create () in
@@ -197,53 +191,52 @@ module Make_runner (T : TLS) = struct
         if not !stopped then (
           stopped := true;
           Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context));
-    Eio.Fiber.fork_daemon ~sw (fun () ->
-        (try
-           Eio.Switch.run (fun sw ->
-               match
-                 Eio.Cancel.sub (fun c ->
-                     context := Some c;
-                     Fun.protect
-                       ~finally:(fun () -> context := None)
-                       (fun () ->
-                         if !stopped then failwith "cancelled";
-                         Eio.Net.connect ~sw net addr))
-               with
-               | exception Eio.Cancel.Cancelled _ when !stopped ->
-                   Eio.Fiber.check ();
-                   Eio.Promise.resolve set_ready (Error (Failure "cancelled"))
-               | flow ->
-                   (* Requests are written whole: Nagle's algorithm would
+    Navette_eio_tasks.fork tasks (fun () ->
+        try
+          Eio.Switch.run (fun sw ->
+              match
+                Eio.Cancel.sub (fun c ->
+                    context := Some c;
+                    Fun.protect
+                      ~finally:(fun () -> context := None)
+                      (fun () ->
+                        if !stopped then failwith "cancelled";
+                        Eio.Net.connect ~sw net addr))
+              with
+              | exception Eio.Cancel.Cancelled _ when !stopped ->
+                  Eio.Fiber.check ();
+                  Eio.Promise.resolve set_ready (Error (Failure "cancelled"))
+              | flow ->
+                  (* Requests are written whole: Nagle's algorithm would
                       only hold back the next one, or an HTTP/2 frame,
                       until the server acknowledges the last. *)
-                   (match Eio_unix.Resource.fd_opt flow with
-                   | Some fd -> (
-                       try
-                         Eio_unix.Fd.use_exn "TCP_NODELAY" fd (fun fd ->
-                             Unix.setsockopt fd Unix.TCP_NODELAY true)
-                       with Unix.Unix_error _ -> ())
-                   | None -> ());
-                   Eio.Promise.resolve set_ready (Ok flow);
-                   Fun.protect
-                     ~finally:(fun () ->
-                       if !in_last > 0 then
-                         Eio.Cancel.protect (fun () ->
-                             ignore
-                               (Eio.Time.with_timeout clock 1.5 (fun () ->
-                                    while !in_last > 0 do
-                                      Eio.Condition.await_no_mutex last_done
-                                    done;
-                                    Ok ())
-                                 : (unit, [ `Timeout ]) result)))
-                     (fun () -> Eio.Promise.await released)
-               | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-               | exception e -> Eio.Promise.resolve set_ready (Error e))
-         with
+                  (match Eio_unix.Resource.fd_opt flow with
+                  | Some fd -> (
+                      try
+                        Eio_unix.Fd.use_exn "TCP_NODELAY" fd (fun fd ->
+                            Unix.setsockopt fd Unix.TCP_NODELAY true)
+                      with Unix.Unix_error _ -> ())
+                  | None -> ());
+                  Eio.Promise.resolve set_ready (Ok flow);
+                  Fun.protect
+                    ~finally:(fun () ->
+                      if !in_last > 0 then
+                        Eio.Cancel.protect (fun () ->
+                            ignore
+                              (Eio.Time.with_timeout clock 1.5 (fun () ->
+                                   while !in_last > 0 do
+                                     Eio.Condition.await_no_mutex last_done
+                                   done;
+                                   Ok ())
+                                : (unit, [ `Timeout ]) result)))
+                    (fun () -> Eio.Promise.await released)
+              | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+              | exception e -> Eio.Promise.resolve set_ready (Error e))
+        with
         | Eio.Cancel.Cancelled _ as e ->
             ignore (Eio.Promise.try_resolve set_ready (Error e) : bool);
             raise e
         | e -> ignore (Eio.Promise.try_resolve set_ready (Error e) : bool));
-        `Stop_daemon);
     match Eio.Promise.await ready with
     | Ok flow -> (flow, release, in_last, last_done)
     | Error (Eio.Cancel.Cancelled _ as e) -> raise e
@@ -603,7 +596,7 @@ let create ?tls ?certificate ?config ?on_error ?on_event ~sw ~net ~clock () =
   let tls = match tls with Some t -> t | None -> system_tls () in
   create ~tls ?certificate ?config ?on_error ?on_event
     {
-      Runner.sw;
+      Runner.tasks = Navette_eio_tasks.create sw;
       net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
       clock :> float Eio.Time.clock_ty Eio.Resource.t;
       tls = ();

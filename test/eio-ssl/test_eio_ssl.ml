@@ -145,7 +145,7 @@ let test_shutdown_write context (env : Eio_unix.Stdenv.base) =
   in
   let scope =
     {
-      R.sw;
+      R.tasks = Navette_eio_tasks.create sw;
       net = (env#net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t);
       clock = (env#clock :> float Eio.Time.clock_ty Eio.Resource.t);
       tls = Httpc_eio_ssl.openssl context;

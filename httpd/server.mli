@@ -1150,6 +1150,7 @@ module Make (R : RUNNER) : sig
     ?current_config:(unit -> config) ->
     ?on_connection:(Unix.sockaddr option -> admission) ->
     ?on_response:(request -> sent -> unit) ->
+    ?connection_scope:R.scope ->
     R.scope ->
     handler ->
     t
@@ -1217,6 +1218,8 @@ module Make (R : RUNNER) : sig
         [bytes] do not count what the program wrote. It must not block. Over
         HTTP/1.1, the end of a response may only be known with that of the next
         one, if the client had already sent the next request.
+      - [connection_scope] is for drivers: the scope of the tasks that write to
+        the connections. By default, the handlers' scope.
 
       Raises [Invalid_argument] if:
 

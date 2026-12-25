@@ -1,0 +1,98 @@
+=== the client, HTTP/1.1
+== a protected request goes on
+request: 200 late
+the switch failed
+at once: false
+== with its timeout
+request: timeout while waiting for the response (total_timeout)
+the switch failed
+at once: false
+== and those that follow
+first: 200 late
+second: 200 ok
+closed: the client is closed (the request was not sent)
+the switch failed
+at once: false
+== a client not used before
+request: 200 ok
+the switch failed
+at once: false
+== a body read piece by piece
+body: piece;piece;piece;piece;piece;
+the switch failed
+at once: false
+== a request that is not protected
+cancelled
+the switch failed
+at once: true
+== an idle connection, and a body that nobody reads
+request: 200 ok
+send: 200
+the switch failed
+at once: true
+== a switch that ends well
+request: 200 ok
+ended
+== a request made from outside the switch, which ends
+request: read: the client has ended
+after: the client is closed (the request was not sent)
+=== the client, HTTP/2
+== a protected request goes on
+request: 200 late
+the switch failed
+at once: false
+== with its timeout
+request: timeout while waiting for the response (total_timeout)
+the switch failed
+at once: false
+== and those that follow
+first: 200 late
+second: 200 ok
+closed: the client is closed (the request was not sent)
+the switch failed
+at once: false
+== a client not used before
+request: 200 ok
+the switch failed
+at once: false
+== a body read piece by piece
+body: piece;piece;piece;piece;piece;
+the switch failed
+at once: false
+== a request that is not protected
+cancelled
+the switch failed
+at once: true
+== an idle connection, and a body that nobody reads
+request: 200 ok
+send: 200
+the switch failed
+at once: true
+== a switch that ends well
+request: 200 ok
+ended
+== a request made from outside the switch, which ends
+request: read: the client has ended
+after: the client is closed (the request was not sent)
+=== the server, HTTP/1.1
+== a protected handler reads its request
+idle: 200 read
+the handler read: one;two;three
+the switch failed
+at once: false
+== a handler that is not protected
+idle: 200 read
+the handler is cancelled
+the switch failed
+at once: true
+=== the server, HTTP/2
+== a protected handler reads its request
+idle: 200 read
+the handler read: one;two;three
+the switch failed
+at once: false
+== a handler that is not protected
+idle: 200 read
+the handler is cancelled
+the switch failed
+at once: true

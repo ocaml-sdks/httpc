@@ -34,25 +34,37 @@ module Runner = struct
             undo ();
             raise e)
 
+  (* The handlers and their streams run in the program's switch, and are
+     cancelled with it. What serves them does not: a handler under
+     [Eio.Cancel.protect] may still read its request. *)
   type scope = {
-    sw : Eio.Switch.t;
+    spawn : (unit -> unit) -> unit;
+    tasks : Navette_eio_tasks.t;
     clock : float Eio.Time.clock_ty Eio.Resource.t;
   }
 
   let now () = Mtime.Span.to_float_ns (Mtime_clock.elapsed ()) *. 1e-9
   let yield = Eio.Fiber.yield
 
-  let spawn { sw; _ } f =
-    Eio.Fiber.fork_daemon ~sw (fun () ->
-        f ();
-        `Stop_daemon)
+  let handler_scope ~sw ~clock tasks =
+    let spawn f =
+      Eio.Fiber.fork_daemon ~sw (fun () ->
+          f ();
+          `Stop_daemon)
+    in
+    { spawn; tasks; clock }
 
-  let timer { sw; clock } d f =
+  let connection_scope ~clock tasks =
+    { spawn = Navette_eio_tasks.fork tasks; tasks; clock }
+
+  let spawn { spawn; _ } f = spawn f
+
+  let timer { tasks; clock; _ } d f =
     if not (Float.is_finite d) then ignore
     else
       let cancelled = ref false in
       let context = ref None in
-      Eio.Fiber.fork_daemon ~sw (fun () ->
+      Navette_eio_tasks.fork tasks (fun () ->
           (try
              Eio.Cancel.sub (fun c ->
                  context := Some c;
@@ -62,8 +74,7 @@ module Runner = struct
                      if not !cancelled then
                        Eio.Time.sleep clock (Float.max 0. d)))
            with Eio.Cancel.Cancelled _ when !cancelled -> Eio.Fiber.check ());
-          if not !cancelled then f ();
-          `Stop_daemon);
+          if not !cancelled then f ());
       fun () ->
         if not !cancelled then (
           cancelled := true;
@@ -359,9 +370,67 @@ let compress = S.compress
 
 module Io = S.Io
 
+(* Serves the connections in the background fibres. *)
+module Serving = struct
+  type t = { sw : Eio.Switch.t; tasks : Navette_eio_tasks.t }
+
+  (* A connection's handlers that run. *)
+  type handlers = { mutable running : int; ended : Eio.Condition.t }
+
+  let key : handlers Httpd.Server.Context.key = Httpd.Server.Context.key ()
+  let create sw = { sw; tasks = Navette_eio_tasks.create sw }
+
+  (* Runs a part of a handler, for a request with this context. *)
+  let counted context f =
+    match Httpd.Server.Context.find key context with
+    | None -> f ()
+    | Some h ->
+        h.running <- h.running + 1;
+        Fun.protect f ~finally:(fun () ->
+            h.running <- h.running - 1;
+            if h.running = 0 then Eio.Condition.broadcast h.ended)
+
+  (* [serve context] serves a connection until it has closed. If the server's
+     switch is cancelled, so are the handlers. Those that are protected may
+     still need the connection, which closes once they have ended. *)
+  let run t ~context serve =
+    let handlers = { running = 0; ended = Eio.Condition.create () } in
+    let context = Httpd.Server.Context.add key handlers context in
+    let finished, finish = Eio.Promise.create () in
+    let cancel_context = ref None and stopped = ref false in
+    Navette_eio_tasks.fork t.tasks (fun () ->
+        Eio.Promise.resolve finish
+          (match
+             Eio.Cancel.sub (fun c ->
+                 cancel_context := Some c;
+                 Fun.protect
+                   ~finally:(fun () -> cancel_context := None)
+                   (fun () -> serve context))
+           with
+          | () -> Ok ()
+          | exception Eio.Cancel.Cancelled _ when !stopped -> Ok ()
+          | exception e -> Error e));
+    match Eio.Promise.await finished with
+    | Ok () -> ()
+    | Error e -> raise e
+    | exception (Eio.Cancel.Cancelled _ as e) ->
+        Eio.Cancel.protect (fun () ->
+            if Eio.Switch.get_error t.sw <> None then
+              while
+                handlers.running > 0 && not (Eio.Promise.is_resolved finished)
+              do
+                Eio.Condition.await_no_mutex handlers.ended
+              done;
+            stopped := true;
+            Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_context;
+            ignore (Eio.Promise.await finished : (unit, exn) result));
+        raise e
+end
+
 type t = {
   server : S.t;
   sw : Eio.Switch.t;
+  serving : Serving.t;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
   on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   mutable stops : (int * (unit -> unit)) list;
@@ -429,17 +498,29 @@ let socket_key : Eio_unix.Fd.t Httpd.Server.Context.key =
 let socket (req : request) = Httpd.Server.Context.find socket_key req.context
 let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
 
+let counted (handler : handler) (req : request) =
+  let counted f = Serving.counted req.context f in
+  let resp = counted (fun () -> handler req) in
+  match resp.body with
+  | Upgrade f -> { resp with body = Upgrade (fun u -> counted (fun () -> f u)) }
+  | Empty | String _ | Stream _ -> resp
+
 let create ?tls ?config ?(on_error = default_on_error) ?on_refused ?refusal_page
     ?current_config ?on_connection ?on_response ?pool ~sw ~clock handler =
   if tls <> None then seed_rng ();
   let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
+  let serving = Serving.create sw in
   let server =
     S.create ?tls ?config ~on_error ?on_refused ?refusal_page ?current_config
-      ?on_connection ?on_response ?pool { Runner.sw; clock } handler
+      ?on_connection ?on_response ?pool
+      ~connection_scope:(Runner.connection_scope ~clock serving.tasks)
+      (Runner.handler_scope ~sw ~clock serving.tasks)
+      (counted handler)
   in
   {
     server;
     sw;
+    serving;
     clock;
     on_error;
     stops = [];
@@ -449,10 +530,13 @@ let create ?tls ?config ?(on_error = default_on_error) ?on_refused ?refusal_page
   }
 
 let serve_next ?next ?peer t flow =
-  S.serve ?next ?peer
-    ?context:(Option.map context_of (Eio_unix.Resource.fd_opt flow))
-    t.server
-    (Runner.of_flow ~clock:t.clock flow)
+  let context =
+    match Eio_unix.Resource.fd_opt flow with
+    | Some fd -> context_of fd
+    | None -> Httpd.Server.Context.empty
+  in
+  Serving.run t.serving ~context (fun context ->
+      S.serve ?next ?peer ~context t.server (Runner.of_flow ~clock:t.clock flow))
 
 let serve ?peer t fd = serve_next ?peer t fd
 

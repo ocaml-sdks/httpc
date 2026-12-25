@@ -58,6 +58,9 @@
     close when the switch ends, and they do not keep it from ending. To
     cancel a request, cancel the fiber that makes it.
 
+    If the switch is cancelled, a request under [Eio.Cancel.protect] goes on,
+    and its timeouts still apply. The switch ends once it has.
+
     {!close} returns before the connections are closed. With ocaml-tls, a
     background fiber then sends the TLS closing message, and a switch
     that ends right after waits up to a second for it. *)
@@ -91,7 +94,8 @@ end
 
 module Make_runner (T : TLS) : sig
   type scope = {
-    sw : Eio.Switch.t;  (** Owns the background tasks and the connections. *)
+    tasks : Navette_eio_tasks.t;
+        (** The background tasks, which own the connections. *)
     net : T.tag Eio.Net.ty Eio.Resource.t;
     clock : float Eio.Time.clock_ty Eio.Resource.t;
     tls : T.config;

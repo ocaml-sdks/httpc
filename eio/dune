@@ -1,9 +1,18 @@
+; Not for programs, but both libraries below need it.
+
+(library
+ (name navette_eio_tasks)
+ (public_name navette-eio.tasks)
+ (modules navette_eio_tasks)
+ (libraries eio))
+
 (library
  (name httpc_eio)
  (public_name navette-eio.httpc)
  (modules httpc_eio)
  (libraries
   navette-httpc
+  navette_eio_tasks
   ipaddr
   eio
   eio.unix
@@ -24,6 +33,7 @@
  (modules httpd_eio)
  (libraries
   navette-httpd
+  navette_eio_tasks
   tls
   bigstringaf
   eio

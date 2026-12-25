@@ -140,6 +140,7 @@ module Io = S.Io
 type t = {
   server : S.t;
   sw : Eio.Switch.t;
+  serving : Httpd_eio.Serving.t;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
   ssl : Ssl.context option;
   on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
@@ -235,6 +236,13 @@ let socket_key : Eio_unix.Fd.t Httpd.Server.Context.key =
 let socket (req : request) = Httpd.Server.Context.find socket_key req.context
 let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
 
+let counted (handler : handler) (req : request) =
+  let counted f = Httpd_eio.Serving.counted req.context f in
+  let resp = counted (fun () -> handler req) in
+  match resp.body with
+  | Upgrade f -> { resp with body = Upgrade (fun u -> counted (fun () -> f u)) }
+  | Empty | String _ | Stream _ -> resp
+
 let create ?context ?tls ?(config = Httpd.Server.default_config)
     ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?refusal_page
     ?current_config ?on_connection ?on_response ?pool ~sw ~clock handler =
@@ -242,15 +250,18 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     invalid_arg "Httpd_eio_ssl.create: give either ~context or ~tls, not both";
   if tls <> None then Httpd_eio.seed_rng ();
   let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
+  let serving = Httpd_eio.Serving.create sw in
   let server =
     S.create ?tls ~config ~on_error ~on_refused ?refusal_page ?current_config
       ?on_connection ?on_response ?pool
-      { Httpd_eio.Runner.sw; clock }
-      handler
+      ~connection_scope:(Httpd_eio.Runner.connection_scope ~clock serving.tasks)
+      (Httpd_eio.Runner.handler_scope ~sw ~clock serving.tasks)
+      (counted handler)
   in
   {
     server;
     sw;
+    serving;
     clock;
     ssl = context;
     on_error;
@@ -393,14 +404,12 @@ let secured ~fd flow = secured_opt ~fd flow
 let shutdown_flow flow =
   try Eio.Flow.shutdown flow `All with _ -> drain_errors ()
 
-let serve_openssl ?next ?peer t ctx socket =
+let serve_openssl ?next ?peer ~context t ctx socket =
   let stream =
     (socket :> Eio_unix.Net.stream_socket_ty Eio.Net.stream_socket)
   in
   let tcp = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
-  S.accept ?next ?peer
-    ~context:(context_of (Eio_unix.Net.fd stream))
-    t.server
+  S.accept ?next ?peer ~context t.server
     ~close:(fun () -> shutdown_flow tcp)
     (fun place ->
       let header_timeout = (config t).header_timeout in
@@ -489,13 +498,17 @@ let serve_openssl ?next ?peer t ctx socket =
                 S.serve_tls ~started ?peer ~place t.server ~protocol sock))
 
 let serve_next ?next ?peer t socket =
-  match t.ssl with
-  | Some ctx -> serve_openssl ?next ?peer t ctx socket
-  | None ->
-      S.serve ?next ?peer
-        ?context:(Option.map context_of (Eio_unix.Resource.fd_opt socket))
-        t.server
-        (Httpd_eio.Runner.of_flow ~clock:t.clock socket)
+  let context =
+    match Eio_unix.Resource.fd_opt socket with
+    | Some fd -> context_of fd
+    | None -> Httpd.Server.Context.empty
+  in
+  Httpd_eio.Serving.run t.serving ~context (fun context ->
+      match t.ssl with
+      | Some ctx -> serve_openssl ?next ?peer ~context t ctx socket
+      | None ->
+          S.serve ?next ?peer ~context t.server
+            (Httpd_eio.Runner.of_flow ~clock:t.clock socket))
 
 let serve ?peer t socket = serve_next ?peer t socket
 

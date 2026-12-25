@@ -246,6 +246,7 @@ type phase = [ `Prepare | `Queue | `Connect | `Response | `Body ]
 type limit =
   [ `Queue_timeout
   | `Connect_timeout
+  | `Start_timeout
   | `Attempt_timeout
   | `Response_timeout
   | `Headers_timeout
@@ -352,6 +353,7 @@ let error_to_string e =
           match limit with
           | `Queue_timeout -> "queue_timeout"
           | `Connect_timeout -> "connect_timeout"
+          | `Start_timeout -> "start_timeout"
           | `Attempt_timeout -> "attempt_timeout"
           | `Response_timeout -> "response_timeout"
           | `Headers_timeout -> "headers_timeout"
@@ -431,6 +433,7 @@ module type S = sig
 
   val request :
     t ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -447,6 +450,7 @@ module type S = sig
 
   val with_response :
     t ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -463,6 +467,7 @@ module type S = sig
 
   val send :
     t ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -494,6 +499,7 @@ module type S = sig
 
   val upgrade :
     t ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -3121,14 +3127,17 @@ module Make (R : RUNNER) = struct
               | _ -> false)
             req.headers)
 
-  (* Both limits run from the call, including any wait for a connection
-     and a second attempt. Only the body's limit survives the headers. *)
+  (* The limits on the headers and on the body run from the call, including
+     any wait for a connection and a second attempt. Only the body's limit
+     survives the headers. *)
   type request_deadlines = {
     head_at : (float * limit) option;
     body_at : float option;
+    mutable start_left : float;
+        (* of [start_timeout]: it only counts the waits for a connection *)
   }
 
-  let deadlines ~headers_timeout ~total_timeout =
+  let deadlines ~start_timeout ~headers_timeout ~total_timeout =
     let check name = function
       (* A date in place of a duration would be no limit at all. *)
       | Some d when Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9)
@@ -3139,10 +3148,13 @@ module Make (R : RUNNER) = struct
       | Some d when Float.is_finite d -> Some d
       | _ -> None
     in
+    let start_left =
+      Option.value (check "start_timeout" start_timeout) ~default:infinity
+    in
     let head = check "headers_timeout" headers_timeout in
     let body = check "total_timeout" total_timeout in
     match (head, body) with
-    | None, None -> { head_at = None; body_at = None }
+    | None, None -> { head_at = None; body_at = None; start_left }
     | _ ->
         let now = R.now () in
         let body_at = Option.map (( +. ) now) body in
@@ -3153,7 +3165,7 @@ module Make (R : RUNNER) = struct
           | Some d, _ -> Some (now +. d, `Headers_timeout)
           | None, Some at -> Some (at, `Total_timeout)
         in
-        { head_at; body_at }
+        { head_at; body_at; start_left }
 
   let perform t h conn ?attempt_timeout ~response_timeout ~read_timeout
       ~deadlines ~gzip ~upgrade ~release (u : Url.t) (req : request) =
@@ -3617,11 +3629,12 @@ module Make (R : RUNNER) = struct
     in
     if connecting then `Connect else `Queue
 
-  let rec send_ ~upgrade t ?attempt_timeout ?headers_timeout ?response_timeout
-      ?read_timeout ?total_timeout ?idempotent ?decompress (req : request) =
+  let rec send_ ~upgrade t ?start_timeout ?attempt_timeout ?headers_timeout
+      ?response_timeout ?read_timeout ?total_timeout ?idempotent ?decompress
+      (req : request) =
     let release = release_once t req.body in
     let deadlines =
-      try deadlines ~headers_timeout ~total_timeout
+      try deadlines ~start_timeout ~headers_timeout ~total_timeout
       with e ->
         release ();
         raise e
@@ -3770,12 +3783,15 @@ module Make (R : RUNNER) = struct
                            reason = `Connect (msg ^ ", a moment ago");
                          })
                 | _ -> (
-                    (* Until the request's own deadline: [queue_timeout] is
-                       in [queue_clocks]. *)
+                    (* Until one of the request's own limits: [queue_timeout]
+                       is in [queue_clocks]. *)
+                    let since = R.now ()
+                    and start_left = deadlines.start_left in
                     let left, limit =
                       match deadlines.head_at with
-                      | Some (at, limit) -> (at -. R.now (), limit)
-                      | None -> (infinity, `Headers_timeout)
+                      | Some (at, limit) when at -. since <= start_left ->
+                          (at -. since, limit)
+                      | _ -> (start_left, `Start_timeout)
                     in
                     let not_placed phase =
                       {
@@ -3802,7 +3818,9 @@ module Make (R : RUNNER) = struct
                             let stop_timers () =
                               !cancel_timer ();
                               stop_queue_clock w;
-                              queue_left := w.queue_left
+                              queue_left := w.queue_left;
+                              deadlines.start_left <-
+                                Float.max 0. (start_left -. (R.now () -. since))
                             in
                             w.give <-
                               (fun v ->
@@ -3895,31 +3913,32 @@ module Make (R : RUNNER) = struct
                                    reason;
                                  }))))))
 
-  let send t ?attempt_timeout ?headers_timeout ?response_timeout ?read_timeout
-      ?total_timeout ?idempotent ?decompress ?(headers = []) ?(body = Empty)
-      meth url =
-    send_ ~upgrade:None t ?attempt_timeout ?headers_timeout ?response_timeout
-      ?read_timeout ?total_timeout ?idempotent ?decompress
+  let send t ?start_timeout ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?total_timeout ?idempotent ?decompress ?(headers = [])
+      ?(body = Empty) meth url =
+    send_ ~upgrade:None t ?start_timeout ?attempt_timeout ?headers_timeout
+      ?response_timeout ?read_timeout ?total_timeout ?idempotent ?decompress
       { meth; url; headers; body }
 
-  let with_response t ?attempt_timeout ?headers_timeout ?response_timeout
-      ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body meth
-      url f =
+  let with_response t ?start_timeout ?attempt_timeout ?headers_timeout
+      ?response_timeout ?read_timeout ?total_timeout ?idempotent ?decompress
+      ?headers ?body meth url f =
     let* r =
-      send t ?attempt_timeout ?headers_timeout ?response_timeout ?read_timeout
-        ?total_timeout ?idempotent ?decompress ?headers ?body meth url
+      send t ?start_timeout ?attempt_timeout ?headers_timeout ?response_timeout
+        ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body meth
+        url
     in
     match r with
     | Error e -> return (Error e)
     | Ok resp ->
         R.protect (fun () -> f resp) ~finally:(fun () -> Body.release resp.body)
 
-  let request t ?attempt_timeout ?headers_timeout ?response_timeout
-      ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body ?max
-      meth url =
-    with_response t ?attempt_timeout ?headers_timeout ?response_timeout
-      ?read_timeout ?total_timeout ?idempotent ?decompress ?headers ?body meth
-      url (fun (resp : response) ->
+  let request t ?start_timeout ?attempt_timeout ?headers_timeout
+      ?response_timeout ?read_timeout ?total_timeout ?idempotent ?decompress
+      ?headers ?body ?max meth url =
+    with_response t ?start_timeout ?attempt_timeout ?headers_timeout
+      ?response_timeout ?read_timeout ?total_timeout ?idempotent ?decompress
+      ?headers ?body meth url (fun (resp : response) ->
         let* body = Body.to_string ?max resp.body in
         return
           (Result.map
@@ -4051,8 +4070,8 @@ module Make (R : RUNNER) = struct
       "https://" ^ String.sub url 6 (String.length url - 6)
     else url
 
-  let upgrade t ?attempt_timeout ?headers_timeout ?response_timeout
-      ?read_timeout ?(headers = []) ~protocol meth url =
+  let upgrade t ?start_timeout ?attempt_timeout ?headers_timeout
+      ?response_timeout ?read_timeout ?(headers = []) ~protocol meth url =
     if not (Syntax.is_token protocol) then
       return
         (Error
@@ -4063,8 +4082,8 @@ module Make (R : RUNNER) = struct
            })
     else
       let* r =
-        send_ ~upgrade:(Some protocol) t ?attempt_timeout ?headers_timeout
-          ?response_timeout ?read_timeout ~decompress:false
+        send_ ~upgrade:(Some protocol) t ?start_timeout ?attempt_timeout
+          ?headers_timeout ?response_timeout ?read_timeout ~decompress:false
           { meth; url = http_url url; headers; body = Empty }
       in
       match r with

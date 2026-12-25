@@ -740,6 +740,36 @@ not a URL: not an http or https URL (the request was not sent); released: 1
 client closed: the client is closed (the request was not sent); released: 1
 in the queue: timeout while waiting for a connection (headers_timeout) (the request was not sent); released: 1
 cancelled in the queue: Dune__exe__Vrun.Cancelled; released: 1
+== HTTP/1.1: start_timeout
+a host that does not answer: timeout while connecting (start_timeout) (the request was not sent) [sent = false], after 1s
+headers_timeout first: timeout while connecting (headers_timeout) (the request was not sent) [sent = false], after 1s
+no wait, no connection: timeout while waiting for a connection (start_timeout) (the request was not sent) [sent = false], after 0s
+connections opened: 1, open: 0
+== HTTP/2: start_timeout
+a host that does not answer: timeout while connecting (start_timeout) (the request was not sent) [sent = false], after 1s
+headers_timeout first: timeout while connecting (headers_timeout) (the request was not sent) [sent = false], after 1s
+no wait, no connection: timeout while waiting for a connection (start_timeout) (the request was not sent) [sent = false], after 0s
+connections opened: 1, open: 0
+== start_timeout: a long upload, a busy connection
+an upload of 6s: 200, after 6s
+no wait, a connection ready: 200, after 0s
+a busy connection: timeout while waiting for a connection (start_timeout) (the request was not sent) [sent = false], after 1s
+no wait, a busy connection: timeout while waiting for a connection (start_timeout) (the request was not sent) [sent = false], after 0s
+200 ok (at 15s)
+connections opened: 1, open: 1, requests: 3, reused: 2
+== start_timeout: the waits of both attempts count, not the first's answer
+200 ok (at 0.6s)
+two attempts: timeout while connecting (start_timeout) [sent = true], after 2s
+connections opened: 2, open: 1, failures: 1, requests: 2, reused: 1, sent again: 1
+== start_timeout: -1
+Invalid_argument: Httpc.Client: start_timeout must be a duration in seconds, non-negative and < 1e9
+connections opened: 0, open: 0
+== start_timeout: nan
+Invalid_argument: Httpc.Client: start_timeout must be a duration in seconds, non-negative and < 1e9
+connections opened: 0, open: 0
+== start_timeout: 1.8e+09
+Invalid_argument: Httpc.Client: start_timeout must be a duration in seconds, non-negative and < 1e9
+connections opened: 0, open: 0
 == close lets the requests that wait for a connection finish
 third: closed, sent: false, may go again: false
 first: 200 conn 1 (at 1s)

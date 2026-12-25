@@ -306,6 +306,7 @@ module Make (C : Httpc.Client.S) : sig
     ?query:(string * string) list ->
     ?headers:(string * string) list ->
     ?body:body ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -358,6 +359,7 @@ module Make (C : Httpc.Client.S) : sig
     ?query:(string * string) list ->
     ?headers:(string * string) list ->
     ?body:body ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -380,8 +382,9 @@ module Make (C : Httpc.Client.S) : sig
       [headers_timeout] limits the time, in seconds, until the headers of the
       final response arrive. It covers [prepare], waiting for a connection,
       opening it, retries and redirects. [total_timeout] limits the total time,
-      including the reading of the body. [attempt_timeout], [response_timeout]
-      and [read_timeout] limit each attempt, as in
+      including the reading of the body. [start_timeout],
+      [attempt_timeout], [response_timeout] and [read_timeout] limit each
+      attempt, as in
       {!Httpc.Client.S.with_response}. For a response that may stay quiet for
       long, such as server-sent events, pass a larger [read_timeout] than the
       client's, or [infinity]. [idempotent] says whether the request
@@ -394,6 +397,7 @@ module Make (C : Httpc.Client.S) : sig
     ?query:(string * string) list ->
     ?headers:(string * string) list ->
     ?body:body ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -412,6 +416,7 @@ module Make (C : Httpc.Client.S) : sig
     t ->
     ?query:(string * string) list ->
     ?headers:(string * string) list ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->

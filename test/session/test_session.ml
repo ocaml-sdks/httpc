@@ -2136,8 +2136,8 @@ let () =
           ~config:{ C.default_config with cleartext = C.Cleartext_anywhere }
           ()
       in
-      let one label ?session_limit ?slow ?attempt_timeout ?headers_timeout
-          ?total_timeout () =
+      let one label ?session_limit ?slow ?start_timeout ?attempt_timeout
+          ?headers_timeout ?total_timeout () =
         let prepare =
           Option.map
             (fun d r ->
@@ -2147,8 +2147,8 @@ let () =
         in
         let s = Session.create ?headers_timeout:session_limit ?prepare client in
         let* r =
-          Session.request s ?attempt_timeout ?headers_timeout ?total_timeout
-            `GET "http://api.test/"
+          Session.request s ?start_timeout ?attempt_timeout ?headers_timeout
+            ?total_timeout `GET "http://api.test/"
         in
         Printf.printf "%s: %s\n%!" label
           (match r with
@@ -2168,5 +2168,7 @@ let () =
       let* () = one "the session's" ~session_limit:1. ~total_timeout:2. () in
       let* () = one "attempt first" ~attempt_timeout:1. ~total_timeout:2. () in
       let* () = one "total, slow prepare" ~slow:5. ~total_timeout:1. () in
+      (Vrun.hosts := fun _ -> Vrun.Hang);
+      let* () = one "start" ~slow:5. ~start_timeout:1. () in
       Client.close client;
       return ())

@@ -887,26 +887,26 @@ module Make (C : Httpc.Client.S) = struct
     ('a outcome, Httpc.Client.error) result C.io
 
   (* The response is freed once it is handled. *)
-  let scoped t ?attempt_timeout ?response_timeout ?read_timeout ?decompress () :
-      _ exchange =
+  let scoped t ?start_timeout ?attempt_timeout ?response_timeout ?read_timeout
+      ?decompress () : _ exchange =
    fun ~headers_timeout ~total_timeout ~idempotent ~headers ~body meth url
        handle ->
-    C.with_response t.client ?attempt_timeout ?headers_timeout ?response_timeout
-      ?read_timeout ?total_timeout ~idempotent ?decompress ~headers ~body meth
-      url (fun resp ->
+    C.with_response t.client ?start_timeout ?attempt_timeout ?headers_timeout
+      ?response_timeout ?read_timeout ?total_timeout ~idempotent ?decompress
+      ~headers ~body meth url (fun resp ->
         let* outcome = handle resp in
         return (Ok outcome))
 
   (* The final response goes to the caller, who frees it. The others are
      aborted. *)
-  let handed_over t ?attempt_timeout ?response_timeout ?read_timeout ?decompress
-      () : _ exchange =
+  let handed_over t ?start_timeout ?attempt_timeout ?response_timeout
+      ?read_timeout ?decompress () : _ exchange =
    fun ~headers_timeout ~total_timeout ~idempotent ~headers ~body meth url
        handle ->
     let* r =
-      C.send t.client ?attempt_timeout ?headers_timeout ?response_timeout
-        ?read_timeout ?total_timeout ~idempotent ?decompress ~headers ~body meth
-        url
+      C.send t.client ?start_timeout ?attempt_timeout ?headers_timeout
+        ?response_timeout ?read_timeout ?total_timeout ~idempotent ?decompress
+        ~headers ~body meth url
     in
     match r with
     | Error e -> return (Error e)
@@ -1008,28 +1008,29 @@ module Make (C : Httpc.Client.S) = struct
           ~meth ~url:initial_url ~headers:initial_headers ~body:initial_body
 
   let with_response t ?(query = []) ?(headers = []) ?(body = Empty)
-      ?attempt_timeout ?headers_timeout ?response_timeout ?read_timeout
-      ?total_timeout ?idempotent ?decompress meth target f =
+      ?start_timeout ?attempt_timeout ?headers_timeout ?response_timeout
+      ?read_timeout ?total_timeout ?idempotent ?decompress meth target f =
     releasing t body @@ fun ~release body ->
     let setup =
       setup_call t ~query ~headers ~body ~headers_timeout ~total_timeout ~target
     in
     run t ?idempotent ~release
       ~exchange:
-        (scoped t ?attempt_timeout ?response_timeout ?read_timeout ?decompress
-           ()) meth setup (fun ~described:_ ~pre:_ ~prepared:_ resp -> f resp)
+        (scoped t ?start_timeout ?attempt_timeout ?response_timeout
+           ?read_timeout ?decompress ()) meth setup
+      (fun ~described:_ ~pre:_ ~prepared:_ resp -> f resp)
 
-  let send t ?(query = []) ?(headers = []) ?(body = Empty) ?attempt_timeout
-      ?headers_timeout ?response_timeout ?read_timeout ?total_timeout
-      ?idempotent ?decompress meth target =
+  let send t ?(query = []) ?(headers = []) ?(body = Empty) ?start_timeout
+      ?attempt_timeout ?headers_timeout ?response_timeout ?read_timeout
+      ?total_timeout ?idempotent ?decompress meth target =
     releasing t body @@ fun ~release body ->
     let setup =
       setup_call t ~query ~headers ~body ~headers_timeout ~total_timeout ~target
     in
     run t ?idempotent ~release
       ~exchange:
-        (handed_over t ?attempt_timeout ?response_timeout ?read_timeout
-           ?decompress ()) meth setup
+        (handed_over t ?start_timeout ?attempt_timeout ?response_timeout
+           ?read_timeout ?decompress ()) meth setup
       (fun ~described:_ ~pre:_ ~prepared:_ resp -> return (Ok resp))
 
   let buffered ?max (resp : response) =
@@ -1058,9 +1059,9 @@ module Make (C : Httpc.Client.S) = struct
 
   (* Reuse the same setup so the cache lookup and any preparation count
      towards the call's original time budget. *)
-  let request t ?(query = []) ?(headers = []) ?(body = Empty) ?attempt_timeout
-      ?headers_timeout ?response_timeout ?read_timeout ?total_timeout
-      ?idempotent ?decompress ?max meth target =
+  let request t ?(query = []) ?(headers = []) ?(body = Empty) ?start_timeout
+      ?attempt_timeout ?headers_timeout ?response_timeout ?read_timeout
+      ?total_timeout ?idempotent ?decompress ?max meth target =
     releasing t body @@ fun ~release body ->
     let setup =
       setup_call t ~query ~headers ~body ~headers_timeout ~total_timeout ~target
@@ -1077,8 +1078,8 @@ module Make (C : Httpc.Client.S) = struct
         | None ->
             run t ?idempotent ~release
               ~exchange:
-                (scoped t ?attempt_timeout ?response_timeout ?read_timeout
-                   ?decompress ()) meth setup
+                (scoped t ?start_timeout ?attempt_timeout ?response_timeout
+                   ?read_timeout ?decompress ()) meth setup
               (fun ~described:_ ~pre:_ ~prepared:_ resp -> buffered ?max resp)
         | Some cache -> (
             (* Resolve [`Bearer_provider] before computing [Cache.key] so users
@@ -1159,8 +1160,8 @@ module Make (C : Httpc.Client.S) = struct
                 run t ?idempotent
                   ~conditional:{ for_cookie; for_auth; validators } ~release
                   ~exchange:
-                    (scoped t ?attempt_timeout ?response_timeout ?read_timeout
-                       ?decompress ()) meth setup
+                    (scoped t ?start_timeout ?attempt_timeout ?response_timeout
+                       ?read_timeout ?decompress ()) meth setup
                   (fun ~described ~pre ~prepared resp ->
                     match entry with
                     | Some e when resp.status = 304 && described ->
@@ -1209,8 +1210,8 @@ module Make (C : Httpc.Client.S) = struct
     | _, Some rest -> "https://" ^ rest
     | None, None -> url
 
-  let upgrade t ?(query = []) ?(headers = []) ?attempt_timeout ?headers_timeout
-      ?response_timeout ?read_timeout ~protocol meth target =
+  let upgrade t ?(query = []) ?(headers = []) ?start_timeout ?attempt_timeout
+      ?headers_timeout ?response_timeout ?read_timeout ~protocol meth target =
     match
       setup_call t ~query ~headers ~body:Empty ~headers_timeout
         ~total_timeout:None ~target:(http_url target)
@@ -1234,9 +1235,9 @@ module Make (C : Httpc.Client.S) = struct
         | _, Some d when d <= 0. -> return (timeout ())
         | `Ok (_, (prepared : request), _), headers_timeout ->
             let* r =
-              C.upgrade t.client ?attempt_timeout ?headers_timeout
-                ?response_timeout ?read_timeout ~headers:prepared.headers
-                ~protocol prepared.meth prepared.url
+              C.upgrade t.client ?start_timeout ?attempt_timeout
+                ?headers_timeout ?response_timeout ?read_timeout
+                ~headers:prepared.headers ~protocol prepared.meth prepared.url
             in
             let received status headers =
               store_cookies t ~url:prepared.url headers;

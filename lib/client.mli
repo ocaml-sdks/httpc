@@ -47,16 +47,16 @@
       which limits the total.
     - Reading the body: [read_timeout], for each wait for more bytes.
 
-    Two limits cover several steps, from the call: a request's
-    [headers_timeout] ends when the response's headers arrive, and its
-    [total_timeout] also covers reading the body. A [`Timeout] error says what
-    the request was doing when its time ran out ({!type-phase}), and which limit
-    that was ({!type-limit}).
+    Three limits cover several steps, from the call: a request's [start_timeout]
+    ends when it has a connection, its [headers_timeout] ends when the
+    response's headers arrive, and its [total_timeout] also covers reading the
+    body. A [`Timeout] error says what the request was doing when its time ran
+    out ({!type-phase}), and which limit that was ({!type-limit}).
 
-    [attempt_timeout], [headers_timeout] and [total_timeout] are arguments of
-    the request (see {!S.with_response}). The others are fields of {!config}. A
-    request is cancelled the way its driver cancels things: with [Lwt.cancel]
-    for Lwt, by cancelling its fiber for Eio, and with
+    [start_timeout], [attempt_timeout], [headers_timeout] and [total_timeout]
+    are arguments of the request (see {!S.with_response}). The others are fields
+    of {!config}. A request is cancelled the way its driver cancels things: with
+    [Lwt.cancel] for Lwt, by cancelling its fiber for Eio, and with
     [Httpc_async.with_interrupt] for Async. A request waiting for a connection
     then leaves the queue. A request in progress ends, which closes an HTTP/1.1
     connection, and resets only its own stream on an HTTP/2 connection.
@@ -616,6 +616,7 @@ type phase =
 type limit =
   [ `Queue_timeout  (** [queue_timeout], of {!config}. *)
   | `Connect_timeout  (** [connect_timeout], of {!config}. *)
+  | `Start_timeout  (** The request's [start_timeout]. *)
   | `Attempt_timeout  (** The request's [attempt_timeout]. *)
   | `Response_timeout
     (** [response_timeout], the request's or the one of {!config}. *)
@@ -966,6 +967,7 @@ module type S = sig
 
   val request :
     t ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -990,6 +992,7 @@ module type S = sig
 
   val with_response :
     t ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -1026,6 +1029,13 @@ module type S = sig
       unread closes an HTTP/1.1 connection, and resets the request's
       stream on an HTTP/2 connection.
 
+      [start_timeout] limits the time, in seconds, that the request may wait for
+      a connection, including the time to open one. It does not cover sending
+      the request: unlike [headers_timeout], it suits a long upload. If the
+      client sends the request again, the wait for another connection counts
+      too. When it runs out, [sent] is [false], unless the request had been sent
+      before. With [0.], the request only takes a connection that is ready.
+
       [attempt_timeout] limits the whole wait, in seconds, from the moment the
       request gets a connection to the end of its response's headers.
       [response_timeout] and [read_timeout] replace the configuration's for this
@@ -1035,8 +1045,9 @@ module type S = sig
       response's headers arrive, including the wait for a connection, its
       opening and any second attempt. [total_timeout] also covers reading the
       body. The first limit reached ends the request with [`Timeout]. Raises
-      [Invalid_argument] if [headers_timeout] or [total_timeout] is negative,
-      [nan], or finite and [1e9] or more: they are durations, not dates.
+      [Invalid_argument] if [start_timeout], [headers_timeout] or
+      [total_timeout] is negative, [nan], or finite and [1e9] or more: they are
+      durations, not dates.
 
       [idempotent] says whether the request may be sent twice. By default it is
       [true] for GET, HEAD, PUT, DELETE, OPTIONS and TRACE. A request that
@@ -1054,6 +1065,7 @@ module type S = sig
 
   val send :
     t ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->
@@ -1135,6 +1147,7 @@ module type S = sig
 
   val upgrade :
     t ->
+    ?start_timeout:float ->
     ?attempt_timeout:float ->
     ?headers_timeout:float ->
     ?response_timeout:float ->

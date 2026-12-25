@@ -3643,6 +3643,88 @@ let () =
   run "cancelled in the queue" ~before:busy ~cancel_after:1.
     (answers ~after:9. ())
 
+(* [start_timeout]: the waits for a connection, and nothing else. *)
+let () =
+  let url = "http://example.test/" in
+  let config = { C.default_config with max_connections = 1 } in
+  let show client ?headers_timeout ?body start_timeout label =
+    let from = Vrun.now () in
+    let* r =
+      Client.request client ~start_timeout ?headers_timeout ?body
+        ~idempotent:true `POST url
+    in
+    print "%s: %s, after %gs" label
+      (match r with
+      | Ok r -> string_of_int r.status
+      | Error e -> Printf.sprintf "%s [sent = %b]" (C.error_to_string e) e.sent)
+      (Float.round ((Vrun.now () -. from) *. 1000.) /. 1000.);
+    Vrun.return ()
+  in
+  List.iter
+    (fun (name, config) ->
+      test (name ^ ": start_timeout") ~config (fun client ->
+          (Vrun.hosts := fun _ -> Vrun.Hang);
+          let* () = show client 1. "a host that does not answer" in
+          let* () =
+            show client 2. ~headers_timeout:1. "headers_timeout first"
+          in
+          let* () = show client 0. "no wait, no connection" in
+          Client.close client;
+          Vrun.return ()))
+    [ ("HTTP/1.1", config); ("HTTP/2", h2_only) ];
+  test "start_timeout: a long upload, a busy connection" ~config (fun client ->
+      let delay = ref 0. in
+      (* The answer comes once the whole body is there. *)
+      serve (fun _ _ reqd ->
+          let body = H.Reqd.request_body reqd in
+          let rec read () =
+            H.Body.Reader.schedule_read body
+              ~on_eof:(fun () ->
+                Vrun.after !delay (fun () -> respond reqd `OK "ok"))
+              ~on_read:(fun _ ~off:_ ~len:_ -> read ())
+          in
+          read ());
+      let left = ref 3 in
+      let next () =
+        if !left = 0 then Vrun.return None
+        else (
+          decr left;
+          let* () = wait_for 2. in
+          Vrun.return (Some "piece"))
+      in
+      let* () = show client 1. ~body:(Client.stream next) "an upload of 6s" in
+      let* () = show client 0. "no wait, a connection ready" in
+      delay := 9.;
+      Vrun.spawn () (fun () -> fetch client url);
+      let* () = wait_for 0.1 in
+      let* () = show client 1. "a busy connection" in
+      let* () = show client 0. "no wait, a busy connection" in
+      wait_for 10.);
+  test "start_timeout: the waits of both attempts count, not the first's answer"
+    ~config (fun client ->
+      let requests = ref 0 in
+      serve (fun _ _ reqd ->
+          incr requests;
+          if !requests = 1 then Vrun.after 0.6 (fun () -> respond reqd `OK "ok"));
+      Vrun.spawn () (fun () -> fetch client url);
+      let* () = wait_for 0. in
+      (* It waits 0.6 s for the connection, which fails 1 s later. Then
+         0.4 s are left for the next one, which never opens. *)
+      Vrun.after 0.7 (fun () -> Vrun.hosts := fun _ -> Vrun.Hang);
+      Vrun.after 1.6 (fun () ->
+          let s = the_socket () in
+          Vrun.break s;
+          Vrun.resets := [ s.server ]);
+      show client 1. "two attempts");
+  List.iter
+    (fun d ->
+      test (Printf.sprintf "start_timeout: %g" d) (fun client ->
+          (match Client.request client ~start_timeout:d `GET url with
+          | exception Invalid_argument m -> print "Invalid_argument: %s" m
+          | _ -> print "accepted");
+          Vrun.return ()))
+    [ -1.; Float.nan; 1.8e9 ]
+
 let () =
   test "close lets the requests that wait for a connection finish"
     ~config:{ C.default_config with max_connections = 1 } (fun client ->

@@ -259,6 +259,7 @@ module Client : sig
 
     val connect :
       C.t ->
+      ?start_timeout:float ->
       ?attempt_timeout:float ->
       ?headers_timeout:float ->
       ?response_timeout:float ->
@@ -283,8 +284,8 @@ module Client : sig
 
         The optional arguments are:
 
-        - [attempt_timeout], [headers_timeout], [response_timeout] and
-          [read_timeout]: limits for the opening, as in {!C.upgrade}.
+        - [start_timeout], [attempt_timeout], [headers_timeout],
+          [response_timeout] and [read_timeout]: limits for the opening, as in {!C.upgrade}.
           [headers_timeout] is the one that covers it all, from the call: the
           wait for a connection, its opening and the handshake;
         - [headers]: headers to add to the request;

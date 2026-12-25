@@ -761,12 +761,13 @@ module Client = struct
               in
               C.Io.return (Ok (`Connected ws)))
 
-    let connect client ?attempt_timeout ?headers_timeout ?response_timeout
-        ?read_timeout ?headers ?protocols ?config ?on_pong ?rng url =
+    let connect client ?start_timeout ?attempt_timeout ?headers_timeout
+        ?response_timeout ?read_timeout ?headers ?protocols ?config ?on_pong
+        ?rng url =
       connect_with ?headers ?protocols ?config ?on_pong ?rng
         (fun ~headers ~protocol ->
-          C.upgrade client ?attempt_timeout ?headers_timeout ?response_timeout
-            ?read_timeout ~headers ~protocol `GET url)
+          C.upgrade client ?start_timeout ?attempt_timeout ?headers_timeout
+            ?response_timeout ?read_timeout ~headers ~protocol `GET url)
 
     let protocol = Core.protocol
     let headers = Core.headers

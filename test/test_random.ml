@@ -870,7 +870,7 @@ let run_seed seed =
     let next =
       match (state, e.what) with
       | `Opening, `Connected _ -> `Open
-      | `Opening, `Connect_failed _ ->
+      | `Opening, (`Connect_failed _ | `Connect_timeout _) ->
           incr failed;
           `Over
       | (`Opening | `Open), `Closed _ -> `Over

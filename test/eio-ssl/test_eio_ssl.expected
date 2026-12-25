@@ -84,7 +84,7 @@ the proxy got: "GET http://127.0.0.1:<port>/plain HTTP/1.1\r\nHost: 127.0.0.1:<p
 the proxy got: a loopback address
 the proxy got: a loopback address
 == a server that never answers the handshake
-connect failed: time...
+timeout while connecting (the request was not sent)
 the server saw the connection close: true
 == client certificates
 HTTP/1.1, TLS 1.3, the right one:

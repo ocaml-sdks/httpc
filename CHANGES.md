@@ -19,7 +19,8 @@ extend them.
   for a body that is not read (`Body.set_idle_timeout`), for the time
   until the response's headers (`?headers_timeout`) and for a whole
   request (`?total_timeout`). The error says what the request was doing when
-  its time ran out. Requests can be cancelled.
+  its time ran out, and the `` `Connect_timeout `` event what a
+  connection was doing. Requests can be cancelled.
 - `request` returns the whole response. `with_response` gives the
   response to a function, and frees the connection when the function
   returns, even if the body was not read. Its result is the function's.

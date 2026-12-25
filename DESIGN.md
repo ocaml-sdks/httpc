@@ -290,7 +290,8 @@ can take gets it, and the order holds among the others.
 
 A host that does not answer costs each request `connect_timeout` (20 s),
 and a runner's retries as much again. With `fail_fast`, the requests
-that come after a failed connection fail at once with its error, for
+that come after a failed connection fail at once with `` `Connect `` and
+its reason (a timeout too: their own time did not run out), for
 that many seconds or until a connection to the host opens. It is off by
 default, since a runner then spends its retries within that time: it
 suits a runner that waits longer between them.
@@ -310,7 +311,7 @@ its limit:
   request stops while a connection opens for it, so that each limit
   counts its own time;
 - `connect_timeout` (20 s), for a new connection's TCP and TLS, and a
-  proxy's tunnel;
+  proxy's tunnel. The event says which of them it was in;
 - `response_timeout` (60 s), for the time without progress until the
   response's head: it starts again each time a piece of the request's
   body is written, so that a long upload is not cut, but one that the
@@ -544,8 +545,8 @@ taken as 10, as grpc-go's clients do; gcloud has no floor.
 
 **Events.** `stats` counts what happens to the connections; `on_event`
 tells it as it happens, for logs, metrics and checks, as gcloud's channels
-do. Each connection has a number and ends with one `` `Connect_failed `` or
-one `` `Closed ``, however it ends, and nothing comes after: the random test
+do. Each connection has a number and ends with one `` `Connect_failed ``,
+`` `Connect_timeout `` or `` `Closed ``, however it ends, and nothing comes after: the random test
 checks that. The function is called from inside the client, in the middle
 of its changes, rather than from a task of its own, which would tell things
 late and out of step with the requests' results; so it must not use the

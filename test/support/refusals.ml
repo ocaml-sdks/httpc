@@ -214,7 +214,10 @@ let cases () =
    between TLS libraries and versions: any other error shows as its kind. *)
 let outcome = function
   | Ok status -> string_of_int status
-  | Error { Httpc.Client.reason = `Connect _; sent = false; _ } -> "refused"
+  | Error
+      { Httpc.Client.reason = `Connect _ | `Timeout `Connect; sent = false; _ }
+    ->
+      "refused"
   | Error (e : Httpc.Client.error) ->
       Printf.sprintf "failed otherwise (sent: %b): %s" e.sent
         (let m = Httpc.Client.error_to_string e in

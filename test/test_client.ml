@@ -4075,6 +4075,13 @@ let events name ?(tls = C.Runner_tls) ?(config = C.default_config) f =
       | `Connected `Http1 -> "connected, HTTP/1.1"
       | `Connected `Http2 -> "connected, HTTP/2"
       | `Connect_failed m -> "failed to connect: " ^ m
+      | `Connect_timeout { after; phase } ->
+          Printf.sprintf "no connection in %gs, phase: %s" after
+            (match phase with
+            | `Tcp -> "TCP"
+            | `Proxy -> "proxy"
+            | `Tls -> "TLS"
+            | `Http2 -> "HTTP/2")
       | `Goaway { last_stream; code; debug } ->
           Printf.sprintf "GOAWAY, last stream %d, code %d, %d bytes: %S"
             last_stream code (String.length debug)
@@ -4267,6 +4274,49 @@ let () =
          fun (host, _) -> if host = "slow.test" then Hang else Refuse);
       let* () = fetch ~label:"  " client "http://example.test/" in
       fetch ~label:"  " client "http://slow.test/")
+
+(* What a connection was doing when [connect_timeout] passed. *)
+let () =
+  let ocaml_tls = C.Ocaml_tls (fun ?ip:_ ~host:_ _ -> Ok None) in
+  let timeout name ?tls ?(config = C.default_config) hosts url =
+    events ("connect_timeout, " ^ name) ?tls
+      ~config:{ config with connect_timeout = 5. } (fun client ->
+        hosts ();
+        fetch ~label:"  " client url)
+  in
+  let hang () = Vrun.hosts := fun _ -> Hang in
+  let silent () = Vrun.hosts := fun _ -> Serve (fun () -> Server.raw ignore) in
+  let proxy =
+    {
+      C.default_config with
+      proxy = Proxy { url = "http://proxy.test:3128"; no_proxy = "" };
+    }
+  in
+  timeout "a host that does not answer" ~tls:C.No_tls hang
+    "http://example.test/";
+  timeout "ocaml-tls's handshake" ~tls:ocaml_tls silent "https://example.test/";
+  timeout "no HTTP/2 settings" ~tls:C.No_tls
+    ~config:{ C.default_config with protocols = [ `Http2_cleartext ] }
+    silent "http://example.test/";
+  timeout "no HTTP/2 settings after the driver's TLS" ~tls:C.Runner_tls
+    (fun () ->
+      Vrun.hosts :=
+        fun _ ->
+          Serve
+            (fun () ->
+              let server =
+                Server.create ~h2:(fun _ -> ()) (fun _ -> assert false)
+              in
+              server.silent <- true;
+              server))
+    "https://example.test/";
+  timeout "a proxy that does not answer" ~tls:ocaml_tls ~config:proxy hang
+    "https://example.test/";
+  timeout "a proxy that opens no tunnel" ~tls:ocaml_tls ~config:proxy silent
+    "https://example.test/";
+  timeout "a tunnel, then no TLS" ~tls:ocaml_tls ~config:proxy
+    (fun () -> serve_raw (fun _ -> [ "HTTP/1.1 200 OK\r\n\r\n" ]))
+    "https://example.test/"
 
 let () =
   events "the client closed while a connection opens" ~tls:C.No_tls

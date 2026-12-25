@@ -263,9 +263,15 @@ type error = {
 
 type goaway = { last_stream : int; code : int; debug : string }
 
+type connect_timeout = {
+  after : float;
+  phase : [ `Tcp | `Proxy | `Tls | `Http2 ];
+}
+
 type event_kind =
   [ `Connected of [ `Http1 | `Http2 ]
   | `Connect_failed of string
+  | `Connect_timeout of connect_timeout
   | `Goaway of goaway
   | `Ping_sent of [ `Busy | `Idle | `Check ]
   | `Ping_acked of float
@@ -1300,19 +1306,24 @@ module Make (R : RUNNER) = struct
   (* A connection that failed before it was ready fails the first request
      waiting, or all of them when it was the host's only connection and
      they were all waiting for it (HTTP/2, or a protocol not known yet). *)
-  and connect_failed t h conn msg =
+  and connect_failed ?timeout t h conn msg =
     if (not conn.ready_once) && not conn.shut then (
       conn.ready_once <- true;
       conn.failure_counted <- true;
       count t (fun s -> { s with connect_failures = s.connect_failures + 1 });
       if t.config.fail_fast > 0. then
         h.down <- Some (R.now () +. t.config.fail_fast, msg);
-      conn.at_end (`Connect_failed msg);
+      let last, reason =
+        match timeout with
+        | None -> (`Connect_failed msg, `Connect msg)
+        | Some timeout -> (`Connect_timeout timeout, `Timeout `Connect)
+      in
+      conn.at_end last;
       let fail_one w =
         w.done_ <- true;
         let give = w.give in
         w.give <- ignore;
-        give (Error { sent = false; reused = false; reason = `Connect msg })
+        give (Error { sent = false; reused = false; reason })
       in
       let all =
         h.protocol <> `Http1 && List.for_all (fun c -> c == conn) h.conns
@@ -1820,6 +1831,12 @@ module Make (R : RUNNER) = struct
             msg
       | _ -> msg
     in
+    let connect_phase () =
+      if proxy <> None && !at_proxy then `Proxy
+      else if conn.socket = None then `Tcp
+      else if conn.connected && Connection.is_tls_done c then `Http2
+      else `Tls
+    in
     (* At the timeout, the attempt to connect stops too: its sockets would
        stay until the system gives up. *)
     let cancel_connect_timer () =
@@ -1830,7 +1847,18 @@ module Make (R : RUNNER) = struct
       conn.connect_timer <-
         R.timer t.scope t.config.connect_timeout (fun () ->
             if not conn.ready_once then (
-              connect_failed t h conn (failure "timeout");
+              let timeout =
+                { after = t.config.connect_timeout; phase = connect_phase () }
+              in
+              (* The message is for the requests that [fail_fast] fails
+                 later: their own time did not run out. *)
+              connect_failed ~timeout t h conn
+                (failure
+                   (Printf.sprintf "no connection within %g s%s" timeout.after
+                      (match timeout.phase with
+                      | `Tcp | `Proxy -> ""
+                      | `Tls -> ", during the TLS handshake"
+                      | `Http2 -> ", waiting for the server's HTTP/2 settings")));
               shutdown conn));
     (* The connect timeout, or [close], ended the connection meanwhile: its
        socket, if any, is closed. *)

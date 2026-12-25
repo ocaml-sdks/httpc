@@ -50,7 +50,7 @@
     Two limits cover several steps, from the call: a request's
     [headers_timeout] ends when the response's headers arrive, and its
     [total_timeout] also covers reading the body. A [`Timeout] error says what
-    the request was doing when its time ran out ({!phase}).
+    the request was doing when its time ran out ({!type-phase}).
 
     [attempt_timeout], [headers_timeout] and [total_timeout] are arguments of
     the request (see {!S.with_response}). The others are fields of {!config}. A
@@ -374,7 +374,8 @@ type config = {
           that reads many slowly. *)
   connect_timeout : float;
       (** Seconds to open a connection: TCP, a proxy's tunnel, and TLS,
-          together. *)
+          together. Past it, the requests that wait for the connection fail
+          with [`Timeout `Connect], and [sent = false]. *)
   protocols : protocol list;
       (** The protocols that the client speaks. With https, the server
           chooses among those offered, when the connection opens. *)
@@ -448,8 +449,9 @@ type config = {
           and a request can have its own (see {!S.with_response}). *)
   fail_fast : float;
       (** Seconds during which, after a connection to a host failed to
-          open, new requests to that host fail at once with the same error,
-          instead of each waiting for its own [connect_timeout]. A
+          open, new requests to that host fail at once with [`Connect] and
+          the reason of that failure, also when it was a timeout, instead
+          of each waiting for its own [connect_timeout]. A
           connection that opens ends it, and requests already waiting are
           not affected. [0.] turns it off. *)
   decompress : bool;
@@ -597,8 +599,9 @@ type phase =
         never gives this case. *)
   | `Queue  (** Waiting for a connection, with none being opened for it. *)
   | `Connect
-    (** Waiting for a connection that was being opened for it. If the opening
-        itself passes [connect_timeout], the error is [`Connect] instead. *)
+    (** Waiting for a connection that was being opened for it. The
+        limit may be the request's, or the connection's own
+        [connect_timeout]. *)
   | `Response
     (** The request had a connection, and its response's headers had not
         arrived. This includes sending the request's body. *)
@@ -629,9 +632,10 @@ type error = {
           request if they were written. Or the method is CONNECT, which
           httpc sends only itself, for the proxy of {!config}. *)
     | `Connect of string
-      (** The connection could not be opened: TCP or TLS failed, it took
-          longer than [connect_timeout], or the proxy could not be reached,
-          refused, or would not open the tunnel. *)
+      (** The connection could not be opened: TCP or TLS failed, or
+          the proxy could not be reached, refused, or would not open the
+          tunnel. One that takes longer than [connect_timeout] gives
+          [`Timeout `Connect] instead. *)
     | `Client_closed  (** {!S.close} was called before the request. *)
     | `Aborted
       (** The program gave up the response before its end: with
@@ -692,12 +696,28 @@ type goaway = {
 (** What an HTTP/2 server says when it closes a connection. The server chooses
     [debug], which may be any bytes at all: do not trust it. *)
 
+type connect_timeout = {
+  after : float;  (** The [connect_timeout] that passed, in seconds. *)
+  phase : [ `Tcp | `Proxy | `Tls | `Http2 ];
+      (** What the connection was doing:
+
+          - [`Tcp]: finding the host's address, or connecting to it;
+          - [`Proxy]: reaching the proxy, or waiting for it to open the
+            tunnel;
+          - [`Tls]: the TLS handshake with the host;
+          - [`Http2]: waiting for the server's HTTP/2 settings. *)
+}
+(** A connection that took too long to open. *)
+
 type event_kind =
   [ `Connected of [ `Http1 | `Http2 ]
     (** The connection can carry requests: TLS is done and, over HTTP/2, the
         server's settings have come. *)
   | `Connect_failed of string
     (** It could not be opened. This is its last event. *)
+  | `Connect_timeout of connect_timeout
+    (** It took longer than [connect_timeout] to open. This is its last
+        event. *)
   | `Goaway of goaway
     (** An HTTP/2 server closes it. New requests go on another connection, and
         those in progress carry on. A server may send several. Before
@@ -728,10 +748,10 @@ type event = {
   what : event_kind;
 }
 (** What happens to a client's connections, for [on_event] of the drivers'
-    [create]. Every connection ends with one [`Connect_failed] or one
-    [`Closed], also when it carries another protocol ({!S.upgrade}). With Eio,
-    those still open when the switch ends may have none. {!event_kind} may gain
-    cases in later versions. *)
+    [create]. Every connection ends with one [`Connect_failed],
+    [`Connect_timeout] or [`Closed], also when it carries another protocol
+    ({!S.upgrade}). With Eio, those still open when the switch ends may have
+    none. {!event_kind} may gain cases in later versions. *)
 
 type connection_info = {
   connection : int;  (** Its number, as in {!type-event}. *)

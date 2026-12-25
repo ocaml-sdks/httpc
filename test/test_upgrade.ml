@@ -77,7 +77,9 @@ let test name ?(tls = C.No_tls) ?certificate ?(config = C.default_config) f =
   heads := [];
   let last = ref 0 in
   let on_event (e : C.event) =
-    match e.what with `Closed _ | `Connect_failed _ -> incr last | _ -> ()
+    match e.what with
+    | `Closed _ | `Connect_failed _ | `Connect_timeout _ -> incr last
+    | _ -> ()
   in
   let client = Client.create ~tls ?certificate ~config ~on_event () in
   (match Vrun.run (fun () -> f client) with

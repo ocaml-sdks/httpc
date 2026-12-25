@@ -186,6 +186,10 @@ val capacity : t -> int
     {!is_ready} and not {!is_going_away}. A request in progress has its
     response not fully read, or its body not fully written. *)
 
+val is_tls_done : t -> bool
+(** The connection has no TLS of its own to set up: none, the driver's, or
+    ocaml-tls's once its handshake is done. *)
+
 val can_take : t -> bool
 (** [capacity t > 0]. *)
 

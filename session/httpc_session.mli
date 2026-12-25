@@ -262,8 +262,8 @@ module Make (C : Httpc.Client.S) : sig
         next : unit -> string option C.io;
         release : unit -> unit;
       }
-        (** A body sent piece by piece. Use {!stream} to build one. [next] and
-            [release] are those of {!Httpc.Client.S.type-body}: [release] is
+        (** A body sent piece by piece. Use {!val-stream} to build one. [next]
+            and [release] are those of {!Httpc.Client.S.type-body}: [release] is
             called exactly once, even if the request is never sent. If [prepare]
             wraps [next], [release] is still called. *)
 

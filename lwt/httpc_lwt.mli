@@ -48,7 +48,7 @@
     ]}
 
     If what the stream reads from must be closed when the client is done
-    with it, give a [release] function to {!stream}.
+    with it, give a [release] function to {!val-stream}.
 
     {1 Cancellation}
 

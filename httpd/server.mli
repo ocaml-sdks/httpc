@@ -777,7 +777,7 @@ module type S = sig
         next : unit -> string option io;
         release : unit -> unit;
       }
-        (** A body sent piece by piece. Use {!stream} to build one.
+        (** A body sent piece by piece. Use {!val-stream} to build one.
 
             [next] returns the next piece, and [None] at the end. The server
             calls it once the previous piece is written to the socket. Over
@@ -939,7 +939,7 @@ module type S = sig
       error if the response ended before that. Several tasks may call [write];
       their pieces are sent one after the other.
 
-      The server calls [release] exactly once, as for {!stream}, even if it
+      The server calls [release] exactly once, as for {!val-stream}, even if it
       never called [f]. When the client leaves, [f] is not cancelled: [release]
       should make what [f] waits for return, and [f] should return when [write]
       gives an error. If [f] raises an exception, the response is cut short, and

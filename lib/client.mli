@@ -845,7 +845,7 @@ module type S = sig
         next : unit -> string option io;
         release : unit -> unit;
       }
-        (** A body sent piece by piece. Use {!stream} to build one.
+        (** A body sent piece by piece. Use {!val-stream} to build one.
 
             [next] gives the body's pieces, then [None]. Without [length],
             the body is sent chunked over HTTP/1.1.

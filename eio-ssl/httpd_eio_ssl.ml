@@ -229,16 +229,22 @@ let register_stop t stop =
   t.stops <- (id, stop) :: t.stops;
   fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
 
+let socket_key : Eio_unix.Fd.t Httpd.Server.Context.key =
+  Httpd.Server.Context.key ()
+
+let socket (req : request) = Httpd.Server.Context.find socket_key req.context
+let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
+
 let create ?context ?tls ?(config = Httpd.Server.default_config)
-    ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?on_connection
-    ?on_response ?pool ~sw ~clock handler =
+    ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?refusal_page
+    ?current_config ?on_connection ?on_response ?pool ~sw ~clock handler =
   if context <> None && tls <> None then
     invalid_arg "Httpd_eio_ssl.create: give either ~context or ~tls, not both";
   if tls <> None then Httpd_eio.seed_rng ();
   let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
   let server =
-    S.create ?tls ~config ~on_error ~on_refused ?on_connection ?on_response
-      ?pool
+    S.create ?tls ~config ~on_error ~on_refused ?refusal_page ?current_config
+      ?on_connection ?on_response ?pool
       { Httpd_eio.Runner.sw; clock }
       handler
   in
@@ -392,7 +398,9 @@ let serve_openssl ?next ?peer t ctx socket =
     (socket :> Eio_unix.Net.stream_socket_ty Eio.Net.stream_socket)
   in
   let tcp = (stream :> Eio.Flow.two_way_ty Eio.Resource.t) in
-  S.accept ?next ?peer t.server
+  S.accept ?next ?peer
+    ~context:(context_of (Eio_unix.Net.fd stream))
+    t.server
     ~close:(fun () -> shutdown_flow tcp)
     (fun place ->
       let header_timeout = (config t).header_timeout in
@@ -484,7 +492,9 @@ let serve_next ?next ?peer t socket =
   match t.ssl with
   | Some ctx -> serve_openssl ?next ?peer t ctx socket
   | None ->
-      S.serve ?next ?peer t.server
+      S.serve ?next ?peer
+        ?context:(Option.map context_of (Eio_unix.Resource.fd_opt socket))
+        t.server
         (Httpd_eio.Runner.of_flow ~clock:t.clock socket)
 
 let serve ?peer t socket = serve_next ?peer t socket

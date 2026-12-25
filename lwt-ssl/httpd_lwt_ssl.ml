@@ -247,16 +247,22 @@ let close_fd fd =
   Lwt.async (fun () ->
       Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
 
+let socket_key : Lwt_unix.file_descr Httpd.Server.Context.key =
+  Httpd.Server.Context.key ()
+
+let socket (req : request) = Httpd.Server.Context.find socket_key req.context
+let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
+
 let create ?context ?tls ?(config = Httpd.Server.default_config)
-    ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?on_connection
-    ?on_response ?pool handler =
+    ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?refusal_page
+    ?current_config ?on_connection ?on_response ?pool handler =
   if context <> None && tls <> None then
     invalid_arg "Httpd_lwt_ssl.create: give either ~context or ~tls, not both";
   Httpd_lwt.ignore_sigpipe ();
   if tls <> None then Httpd_lwt.seed_rng ();
   let server =
-    S.create ?tls ~config ~on_error ~on_refused ?on_connection ?on_response
-      ?pool () handler
+    S.create ?tls ~config ~on_error ~on_refused ?refusal_page ?current_config
+      ?on_connection ?on_response ?pool () handler
   in
   {
     server;
@@ -414,7 +420,7 @@ let ssl_flow fd ssl =
   }
 
 let serve_openssl ?next ?peer t ctx fd =
-  S.accept ?next ?peer t.server
+  S.accept ?next ?peer ~context:(context_of fd) t.server
     ~close:(fun () -> close_fd fd)
     (fun place ->
       let header_timeout = (config t).header_timeout in
@@ -537,7 +543,9 @@ let serve_openssl ?next ?peer t ctx fd =
 let serve_next ?next ?peer t fd =
   match t.ssl with
   | Some ctx -> serve_openssl ?next ?peer t ctx fd
-  | None -> S.serve ?next ?peer t.server (Httpd_lwt.Runner.of_fd fd)
+  | None ->
+      S.serve ?next ?peer ~context:(context_of fd) t.server
+        (Httpd_lwt.Runner.of_fd fd)
 
 let serve ?peer t fd = serve_next ?peer t fd
 

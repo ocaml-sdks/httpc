@@ -10,6 +10,22 @@ let ok v = Ok v
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
+(* The socket of a request is bound to the port that the client asked for. *)
+let own_socket (req : Httpd_eio.request) =
+  match Httpd_eio.socket req with
+  | None -> "no socket"
+  | Some fd -> (
+      match Eio_unix.Fd.use_exn "getsockname" fd Unix.getsockname with
+      | Unix.ADDR_INET (_, port) ->
+          let host =
+            Option.value ~default:""
+              (Navette_kit.Headers.get req.headers "host")
+          in
+          if String.ends_with ~suffix:(Printf.sprintf ":%d" port) host then
+            "its own socket"
+          else "another socket"
+      | Unix.ADDR_UNIX _ -> "a Unix-domain socket")
+
 let handler ~clock ~on_slow ~on_hold ~release_hold ~on_big
     (req : Httpd_eio.request) =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
@@ -25,6 +41,7 @@ let handler ~clock ~on_slow ~on_hold ~release_hold ~on_big
   | "/big" ->
       on_big ();
       Httpd_eio.response 200 (String (String.make (4 * 1024 * 1024) 'w'))
+  | "/socket" -> Httpd_eio.response 200 (String (tag ^ " " ^ own_socket req))
   | "/echo" -> (
       match Httpd_eio.Body.to_string req.body with
       | Ok b -> Httpd_eio.response 200 (String (tag ^ " " ^ b))
@@ -176,6 +193,7 @@ let () =
     (fun ~sw ~port ~server:_ ->
       let c = Httpc_eio.create ~tls:client_tls ~sw ~net ~clock () in
       fetch c (Printf.sprintf "https://127.0.0.1:%d/tls1" port);
+      fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port);
       Httpc_eio.close c);
   print "== ocaml-tls HTTPS HTTP/2";
   with_server ~net ~clock
@@ -183,6 +201,7 @@ let () =
     (fun ~sw ~port ~server:_ ->
       let c = Httpc_eio.create ~tls:client_tls ~sw ~net ~clock () in
       fetch c (Printf.sprintf "https://127.0.0.1:%d/tls2" port);
+      fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port);
       fetch ~meth:`POST ~body:(Httpc_eio.String "sec") c
         (Printf.sprintf "https://127.0.0.1:%d/echo" port);
       Httpc_eio.close c);
@@ -363,6 +382,7 @@ let () =
       Eio.Promise.await_exn p2;
       Httpc_eio.close c1;
       fetch c2 (url "/after");
+      fetch c2 (url "/socket");
       Httpc_eio.close c2);
   print "== a pool for two servers, on_connection and on_response";
   let pool = Httpd.Server.Pool.create ~max_connections:1 () in

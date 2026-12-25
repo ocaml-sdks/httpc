@@ -12,6 +12,22 @@ let ok p = Lwt.map Result.ok p
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
+(* The socket of a request is bound to the port that the client asked for. *)
+let own_socket (req : Httpd_lwt.request) =
+  match Httpd_lwt.socket req with
+  | None -> "no socket"
+  | Some fd -> (
+      match Lwt_unix.getsockname fd with
+      | Unix.ADDR_INET (_, port) ->
+          let host =
+            Option.value ~default:""
+              (Navette_kit.Headers.get req.headers "host")
+          in
+          if String.ends_with ~suffix:(Printf.sprintf ":%d" port) host then
+            "its own socket"
+          else "another socket"
+      | Unix.ADDR_UNIX _ -> "a Unix-domain socket")
+
 let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_lwt.request) =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
   match req.target with
@@ -27,6 +43,8 @@ let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_lwt.request) =
       on_big ();
       Lwt.return
         (Httpd_lwt.response 200 (String (String.make (4 * 1024 * 1024) 'w')))
+  | "/socket" ->
+      Lwt.return (Httpd_lwt.response 200 (String (tag ^ " " ^ own_socket req)))
   | "/echo" -> (
       let* b = Httpd_lwt.Body.to_string req.body in
       match b with
@@ -204,6 +222,7 @@ let main () =
     with_server ~tls:(server_tls [ "http/1.1" ]) (fun ~port ~server:_ ->
         let c = Httpc_lwt.create ~tls:client_tls () in
         let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/tls1" port) in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port) in
         Httpc_lwt.close c;
         Lwt.return ())
   in
@@ -214,6 +233,7 @@ let main () =
       (fun ~port ~server:_ ->
         let c = Httpc_lwt.create ~tls:client_tls () in
         let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/tls2" port) in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port) in
         let* () =
           fetch ~meth:`POST ~body:(Httpc_lwt.String "sec") c
             (Printf.sprintf "https://127.0.0.1:%d/echo" port)
@@ -457,6 +477,7 @@ let main () =
         let* () = p2 in
         Httpc_lwt.close c1;
         let* () = fetch c2 (url "/after") in
+        let* () = fetch c2 (url "/socket") in
         Httpc_lwt.close c2;
         Lwt.return ())
   in

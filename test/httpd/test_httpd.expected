@@ -742,6 +742,72 @@ TLS, a client that says nothing
 TLS, no protocol in common
   no address: TLS: no application protocol
 connect
+== refusal_page
+no host
+  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 27\r\n\r\nown 400, peer true, GET, /a"
+HEAD
+  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 0\r\n\r\n"
+not HTTP
+  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 30\r\n\r\nown 400, peer true, none, none"
+an unknown expectation
+  "HTTP/1.1 417 Expectation Failed\r\nX-Own: yes\r\ncontent-length: 28\r\nconnection: close\r\n\r\nown 417, peer true, POST, /a"
+a bad chunk
+  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 28\r\n\r\nown 400, peer true, POST, /a"
+after a good one
+  "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\ngoodHTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 27\r\n\r\nown 400, peer true, GET, /b"
+headers too large
+  "HTTP/1.1 431 Request Header Fields Too Large\r\nX-Own: yes\r\ncontent-length: 27\r\nconnection: close\r\n\r\nown 431, peer true, GET, /a"
+HTTP/2, a bad host
+  own 400, peer true, GET, /
+HTTP/2, no method
+  own 400, peer true, none, none
+late pages
+  no host: the same: true, true; waited: true
+  HEAD: the same: true, true; waited: true
+  not HTTP: the same: true, true; waited: true
+  an unknown expectation: the same: true, true; waited: true
+  a bad chunk: the same: true, true; waited: true
+  after a good one: the same: true, true; waited: true
+  headers too large: the same: true, true; waited: true
+  HTTP/2, a bad host: the same: true, true; waited: true
+  HTTP/2, no method: the same: true, true; waited: true
+too late
+  on_error, no request: Failure("Httpd: refusal_page took longer than header_timeout")
+  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+too late, an expectation
+  on_error, no request: Failure("Httpd: refusal_page took longer than header_timeout")
+  "HTTP/1.1 417 Expectation Failed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+the client leaves
+a stream reset: not the program's
+beside a good request: own 400, peer true, GET, /; the other: true
+a header that is not valid
+  on_error, no request: Invalid_argument("Httpd: invalid header value for X-A")
+  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+an exception
+  on_error, no request: Failure("oops")
+  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+a late exception
+  on_error, no request: Failure("oops, later")
+  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+connections: 0
+HTTP/1.1, drained: own 400, peer true, GET, /a, after 7.0 s
+HTTP/1.1, closed: not the program's, after 1.5 s
+HTTP/1.1, not HTTP, drained: own 400, peer true, none, none, after 7.0 s
+HTTP/1.1, not HTTP, closed: not the program's, after 1.5 s
+HTTP/2, drained: own 400, peer true, GET, /, after 3.0 s
+HTTP/2, closed: not the program's, after 0.5 s
+HTTP/2, no method, drained: own 400, peer true, none, none, after 3.0 s
+HTTP/2, no method, closed: not the program's, after 0.5 s
+== current_config
+at first: HTTP/1.1 200 OK, max_target 100
+smaller: HTTP/1.1 414 URI Too Long, max_target 5
+  on_error: Invalid_argument("Httpd.Server.set_config: max_target must be >= 1")
+not valid: HTTP/1.1 414 URI Too Long, max_target 5
+  on_error: Failure("no configuration")
+an exception: HTTP/1.1 414 URI Too Long, max_target 5
+larger: HTTP/1.1 200 OK, max_target 50
+== the driver's context
+  a: the program's, b: the driver's
 == a pushed stream's length, HTTP/1.1
 abcdef, length 6
 /exact

@@ -4202,6 +4202,268 @@ let () =
       in
       fetch client (request "https://example.test/"))
 
+(* The program's own response to what the server refuses. *)
+let () =
+  print "== refusal_page";
+  let page = ref (fun _ -> return ([], "")) in
+  let server =
+    S.create
+      ~refusal_page:(fun r -> !page r)
+      ~on_error:(fun r e _ ->
+        print "  on_error, %s: %s"
+          (if r = None then "no request" else "a request")
+          (Printexc.to_string e))
+      ()
+      (fun r ->
+        let* _ = S.Body.to_string r.body in
+        return (S.response 200 (String "good")))
+  in
+  let own (r : Httpd.Server.refused_request) =
+    let show = Option.value ~default:"none" in
+    return
+      ( [
+          ("X-Own", "yes");
+          ("Content-Length", "1");
+          ("Connection", "keep-alive");
+          ("Transfer-Encoding", "chunked");
+        ],
+        Printf.sprintf "own %d, peer %b, %s, %s" r.status (r.peer <> None)
+          (show r.meth) (show r.target) )
+  in
+  let host = "Host: example.test\r\n" in
+  (* The body over HTTP/2 is as it is in its frame. *)
+  let own_body got =
+    let is_own i = i + 4 <= String.length got && String.sub got i 4 = "own " in
+    match List.find_opt is_own (List.init (String.length got) Fun.id) with
+    | None -> "not the program's"
+    | Some i ->
+        String.sub got i (String.length got - i)
+        |> String.to_seq
+        |> Seq.take_while (fun c -> c >= ' ')
+        |> String.of_seq
+  in
+  let exchange ?after wire =
+    raw_exchange ?after ~peer:(Unix.ADDR_UNIX "a") server wire
+  in
+  let send ?(h2 = false) name wire =
+    print "%s" name;
+    let* got = exchange wire in
+    if h2 then print "  %s" (own_body got) else print "  %S" got;
+    return ()
+  in
+  let h2_start =
+    "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+  in
+  let h2_get id block =
+    "\x00\x00"
+    ^ String.make 1 (Char.chr (String.length block))
+    ^ "\x01\x05\x00\x00\x00"
+    ^ String.make 1 (Char.chr id)
+    ^ block
+  in
+  let bad_host = "\x82\x84\x86\x41\x03a b" in
+  let requests =
+    [
+      ("no host", "GET /a HTTP/1.1\r\n\r\n");
+      ("HEAD", "HEAD /a HTTP/1.1\r\n\r\n");
+      ("not HTTP", "hello\r\n\r\n");
+      ( "an unknown expectation",
+        "POST /a HTTP/1.1\r\n" ^ host ^ "Expect: x\r\nContent-Length: 1\r\n\r\n"
+      );
+      ( "a bad chunk",
+        "POST /a HTTP/1.1\r\n" ^ host
+        ^ "Transfer-Encoding: chunked\r\n\r\nzz\r\n" );
+      ( "after a good one",
+        "GET /a HTTP/1.1\r\n" ^ host ^ "\r\nGET /b HTTP/1.1\r\n\r\n" );
+      ("headers too large", "GET /a HTTP/1.1\r\nX: " ^ String.make 1_100_000 'a');
+      ("HTTP/2, a bad host", h2_start ^ h2_get 1 bad_host);
+      ("HTTP/2, no method", h2_start ^ h2_get 1 "\x84\x86");
+    ]
+  in
+  let is_h2 name = String.starts_with ~prefix:"HTTP/2" name in
+  let rec each f = function
+    | [] -> return ()
+    | x :: rest ->
+        let* () = f x in
+        each f rest
+  in
+  let sleep d = Vrun.wait (fun k -> Vrun.timer () d k) in
+  let late d r =
+    let* () = sleep d in
+    own r
+  in
+  let bad = "GET /a HTTP/1.1\r\n\r\n" in
+  Vrun.reset ();
+  Vrun.run (fun () ->
+      page := own;
+      let* () =
+        each (fun (name, wire) -> send ~h2:(is_h2 name) name wire) requests
+      in
+      (* The client closes its side after 1 s, or stays: the response is the
+         same. *)
+      print "late pages";
+      let* () =
+        each
+          (fun (name, wire) ->
+            page := own;
+            let* at_once = exchange wire in
+            page := late 2.;
+            let t0 = Vrun.now () in
+            let* closing = exchange wire in
+            let waited = Vrun.now () -. t0 in
+            let* staying =
+              exchange wire ~after:(fun up ->
+                  Vrun.after 9. (fun () -> up.eof <- true))
+            in
+            let show got = if is_h2 name then own_body got else got in
+            print "  %s: the same: %b, %b; waited: %b" name
+              (show closing = show at_once)
+              (show staying = show at_once)
+              (waited >= 2.);
+            return ())
+          requests
+      in
+      page := late 60.;
+      let* () = send "too late" bad in
+      let* () =
+        send "too late, an expectation"
+          (List.assoc "an unknown expectation" requests)
+      in
+      page := late 2.;
+      print "the client leaves";
+      let* _ =
+        exchange bad ~after:(fun up ->
+            up.eof <- true;
+            up.gone <- true)
+      in
+      let* _ =
+        exchange
+          (h2_start ^ h2_get 1 bad_host)
+          ~after:(fun up ->
+            up.eof <- true;
+            up.gone <- true)
+      in
+      (* The stream is reset while its page is made. *)
+      let* got =
+        exchange
+          (h2_start ^ h2_get 1 bad_host
+         ^ "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08")
+      in
+      print "a stream reset: %s" (own_body got);
+      let* got =
+        exchange
+          (h2_start ^ h2_get 1 bad_host ^ h2_get 3 "\x82\x84\x86\x41\x01a")
+      in
+      let has sub =
+        let n = String.length sub in
+        List.exists
+          (fun i -> i + n <= String.length got && String.sub got i n = sub)
+          (List.init (String.length got) Fun.id)
+      in
+      print "beside a good request: %s; the other: %b" (own_body got)
+        (has "good");
+      (page := fun _ -> return ([ ("X-A", "a\r\nb: c") ], "own"));
+      let* () = send "a header that is not valid" bad in
+      (page := fun _ -> failwith "oops");
+      let* () = send "an exception" bad in
+      (page :=
+         fun _ ->
+           let* () = sleep 0.5 in
+           failwith "oops, later");
+      let* () = send "a late exception" "hello\r\n\r\n" in
+      print "connections: %d" (S.connections server);
+      return ());
+  List.iter
+    (fun (name, wire) ->
+      List.iter
+        (fun (how, stop) ->
+          Vrun.reset ();
+          let server =
+            S.create ~refusal_page:(late 2.) () (fun _ -> assert false)
+          in
+          Vrun.run (fun () ->
+              let t0 = Vrun.now () in
+              Vrun.after 0.5 (fun () -> Vrun.spawn () (fun () -> stop server));
+              let* got =
+                raw_exchange ~peer:(Unix.ADDR_UNIX "a") server wire
+                  ~after:(fun up -> Vrun.after 9. (fun () -> up.eof <- true))
+              in
+              print "%s, %s: %s, after %.1f s" name how (own_body got)
+                (Vrun.now () -. t0);
+              return ()))
+        [
+          ("drained", fun server -> S.drain ~timeout:30. server);
+          ( "closed",
+            fun server ->
+              S.close server;
+              return () );
+        ])
+    [
+      ("HTTP/1.1", bad);
+      ("HTTP/1.1, not HTTP", "hello\r\n\r\n");
+      ("HTTP/2", h2_start ^ h2_get 1 bad_host);
+      ("HTTP/2, no method", h2_start ^ h2_get 1 "\x84\x86");
+    ]
+
+(* The configuration that the program gives for each connection. *)
+let () =
+  print "== current_config";
+  Vrun.reset ();
+  let config = ref Httpd.Server.default_config in
+  let server =
+    S.create
+      ~current_config:(fun () ->
+        if !config.max_target = 7 then failwith "no configuration";
+        !config)
+      ~on_error:(fun _ e _ -> print "  on_error: %s" (Printexc.to_string e))
+      ()
+      (fun _ -> return (S.response 200 (String "ok")))
+  in
+  let send name max_target =
+    config := { !config with max_target };
+    let* got =
+      raw_exchange server
+        "GET /0123456789 HTTP/1.1\r\nHost: example.test\r\n\r\n"
+    in
+    print "%s: %s, max_target %d" name (first_line got)
+      (S.config server).max_target;
+    return ()
+  in
+  Vrun.run (fun () ->
+      let* () = send "at first" 100 in
+      let* () = send "smaller" 5 in
+      let* () = send "not valid" 0 in
+      let* () = send "an exception" 7 in
+      send "larger" 50)
+
+(* Values that a driver gives to the requests of a connection. *)
+let () =
+  print "== the driver's context";
+  Vrun.reset ();
+  let module Context = Httpd.Server.Context in
+  let a = Context.key () and b = Context.key () in
+  let server =
+    S.create
+      ~on_connection:(fun _ ->
+        Httpd.Server.admit ~context:Context.(add a "the program's" empty) ())
+      ()
+      (fun r ->
+        let show k = Option.value ~default:"none" (Context.find k r.context) in
+        print "  a: %s, b: %s" (show a) (show b);
+        return (S.response 200 Empty))
+  in
+  let up : Vrun.pipe = { data = Buffer.create 64; eof = false; gone = false }
+  and down : Vrun.pipe =
+    { data = Buffer.create 64; eof = false; gone = false }
+  in
+  Buffer.add_string up.data "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  Vrun.after 1. (fun () -> up.eof <- true);
+  Vrun.run (fun () ->
+      S.serve
+        ~context:Context.(add a "the driver's" (add b "the driver's" empty))
+        server
+        { server = Server.raw ignore; closed = false; link = Some (up, down) })
+
 (* A length for a pushed stream, and a head that is not valid. *)
 let () =
   let push ?release r length pieces =

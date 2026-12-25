@@ -433,6 +433,18 @@ type refusal =
           during the handshake: browsers open connections that they may not use.
           Nor is a connection closed to make room for another. *)
 
+type refused_request = {
+  peer : Unix.sockaddr option;  (** The address at the other end, if known. *)
+  status : int;  (** The status of the response: 400, 414, 417, 431 or 505. *)
+  meth : string option;
+  target : string option;
+      (** [None] if the server could not read them, or if the target is too
+          long. They are as the client sent them: escape them before you write
+          them in a page. *)
+}
+(** A request that the server refuses, for the [refusal_page] of
+    {!Make.create}. Later versions may add fields. *)
+
 type sent = {
   status : int;
       (** That of the handler's response, or 500 if it failed. If the request had
@@ -1044,6 +1056,8 @@ module type S = sig
         S.set_config server { (S.config server) with read_timeout = 10. }
       ]}
 
+      With the [current_config] argument of [create], the server does it itself.
+
       [max_connections] applies at once: if it goes down, the connections in
       excess stay, and no other is accepted until there is room. The rest
       applies to the connections accepted from now on: those that are open keep
@@ -1118,6 +1132,8 @@ module Make (R : RUNNER) : sig
     ?pool:Pool.t ->
     ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
     ?on_refused:(Unix.sockaddr option -> refusal -> unit) ->
+    ?refusal_page:(refused_request -> ((string * string) list * string) R.io) ->
+    ?current_config:(unit -> config) ->
     ?on_connection:(Unix.sockaddr option -> admission) ->
     ?on_response:(request -> sent -> unit) ->
     R.scope ->
@@ -1140,6 +1156,34 @@ module Make (R : RUNNER) : sig
         It must not block. It is not called for a client that leaves, for the
         connections past [max_connections], for those that [on_connection]
         refuses, or for the errors of the HTTP/2 framing.
+      - [refusal_page] gives the headers and the body of the response to a
+        request that the server refuses, such as a malformed one. The server
+        chooses the status, and sets [Content-Length] and [Connection] itself.
+        By default, the body is a short text. For instance:
+
+        {[
+          ~refusal_page:(fun { status; _ } ->
+            return
+              ( [ ("Content-Type", "text/html; charset=utf-8") ],
+                Printf.sprintf "<h1>Error %d</h1>" status ))
+        ]}
+
+        It can wait, to read a file for instance, for [config.header_timeout] at
+        most. If it takes longer, raises an exception, or gives a header that is
+        not valid, [on_error] gets an exception, and the response is the default
+        one. So is it when the client's connection already has more handlers
+        and pages in progress than [config.max_concurrent_streams]. Otherwise,
+        it is not called when
+        the server closes the connection without a response, nor for the 500 of
+        a handler that fails: for that one, catch the exceptions in the handler.
+        [on_refused] is for the logs, and is called too.
+      - [current_config] is called for each connection, before [on_connection].
+        If it gives another configuration than the server's, the server takes
+        it, as with {!S.set_config}. So a program that reloads its settings has
+        nothing to call: [~current_config:(fun () -> !config)]. It must not
+        block. If it raises an exception, or if the configuration is not valid,
+        [on_error] gets the exception, and the server keeps the configuration
+        that it has. Until the first connection, that is [config].
       - [pool] is a limit on connections that the server shares with others. By
         default, it has its own, [config.max_connections].
       - [on_connection] is called for each connection, with the address at the
@@ -1171,9 +1215,16 @@ module Make (R : RUNNER) : sig
       - [min_data_rate] is negative. *)
 
   val serve :
-    ?next:(unit -> unit) -> ?peer:Unix.sockaddr -> t -> R.socket -> unit R.io
+    ?next:(unit -> unit) ->
+    ?peer:Unix.sockaddr ->
+    ?context:Context.t ->
+    t ->
+    R.socket ->
+    unit R.io
   (** Serves a connection that the driver accepted, until it closes, then closes
       the socket. It never fails. [peer] is the address given to the handler.
+      [context] has values for the connection's requests, such as its socket. If
+      [on_connection] gives a value under the same key, that one is used.
 
       Without [next], the socket is closed at once if there is no room for it.
       With [next], the connection waits for its place, and [next] is called, once,
@@ -1187,6 +1238,7 @@ module Make (R : RUNNER) : sig
   val accept :
     ?next:(unit -> unit) ->
     ?peer:Unix.sockaddr ->
+    ?context:Context.t ->
     t ->
     close:(unit -> unit) ->
     (place -> unit R.io) ->

@@ -343,12 +343,18 @@ let seed_rng =
     in
     loop ()
 
-let create ?tls ?config ?(on_error = default_on_error) ?on_refused
-    ?on_connection ?on_response ?pool handler =
+let socket_key : Async_unix.Fd.t Httpd.Server.Context.key =
+  Httpd.Server.Context.key ()
+
+let socket (req : request) = Httpd.Server.Context.find socket_key req.context
+let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
+
+let create ?tls ?config ?(on_error = default_on_error) ?on_refused ?refusal_page
+    ?current_config ?on_connection ?on_response ?pool handler =
   if tls <> None then seed_rng ();
   let server =
-    S.create ?tls ?config ~on_error ?on_refused ?on_connection ?on_response
-      ?pool () handler
+    S.create ?tls ?config ~on_error ?on_refused ?refusal_page ?current_config
+      ?on_connection ?on_response ?pool () handler
   in
   {
     server;
@@ -359,7 +365,9 @@ let create ?tls ?config ?(on_error = default_on_error) ?on_refused
     closed = false;
   }
 
-let serve_next ?next ?peer t fd = S.serve ?next ?peer t.server (Runner.of_fd fd)
+let serve_next ?next ?peer t fd =
+  S.serve ?next ?peer ~context:(context_of fd) t.server (Runner.of_fd fd)
+
 let serve ?peer t fd = serve_next ?peer t fd
 
 let listen t sock =

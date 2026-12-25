@@ -20,9 +20,11 @@ another proxy, by default: cannot connect: proxy 192.0.2.1:9: 192.0.2.1: not a l
 listen stopped
 == ocaml-tls HTTPS HTTP/1.1
 200 http1 https=true /tls1
+200 http1 https=true its own socket
 listen stopped
 == ocaml-tls HTTPS HTTP/2
 200 http2 https=true /tls2
+200 http2 https=true its own socket
 200 http2 https=true sec
 listen stopped
 == pipelined HTTP/1.1 synchronous responses
@@ -54,6 +56,7 @@ the other waits: true, conns=1
 200 http1 https=false held
 200 http1 https=false /excess
 200 http1 https=false /after
+200 http1 https=false its own socket
 listen stopped
 == a pool for two servers, on_connection and on_response
 200 http1 https=false /one

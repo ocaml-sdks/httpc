@@ -74,6 +74,10 @@ val create :
   ?config:Httpd.Server.config ->
   ?on_error:(request option -> exn -> Printexc.raw_backtrace -> unit) ->
   ?on_refused:(Unix.sockaddr option -> Httpd.Server.refusal -> unit) ->
+  ?refusal_page:
+    (Httpd.Server.refused_request ->
+    ((string * string) list * string) Async_kernel.Deferred.t) ->
+  ?current_config:(unit -> Httpd.Server.config) ->
   ?on_connection:(Unix.sockaddr option -> Httpd.Server.admission) ->
   ?on_response:(request -> Httpd.Server.sent -> unit) ->
   ?pool:Httpd.Server.Pool.t ->
@@ -92,6 +96,11 @@ val create :
     - [on_refused] is called when the server turns away a request or a
       connection itself (see {!Httpd.Server.Make.create}). By default, it does
       nothing.
+    - [refusal_page] makes the headers and the body of the server's responses to
+      the requests that it refuses, instead of a short text (see
+      {!Httpd.Server.Make.create}).
+    - [current_config] gives the configuration for each new connection, for a
+      program that reloads its settings (see {!Httpd.Server.Make.create}).
     - [on_connection] is called for each connection, before its TLS handshake.
       It can refuse it, give values to its requests, and learn when it closes
       (see {!Httpd.Server.Make.create}).
@@ -101,6 +110,15 @@ val create :
     - [pool] is a limit on connections that several servers share
       ({!Httpd.Server.Pool}). By default, the server has its own,
       [config.max_connections]. *)
+
+val socket : request -> Async_unix.Fd.t option
+(** The socket that a request came through, for what this library does not give:
+    the server's own address, the user at the other end of a Unix-domain
+    socket, or a number for the logs. All the requests of a connection have the
+    same one. With TLS, it carries the encrypted bytes. Do not read from it,
+    write to it or close it: the server does. It is closed with the connection.
+
+    It is [None] for a request made with {!val-request}. *)
 
 val serve :
   ?peer:Unix.sockaddr -> t -> Async_unix.Fd.t -> unit Async_kernel.Deferred.t

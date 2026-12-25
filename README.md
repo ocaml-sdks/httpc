@@ -235,7 +235,8 @@ An exception in a handler gives the client a 500, and is written to the
 standard error, unless you give an `on_error` function. An `on_refused`
 function gets the requests and the connections that the server turns
 away itself, and the clients that are too slow, which it does not report
-otherwise. For an access log, an `on_response` function gets the status of
+otherwise. A `refusal_page` function replaces the short text of the
+server's own 400s with a page of yours. For an access log, an `on_response` function gets the status of
 each response, the bytes sent, and whether all of it went. A response can
 also have its own such function, `on_sent`.
 

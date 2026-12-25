@@ -423,13 +423,19 @@ let seed_rng =
             | exception _ -> Mirage_crypto_rng_unix.use_default ());
             seeded := true))
 
-let create ?tls ?config ?(on_error = default_on_error) ?on_refused
-    ?on_connection ?on_response ?pool ~sw ~clock handler =
+let socket_key : Eio_unix.Fd.t Httpd.Server.Context.key =
+  Httpd.Server.Context.key ()
+
+let socket (req : request) = Httpd.Server.Context.find socket_key req.context
+let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
+
+let create ?tls ?config ?(on_error = default_on_error) ?on_refused ?refusal_page
+    ?current_config ?on_connection ?on_response ?pool ~sw ~clock handler =
   if tls <> None then seed_rng ();
   let clock = (clock :> float Eio.Time.clock_ty Eio.Resource.t) in
   let server =
-    S.create ?tls ?config ~on_error ?on_refused ?on_connection ?on_response
-      ?pool { Runner.sw; clock } handler
+    S.create ?tls ?config ~on_error ?on_refused ?refusal_page ?current_config
+      ?on_connection ?on_response ?pool { Runner.sw; clock } handler
   in
   {
     server;
@@ -443,7 +449,10 @@ let create ?tls ?config ?(on_error = default_on_error) ?on_refused
   }
 
 let serve_next ?next ?peer t flow =
-  S.serve ?next ?peer t.server (Runner.of_flow ~clock:t.clock flow)
+  S.serve ?next ?peer
+    ?context:(Option.map context_of (Eio_unix.Resource.fd_opt flow))
+    t.server
+    (Runner.of_flow ~clock:t.clock flow)
 
 let serve ?peer t fd = serve_next ?peer t fd
 

@@ -99,7 +99,16 @@ let run ~protocols ~close_mid ~chunks =
   let finished = ref false in
   Vrun.run ~max_time:60. (fun () ->
       let server =
-        S.create ~config ~on_error:(fun _ _ _ -> incr errors) () handler
+        S.create ~config
+          ~on_error:(fun _ _ _ -> incr errors)
+          ~refusal_page:(fun { target; _ } ->
+            (* Late, unless the server could not read the target. *)
+            let* () =
+              if target = None then return ()
+              else Vrun.wait (fun k -> Vrun.timer () 0.05 k)
+            in
+            return ([ ("x-refused", "yes") ], "refused"))
+          () handler
       in
       let up : Vrun.pipe =
         { data = Buffer.create 64; eof = false; gone = false }

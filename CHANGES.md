@@ -98,7 +98,8 @@ extend them.
   address, for instance.
 - `max_target` and `max_headers` limit the head of a request. Past them,
   the server answers 414 or 431.
-- `set_config` changes the configuration of a running server.
+- `set_config` changes the configuration of a running server. With
+  `current_config`, the server asks for it at each connection.
 - One time limit for the TLS handshake and the headers of the first
   request together, and others for the next steps.
 - Requests whose method, target or host is not valid get a 400.
@@ -110,12 +111,15 @@ extend them.
   turns away itself, such as malformed requests and failed TLS
   handshakes, and the clients that it gives up on because they are too
   slow.
+- `refusal_page` makes the response to the requests that the server
+  refuses itself.
 - `on_response` says what became of each response: its status, the bytes
   sent, and whether all of it went. It is for access logs. A response can
   have a function of its own, `on_sent`.
 - A request has the client's address (`peer`), the version of HTTP
   (`version`), and a `Context` where a
   middleware leaves data for the handler.
+- Each driver's `socket` gives the socket that a request came through.
 - `request` and `Body.of_stream` make requests and bodies, to test a
   handler without a server, or to replace a request's body.
 - `Body.is_empty` says that a request came without a body.

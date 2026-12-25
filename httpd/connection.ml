@@ -116,6 +116,8 @@ type refusal =
       target : string option;
     }
 
+(* The headers and the body of a response. *)
+type page = (string * string) list * string
 type watcher = { notify : unit -> unit }
 
 type request = {
@@ -181,6 +183,16 @@ and t = {
   ctrl_bucket : bucket;
   on_request : request -> unit;
   on_refused : refusal -> unit;
+  refusal_page :
+    (status:int ->
+    meth:string option ->
+    target:string option ->
+    (page option -> unit) ->
+    unit)
+    option;
+      (* The program's own response to a request that the server refuses, given
+         at once or later. *)
+  mutable pages : int; (* those that the program is making *)
   new_pace : unit -> Pace.t option; (* for each response, over HTTP/2 *)
   mutable protocol : protocol option;
   mutable codec : codec option;
@@ -1771,29 +1783,59 @@ let refusal_text = function
   | 414 -> "request target too long\n"
   | 431 -> "request header fields too large\n"
   | 505 -> "HTTP version not supported\n"
+  | 417 -> ""
   | _ -> "bad request\n"
+
+(* The headers and the body of the response to a request that the server
+   refuses, from the program's page if there is one. Its headers do not say how
+   the body is sent, nor whether the connection goes on. *)
+let finish_page ~status ~meth page =
+  let is_head = meth = Some "HEAD" in
+  match page with
+  | None -> ([], if is_head then "" else refusal_text status)
+  | Some (headers, body) ->
+      let headers =
+        List.filter
+          (fun (n, _) ->
+            let n = lowercase_ascii_if_needed n in
+            not (n = "content-length" || connection_specific n))
+          headers
+      in
+      if is_head then (headers, "")
+      else
+        ( headers @ [ ("content-length", string_of_int (String.length body)) ],
+          body )
+
+(* Calls [k] with the response to a request that the server refuses: at once,
+   unless the program makes it. It may then come once the client has left, or
+   once the connection is over. *)
+let refusal_page t ~status ~meth ~target k =
+  match t.refusal_page with
+  | None -> k (finish_page ~status ~meth None)
+  | Some page ->
+      t.pages <- t.pages + 1;
+      after_codec t (fun () ->
+          page ~status ~meth ~target (fun page ->
+              t.pages <- t.pages - 1;
+              if not (is_closing t || t.writing_ended) then (
+                k (finish_page ~status ~meth page);
+                t.writer_at_yield <- false;
+                wake_writer t)))
 
 (* For [on_refused]: not a target that is too long. *)
 let target_of status r = if status = 414 then None else Some r.target
 
 let h1_codec t =
   let error_handler ?request error start =
-    (* A handler that has the request learns it from the request's body. *)
-    (if error = `Bad_request && not (exists_active (fun r -> not r.responded) t)
-     then
-       let meth, target =
-         match request with
-         | Some (req : H.Request.t) ->
-             (Some (H.Method.to_string req.meth), Some req.target)
-         | None -> (None, None)
-       in
-       refused t (Refused_request { status = 400; meth; target }));
-    let body =
-      match error with
-      | `Bad_request -> "bad request\n"
-      | `Bad_gateway -> "bad gateway\n"
-      | `Internal_server_error | `Exn _ -> "internal server error\n"
+    let meth, target =
+      match request with
+      | Some (req : H.Request.t) ->
+          (Some (H.Method.to_string req.meth), Some req.target)
+      | None -> (None, None)
     in
+    (* A handler that has the request learns it from the request's body. *)
+    if error = `Bad_request && not (exists_active (fun r -> not r.responded) t)
+    then refused t (Refused_request { status = 400; meth; target });
     t.linger <- true;
     iter_active
       (fun r ->
@@ -1802,13 +1844,20 @@ let h1_codec t =
             end_early r (`Closed "malformed HTTP/1.1 request")
         | _ -> ())
       t;
-    let w =
-      start
-        (H.Headers.of_list
-           [ ("content-length", string_of_int (String.length body)) ])
+    let respond (headers, body) =
+      let headers =
+        if has_length headers then headers
+        else
+          headers @ [ ("content-length", string_of_int (String.length body)) ]
+      in
+      let w = start (H.Headers.of_list headers) in
+      H.Body.Writer.write_string w body;
+      H.Body.Writer.close w
     in
-    H.Body.Writer.write_string w body;
-    H.Body.Writer.close w
+    match error with
+    | `Bad_request -> refusal_page t ~status:400 ~meth ~target respond
+    | `Bad_gateway -> respond ([], "bad gateway\n")
+    | `Internal_server_error | `Exn _ -> respond ([], "internal server error\n")
   in
   let h1_config =
     {
@@ -1842,9 +1891,10 @@ let h1_codec t =
             t.close_when_done <- true;
             refused t (Refused_request { status; meth; target });
             after_codec t (fun () ->
-                respond_string r ~status
-                  ~headers:[ ("connection", "close") ]
-                  (if meth = Some "HEAD" then "" else refusal_text status)))
+                refusal_page t ~status ~meth ~target (fun (headers, body) ->
+                    respond_string r ~status
+                      ~headers:(headers @ [ ("connection", "close") ])
+                      body)))
   in
   {
     next_read_operation = (fun () -> H.Server_connection.next_read_operation c);
@@ -1867,17 +1917,17 @@ let h1_codec t =
 
 let h2_codec t =
   let error_handler ?request error start =
+    let meth, target =
+      match request with
+      | Some (req : H2.Request.t) ->
+          (Some (H2.Method.to_string req.meth), Some req.target)
+      | None -> (None, None)
+    in
     (let refuse status =
        let handled r =
          match r.q with Q2 q -> H2.Reqd.error_code q <> None | Q1 _ -> false
        in
        if not (exists_active handled t) then
-         let meth, target =
-           match request with
-           | Some (req : H2.Request.t) ->
-               (Some (H2.Method.to_string req.meth), Some req.target)
-           | None -> (None, None)
-         in
          refused t (Refused_request { status; meth; target })
      in
      match error with
@@ -1897,24 +1947,20 @@ let h2_codec t =
            [close_stream] will emit RST_STREAM(INTERNAL_ERROR). *)
         let w = start H2.Headers.empty in
         H2.Body.Writer.close w
-    | _ ->
-        let is_head =
-          match request with
-          | Some (req : H2.Request.t) -> req.meth = `HEAD
-          | None -> false
+    | _ -> (
+        let respond (headers, body) =
+          let w = start (h2_headers headers) in
+          if body <> "" then H2.Body.Writer.write_string w body;
+          H2.Body.Writer.close w
         in
-        let body =
-          if is_head then ""
-          else
-            match error with
-            | `Bad_request -> "bad request\n"
-            | `Request_header_fields_too_large ->
-                "request header fields too large\n"
-            | `Internal_server_error | `Exn _ -> "internal server error\n"
-        in
-        let w = start H2.Headers.empty in
-        if body <> "" then H2.Body.Writer.write_string w body;
-        H2.Body.Writer.close w
+        match error with
+        | `Bad_request -> refusal_page t ~status:400 ~meth ~target respond
+        | `Request_header_fields_too_large ->
+            refusal_page t ~status:431 ~meth ~target respond
+        | `Internal_server_error | `Exn _ ->
+            respond
+              ([], if meth = Some "HEAD" then "" else "internal server error\n")
+        )
   in
   (* When the server closes the connection, h2 fails the requests in progress,
      as bad ones if the client went over a limit. They have ended already, and
@@ -1930,11 +1976,11 @@ let h2_codec t =
         | _ when too_late t -> ()
         | Ok () -> after_codec t (fun () -> t.on_request r)
         | Error status ->
-            refused t
-              (Refused_request
-                 { status; meth = Some r.meth; target = target_of status r });
-            let body = if r.meth = "HEAD" then "" else refusal_text status in
-            after_codec t (fun () -> respond_string r ~status ~headers:[] body))
+            let meth = Some r.meth and target = target_of status r in
+            refused t (Refused_request { status; meth; target });
+            after_codec t (fun () ->
+                refusal_page t ~status ~meth ~target (fun (headers, body) ->
+                    respond_string r ~status ~headers body)))
   in
   {
     next_read_operation =
@@ -2513,7 +2559,7 @@ let rec next_write_ t =
         | `Yield
           when t.pass = None
                && (t.close_when_done || (t.eof && t.plen = 0))
-               && (not t.eof_shut) && t.codec_bytes = 0
+               && (not t.eof_shut) && t.codec_bytes = 0 && t.pages = 0
                && for_all_active (fun r -> r.finished || r.ended <> None) t ->
             (* The client has ended its side, and has every response: the
                connection is over, even if httpun waits for the rest of a
@@ -2703,7 +2749,7 @@ let on_writable t k =
 let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
     ?(max_concurrent = 100) ?(max_resets = 1000) ?(window = 1024 * 1024)
     ?(connection_window = 4 * 1024 * 1024) ?(now = fun () -> 0.)
-    ?(on_refused = ignore) ?(new_pace = fun () -> None)
+    ?(on_refused = ignore) ?refusal_page ?(new_pace = fun () -> None)
     ?(max_target = default_max_target) ?(max_headers = default_max_headers)
     ~on_request () =
   if tls <> None && external_tls <> None then
@@ -2754,6 +2800,8 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       ctrl_bucket = make_bucket ~now ~burst:100. ~rate:20.;
       on_request;
       on_refused;
+      refusal_page;
+      pages = 0;
       new_pace;
       protocol = None;
       codec = None;

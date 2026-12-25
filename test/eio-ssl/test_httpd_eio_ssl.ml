@@ -11,6 +11,22 @@ let ok v = Ok v
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
+(* The socket of a request is bound to the port that the client asked for. *)
+let own_socket (req : Httpd_eio_ssl.request) =
+  match Httpd_eio_ssl.socket req with
+  | None -> "no socket"
+  | Some fd -> (
+      match Eio_unix.Fd.use_exn "getsockname" fd Unix.getsockname with
+      | Unix.ADDR_INET (_, port) ->
+          let host =
+            Option.value ~default:""
+              (Navette_kit.Headers.get req.headers "host")
+          in
+          if String.ends_with ~suffix:(Printf.sprintf ":%d" port) host then
+            "its own socket"
+          else "another socket"
+      | Unix.ADDR_UNIX _ -> "a Unix-domain socket")
+
 let handler ~clock ~on_slow (req : Httpd_eio_ssl.request) =
   let local =
     match req.peer with
@@ -26,6 +42,8 @@ let handler ~clock ~on_slow (req : Httpd_eio_ssl.request) =
       on_slow ();
       Eio.Time.sleep clock 0.05;
       Httpd_eio_ssl.response 200 (String (tag ^ " slow-ok"))
+  | "/socket" ->
+      Httpd_eio_ssl.response 200 (String (tag ^ " " ^ own_socket req))
   | "/echo" -> (
       match Httpd_eio_ssl.Body.to_string req.body with
       | Ok b -> Httpd_eio_ssl.response 200 (String (tag ^ " " ^ b))
@@ -137,6 +155,7 @@ let () =
   with_server ~net ~clock ~context:ctx_h2 (fun ~sw ~port ~server:_ ->
       let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
       fetch c (Printf.sprintf "https://127.0.0.1:%d/ssl2" port);
+      fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port);
       fetch ~meth:`POST ~body:(Httpc_eio_ssl.String "openssl") c
         (Printf.sprintf "https://127.0.0.1:%d/echo" port);
       Httpc_eio_ssl.close c);
@@ -149,6 +168,7 @@ let () =
     (fun ~sw ~port ~server:_ ->
       let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
       fetch c (Printf.sprintf "https://127.0.0.1:%d/ssl1" port);
+      fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port);
       Httpc_eio_ssl.close c);
   (* eio-ssl gives up after 64 waits for the socket: a record of 12 KB in
      segments of 100 bytes makes it wait more. *)
@@ -349,11 +369,13 @@ let () =
   with_server ~net ~clock ~tls:ocaml_tls (fun ~sw ~port ~server:_ ->
       let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
       fetch c (Printf.sprintf "https://127.0.0.1:%d/otls" port);
+      fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port);
       Httpc_eio_ssl.close c);
   print "== cleartext fallback";
   with_server ~net ~clock (fun ~sw ~port ~server:_ ->
       let c = Httpc_eio_ssl.create ~sw ~net ~clock () in
       fetch c (Printf.sprintf "http://127.0.0.1:%d/plain" port);
+      fetch c (Printf.sprintf "http://127.0.0.1:%d/socket" port);
       Httpc_eio_ssl.close c);
   let wait_conns ~clock server target =
     let rec loop n =

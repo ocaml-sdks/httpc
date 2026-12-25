@@ -10,6 +10,22 @@ let ( let* ) = Lwt.bind
 let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 
+(* The socket of a request is bound to the port that the client asked for. *)
+let own_socket (req : Httpd_lwt_ssl.request) =
+  match Httpd_lwt_ssl.socket req with
+  | None -> "no socket"
+  | Some fd -> (
+      match Lwt_unix.getsockname fd with
+      | Unix.ADDR_INET (_, port) ->
+          let host =
+            Option.value ~default:""
+              (Navette_kit.Headers.get req.headers "host")
+          in
+          if String.ends_with ~suffix:(Printf.sprintf ":%d" port) host then
+            "its own socket"
+          else "another socket"
+      | Unix.ADDR_UNIX _ -> "a Unix-domain socket")
+
 let handler ~on_slow (req : Httpd_lwt_ssl.request) =
   let local =
     match req.peer with
@@ -25,6 +41,9 @@ let handler ~on_slow (req : Httpd_lwt_ssl.request) =
       on_slow ();
       let* () = Lwt_unix.sleep 0.05 in
       Lwt.return (Httpd_lwt_ssl.response 200 (String (tag ^ " slow-ok")))
+  | "/socket" ->
+      Lwt.return
+        (Httpd_lwt_ssl.response 200 (String (tag ^ " " ^ own_socket req)))
   | "/echo" -> (
       let* b = Httpd_lwt_ssl.Body.to_string req.body in
       match b with
@@ -136,6 +155,7 @@ let main ca_file cert_file key_file =
     with_server ~context:ctx_h2 (fun ~port ~server:_ ->
         let c = Httpc_lwt_ssl.create ~context:client_ctx () in
         let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/ssl2" port) in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port) in
         let* () =
           fetch ~meth:`POST ~body:(Httpc_lwt_ssl.String "openssl") c
             (Printf.sprintf "https://127.0.0.1:%d/echo" port)
@@ -153,6 +173,7 @@ let main ca_file cert_file key_file =
       (fun ~port ~server:_ ->
         let c = Httpc_lwt_ssl.create ~context:client_ctx () in
         let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/ssl1" port) in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port) in
         Httpc_lwt_ssl.close c;
         Lwt.return ())
   in
@@ -239,6 +260,7 @@ let main ca_file cert_file key_file =
     with_server ~tls:ocaml_tls (fun ~port ~server:_ ->
         let c = Httpc_lwt_ssl.create ~context:client_ctx () in
         let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/otls" port) in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port) in
         Httpc_lwt_ssl.close c;
         Lwt.return ())
   in
@@ -247,6 +269,7 @@ let main ca_file cert_file key_file =
     with_server (fun ~port ~server:_ ->
         let c = Httpc_lwt_ssl.create () in
         let* () = fetch c (Printf.sprintf "http://127.0.0.1:%d/plain" port) in
+        let* () = fetch c (Printf.sprintf "http://127.0.0.1:%d/socket" port) in
         Httpc_lwt_ssl.close c;
         Lwt.return ())
   in

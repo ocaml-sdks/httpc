@@ -1241,6 +1241,17 @@ let run_seed seed =
   let server =
     S.create ~config:cfg
       ~on_error:(fun _ e _ -> trace "on_error: %s" (Printexc.to_string e))
+      ~refusal_page:(fun { status; target; _ } ->
+        trace "refused: %d" status;
+        (* At once, or late. *)
+        let late =
+          match target with Some s -> String.length s mod 4 | None -> 2
+        in
+        let* () =
+          if late = 0 then return ()
+          else Vrun.wait (fun k -> Vrun.timer () (float_of_int late) k)
+        in
+        return ([ ("x-refused", "yes") ], "refused"))
       ~on_connection:(fun _ ->
         incr open_;
         let closed = ref false in

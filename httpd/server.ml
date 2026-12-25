@@ -87,6 +87,13 @@ type refusal = Connection.refusal =
       target : string option;
     }
 
+type refused_request = {
+  peer : Unix.sockaddr option;
+  status : int;
+  meth : string option;
+  target : string option;
+}
+
 type sent = { status : int; bytes : int; complete : bool }
 
 let error_to_string = function
@@ -119,6 +126,9 @@ module Context = struct
 
   let empty = []
   let find k t = List.find_map (value k) t
+
+  (* The values of [t], then those of [under] that it does not have. *)
+  let over ~under t = if under = [] then t else t @ under
 
   let add k v t =
     Binding (k, v) :: List.filter (fun b -> Option.is_none (value k b)) t
@@ -1016,6 +1026,9 @@ module Make (R : RUNNER) = struct
     handler : handler;
     on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
     on_refused : Unix.sockaddr option -> refusal -> unit;
+    refusal_page :
+      (refused_request -> ((string * string) list * string) io) option;
+    current_config : (unit -> config) option;
     given_tls : Tls.Config.server option;
     mutable tls : Tls.Config.server option;
     mutable config : config;
@@ -1475,13 +1488,15 @@ module Make (R : RUNNER) = struct
       tls
 
   let create ?tls ?(config = default_config) ?pool
-      ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ())
-      ?on_connection ?on_response scope handler =
+      ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?refusal_page
+      ?current_config ?on_connection ?on_response scope handler =
     check_config "create" config;
     {
       handler;
       on_error;
       on_refused;
+      refusal_page;
+      current_config;
       on_connection;
       on_response;
       given_tls = tls;
@@ -1531,9 +1546,21 @@ module Make (R : RUNNER) = struct
   let report t ?req ?(bt = no_backtrace) e =
     try t.on_error req e bt with _ -> ()
 
+  (* The configuration that the program gives for the next connections. If it
+     fails, or is not valid, the server keeps the one that it has. *)
+  let update_config t =
+    match t.current_config with
+    | None -> ()
+    | Some current_config -> (
+        try
+          let config = current_config () in
+          if config != t.config then set_config t config
+        with e -> report t ~bt:(Printexc.get_raw_backtrace ()) e)
+
   (* A connection, from the time when it is accepted, and with [next], when it
      has waited for its place, until it has closed: [f] serves it. *)
-  let accept ?next ?peer t ~close f =
+  let accept ?next ?peer ?(context = Context.empty) t ~close f =
+    let under = context in
     let next =
       match next with
       | None -> ignore
@@ -1549,6 +1576,7 @@ module Make (R : RUNNER) = struct
       next ();
       return ())
     else
+      let () = update_config t in
       let admission =
         match t.on_connection with
         | None -> admit ()
@@ -1596,7 +1624,7 @@ module Make (R : RUNNER) = struct
                   entry := Some e;
                   t.open_ <- t.open_ + 1;
                   next ();
-                  f { entry = e; context; leave }
+                  f { entry = e; context = Context.over ~under context; leave }
               in
               if may_wait && not (Pool.has_room t.pool) then
                 let* () = wait_for_room t in
@@ -1745,6 +1773,40 @@ module Make (R : RUNNER) = struct
   }
 
   let refused t ~peer refusal = try t.on_refused peer refusal with _ -> ()
+
+  (* The program's page for a request that the server refuses, or [None] for the
+     default one. *)
+  let refusal_page t ~(config : config) ~peer ~status ~meth ~target =
+    match t.refusal_page with
+    | None -> return None
+    | Some page ->
+        let make () =
+          let* headers, body = page { peer; status; meth; target } in
+          Connection.validate_headers headers;
+          return (Some (headers, body))
+        in
+        let limit = config.header_timeout in
+        let bt = ref no_backtrace in
+        R.catch_all
+          (fun () ->
+            if Float.is_finite limit then
+              let* page =
+                R.with_timeout t.scope limit (fun () ->
+                    try make ()
+                    with e ->
+                      bt := Printexc.get_raw_backtrace ();
+                      R.fail e)
+              in
+              match page with
+              | `Ok page -> return page
+              | `Timeout ->
+                  R.fail
+                    (Failure
+                       "Httpd: refusal_page took longer than header_timeout")
+            else make ())
+          (fun e ->
+            report t ~bt:!bt e;
+            return None)
 
   let pieces t ~bt next =
     let p =
@@ -1990,16 +2052,16 @@ module Make (R : RUNNER) = struct
   let handle t ~config ~peer ~context ~client_certificate ~start_read_timer r =
     match Connection.expect r with
     | `Unsupported ->
-        refused t ~peer
-          (Refused_request
-             {
-               status = 417;
-               meth = Some (Connection.meth r);
-               target = Some (Connection.target r);
-             });
-        Connection.respond_string r ~status:417
-          ~headers:[ ("content-length", "0") ]
-          "";
+        let status = 417
+        and meth = Some (Connection.meth r)
+        and target = Some (Connection.target r) in
+        refused t ~peer (Refused_request { status; meth; target });
+        let* page = refusal_page t ~config ~peer ~status ~meth ~target in
+        let headers, body = Connection.finish_page ~status ~meth page in
+        Connection.respond_string r ~status
+          ~headers:
+            (if headers = [] then [ ("content-length", "0") ] else headers)
+          body;
         return ()
     | `None | `Continue -> (
         let body =
@@ -2538,14 +2600,15 @@ module Make (R : RUNNER) = struct
         Queue.transfer live waiting
       in
       let rec start_request r =
+        run (fun () ->
+            handle t ~config ~peer ~context ~client_certificate
+              ~start_read_timer:!start_read_timer_ref r)
+      (* A handler, or the page for a request that the server refuses. *)
+      and run f =
         in_flight := !in_flight + 1;
         !update_conn_timer_ref ~activity:false ();
         R.spawn t.scope (fun () ->
-            R.protect
-              (fun () ->
-                handle t ~config ~peer ~context ~client_certificate
-                  ~start_read_timer:!start_read_timer_ref r)
-              ~finally:(fun () ->
+            R.protect f ~finally:(fun () ->
                 in_flight := !in_flight - 1;
                 if !in_flight = 0 then watch_deadline := Float.infinity;
                 start_waiting ();
@@ -2558,6 +2621,22 @@ module Make (R : RUNNER) = struct
           | Some r ->
               if Connection.ended r = None then start_request r;
               start_waiting ()
+      in
+      let own_page =
+        let make _ ~status ~meth ~target k =
+          (* A client can have more of them than streams, by resetting these.
+             Over HTTP/1.1, there is one at most besides the handler: the
+             connection closes with it. *)
+          if !in_flight > max_in_flight then k None
+          else
+            run (fun () ->
+                let* page =
+                  refusal_page t ~config ~peer ~status ~meth ~target
+                in
+                k page;
+                return ())
+        in
+        Option.map make t.refusal_page
       in
       let watch_end_ref = ref ignore in
       let rec arm_watch d =
@@ -2582,8 +2661,8 @@ module Make (R : RUNNER) = struct
           ~max_concurrent:config.max_concurrent_streams
           ~max_resets:config.max_resets ~window:config.stream_window
           ~connection_window:config.connection_window ~now:R.now
-          ~on_refused:(refused t ~peer) ~max_target:config.max_target
-          ~max_headers:config.max_headers
+          ~on_refused:(refused t ~peer) ?refusal_page:own_page
+          ~max_target:config.max_target ~max_headers:config.max_headers
           ~new_pace:(fun () ->
             Connection.Pace.create ~rate:config.min_data_rate
               ~allowance:config.write_timeout)
@@ -2863,8 +2942,8 @@ module Make (R : RUNNER) = struct
           report t e;
           return ())
 
-  let serve ?next ?peer t socket =
-    accept ?next ?peer t
+  let serve ?next ?peer ?context t socket =
+    accept ?next ?peer ?context t
       ~close:(fun () -> R.close socket)
       (fun place -> serve_connection ?peer ~place t socket)
 

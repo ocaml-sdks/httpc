@@ -15,6 +15,22 @@ let print fmt = Printf.printf (fmt ^^ "\n%!")
 let proto_str = function `Http1 -> "http1" | `Http2 -> "http2"
 let sleep d = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec d)
 
+(* The socket of a request is bound to the port that the client asked for. *)
+let own_socket (req : Httpd_async.request) =
+  match Httpd_async.socket req with
+  | None -> "no socket"
+  | Some fd -> (
+      match Unix.getsockname (Async_unix.Fd.file_descr_exn fd) with
+      | Unix.ADDR_INET (_, port) ->
+          let host =
+            Option.value ~default:""
+              (Navette_kit.Headers.get req.headers "host")
+          in
+          if String.ends_with ~suffix:(Printf.sprintf ":%d" port) host then
+            "its own socket"
+          else "another socket"
+      | Unix.ADDR_UNIX _ -> "a Unix-domain socket")
+
 let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_async.request)
     =
   let tag = Printf.sprintf "%s https=%b" (proto_str req.protocol) req.https in
@@ -31,6 +47,8 @@ let handler ~on_slow ~on_hold ~release_hold ~on_big (req : Httpd_async.request)
       on_big ();
       return
         (Httpd_async.response 200 (String (String.make (4 * 1024 * 1024) 'w')))
+  | "/socket" ->
+      return (Httpd_async.response 200 (String (tag ^ " " ^ own_socket req)))
   | "/echo" -> (
       let* b = Httpd_async.Body.to_string req.body in
       match b with
@@ -207,6 +225,7 @@ let main () =
     with_server ~tls:(server_tls [ "http/1.1" ]) (fun ~port ~server:_ ->
         let c = Httpc_async.create ~tls:client_tls () in
         let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/tls1" port) in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port) in
         Httpc_async.close c;
         return ())
   in
@@ -217,6 +236,7 @@ let main () =
       (fun ~port ~server:_ ->
         let c = Httpc_async.create ~tls:client_tls () in
         let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/tls2" port) in
+        let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/socket" port) in
         let* () =
           fetch ~meth:`POST ~body:(Httpc_async.String "sec") c
             (Printf.sprintf "https://127.0.0.1:%d/echo" port)
@@ -455,6 +475,7 @@ let main () =
         let* () = p2 in
         Httpc_async.close c1;
         let* () = fetch c2 (url "/after") in
+        let* () = fetch c2 (url "/socket") in
         Httpc_async.close c2;
         return ())
   in

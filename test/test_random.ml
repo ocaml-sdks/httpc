@@ -346,8 +346,89 @@ let live () =
 (* The servers' connections, by their server. *)
 let conns : (Server.t * server_conn) list ref = ref []
 
+(* The HTTP/2 frames of one way of a connection: gives [frame] the type and
+   the flags of each. The bytes of HTTP/1.1 look like one frame that never
+   ends. *)
+let frames frame =
+  let header = Buffer.create 9 and skip = ref 0 in
+  fun data ->
+    let len = String.length data in
+    let rec go i =
+      if i < len then
+        if !skip > 0 then (
+          let n = min !skip (len - i) in
+          skip := !skip - n;
+          go (i + n))
+        else (
+          Buffer.add_char header data.[i];
+          if Buffer.length header = 9 then (
+            let byte i = Char.code (Buffer.nth header i) in
+            skip := (byte 0 lsl 16) lor (byte 1 lsl 8) lor byte 2;
+            frame (byte 3) (byte 4);
+            Buffer.clear header)
+          else if Buffer.contents header = "PRI * HT" then (
+            (* The rest of the 24 bytes that a client starts with. *)
+            skip := 16;
+            Buffer.clear header);
+          go (i + 1))
+    in
+    go 0
+
+(* What the test sees of a connection's PINGs. *)
+type wire = {
+  mutable pings : int;
+      (* those sent since the server's last HEADERS or DATA frame *)
+  mutable last_read : float;
+  mutable silent : bool; (* see [gone_silent] *)
+  read : string -> unit;
+  written : string -> unit;
+}
+
+let wires : (Vrun.socket * wire) list ref = ref []
+
+let wire s =
+  match List.assq_opt s !wires with
+  | Some w -> w
+  | None ->
+      let rec w =
+        lazy
+          {
+            pings = 0;
+            last_read = Vrun.now ();
+            silent = false;
+            read =
+              frames (fun kind _ ->
+                  if kind = 0 || kind = 1 then (Lazy.force w).pings <- 0);
+            written =
+              frames (fun kind flags ->
+                  let w = Lazy.force w in
+                  if kind = 6 && flags land 1 = 0 then w.pings <- w.pings + 1);
+          }
+      in
+      let w = Lazy.force w in
+      wires := (s, w) :: !wires;
+      w
+
+(* The client may send three PINGs without a HEADERS or DATA frame from the
+   server in between. After them, it cannot tell whether a server silent for
+   a second is still there: when a request times out or is cancelled, the
+   connection leaves the pool, and does not come back. *)
+let gone_silent s =
+  let w = wire s in
+  if w.pings >= 3 && Vrun.now () -. w.last_read >= 0.98 then w.silent <- true;
+  w.silent
+
+let see_bytes s way data =
+  let w = wire s in
+  match way with
+  | `Written -> w.written data
+  | `Read ->
+      ignore (gone_silent s : bool);
+      w.last_read <- Vrun.now ();
+      w.read data
+
 (* The connections open that are still in the pool: not past their
-   lifetime (less 10%), nor sent GOAWAY. Those that left the pool close
+   lifetime (less 10%), nor sent GOAWAY, nor silent. Those that left the pool close
    once their requests end, and do not count. *)
 let in_pool config =
   List.length
@@ -364,6 +445,7 @@ let in_pool config =
              (not c.gone_away)
              (* One whose writes fail takes no request more. *)
              && (not (broken s.Vrun.server))
+             && (not (gone_silent s))
              && Vrun.now () -. c.opened_at < 0.9 *. config.C.max_lifetime
          (* One that switches protocols: see [upgrade]. *)
          | None -> false)
@@ -786,7 +868,9 @@ let run_seed seed =
   Hashtbl.reset response_size;
   Hashtbl.reset released;
   conns := [];
+  wires := [];
   Vrun.reset ();
+  Vrun.on_bytes := see_bytes;
   let rng = Random.State.make [| seed |] in
   focus := pick rng [ `Any; `Any; `Any; `Shared; `Behind; `Behind ];
   let https =

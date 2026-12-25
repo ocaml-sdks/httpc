@@ -296,6 +296,11 @@ let read_pipe s (inbox : pipe) buf ~off ~len =
    fail. *)
 let resets : Server.t list ref = ref []
 
+(* Sees the bytes of the connections to servers: what the client reads, and
+   what it writes, even if the write waits or fails. *)
+let on_bytes : (socket -> [ `Read | `Written ] -> string -> unit) ref =
+  ref (fun _ _ _ -> ())
+
 let rec read s buf ~off ~len =
   match s.link with
   | Some (inbox, _) -> read_pipe s inbox buf ~off ~len
@@ -311,6 +316,7 @@ and read_server s buf ~off ~len =
       true)
     else if Server.has_output s.server then (
       let data = Server.take s.server len in
+      !on_bytes s `Read data;
       Bigstringaf.blit_from_string data ~src_off:0 buf ~dst_off:off
         ~len:(String.length data);
       k (Ok (String.length data));
@@ -387,7 +393,8 @@ let rec write s strings =
 
 and write_server s strings =
   if s.closed then fail (Failure "write on a closed socket")
-  else
+  else (
+    List.iter (!on_bytes s `Written) strings;
     match fault s with
     | Some Fail -> fail write_error
     | Some Stall ->
@@ -405,7 +412,7 @@ and write_server s strings =
     | None ->
         let input () = List.iter (Server.input s.server) strings in
         if !latency > 0. then after !latency input else input ();
-        return ()
+        return ())
 
 (* Takes the writes of [s] that wait out of [stalled], the first first. *)
 let take_stalled s =

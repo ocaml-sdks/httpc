@@ -638,6 +638,7 @@ module Make (R : RUNNER) = struct
             return (Ok piece))
 
     let abort b =
+      b.stash <- None;
       match b.source with
       | Wire r -> Connection.abort r
       | Pieces { on_abort; _ } ->
@@ -878,10 +879,13 @@ module Make (R : RUNNER) = struct
     let close u =
       if not u.closed then (
         u.closed <- true;
+        u.stash <- None;
         Connection.close_upgraded u.r)
 
     let read_slice u =
-      match (u.stash, u.final) with
+      if u.closed then return (Ok None)
+      else
+        match (u.stash, u.final) with
       | Some s, _ ->
           u.stash <- None;
           return (Ok (Some s))
@@ -898,7 +902,9 @@ module Make (R : RUNNER) = struct
                     u.waiter <- None;
                     k v
                 | None -> (
-                    match v with Ok (Some s) -> u.stash <- Some s | _ -> ())
+                    match v with
+                    | Ok (Some s) when not u.closed -> u.stash <- Some s
+                    | _ -> ())
               in
               if not u.reading then (
                 u.reading <- true;
@@ -942,7 +948,11 @@ module Make (R : RUNNER) = struct
             | Some why -> return (Error (why :> error))
             | None -> return (Ok ()))
 
-    let timer u d f = R.timer u.scope d f
+    let timer u d f =
+      if Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9) then
+        invalid_arg
+          "Httpd.Server.Upgraded.timer: duration must be non-negative and < 1e9"
+      else R.timer u.scope d f
 
     let spawn u f =
       R.spawn u.scope (fun () -> R.catch_all f (fun _ -> return ()))
@@ -1303,8 +1313,9 @@ module Make (R : RUNNER) = struct
                                    !written n)
                           | _ ->
                               done_ := true;
+                              let last = st.finish () in
                               state := None;
-                              return (st.finish ()))
+                              return last)
                       | Some "" -> return (Some "")
                       | Some s -> (
                           match length with
@@ -1435,8 +1446,33 @@ module Make (R : RUNNER) = struct
     check_timeout "write_timeout" config.write_timeout;
     if config.min_data_rate < 0 then invalid_arg "invalid min_data_rate"
 
-  let own_tls (config : config) tls =
-    Option.map (complete_tls ~now:R.now ~protocols:config.protocols) tls
+  let own_tls ?reuse_cache (config : config) tls =
+    Option.map
+      (fun given ->
+        let given =
+          match (reuse_cache, (Tls.Config.of_server given).ticket_cache) with
+          | Some existing, None -> (
+              let c = Tls.Config.of_server given in
+              match (Tls.Config.of_server existing).ticket_cache with
+              | Some tc -> (
+                  match
+                    Tls.Config.server ~ciphers:c.ciphers
+                      ~version:c.protocol_versions
+                      ~signature_algorithms:c.signature_algorithms
+                      ~reneg:c.use_reneg ~certificates:c.own_certificates
+                      ~acceptable_cas:c.acceptable_cas
+                      ?authenticator:c.authenticator
+                      ~session_cache:c.session_cache ~ticket_cache:tc
+                      ~alpn_protocols:c.alpn_protocols ~groups:c.groups
+                      ~zero_rtt:c.zero_rtt ?ip:c.ip ()
+                  with
+                  | Ok tls' -> tls'
+                  | Error _ -> given)
+              | None -> given)
+          | _ -> given
+        in
+        complete_tls ~now:R.now ~protocols:config.protocols given)
+      tls
 
   let create ?tls ?(config = default_config) ?pool
       ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ())
@@ -1488,7 +1524,7 @@ module Make (R : RUNNER) = struct
   let set_config t config =
     check_config "set_config" config;
     if config.protocols <> t.config.protocols then
-      t.tls <- own_tls config t.given_tls;
+      t.tls <- own_tls ?reuse_cache:t.tls config t.given_tls;
     t.config <- config;
     if not t.shared then Pool.set_max_connections t.pool config.max_connections
 
@@ -1704,13 +1740,22 @@ module Make (R : RUNNER) = struct
     mutable got : (string option, exn) result option;
     mutable on_got : (unit -> unit) option;
     mutable asked : (unit -> unit) option;
+    mutable want_more : bool;
     mutable stopped : bool;
   }
 
   let refused t ~peer refusal = try t.on_refused peer refusal with _ -> ()
 
   let pieces t ~bt next =
-    let p = { got = None; on_got = None; asked = None; stopped = false } in
+    let p =
+      {
+        got = None;
+        on_got = None;
+        asked = None;
+        want_more = false;
+        stopped = false;
+      }
+    in
     let rec produce () =
       let* v =
         R.catch_all
@@ -1726,9 +1771,13 @@ module Make (R : RUNNER) = struct
         match v with
         | Ok (Some _) ->
             let* () =
-              R.wait (fun k ->
-                  p.asked <- Some k;
-                  fun () -> p.asked <- None)
+              if p.stopped || p.want_more then (
+                p.want_more <- false;
+                return ())
+              else
+                R.wait (fun k ->
+                    p.asked <- Some k;
+                    fun () -> p.asked <- None)
             in
             if p.stopped then return () else produce ()
         | Ok None | Error _ -> return ())
@@ -1741,7 +1790,7 @@ module Make (R : RUNNER) = struct
     | Some k ->
         p.asked <- None;
         k ()
-    | None -> ()
+    | None -> p.want_more <- true
 
   let stop_pieces p =
     p.stopped <- true;
@@ -2108,10 +2157,20 @@ module Make (R : RUNNER) = struct
                     let suppress = head || is_bodiless resp.status in
                     let sync_send =
                       match resp.body with
-                      | Empty | String _ ->
+                      | Empty ->
                           suppress
                           || resp.trailers == no_trailers
                           || not (Connection.supports_trailers r)
+                      | String s ->
+                          let large_h1 =
+                            (not suppress)
+                            && Connection.request_protocol r = `Http1
+                            && String.length s > 0x3c00
+                          in
+                          (not large_h1)
+                          && (suppress
+                             || resp.trailers == no_trailers
+                             || not (Connection.supports_trailers r))
                       | Stream _ -> suppress
                       | Upgrade _ -> assert false
                     in

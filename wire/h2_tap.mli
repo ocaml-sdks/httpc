@@ -9,9 +9,10 @@ type event =
        for a block of headers, the last byte of its last CONTINUATION *)
   | Settings  (** a SETTINGS frame, not an acknowledgement *)
   | Ping  (** a PING frame, not an acknowledgement *)
+  | Ping_ack  (** a PING frame with the ACK flag set *)
   | Control_frame
-      (** a [PRIORITY] frame, a zero-length [DATA] frame without [END_STREAM],
-          or a [CONTINUATION] frame without [END_HEADERS] *)
+      (** a [PRIORITY] frame, an unknown frame type, a zero-length [DATA] frame
+          without [END_STREAM], or a [CONTINUATION] frame without [END_HEADERS] *)
   | Header_block_too_large
       (** a block of headers (HEADERS or PUSH_PROMISE, and its CONTINUATION
           frames) larger than [max_block] bytes, seen before h2 reads it *)

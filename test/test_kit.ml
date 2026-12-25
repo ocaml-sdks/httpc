@@ -1414,3 +1414,49 @@ let () =
       "--B\r\n\r\ny\r\n--B--\r\n";
       "--B\r\n\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--B--\r\n";
     ]
+
+let () =
+  print "== regression checks";
+  (* Cross-scheme redirect http -> https must strip Host even with same host. *)
+  (match
+     Redirect.next Redirect.default
+       {
+         Redirect.meth = `GET;
+         url = "http://a.test/x";
+         headers = [ ("Host", "a.test"); ("X-Keep", "1") ];
+         body = None;
+       }
+       ~status:302
+       ~headers:[ ("location", "https://a.test/y") ]
+   with
+  | Ok (Some req) ->
+      print "cross-scheme host stripped=%b keep=%b"
+        (not (Headers.mem req.headers "host"))
+        (Headers.get req.headers "x-keep" = Some "1")
+  | _ -> print "cross-scheme redirect unexpected");
+  (* Rate_limit: negative remaining is exhausted; non-finite floats rejected. *)
+  let rl_neg =
+    Rate_limit.of_headers ~now:100. [ ("X-RateLimit-Remaining", "-5") ]
+  in
+  let rl_inf =
+    Rate_limit.of_headers ~now:100.
+      [ ("RateLimit-Remaining", "1e400"); ("RateLimit-Reset", "1e400") ]
+  in
+  print "rl neg remaining=%s exhausted=%b; inf remaining=%b reset=%b"
+    (match rl_neg.remaining with Some x -> Printf.sprintf "%.0f" x | None -> "-")
+    (Rate_limit.exhausted rl_neg)
+    (Option.is_some rl_inf.remaining)
+    (Option.is_some rl_inf.reset);
+  print "date retry-after inf=%b"
+    (Option.is_some (Date.retry_after ~now:100. "1e400"));
+  (* SSE: standalone retry line is retained via Parser.retry. *)
+  let p = Sse.Parser.create () in
+  let evs = Result.get_ok (Sse.Parser.feed p "retry: 2500\n\n") in
+  print "sse standalone retry events=%d retry=%s" (List.length evs)
+    (match Sse.Parser.retry p with Some n -> string_of_int n | None -> "-");
+  (* Multipart: reject CTL in part header value. *)
+  let ctl_part =
+    "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Foo: a\x00b\r\n\r\nv\r\n--B--\r\n"
+  in
+  print "multipart ctl header rejected=%b"
+    (Result.is_error (Multipart.parse ~boundary:"B" ctl_part))

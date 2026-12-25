@@ -56,7 +56,9 @@ val context :
 
     To do more (such as loading a password-protected key with
     [Ssl.set_password_callback] or requiring client certificates), make a
-    context yourself, pass it to {!configure}, and hand it to {!create}. *)
+    context yourself, pass it to {!configure}, and hand it to {!create}. Note
+    that [req.client_certificate] is always [None] with OpenSSL (use [~tls]
+    with ocaml-tls if handlers need the parsed [X509.Certificate.t]). *)
 
 (**/**)
 

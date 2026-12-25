@@ -38,7 +38,8 @@ let configure ?(protocols = Httpd.Server.default_config.protocols) ctx =
   if protocols = [] then invalid_arg "Httpd_lwt_ssl.configure: no protocol";
   init ();
   Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
-  Ssl.set_cipher_list ctx "DEFAULT:!kDHE:@SECLEVEL=2";
+  Ssl.set_cipher_list ctx "ECDHE+AESGCM:ECDHE+CHACHA20:@SECLEVEL=2";
+  Ssl.honor_cipher_order ctx;
   Ssl.set_context_alpn_select_callback ctx (select_alpn protocols)
 
 let use_certificate ctx (chain, key) =
@@ -149,6 +150,8 @@ type t = {
   on_refused : Unix.sockaddr option -> Httpd.Server.refusal -> unit;
   mutable stops : (int * (unit -> unit)) list;
   mutable next_stop : int;
+  mutable handshaking : int;
+  mutable hs_waiters : unit Lwt.u list;
   mutable draining : bool;
   mutable closed : bool;
 }
@@ -168,16 +171,15 @@ let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
 
 (* Why a handshake failed, or [None] if the client only left, as the checks of
-   a load balancer do. Read before the error queue is drained. *)
-let handshake_failure = function
-  | Ssl.Accept_error _ -> (
-      let e = Ssl.Error.peek_last_error () in
-      match e.reason with
-      | Some _ when e.library_number = 20 && e.reason_code = 294 ->
-          None (* unexpected eof while reading *)
-      | Some reason -> Some ("TLS: " ^ reason)
-      | None -> None)
-  | _ -> None
+   a load balancer do. Must be called synchronously before yielding. *)
+let handshake_failure_sync () =
+  let e = Ssl.Error.peek_last_error () in
+  drain_errors ();
+  match e.reason with
+  | Some _ when e.library_number = 20 && e.reason_code = 294 ->
+      None (* unexpected eof while reading *)
+  | Some reason -> Some ("TLS: " ^ reason)
+  | None -> None
 
 let refused_because t ~peer refusal =
   try t.on_refused peer refusal with _ -> ()
@@ -200,10 +202,31 @@ let drain ?timeout t =
   | Some d when Float.is_nan d || d < 0. ->
       invalid_arg "Httpd.Server.drain: invalid timeout"
   | _ -> ());
+  let started = Httpd_lwt.Runner.now () in
   if not t.draining then (
     t.draining <- true;
     stop_listeners t);
-  S.drain ?timeout t.server
+  Lwt.bind (S.drain ?timeout t.server) (fun () ->
+      if t.handshaking = 0 then Lwt.return ()
+      else
+        match timeout with
+        | Some d when Float.is_finite d ->
+            let rem = Float.max 0. (d -. (Httpd_lwt.Runner.now () -. started)) in
+            if rem <= 0. then Lwt.return ()
+            else
+              let p, r = Lwt.task () in
+              t.hs_waiters <- r :: t.hs_waiters;
+              let timer = Lwt_unix.sleep rem in
+              Lwt.finalize
+                (fun () -> Lwt.pick [ p; timer ])
+                (fun () ->
+                  Lwt.cancel timer;
+                  Lwt.cancel p;
+                  Lwt.return ())
+        | _ ->
+            let p, r = Lwt.task () in
+            t.hs_waiters <- r :: t.hs_waiters;
+            p)
 
 let close t =
   if not t.closed then (
@@ -240,6 +263,8 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     on_refused;
     stops = [];
     next_stop = 0;
+    handshaking = 0;
+    hs_waiters = [];
     draining = false;
     closed = false;
   }
@@ -253,54 +278,68 @@ let negotiated_protocol protocols ssl =
 
 let ssl_flow fd ssl =
   Lwt_unix.set_blocking fd false;
+  let fd_closed () = Lwt_unix.state fd = Lwt_unix.Closed in
   let fatal = ref false in
+  let wait_write_mid p k =
+    Lwt.catch
+      (fun () -> Lwt.bind p k)
+      (function
+        | Lwt.Canceled as e ->
+            fatal := true;
+            Lwt.fail e
+        | e -> Lwt.fail e)
+  in
   let rec write b off len =
     if len = 0 then Lwt.return ()
+    else if !fatal || fd_closed () then
+      Lwt.fail (Failure "the connection closed")
     else
-      match Ssl.write ssl b off len with
+      match Ssl.Runtime_lock.write ssl b off len with
       | n ->
           if n = 0 then Lwt.fail (Failure "the connection closed")
           else if n = len then Lwt.return ()
           else write b (off + n) (len - n)
       | exception Ssl.Write_error Ssl.Error_want_write ->
-          Lwt.bind (Lwt_unix.wait_write fd) (fun () -> write b off len)
+          wait_write_mid (Lwt_unix.wait_write fd) (fun () -> write b off len)
       | exception Ssl.Write_error Ssl.Error_want_read ->
-          Lwt.bind (Lwt_unix.wait_read fd) (fun () -> write b off len)
-      | exception (Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn)
-        ->
+          wait_write_mid (Lwt_unix.wait_read fd) (fun () -> write b off len)
+      | exception exn ->
           fatal := true;
           drain_errors ();
           Lwt.fail exn
-      | exception exn -> Lwt.fail exn
   in
   let rec write_bigstring b off len =
     if len = 0 then Lwt.return ()
+    else if !fatal || fd_closed () then
+      Lwt.fail (Failure "the connection closed")
     else
-      match Ssl.write_bigarray ssl b off len with
+      match Ssl.Runtime_lock.write_bigarray ssl b off len with
       | n ->
           if n = 0 then Lwt.fail (Failure "the connection closed")
           else if n = len then Lwt.return ()
           else write_bigstring b (off + n) (len - n)
       | exception Ssl.Write_error Ssl.Error_want_write ->
-          Lwt.bind (Lwt_unix.wait_write fd) (fun () ->
+          wait_write_mid (Lwt_unix.wait_write fd) (fun () ->
               write_bigstring b off len)
       | exception Ssl.Write_error Ssl.Error_want_read ->
-          Lwt.bind (Lwt_unix.wait_read fd) (fun () -> write_bigstring b off len)
-      | exception (Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn)
-        ->
+          wait_write_mid (Lwt_unix.wait_read fd) (fun () ->
+              write_bigstring b off len)
+      | exception exn ->
           fatal := true;
           drain_errors ();
           Lwt.fail exn
-      | exception exn -> Lwt.fail exn
   in
   (* What a read found after a full record, as it filled the buffer: the
      next read fails with it, so that the record is not lost. *)
   let later = ref None in
   let read buf ~off ~len =
     let rec drain_more total =
-      if total >= len then total
+      if total >= len || !fatal || fd_closed () then total
       else
-        match Ssl.read_into_bigarray ssl buf (off + total) (len - total) with
+        match
+          Ssl.Runtime_lock.read_into_bigarray ssl buf (off + total)
+            (len - total)
+        with
         | n when n > 0 ->
             let total = total + n in
             if n >= 16384 && total < len then drain_more total else total
@@ -317,10 +356,11 @@ let ssl_flow fd ssl =
             total
     in
     let rec loop () =
-      if len = 0 then Lwt.return 0
+      if len = 0 || fd_closed () then Lwt.return 0
       else if Option.is_some !later then Lwt.fail (Option.get !later)
+      else if !fatal then Lwt.fail (Failure "TLS connection failed")
       else
-        match Ssl.read_into_bigarray ssl buf off len with
+        match Ssl.Runtime_lock.read_into_bigarray ssl buf off len with
         | n ->
             if n > 0 then
               let total = if n >= 16384 && n < len then drain_more n else n in
@@ -331,12 +371,10 @@ let ssl_flow fd ssl =
             Lwt.bind (Lwt_unix.wait_read fd) loop
         | exception Ssl.Read_error Ssl.Error_want_write ->
             Lwt.bind (Lwt_unix.wait_write fd) loop
-        | exception (Ssl.Read_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn)
-          ->
+        | exception exn ->
             fatal := true;
             drain_errors ();
             Lwt.fail exn
-        | exception exn -> Lwt.fail exn
     in
     loop ()
   in
@@ -349,18 +387,21 @@ let ssl_flow fd ssl =
       (fun () ->
         (* All of close_notify, which a full socket holds back. *)
         let rec notify () =
-          match Ssl.close_notify ssl with
-          | (_ : bool) -> Lwt.return ()
-          | exception Ssl.Connection_error Ssl.Error_want_write ->
-              Lwt.bind (Lwt_unix.wait_write fd) notify
-          | exception _ ->
-              drain_errors ();
-              Lwt.return ()
+          if !fatal || fd_closed () then Lwt.return ()
+          else
+            match Ssl.close_notify ssl with
+            | (_ : bool) -> Lwt.return ()
+            | exception Ssl.Connection_error Ssl.Error_want_write ->
+                Lwt.bind (Lwt_unix.wait_write fd) notify
+            | exception _ ->
+                fatal := true;
+                drain_errors ();
+                Lwt.return ()
         in
-        if !fatal then Lwt.return () else notify ());
+        notify ());
     shutdown =
       (fun () ->
-        if not !fatal then
+        if (not !fatal) && not (fd_closed ()) then
           try ignore (Ssl.close_notify ssl : bool) with _ -> drain_errors ());
   }
 
@@ -390,6 +431,7 @@ let serve_openssl ?next ?peer t ctx fd =
           Some p)
         else None
       in
+      t.handshaking <- t.handshaking + 1;
       let hs =
         Lwt.finalize
           (fun () ->
@@ -397,12 +439,33 @@ let serve_openssl ?next ?peer t ctx fd =
             else
               Lwt.catch
                 (fun () ->
+                  Lwt_unix.set_blocking fd false;
                   let u = Lwt_ssl.embed_uninitialized_socket fd ctx in
                   let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
                   drain_errors ();
-                  let p = Lwt_ssl.ssl_accept_handshake u in
-                  (cancel_hs := fun () -> Lwt.cancel p);
-                  Lwt.map (fun s -> Some (s, ssl)) p)
+                  let rec accept_loop () =
+                    if
+                      !stopped || t.closed || t.draining
+                      || Lwt_unix.state fd = Lwt_unix.Closed
+                    then Lwt.return None
+                    else
+                      match Ssl.Runtime_lock.accept ssl with
+                      | () -> Lwt.return (Some ssl)
+                      | exception Ssl.Accept_error Ssl.Error_want_read ->
+                          let w = Lwt_unix.wait_read fd in
+                          (cancel_hs := fun () -> Lwt.cancel w);
+                          Lwt.bind w accept_loop
+                      | exception Ssl.Accept_error Ssl.Error_want_write ->
+                          let w = Lwt_unix.wait_write fd in
+                          (cancel_hs := fun () -> Lwt.cancel w);
+                          Lwt.bind w accept_loop
+                      | exception Ssl.Accept_error _ ->
+                          let reason = handshake_failure_sync () in
+                          if not !stopped then
+                            Option.iter (refused t ~peer) reason;
+                          Lwt.return None
+                  in
+                  accept_loop ())
                 (function
                   | Lwt.Canceled when !stopped -> Lwt.return None
                   | Lwt.Canceled as e ->
@@ -410,15 +473,20 @@ let serve_openssl ?next ?peer t ctx fd =
                        with Unix.Unix_error _ -> ());
                       close_fd fd;
                       Lwt.fail e
-                  | e ->
-                      if not !stopped then
-                        Option.iter (refused t ~peer) (handshake_failure e);
+                  | _ ->
                       drain_errors ();
                       Lwt.return None))
           (fun () ->
             Option.iter Lwt.cancel timeout_p;
             cancel_hs := ignore;
             unregister ();
+            t.handshaking <- t.handshaking - 1;
+            if t.handshaking = 0 then (
+              let ws = t.hs_waiters in
+              t.hs_waiters <- [];
+              List.iter
+                (fun w -> try Lwt.wakeup_later w () with Invalid_argument _ -> ())
+                ws);
             Lwt.return ())
       in
       Lwt.bind hs (function
@@ -427,10 +495,11 @@ let serve_openssl ?next ?peer t ctx fd =
              with Unix.Unix_error _ -> ());
             close_fd fd;
             Lwt.return ()
-        | Some (_s, ssl) -> (
-            if t.closed || t.draining then (
-              (try ignore (Ssl.close_notify ssl : bool)
-               with _ -> drain_errors ());
+        | Some ssl -> (
+            if !stopped || t.closed || t.draining then (
+              if not !stopped then
+                (try ignore (Ssl.close_notify ssl : bool)
+                 with _ -> drain_errors ());
               (try Lwt_unix.shutdown fd Unix.SHUTDOWN_ALL
                with Unix.Unix_error _ -> ());
               close_fd fd;
@@ -487,39 +556,55 @@ let listen t sock =
                   else
                     (* The next one once this one has its place. *)
                     let admitted, admit = Lwt.task () in
+                    let released = ref false in
+                    let release_admit () =
+                      if not !released then (
+                        released := true;
+                        Lwt.wakeup_later admit ())
+                    in
                     Lwt.async (fun () ->
-                        serve_next ~next:(Lwt.wakeup_later admit) ~peer t fd);
+                        Lwt.finalize
+                          (fun () -> serve_next ~next:release_admit ~peer t fd)
+                          (fun () ->
+                            release_admit ();
+                            Lwt.return ()));
                     Lwt.bind admitted loop
               | `Again -> loop ()
               | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop
               | `Stop -> Lwt.return ())
         and accept () =
-          Lwt.catch
-            (fun () ->
-              let p = Lwt_unix.accept ~cloexec:true sock in
-              (cancel_accept := fun () -> Lwt.cancel p);
-              Lwt.map (fun accepted -> `Accepted accepted) p)
-            (function
-              | Lwt.Canceled when !stopped -> Lwt.return `Stop
-              | Lwt.Canceled as e -> Lwt.fail e
-              | Unix.Unix_error
-                  ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
-                    _,
-                    _ ) ->
-                  Lwt.return `Again
-              | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
-              | Invalid_argument _ ->
-                  (* The listening socket is no longer one. *)
-                  Lwt.return `Stop
-              | Unix.Unix_error _ as e ->
-                  (* The system's or the network's, not the socket's, so it
-                     may pass: no descriptor or memory left, or an error of
-                     the new connection, which accept gives on Linux. *)
-                  report t e;
-                  Lwt.return `Later
-              | e ->
-                  if not (!stopped || t.closed || t.draining) then report t e;
-                  Lwt.return `Stop)
+          let cancelled = ref false in
+          let q =
+            Lwt.catch
+              (fun () ->
+                let p = Lwt_unix.accept ~cloexec:true sock in
+                (cancel_accept := fun () -> Lwt.cancel p);
+                Lwt.on_success p (fun (fd, _) -> if !cancelled then close_fd fd);
+                Lwt.map (fun accepted -> `Accepted accepted) p)
+              (function
+                | Lwt.Canceled when !stopped -> Lwt.return `Stop
+                | Lwt.Canceled as e -> Lwt.fail e
+                | Unix.Unix_error
+                    ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
+                      _,
+                      _ ) ->
+                    Lwt.return `Again
+                | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
+                | Invalid_argument _ ->
+                    (* The listening socket is no longer one. *)
+                    Lwt.return `Stop
+                | Unix.Unix_error _ as e ->
+                    (* The system's or the network's, not the socket's, so it
+                       may pass: no descriptor or memory left, or an error of
+                       the new connection, which accept gives on Linux. *)
+                    report t e;
+                    Lwt.return `Later
+                | e ->
+                    if not (!stopped || t.closed || t.draining) then report t e;
+                    Lwt.return `Stop)
+          in
+          Lwt.on_cancel q (fun () -> cancelled := true);
+          q
         in
         loop ())
       (fun () ->

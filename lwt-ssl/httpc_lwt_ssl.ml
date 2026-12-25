@@ -63,10 +63,9 @@ let configure ?ca_file ctx =
   init ();
   Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
   (* Security level 2 whatever the system's configuration (RSA keys of
-     2048 bits, no SHA-1), and no finite-field Diffie-Hellman before TLS
-     1.3, where the server chooses the group: as httpc does with
-     ocaml-tls. *)
-  Ssl.set_cipher_list ctx "DEFAULT:!kDHE:@SECLEVEL=2";
+     2048 bits, no SHA-1), and ECDHE+AEAD only before TLS 1.3 (matching
+     ocaml-tls and RFC 9113 §9.2.2). *)
+  Ssl.set_cipher_list ctx "ECDHE+AESGCM:ECDHE+CHACHA20:@SECLEVEL=2";
   (match ca_file with
   | Some file -> Ssl.load_verify_locations ctx file ""
   | None ->
@@ -126,6 +125,7 @@ module Openssl = struct
   let connect { ctx } ~host ~port:_ ~alpn fd =
     Lwt.catch
       (fun () ->
+        Lwt_unix.set_blocking fd false;
         let u = Lwt_ssl.embed_uninitialized_socket fd (Lazy.force ctx) in
         let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
         (match Unix.inet_addr_of_string host with
@@ -136,53 +136,74 @@ module Openssl = struct
             Ssl.set_host ssl host);
         if alpn <> [] then Ssl.set_alpn_protos ssl alpn;
         ignore (drain_errors () : Ssl.Error.t);
+        let fd_closed () = Lwt_unix.state fd = Lwt_unix.Closed in
+        let rec handshake () =
+          if fd_closed () then Lwt.fail (Failure "the connection closed")
+          else
+            match Ssl.Runtime_lock.connect ssl with
+            | () -> Lwt.return ()
+            | exception Ssl.Connection_error Ssl.Error_want_read ->
+                Lwt.bind (Lwt_unix.wait_read fd) handshake
+            | exception Ssl.Connection_error Ssl.Error_want_write ->
+                Lwt.bind (Lwt_unix.wait_write fd) handshake
+            | exception e ->
+                ignore (drain_errors () : Ssl.Error.t);
+                Lwt.fail e
+        in
         Lwt.map
-          (fun _s ->
+          (fun () ->
             check_peer ssl;
-            Lwt_unix.set_blocking fd false;
             let fatal = ref false in
+            let wait_write_mid p k =
+              Lwt.catch
+                (fun () -> Lwt.bind p k)
+                (function
+                  | Lwt.Canceled as e ->
+                      fatal := true;
+                      Lwt.fail e
+                  | e -> Lwt.fail e)
+            in
             let rec write b off len =
               if len = 0 then Lwt.return ()
+              else if !fatal || fd_closed () then
+                Lwt.fail (Failure "the connection closed")
               else
-                match Ssl.write ssl b off len with
+                match Ssl.Runtime_lock.write ssl b off len with
                 | n ->
                     if n = 0 then Lwt.fail (Failure "the connection closed")
                     else if n = len then Lwt.return ()
                     else write b (off + n) (len - n)
                 | exception Ssl.Write_error Ssl.Error_want_write ->
-                    Lwt.bind (Lwt_unix.wait_write fd) (fun () ->
+                    wait_write_mid (Lwt_unix.wait_write fd) (fun () ->
                         write b off len)
                 | exception Ssl.Write_error Ssl.Error_want_read ->
-                    Lwt.bind (Lwt_unix.wait_read fd) (fun () -> write b off len)
-                | exception
-                    (Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn)
-                  ->
+                    wait_write_mid (Lwt_unix.wait_read fd) (fun () ->
+                        write b off len)
+                | exception exn ->
                     fatal := true;
                     ignore (drain_errors () : Ssl.Error.t);
                     Lwt.fail exn
-                | exception exn -> Lwt.fail exn
             in
             let rec write_bigstring b off len =
               if len = 0 then Lwt.return ()
+              else if !fatal || fd_closed () then
+                Lwt.fail (Failure "the connection closed")
               else
-                match Ssl.write_bigarray ssl b off len with
+                match Ssl.Runtime_lock.write_bigarray ssl b off len with
                 | n ->
                     if n = 0 then Lwt.fail (Failure "the connection closed")
                     else if n = len then Lwt.return ()
                     else write_bigstring b (off + n) (len - n)
                 | exception Ssl.Write_error Ssl.Error_want_write ->
-                    Lwt.bind (Lwt_unix.wait_write fd) (fun () ->
+                    wait_write_mid (Lwt_unix.wait_write fd) (fun () ->
                         write_bigstring b off len)
                 | exception Ssl.Write_error Ssl.Error_want_read ->
-                    Lwt.bind (Lwt_unix.wait_read fd) (fun () ->
+                    wait_write_mid (Lwt_unix.wait_read fd) (fun () ->
                         write_bigstring b off len)
-                | exception
-                    (Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) as exn)
-                  ->
+                | exception exn ->
                     fatal := true;
                     ignore (drain_errors () : Ssl.Error.t);
                     Lwt.fail exn
-                | exception exn -> Lwt.fail exn
             in
             (* Reads raise [Handshake_refused] for a refusal. *)
             let heard = ref false in
@@ -192,10 +213,11 @@ module Openssl = struct
             let later = ref None in
             let read buf ~off ~len =
               let rec drain_more total =
-                if total >= len then total
+                if total >= len || !fatal || fd_closed () then total
                 else
                   match
-                    Ssl.read_into_bigarray ssl buf (off + total) (len - total)
+                    Ssl.Runtime_lock.read_into_bigarray ssl buf (off + total)
+                      (len - total)
                   with
                   | n when n > 0 ->
                       let total = total + n in
@@ -222,10 +244,11 @@ module Openssl = struct
                       total
               in
               let rec loop () =
-                if len = 0 then Lwt.return 0
+                if len = 0 || fd_closed () then Lwt.return 0
                 else if Option.is_some !later then Lwt.fail (Option.get !later)
+                else if !fatal then Lwt.fail Httpc.Client.Input_cut
                 else
-                  match Ssl.read_into_bigarray ssl buf off len with
+                  match Ssl.Runtime_lock.read_into_bigarray ssl buf off len with
                   | n ->
                       if n > 0 then (
                         heard := true;
@@ -252,7 +275,10 @@ module Openssl = struct
                       fatal := true;
                       ignore (drain_errors () : Ssl.Error.t);
                       Lwt.fail Httpc.Client.Input_cut
-                  | exception exn -> Lwt.fail exn
+                  | exception exn ->
+                      fatal := true;
+                      ignore (drain_errors () : Ssl.Error.t);
+                      Lwt.fail exn
               in
               loop ()
             in
@@ -266,23 +292,26 @@ module Openssl = struct
                   (fun () ->
                     (* All of close_notify, which a full socket holds back. *)
                     let rec notify () =
-                      match Ssl.close_notify ssl with
-                      | (_ : bool) -> Lwt.return ()
-                      | exception Ssl.Connection_error Ssl.Error_want_write ->
-                          Lwt.bind (Lwt_unix.wait_write fd) notify
-                      | exception _ ->
-                          ignore (drain_errors ());
-                          Lwt.return ()
+                      if !fatal || fd_closed () then Lwt.return ()
+                      else
+                        match Ssl.close_notify ssl with
+                        | (_ : bool) -> Lwt.return ()
+                        | exception Ssl.Connection_error Ssl.Error_want_write ->
+                            Lwt.bind (Lwt_unix.wait_write fd) notify
+                        | exception _ ->
+                            fatal := true;
+                            ignore (drain_errors ());
+                            Lwt.return ()
                     in
-                    if !fatal then Lwt.return () else notify ());
+                    notify ());
                 shutdown =
                   (fun () ->
-                    if not !fatal then
+                    if (not !fatal) && not (fd_closed ()) then
                       try ignore (Ssl.close_notify ssl : bool)
                       with _ -> ignore (drain_errors () : Ssl.Error.t));
               },
               Ssl.get_negotiated_alpn_protocol ssl ))
-          (Lwt_ssl.ssl_perform_handshake u))
+          (handshake ()))
       (function
         | Lwt.Canceled as e -> Lwt.fail e
         | e ->

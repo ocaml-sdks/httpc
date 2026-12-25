@@ -19,20 +19,57 @@ module No_tls = struct
     failwith "Httpc_eio has no TLS of its own: use Ocaml_tls"
 end
 
-(* [f ()], which blocks, in a thread of its own. Unlike
+(* [f ()], which blocks, on a bounded pool of worker threads. Unlike
    [Eio_unix.run_in_systhread], which waits for the thread whatever happens,
    the wait can be cancelled: the thread then goes on alone, and its result is
-   dropped. *)
+   dropped. Bounding the pool avoids exhausting OS threads during DNS stalls. *)
+let in_thread_pool =
+  let max_workers = 32 in
+  let mutex = Mutex.create () in
+  let cond = Condition.create () in
+  let queue : (unit -> unit) Queue.t = Queue.create () in
+  let total = ref 0 and idle = ref 0 in
+  let rec worker () =
+    let task =
+      Mutex.protect mutex (fun () ->
+          incr idle;
+          while Queue.is_empty queue do
+            Condition.wait cond mutex
+          done;
+          decr idle;
+          Queue.pop queue)
+    in
+    (try task () with _ -> ());
+    worker ()
+  in
+  fun task ->
+    Mutex.protect mutex (fun () ->
+        let need_worker = Queue.length queue + 1 > !idle in
+        if need_worker && !total < max_workers then (
+          match Thread.create worker () with
+          | _ ->
+              incr total;
+              Queue.push task queue
+          | exception e ->
+              if !total = 0 then raise e
+              else (
+                Queue.push task queue;
+                Condition.signal cond))
+        else (
+          Queue.push task queue;
+          Condition.signal cond))
+
 let in_thread f =
   let result, set_result = Eio.Promise.create () in
-  ignore
-    (Thread.create
-       (fun () ->
-         Eio.Promise.resolve set_result
-           (match f () with v -> Ok v | exception e -> Error e))
-       ()
-      : Thread.t);
-  Eio.Promise.await_exn result
+  let cancelled = Atomic.make false in
+  in_thread_pool (fun () ->
+      if not (Atomic.get cancelled) then
+        Eio.Promise.resolve set_result
+          (match f () with v -> Ok v | exception e -> Error e));
+  try Eio.Promise.await_exn result
+  with Eio.Cancel.Cancelled _ as e ->
+    Atomic.set cancelled true;
+    raise e
 
 module Make_runner (T : TLS) = struct
   type 'a io = 'a
@@ -132,6 +169,7 @@ module Make_runner (T : TLS) = struct
     in_last : int ref;
     last_done : Eio.Condition.t;
     mutable wbuf : Cstruct.t option;
+    mutable writing : bool;
     mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
     mutable waits : Eio.Cancel.t list; (* See [interruptible]. *)
@@ -279,6 +317,7 @@ module Make_runner (T : TLS) = struct
       in_last;
       last_done;
       wbuf = None;
+      writing = false;
       ended = false;
       closed = false;
       waits = [];
@@ -337,7 +376,11 @@ module Make_runner (T : TLS) = struct
     interruptible s (fun () ->
         if s.flow == s.tcp then f s.flow else hold s.tcp (fun () -> f s.flow))
 
-  let write_flow s bufs = with_flow s (fun flow -> Eio.Flow.write flow bufs)
+  let write_flow s bufs =
+    s.writing <- true;
+    Fun.protect
+      ~finally:(fun () -> s.writing <- false)
+      (fun () -> with_flow s (fun flow -> Eio.Flow.write flow bufs))
 
   let read s buf ~off ~len =
     if s.closed then 0
@@ -498,7 +541,7 @@ module Make_runner (T : TLS) = struct
               let shutdown flow =
                 try Eio.Flow.shutdown flow `All with _ -> ()
               in
-              (if s.tcp != s.flow && not s.ended then
+              (if s.tcp != s.flow && (not s.ended) && not s.writing then
                  try with_flow s shutdown with _ -> ());
               shutdown s.tcp;
               interrupt s)))

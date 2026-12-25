@@ -430,4 +430,15 @@ let () =
     Vrun.settle ()
   in
   run_e2e "HTTP/1.1" [ `Http1 ];
-  run_e2e "HTTP/2" [ `Http2_cleartext ]
+  run_e2e "HTTP/2" [ `Http2_cleartext ];
+
+  (* Crafted zstd frame header with 8-byte Frame_Content_Size = 2^63 - 1
+     (exceeds OCaml 63-bit Max_long) must be rejected, not treated as unknown. *)
+  let huge_fcs =
+    "\x28\xb5\x2f\xfd" (* zstd magic *)
+    ^ "\xe0" (* FCS_Flag=3 (8 bytes), Single_Segment=1, no dict *)
+    ^ "\xff\xff\xff\xff\xff\xff\xff\x7f" (* 2^63 - 1 *)
+    ^ "\x01\x00\x00" (* last raw block, size 0 *)
+  in
+  print "huge fcs rejected=%b"
+    (Result.is_error (Navette_zstd.decompress_string huge_fcs))

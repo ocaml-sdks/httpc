@@ -51,4 +51,8 @@ module Parser : sig
   val last_event_id : t -> string option
   (** The last valid [id:] of the stream. A client that reconnects sends it in
       the [Last-Event-ID] header. *)
+
+  val retry : t -> int option
+  (** The last valid [retry:] reconnection time in milliseconds seen on the
+      stream, including standalone [retry:] directives without [data:]. *)
 end

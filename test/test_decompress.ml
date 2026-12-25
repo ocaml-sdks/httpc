@@ -589,3 +589,47 @@ let () =
   with
   | _ -> print "a decoder named *: accepted?!"
   | exception Invalid_argument m -> print "a decoder named *: %s" m
+
+(* Complete gzip stream buffered before a truncated Content-Length closes:
+   Body.to_string and Body.to_string_prefix drain the buffered undecoded bytes
+   before surfacing the transport error. *)
+let () =
+  let raw_truncated =
+    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 999\r\n\r\n"
+    ^ hello
+  in
+  test ~h2:false "to_string drains undecoded gzip before transport error"
+    (fun client ->
+      serve_raw raw_truncated;
+      let* r = Client.send client `GET (url ~h2:false) in
+      match r with
+      | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ]
+      | Ok resp -> (
+          let* () =
+            Vrun.wait (fun k ->
+                Vrun.after 1. k;
+                ignore)
+          in
+          let* s = Client.Body.to_string ~max:5 resp.body in
+          match s with
+          | Ok body -> Vrun.return [ Printf.sprintf "ok %S" body ]
+          | Error { reason = `Too_large n; _ } ->
+              Vrun.return [ Printf.sprintf "too large (%d)" n ]
+          | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ]));
+  test ~h2:false "to_string_prefix drains undecoded gzip before transport error"
+    (fun client ->
+      serve_raw raw_truncated;
+      let* r = Client.send client `GET (url ~h2:false) in
+      match r with
+      | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ]
+      | Ok resp -> (
+          let* () =
+            Vrun.wait (fun k ->
+                Vrun.after 1. k;
+                ignore)
+          in
+          let* p = Client.Body.to_string_prefix ~max:5 resp.body in
+          match p with
+          | Ok (s, truncated) ->
+              Vrun.return [ Printf.sprintf "ok %S truncated=%b" s truncated ]
+          | Error e -> Vrun.return [ "error: " ^ C.error_to_string e ]))

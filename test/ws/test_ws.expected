@@ -117,3 +117,8 @@ done
   attempt_timeout: connected after 1s
   headers_timeout: timeout while connecting (the request was not sent) after 0.5s
   a longer headers_timeout: connected after 1s
+== ws security & framing regressions
+same_host https http=rejected 403 https=connected; plain http=connected
+client handshake missing connection: WebSocket handshake error: missing or invalid Connection header
+non-minimal 16=true 64=true
+empty continuation flood: WebSocket protocol error: too many empty continuation frames

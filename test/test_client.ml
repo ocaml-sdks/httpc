@@ -935,6 +935,16 @@ let () =
     ~tls:(ca_tls ~store:(Ok (X509.Certificate.encode_pem Certs.ca)))
     (fun client ->
       plain_and_tls ();
+      fetch client "https://example.test/");
+  test "Httpc.Ca: unclosed BEGIN marker does not skip following CA"
+    ~tls:
+      (ca_tls
+         ~store:
+           (Ok
+              ("-----BEGIN CERTIFICATE-----\nmissing end\n"
+              ^ X509.Certificate.encode_pem Certs.ca)))
+    (fun client ->
+      plain_and_tls ();
       fetch client "https://example.test/")
 
 (* A server that gives TLS 1.3 tickets, and counts the connections that

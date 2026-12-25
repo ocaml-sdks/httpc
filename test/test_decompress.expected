@@ -225,3 +225,11 @@
   "the body o" truncated true, aborted true
   connections opened: 1, open: 0
 a decoder named *: Httpc.Client.create: invalid decoder encoding "*"
+== to_string drains undecoded gzip before transport error
+  asked: GET, Accept-Encoding: gzip
+  too large (5)
+  connections opened: 1, open: 0
+== to_string_prefix drains undecoded gzip before transport error
+  asked: GET, Accept-Encoding: gzip
+  ok "hello" truncated=true
+  connections opened: 1, open: 0

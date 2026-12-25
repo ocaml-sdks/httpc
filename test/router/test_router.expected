@@ -128,3 +128,9 @@ invalid header name: Httpd.Server.create: tls_proxy: invalid header name
   Failure("log failed")
 /both: 500, next: 0, released: 2
 /ok: 200, next: 1, released: 3
+== router: enclosing depth, cors, and 405
+cors rejects neg max_age=true crlf origin=true
+admin 404 protected: 401 unauthorized
+cors no-origin acao: 200 * expose=X-Req-Id
+cors preflight acah: 204 X-One, X-Two
+405 ct: 405 text/plain; charset=utf-8

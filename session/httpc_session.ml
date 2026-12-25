@@ -132,6 +132,9 @@ module Make (C : Httpc.Client.S) = struct
     Bytes.unsafe_to_string b
 
   let validate_auth = function
+    | Some (`Basic (user, password)) ->
+        ignore (Auth.basic ~user ~password : string)
+    | Some (`Bearer token) -> ignore (Auth.bearer token : string)
     | Some (`Headers hs) ->
         List.iter
           (fun (k, v) ->
@@ -143,7 +146,7 @@ module Make (C : Httpc.Client.S) = struct
                 (Printf.sprintf
                    "Httpc_session: invalid auth header value for %S" k))
           hs
-    | Some (`Basic _ | `Bearer _ | `Bearer_provider _) | None -> ()
+    | Some (`Bearer_provider _) | None -> ()
 
   let validate_params ~redirects ~retry ~headers_timeout ~auth =
     if redirects.Redirect.max < 0 then
@@ -159,8 +162,7 @@ module Make (C : Httpc.Client.S) = struct
       || retry.max_delay < 0. || retry.max_delay >= 1e9
     then
       invalid_arg
-        "Httpc_session: retry.max_delay must be finite, non-negative, and <\n\
-        \        1e9";
+        "Httpc_session: retry.max_delay must be finite, non-negative, and < 1e9";
     (match headers_timeout with
     | Some d when (not (Float.is_finite d)) || d < 0. ->
         invalid_arg
@@ -299,6 +301,13 @@ module Make (C : Httpc.Client.S) = struct
     | `Redirect_refused m -> "redirect refused: " ^ m
 
   let encode_multipart t parts =
+    List.iter
+      (fun (p : Multipart.part) ->
+        match p.content_type with
+        | Some ct when not (Headers.is_value ct) ->
+            invalid_arg "Navette_kit.Multipart.encode: invalid content-type"
+        | _ -> ())
+      parts;
     let rec try_draw attempts =
       let boundary = t.boundary () in
       try Multipart.encode ~boundary parts
@@ -746,24 +755,28 @@ module Make (C : Httpc.Client.S) = struct
     Error
       (`Http { Httpc.Client.sent; reused = false; reason = `Timeout `Prepare })
 
-  (* What a stored response needs: the jar's cookies that its key holds, and
-     its validators. They go with the request only as long as it is the one
-     that the key describes: to the call's own URL, and with these cookies,
-     which a redirect or a response that is retried may change. *)
+  (* What a stored response needs: the jar's cookies that its key holds, an
+     initial bearer token resolved upfront for [Cache.key] (if any), and its
+     validators. They go with the request only as long as it is the one that
+     the key describes: to the call's own URL, and with these cookies, which a
+     redirect or a response that is retried may change. *)
   type conditional = {
     for_cookie : string option;
+    for_auth : string option;
     validators : (string * string) list;
   }
 
-  let prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~body ~conditional
-      ~remaining_budget =
+  let prepare_attempt t ~initial_url ~via ~attempt ~meth ~url ~headers ~body
+      ~conditional ~remaining_budget =
     let cookie = jar_cookie t ~url in
-    let described, validators =
-      match conditional with
-      | Some c when via = Call && c.for_cookie = cookie -> (true, c.validators)
-      | _ -> (false, [])
-    in
-    let run ~headers hook =
+    let run ~headers ~auth_ok hook =
+      let described, validators =
+        match conditional with
+        | Some c when via = Call && c.for_cookie = cookie && auth_ok c.for_auth
+          ->
+            (true, c.validators)
+        | _ -> (false, [])
+      in
       let request headers =
         before_prepare t ~initial_url ~via ~meth ~url ~headers ~cookie ~body
       in
@@ -771,44 +784,59 @@ module Make (C : Httpc.Client.S) = struct
         request (if validators = [] then headers else headers @ validators)
       in
       match hook with
-      | None -> return (pre, described)
+      | None -> return (pre, pre, described)
       | Some hook ->
           let* (r : request) = hook pre in
           let unchanged name =
             Headers.get_all r.headers name = Headers.get_all pre.headers name
           in
-          if not described then return (r, false)
+          if not described then return (pre, r, false)
           else if
             r.url <> pre.url || r.meth <> pre.meth || not (unchanged "host")
           then
             (* A validator belongs to just one resource. If the hook changed
                it, start again without the validator, so a signature still
                covers exactly the headers we send. *)
-            if validators = [] then return (r, false)
+            if validators = [] then return (pre, r, false)
             else
               let* r = hook (request headers) in
-              return (r, false)
+              return (pre, r, false)
           else
             return
-              (r, unchanged "if-none-match" && unchanged "if-modified-since")
+              ( pre,
+                r,
+                unchanged "if-none-match" && unchanged "if-modified-since" )
     in
     (* The token, where the session sends its credentials, unless the call has
        an [Authorization] of its own. *)
+    let pre_auth =
+      match conditional with
+      | Some { for_auth = Some a; _ } when via = Call && attempt = 0 -> Some a
+      | _ -> None
+    in
     let provider =
-      match t.auth with
-      | Some (`Bearer_provider token)
+      match (pre_auth, t.auth) with
+      | Some _, _ -> None
+      | None, Some (`Bearer_provider token)
         when credentials_go t ~initial_url ~via ~url
              && not (Headers.mem headers "authorization") ->
           Some token
       | _ -> None
     in
     let prepare () =
-      match provider with
-      | None -> run ~headers t.prepare
-      | Some token ->
-          let* token = token () in
+      match (pre_auth, provider) with
+      | Some a, _ ->
           run
-            ~headers:(Headers.set headers "Authorization" (Auth.bearer token))
+            ~headers:(Headers.set headers "Authorization" a)
+            ~auth_ok:(fun _ -> true)
+            t.prepare
+      | None, None -> run ~headers ~auth_ok:Option.is_none t.prepare
+      | None, Some token ->
+          let* token = token () in
+          let auth = Auth.bearer token in
+          run
+            ~headers:(Headers.set headers "Authorization" auth)
+            ~auth_ok:(fun expected -> expected = Some auth)
             t.prepare
     in
     match remaining_budget () with
@@ -890,13 +918,13 @@ module Make (C : Httpc.Client.S) = struct
           | Some d when d <= 0. -> return (timeout_error ~sent)
           | _ -> (
               let* result =
-                prepare_attempt t ~initial_url ~via ~meth ~url ~headers ~body
-                  ~conditional ~remaining_budget
+                prepare_attempt t ~initial_url ~via ~attempt ~meth ~url ~headers
+                  ~body ~conditional ~remaining_budget
               in
               match (result, remaining_budget ()) with
               | `Timeout, _ -> return (timeout_error ~sent)
               | _, Some d when d <= 0. -> return (timeout_error ~sent)
-              | `Ok (prepared, described), headers_timeout -> (
+              | `Ok (pre, prepared, described), headers_timeout -> (
                   let eff_idem =
                     match idempotent with
                     | Some b -> b
@@ -917,7 +945,7 @@ module Make (C : Httpc.Client.S) = struct
                         | (`Redirect _ | `Retry _) as again -> return again
                         | `Deliver ->
                             let* v =
-                              f ~described
+                              f ~described ~pre ~prepared
                                 {
                                   status = resp.status;
                                   headers = resp.headers;
@@ -968,7 +996,7 @@ module Make (C : Httpc.Client.S) = struct
     run t ?idempotent ~release
       ~exchange:
         (scoped t ?attempt_timeout ?response_timeout ?read_timeout ?decompress
-           ()) meth setup (fun ~described:_ resp -> f resp)
+           ()) meth setup (fun ~described:_ ~pre:_ ~prepared:_ resp -> f resp)
 
   let send t ?(query = []) ?(headers = []) ?(body = Empty) ?attempt_timeout
       ?headers_timeout ?response_timeout ?read_timeout ?total_timeout
@@ -980,12 +1008,32 @@ module Make (C : Httpc.Client.S) = struct
     run t ?idempotent ~release
       ~exchange:
         (handed_over t ?attempt_timeout ?response_timeout ?read_timeout
-           ?decompress ()) meth setup (fun ~described:_ resp ->
-        return (Ok resp))
+           ?decompress ()) meth setup
+      (fun ~described:_ ~pre:_ ~prepared:_ resp -> return (Ok resp))
 
   let buffered ?max (resp : response) =
     let* body = C.Body.to_string ?max resp.body in
     return (Result.map (fun body -> { resp with body }) body)
+
+  let has_private_cc headers =
+    List.exists
+      (fun cc ->
+        List.exists
+          (fun d ->
+            let d = String.lowercase_ascii (String.trim d) in
+            d = "private" || String.starts_with ~prefix:"private=" d)
+          (String.split_on_char ',' cc))
+      (Headers.get_all headers "cache-control")
+
+  let vary_names headers =
+    List.concat_map
+      (fun v ->
+        List.filter_map
+          (fun s ->
+            let s = String.lowercase_ascii (String.trim s) in
+            if s = "" then None else Some s)
+          (String.split_on_char ',' v))
+      (Headers.get_all headers "vary")
 
   (* Reuse the same setup so the cache lookup and any preparation count
      towards the call's original time budget. *)
@@ -998,7 +1046,7 @@ module Make (C : Httpc.Client.S) = struct
     in
     match setup with
     | Error _ as e -> return e
-    | Ok (url', headers', _, _, _) -> (
+    | Ok (url', headers', _, _, remaining_budget) -> (
         let cache =
           match (meth, body) with
           | `GET, Empty when not (Conditional.revalidates headers') -> t.cache
@@ -1009,84 +1057,124 @@ module Make (C : Httpc.Client.S) = struct
             run t ?idempotent ~release
               ~exchange:
                 (scoped t ?attempt_timeout ?response_timeout ?read_timeout
-                   ?decompress ()) meth setup (fun ~described:_ resp ->
-                buffered ?max resp)
-        | Some cache ->
-            (* The jar's cookies tell users apart as credentials do. *)
-            let for_cookie = jar_cookie t ~url:url' in
-            let cookie =
-              match for_cookie with Some c -> [ ("cookie", c) ] | None -> []
+                   ?decompress ()) meth setup
+              (fun ~described:_ ~pre:_ ~prepared:_ resp -> buffered ?max resp)
+        | Some cache -> (
+            (* Resolve [`Bearer_provider] before computing [Cache.key] so users
+               with different bearer tokens never share a cache entry. *)
+            let* resolved_auth =
+              match t.auth with
+              | Some (`Bearer_provider token)
+                when trusted t url' && not (Headers.mem headers' "authorization")
+                -> (
+                  let fetch () =
+                    let* tok = token () in
+                    return (Some (Auth.bearer tok))
+                  in
+                  match remaining_budget () with
+                  | Some d when d <= 0. -> return `Timeout
+                  | Some d when d < 1e9 -> C.Io.with_timeout t.client d fetch
+                  | _ ->
+                      let* v = fetch () in
+                      return (`Ok v))
+              | _ -> return (`Ok None)
             in
-            let key = Cache.key ~url:url' (headers' @ cookie) in
-            (* A [prepare] hook or a token provider may add credentials that the
-               key cannot hold, as a signer's change at each attempt: then only
-               an [ETag], which names a representation, says that a 304 is about
-               the same one, where [If-Modified-Since] would take another user's
-               version as unchanged. Another session, without a hook, may have
-               stored the entry. *)
-            let names_version headers =
-              (match (t.prepare, t.auth) with
-                | Some _, _ | _, Some (`Bearer_provider _) -> false
-                | None, _ -> true)
-              || Option.is_some (Headers.get headers "etag")
-            in
-            (* A response worth keeping: not one that varies on anything
-               ([Vary: *]). *)
-            let keep (resp : response) =
-              Conditional.storable ~status:resp.status resp.headers
-              && (not
-                    (List.exists
-                       (fun v ->
-                         List.exists
-                           (fun s -> String.trim s = "*")
-                           (String.split_on_char ',' v))
-                       (Headers.get_all resp.headers "vary")))
-              && names_version resp.headers
-            in
-            let usable (e : Cache.entry) =
-              String.length e.body <= Option.value max ~default:max_int
-              && names_version e.headers
-            in
-            let entry =
-              match Cache.find cache key with
-              | Some e when usable e -> Some e
-              | _ -> None
-            in
-            let validators =
-              match entry with
-              | Some e -> Conditional.validators e.headers
-              | None -> []
-            in
-            run t ?idempotent ~conditional:{ for_cookie; validators } ~release
-              ~exchange:
-                (scoped t ?attempt_timeout ?response_timeout ?read_timeout
-                   ?decompress ()) meth setup (fun ~described resp ->
-                match entry with
-                | Some e when resp.status = 304 && described ->
-                    let e =
-                      {
-                        e with
-                        headers =
-                          Conditional.refresh ~stored:e.headers resp.headers;
-                      }
-                    in
-                    Cache.add cache key e;
-                    return
-                      (Ok
-                         {
-                           status = e.status;
-                           headers = e.headers;
-                           body = e.body;
-                           url = resp.url;
-                         })
-                | _ ->
-                    let* res = buffered ?max resp in
-                    (match res with
-                    | Ok { body; _ } when described && keep resp ->
-                        Cache.add cache key
-                          { status = resp.status; headers = resp.headers; body }
-                    | _ -> ());
-                    return res))
+            match resolved_auth with
+            | `Timeout -> return (timeout_error ~sent:false)
+            | `Ok for_auth ->
+                (* The jar's cookies tell users apart as credentials do. *)
+                let for_cookie = jar_cookie t ~url:url' in
+                let cookie =
+                  match for_cookie with
+                  | Some c -> [ ("cookie", c) ]
+                  | None -> []
+                in
+                let auth_hdr =
+                  match for_auth with
+                  | Some a -> [ ("authorization", a) ]
+                  | None -> []
+                in
+                let key =
+                  Cache.key ~url:url' (headers' @ auth_hdr @ cookie)
+                in
+                (* A [prepare] hook may add credentials that the key cannot
+                   hold, as a signer's change at each attempt: then only an
+                   [ETag] says that a 304 is about the same representation, and
+                   responses that [Vary] on headers mutated by [prepare] or
+                   declare [Cache-Control: private] are not cached. *)
+                let names_version headers =
+                  Option.is_none t.prepare
+                  || Option.is_some (Headers.get headers "etag")
+                in
+                let keep ~(pre : request) ~(prepared : request)
+                    (resp : response) =
+                  let vnames = vary_names resp.headers in
+                  let varies_on_prepared =
+                    Option.is_some t.prepare
+                    && (List.exists
+                          (fun h ->
+                            Headers.get_all prepared.headers h
+                            <> Headers.get_all pre.headers h)
+                          vnames
+                       || (has_private_cc resp.headers
+                          && prepared.headers <> pre.headers))
+                  in
+                  Conditional.storable ~status:resp.status resp.headers
+                  && (not (List.mem "*" vnames))
+                  && (not varies_on_prepared)
+                  && names_version resp.headers
+                in
+                let usable (e : Cache.entry) =
+                  String.length e.body <= Option.value max ~default:max_int
+                  && names_version e.headers
+                in
+                let entry =
+                  match Cache.find cache key with
+                  | Some e when usable e -> Some e
+                  | _ -> None
+                in
+                let validators =
+                  match entry with
+                  | Some e -> Conditional.validators e.headers
+                  | None -> []
+                in
+                run t ?idempotent
+                  ~conditional:{ for_cookie; for_auth; validators } ~release
+                  ~exchange:
+                    (scoped t ?attempt_timeout ?response_timeout ?read_timeout
+                       ?decompress ()) meth setup
+                  (fun ~described ~pre ~prepared resp ->
+                    match entry with
+                    | Some e when resp.status = 304 && described ->
+                        let e =
+                          {
+                            e with
+                            headers =
+                              Conditional.refresh ~stored:e.headers resp.headers;
+                          }
+                        in
+                        Cache.add cache key e;
+                        return
+                          (Ok
+                             {
+                               status = e.status;
+                               headers = e.headers;
+                               body = e.body;
+                               url = resp.url;
+                             })
+                    | _ ->
+                        let* res = buffered ?max resp in
+                        (match res with
+                        | Ok { body; _ }
+                          when described && keep ~pre ~prepared resp ->
+                            Cache.add cache key
+                              {
+                                status = resp.status;
+                                headers = resp.headers;
+                                body;
+                              }
+                        | _ -> ());
+                        return res)))
 
   (* ws and wss are http and https, for the request that switches. *)
   let http_url url =
@@ -1120,13 +1208,13 @@ module Make (C : Httpc.Client.S) = struct
             }
         in
         let* prepared =
-          prepare_attempt t ~initial_url ~via:Call ~meth ~url:initial_url
-            ~headers ~body ~conditional:None ~remaining_budget
+          prepare_attempt t ~initial_url ~via:Call ~attempt:0 ~meth
+            ~url:initial_url ~headers ~body ~conditional:None ~remaining_budget
         in
         match (prepared, remaining_budget ()) with
         | `Timeout, _ -> return (timeout ())
         | _, Some d when d <= 0. -> return (timeout ())
-        | `Ok ((prepared : request), _), headers_timeout ->
+        | `Ok (_, (prepared : request), _), headers_timeout ->
             let* r =
               C.upgrade t.client ?attempt_timeout ?headers_timeout
                 ?response_timeout ?read_timeout ~headers:prepared.headers

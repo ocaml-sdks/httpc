@@ -83,3 +83,6 @@ interrupted
 before: Failure("no")
 after: timeout
 still here
+== interrupt regressions
+post-fire protect: interrupted cleaned=true
+outer interrupt over with_timeout: interrupted

@@ -269,7 +269,9 @@ let decimal_seconds s =
         go a
       in
       if i > 0 && digits 0 i && digits (i + 1) (String.length s) then
-        float_of_string_opt s
+        match float_of_string_opt s with
+        | Some f when Float.is_finite f -> Some f
+        | _ -> None
       else None
 
 let retry_after ~now s =

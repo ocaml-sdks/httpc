@@ -15,17 +15,21 @@ type event =
        for a block of headers, the last byte of its last CONTINUATION *)
   | Settings (* a SETTINGS frame, not an acknowledgement *)
   | Ping (* a PING frame, not an acknowledgement *)
+  | Ping_ack (* a PING frame with ACK set *)
   | Control_frame
-    (* a PRIORITY frame, non-END_STREAM DATA that is empty or only padding, or
-       non-END_HEADERS CONTINUATION *)
+    (* a PRIORITY frame, an unknown frame type, non-END_STREAM DATA that is
+       empty or only padding, or non-END_HEADERS CONTINUATION *)
   | Header_block_too_large
 (* a block of headers larger than the limit given to [create] *)
+
+let max_keep = 16384
 
 type t = {
   max_block : int;
   mutable block : int; (* bytes of the block of headers so far, or -1 *)
   head : Bytes.t; (* the frame header being read *)
   mutable hfill : int;
+  mutable preface : int; (* client preface bytes still to skip, 24 down to 0 *)
   mutable skip : int; (* payload bytes still to skip *)
   mutable keep : Buffer.t option; (* the payload being kept *)
   mutable typ : int;
@@ -43,7 +47,8 @@ let create ?(preface = false) ~max_block () =
     block = -1;
     head = Bytes.create 9;
     hfill = 0;
-    skip = (if preface then 24 else 0);
+    preface = (if preface then 24 else 0);
+    skip = 0;
     keep = None;
     typ = 0;
     flags = 0;
@@ -107,9 +112,17 @@ let feed_from t n ~blit ~add =
   let events = ref [] in
   let pos = ref 0 in
   while !pos < n do
-    if t.skip > 0 then (
+    if t.preface > 0 then (
+      let k = min t.preface (n - !pos) in
+      t.preface <- t.preface - k;
+      pos := !pos + k)
+    else if t.skip > 0 then (
       let k = min t.skip (n - !pos) in
-      (match t.keep with Some b -> add b !pos k | None -> ());
+      (match t.keep with
+      | Some b ->
+          let room = max_keep - Buffer.length b in
+          if room > 0 then add b !pos (min k room)
+      | None -> ());
       t.skip <- t.skip - k;
       pos := !pos + k;
       if t.skip = 0 then (
@@ -154,19 +167,23 @@ let feed_from t n ~blit ~add =
             events := Header_block_too_large :: !events;
             t.block <- -1)
           else if t.flags land 4 <> 0 then t.block <- -1;
-        if t.typ = 6 && t.flags land 1 = 0 then events := Ping :: !events;
+        if t.typ = 6 then
+          events :=
+            (if t.flags land 1 = 0 then Ping else Ping_ack) :: !events;
         if
-          t.typ = 2
+          t.typ = 2 || t.typ > 9
           || (t.typ = 0 && len = 0 && t.flags land 1 = 0)
           || (t.typ = 9 && t.flags land 4 = 0)
         then events := Control_frame :: !events;
         if
-          (t.typ = 3 || t.typ = 7 || (t.typ = 4 && t.flags land 1 = 0))
-          && len > 0
+          (t.typ = 3 && len = 4)
+          || (t.typ = 7 && t.stream = 0 && len >= 8)
+          || (t.typ = 4 && t.flags land 1 = 0 && t.stream = 0 && len > 0
+            && len mod 6 = 0)
         then
-          (* [len] comes from the server, up to 16 MiB, before h2 refuses
-             a frame that large: the buffer grows with the bytes that come. *)
-          t.keep <- Some (Buffer.create (min len 16384))
+          (* Bounded to [max_keep] bytes so an oversized frame cannot force
+             unbounded allocation before h2 handles it. *)
+          t.keep <- Some (Buffer.create (min len max_keep))
         else if
           t.typ = 0 && t.flags land 0x9 = 0x8 && len > 0 && len <= 256
           (* DATA with padding, which may be all there is; END_STREAM no. *)
@@ -190,4 +207,7 @@ let feed_bigstring ?(off = 0) t buf ~len =
       Buffer.add_string b (Bigstringaf.substring buf ~off:(off + pos) ~len:k))
 
 let messages t = t.messages
-let in_progress t = t.block >= 0 || t.hfill > 0 || t.skip > 0
+
+let in_progress t =
+  t.block >= 0 || t.hfill > 0 || t.skip > 0
+  || (t.preface > 0 && t.preface < 24)

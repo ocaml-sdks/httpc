@@ -28,8 +28,7 @@ let parse ~length s =
           and b = String.sub spec (j + 1) (String.length spec - j - 1) in
           match (number a, number b) with
           | None, Some n when a = "" ->
-              if n = 0L then `Unsatisfiable
-              else if length = 0L then `Full
+              if n = 0L || length = 0L then `Unsatisfiable
               else `Partial { first = max 0L (Int64.sub length n); last = end_ }
           | Some first, None when b = "" ->
               if first >= length then `Unsatisfiable
@@ -41,8 +40,8 @@ let parse ~length s =
   | _ -> `Full
 
 let of_request ?etag ?last_modified ~length (meth : Method.t) headers =
-  match (meth, Headers.get_all headers "range") with
-  | `GET, [ value ] when Conditional.if_range ?etag ?last_modified headers ->
+  match (Method.to_string meth, Headers.get_all headers "range") with
+  | "GET", [ value ] when Conditional.if_range ?etag ?last_modified headers ->
       parse ~length value
   | _ ->
       if length < 0L then invalid_arg "Navette_kit.Range: negative length";

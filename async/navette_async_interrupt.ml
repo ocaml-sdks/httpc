@@ -35,14 +35,18 @@ let current () = Async_kernel.Async_kernel_scheduler.find_local key
 let outside f = Async_kernel.Async_kernel_scheduler.with_local key None ~f
 
 let run_cleanups ctx =
-  let fs = Hashtbl.fold (fun _ f l -> f :: l) ctx.cleanups [] in
+  let fs =
+    Hashtbl.fold (fun id f l -> (id, f) :: l) ctx.cleanups []
+    |> List.sort (fun (a, _) (b, _) -> Int.compare b a)
+  in
   Hashtbl.clear ctx.cleanups;
-  List.iter (fun f -> try f () with _ -> ()) fs
+  List.iter (fun (_, f) -> try f () with _ -> ()) fs
 
 let fire ctx =
   ctx.fired <- true;
   let stops = Hashtbl.fold (fun _ stop l -> stop :: l) ctx.waits [] in
-  List.iter (fun stop -> stop ctx) stops
+  List.iter (fun stop -> try stop ctx with _ -> ()) stops;
+  run_cleanups ctx
 
 let with_interrupt ~interrupt f =
   let ctx =
@@ -94,17 +98,21 @@ let wait_under chain register =
   in
   (* Stopped by the interrupt of [upto]: the contexts from the wait's own
      to [upto] end with [`Interrupted]. *)
-  let stop upto =
+  let stop_from ~from_fire upto =
     if !state = `Pending then (
       state := `Stopped;
       forget ();
-      undo ();
+      (try undo () with _ -> ());
       let rec signal = function
         | [] -> ()
         | c :: rest ->
             Ivar.fill_if_empty c.stopped ();
-            run_cleanups c;
-            if c != upto then signal rest
+            if c != upto then (
+              run_cleanups c;
+              signal rest)
+            else if not from_fire then
+              (* Called directly when a wait started after an interrupt fired. *)
+              run_cleanups c
       in
       signal chain)
   in
@@ -112,8 +120,10 @@ let wait_under chain register =
      (* A wait that starts once an interrupt is determined stops at
         once. *)
      match List.rev (List.filter (fun c -> c.fired) chain) with
-     | upto :: _ -> stop upto
-     | [] -> List.iter (fun c -> Hashtbl.replace c.waits id stop) chain);
+     | upto :: _ -> stop_from ~from_fire:false upto
+     | [] ->
+         let stop = stop_from ~from_fire:true in
+         List.iter (fun c -> Hashtbl.replace c.waits id stop) chain);
   Ivar.read result
 
 let chain_of ctx =
@@ -157,11 +167,21 @@ let with_timeout ~timer d f =
        [
          Deferred.choice work (function
            | `Ok (Ok v) -> `Ok v
-           | `Ok (Error e) -> raise e
-           | `Interrupted -> `Timeout);
+           | `Ok (Error e) -> `Error e
+           | `Interrupted ->
+               if Ivar.is_full stop then `Timeout else `Outer_interrupted);
          Deferred.choice (Ivar.read stop) (fun () -> `Timeout);
        ])
     ~f:(fun res ->
       cancel_timer ();
-      Ivar.fill_if_empty stop ();
-      Deferred.return res)
+      match res with
+      | `Ok v ->
+          Ivar.fill_if_empty stop ();
+          Deferred.return (`Ok v)
+      | `Error e ->
+          Ivar.fill_if_empty stop ();
+          raise e
+      | `Timeout ->
+          Ivar.fill_if_empty stop ();
+          Deferred.return `Timeout
+      | `Outer_interrupted -> Deferred.never ())

@@ -1700,10 +1700,139 @@ let () =
       let* () = show s ~headers:[ ("authorization", "mine") ] "/" in
       let* () = show s "/away" in
       let* () = show s "http://other.test/direct" in
-      (* Without an [ETag], the cache cannot tell the users apart. *)
+      (* Same token reuses the cache; a different token must not. *)
       let* () = show s "/dated" in
       let* () = show s "/dated" in
+      let next_tok = ref 0 in
+      let rotating =
+        Session.create ~base_url:"http://api.test/"
+          ~cache:(Httpc_session.Cache.create ())
+          ~auth:
+            (`Bearer_provider
+              (fun () ->
+                incr next_tok;
+                return (Printf.sprintf "u%d" !next_tok)))
+          client
+      in
+      let* () = show rotating "/dated" in
+      let* () = show rotating "/dated" in
       let* () = show (session 5.) ~headers_timeout:1. "/" in
+      Client.close client;
+      return ());
+  Vrun.settle ()
+
+(* Eager auth validation and prepare-hook cache isolation. *)
+let () =
+  print "== auth validation and prepare cache safety";
+  Vrun.reset ();
+  let api =
+    S.create () (fun req ->
+        let who =
+          Option.value (Headers.get req.headers "authorization") ~default:"none"
+        in
+        let headers =
+          match req.target with
+          | "/vary" -> [ ("etag", "\"v1\""); ("vary", "Authorization") ]
+          | "/priv" -> [ ("etag", "\"v1\""); ("cache-control", "private") ]
+          | _ -> [ ("etag", "\"v1\"") ]
+        in
+        if Headers.mem req.headers "if-none-match" then
+          return (S.response ~headers 304 Empty)
+        else return (S.response ~headers 200 (String who)))
+  in
+  serve_by_host [ ("api.test", api) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let bad auth =
+        try
+          ignore (Session.create ~auth client);
+          false
+        with Invalid_argument _ -> true
+      in
+      print "reject invalid basic=%b bearer=%b"
+        (bad (`Basic ("a:b", "p")))
+        (bad (`Bearer "tok\r\n"));
+      let current = ref "Bearer alice" in
+      let s =
+        Session.create ~base_url:"http://api.test/"
+          ~cache:(Httpc_session.Cache.create ())
+          ~prepare:(fun r ->
+            return
+              { r with headers = Headers.set r.headers "Authorization" !current })
+          client
+      in
+      let check path =
+        current := "Bearer alice";
+        let* r1 = Session.request s `GET path in
+        current := "Bearer bob";
+        let* r2 = Session.request s `GET path in
+        print "%s: %s / %s" path
+          (match r1 with Ok r -> r.body | Error e -> Session.error_to_string e)
+          (match r2 with Ok r -> r.body | Error e -> Session.error_to_string e);
+        return ()
+      in
+      let* () = check "/vary" in
+      let* () = check "/priv" in
+      Client.close client;
+      return ());
+  Vrun.settle ()
+
+(* Rotating Bearer_provider on retry must not reuse or poison attempt 0's cache
+   entry. *)
+let () =
+  print "== bearer provider retry with cache";
+  Vrun.reset ();
+  let fail_once = ref false in
+  let api =
+    S.create () (fun req ->
+        let who =
+          Option.value (Headers.get req.headers "authorization") ~default:"none"
+        in
+        let has_ims = Headers.mem req.headers "if-modified-since" in
+        if !fail_once then (
+          fail_once := false;
+          print "  503 to %s (ims=%b)" who has_ims;
+          return (S.response ~headers:[ ("retry-after", "0") ] 503 Empty))
+        else (
+          print "  serve %s (ims=%b)" who has_ims;
+          if has_ims then
+            return
+              (S.response
+                 ~headers:[ ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT") ]
+                 304 Empty)
+          else
+            return
+              (S.response
+                 ~headers:[ ("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT") ]
+                 200 (String who))))
+  in
+  serve_by_host [ ("api.test", api) ];
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let tokens = ref [ "u1"; "u1"; "u2"; "u1" ] in
+      let next_token () =
+        match !tokens with
+        | tok :: rest ->
+            tokens := rest;
+            return tok
+        | [] -> return "u1"
+      in
+      let s =
+        Session.create ~base_url:"http://api.test/"
+          ~cache:(Httpc_session.Cache.create ())
+          ~auth:(`Bearer_provider next_token)
+          client
+      in
+      let show label =
+        let* r = Session.request s `GET "/item" in
+        print "%s: %s" label
+          (match r with Ok r -> r.body | Error e -> Session.error_to_string e);
+        return ()
+      in
+      let* () = show "prime u1" in
+      fail_once := true;
+      let* () = show "retry u1->u2" in
+      let* () = show "again u1" in
       Client.close client;
       return ());
   Vrun.settle ()

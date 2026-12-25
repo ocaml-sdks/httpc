@@ -170,9 +170,9 @@ module Make (S : Httpd.Server.S) = struct
 
     let method_not_allowed ~allow ?(headers = []) () =
       let allow_val = String.concat ", " (List.map Method.to_string allow) in
-      S.response
+      text ~status:405
         ~headers:(Headers.set headers "allow" allow_val)
-        405 (String "Method Not Allowed")
+        "Method Not Allowed"
 
     let with_header name value (resp : S.response) =
       { resp with headers = Headers.set resp.headers name value }
@@ -247,6 +247,34 @@ module Make (S : Httpd.Server.S) = struct
         invalid_arg
           "Httpd_router.Middleware.cors: credentials:true requires an explicit \
            `List origin allowlist";
+      (match max_age with
+      | Some n when n < 0 ->
+          invalid_arg "Httpd_router.Middleware.cors: max_age must be >= 0"
+      | _ -> ());
+      (match origins with
+      | `Any -> ()
+      | `List os ->
+          List.iter
+            (fun o ->
+              if o = "" || not (Headers.is_value o) then
+                invalid_arg
+                  (Printf.sprintf "Httpd_router.Middleware.cors: invalid origin %S"
+                     o))
+            os);
+      List.iter
+        (fun h ->
+          if not (Headers.is_name h) then
+            invalid_arg
+              (Printf.sprintf
+                 "Httpd_router.Middleware.cors: invalid header name %S" h))
+        headers;
+      List.iter
+        (fun h ->
+          if not (Headers.is_name h) then
+            invalid_arg
+              (Printf.sprintf
+                 "Httpd_router.Middleware.cors: invalid expose_header %S" h))
+        expose_headers;
       let vary_origin = origins <> `Any in
       fun handler (req : S.request) ->
         match Headers.get req.headers "origin" with
@@ -254,7 +282,17 @@ module Make (S : Httpd.Server.S) = struct
             let* (resp : S.response) = handler req in
             if vary_origin then
               return { resp with headers = add_vary [ "Origin" ] resp.headers }
-            else return resp
+            else
+              let hs =
+                Headers.set resp.headers "access-control-allow-origin" "*"
+              in
+              let hs =
+                if expose_headers = [] then hs
+                else
+                  Headers.set hs "access-control-expose-headers"
+                    (String.concat ", " expose_headers)
+              in
+              return { resp with headers = hs }
         | Some origin -> (
             let allowed_origin =
               match origins with
@@ -263,7 +301,7 @@ module Make (S : Httpd.Server.S) = struct
                   if List.mem origin allowed then Some origin else None
             in
             let is_preflight =
-              req.meth = `OPTIONS
+              Method.to_string req.meth = "OPTIONS"
               && Headers.mem req.headers "access-control-request-method"
             in
             match allowed_origin with
@@ -303,8 +341,18 @@ module Make (S : Httpd.Server.S) = struct
                   in
                   let allow_hdrs =
                     match headers with
-                    | [] ->
-                        Headers.get req.headers "access-control-request-headers"
+                    | [] -> (
+                        let req_hdrs =
+                          Headers.get_all req.headers
+                            "access-control-request-headers"
+                          |> List.concat_map (String.split_on_char ',')
+                          |> List.filter_map (fun s ->
+                                 let s = String.trim s in
+                                 if Headers.is_name s then Some s else None)
+                        in
+                        match req_hdrs with
+                        | [] -> None
+                        | hs -> Some (String.concat ", " hs))
                     | hs -> Some (String.concat ", " hs)
                   in
                   let hs =
@@ -442,17 +490,23 @@ module Make (S : Httpd.Server.S) = struct
           "Httpd_router.Middleware.timeout: duration must be positive and < 1e9";
       fun handler (req : S.request) ->
         let late = ref false in
+        let produced = ref None in
         let* r =
           S.Io.with_timeout req d (fun () ->
               let* (resp : S.response) = handler req in
               (* Async cannot cancel: the response may still come. *)
-              if !late then release_body resp;
+              if !late then release_body resp else produced := Some resp;
               return resp)
         in
         match r with
         | `Ok resp -> return resp
         | `Timeout ->
             late := true;
+            Option.iter
+              (fun resp ->
+                produced := None;
+                try release_body resp with _ -> ())
+              !produced;
             return (response req)
 
     let logger log handler req =
@@ -477,8 +531,8 @@ module Make (S : Httpd.Server.S) = struct
 
     let conditional handler (req : S.request) =
       let* (resp : S.response) = handler req in
-      if (req.meth <> `GET && req.meth <> `HEAD) || resp.status <> 200 then
-        return resp
+      let m = Method.to_string req.meth in
+      if (m <> "GET" && m <> "HEAD") || resp.status <> 200 then return resp
       else
         let not_modified =
           Conditional.not_modified
@@ -652,7 +706,7 @@ module Make (S : Httpd.Server.S) = struct
       let ms = if List.mem `GET allowed then allowed @ [ `HEAD ] else allowed in
       dedup_methods (ms @ [ `OPTIONS ])
     in
-    if req.meth = `OPTIONS then
+    if Method.to_string req.meth = "OPTIONS" then
       let allow_val = String.concat ", " (List.map Method.to_string allow) in
       return (Resp.empty ~status:204 ~headers:[ ("allow", allow_val) ] ())
     else return (Resp.method_not_allowed ~allow ())
@@ -666,27 +720,38 @@ module Make (S : Httpd.Server.S) = struct
         match_prefix pr sr
     | _ -> false
 
-  (* The scopes whose prefix the path is under, those of the route that has
-     most of them, the first if several do: they wrap [not_found]. *)
+  (* The scopes whose prefix the path is under, ranked by the deepest matched
+     prefix first, then by the number of scopes, then registration order: they
+     wrap [not_found]. *)
   let enclosing leaves segs =
-    let rec chain pattern acc scopes depths =
+    let rec chain pattern acc max_d scopes depths =
       match (scopes, depths) with
       | s :: scopes, d :: depths
         when match_prefix (List.filteri (fun i _ -> i < d) pattern) segs ->
-          chain pattern (s :: acc) scopes depths
-      | _ -> List.rev acc
+          chain pattern (s :: acc) (max max_d d) scopes depths
+      | _ -> (max_d, List.rev acc)
     in
-    List.fold_left
-      (fun best leaf ->
-        let c = chain leaf.pattern [] leaf.scopes leaf.depths in
-        if List.compare_lengths c best > 0 then c else best)
-      [] leaves
+    snd
+      (List.fold_left
+         (fun ((best_d, best_c) as best) leaf ->
+           let d, c = chain leaf.pattern [] (-1) leaf.scopes leaf.depths in
+           if c = [] then best
+           else if
+             best_c = [] || d > best_d
+             || (d = best_d && List.compare_lengths c best_c > 0)
+           then (d, c)
+           else best)
+         (-1, []) leaves)
+
+  let same_scopes a b =
+    List.compare_lengths a b = 0 && List.for_all2 ( == ) a b
 
   (* What answers a request: the scopes to go through, then the handler, or
      [not_found] if no path matches. *)
   let find ~not_found leaves (req : S.request) =
     let path, _ = Query.split_target (origin_form req.target) in
     let segs = split_path path in
+    let req_meth = Method.of_string (Method.to_string req.meth) in
     let found = ref None in
     let head_fallback = ref None in
     let first_scopes = ref None in
@@ -696,8 +761,13 @@ module Make (S : Httpd.Server.S) = struct
         match match_pattern leaf.pattern segs with
         | None -> ()
         | Some params -> (
-            if Option.is_none !first_scopes then
-              first_scopes := Some leaf.scopes;
+            let scopes =
+              match !first_scopes with
+              | Some s -> s
+              | None ->
+                  first_scopes := Some leaf.scopes;
+                  leaf.scopes
+            in
             let this () =
               Some
                 (leaf.scopes, fun r -> leaf.handler (Req.of_request ~params r))
@@ -709,10 +779,14 @@ module Make (S : Httpd.Server.S) = struct
                 if Option.is_none !found && Option.is_none !head_fallback then
                   found := this ()
             | Some ms ->
-                allowed := !allowed @ ms;
-                if List.mem req.meth ms then (
+                let norm_ms =
+                  List.map (fun m -> Method.of_string (Method.to_string m)) ms
+                in
+                if same_scopes leaf.scopes scopes then
+                  allowed := !allowed @ norm_ms;
+                if List.mem req_meth norm_ms then (
                   if Option.is_none !found then found := this ())
-                else if req.meth = `HEAD && List.mem `GET ms then
+                else if req_meth = `HEAD && List.mem `GET norm_ms then
                   if Option.is_none !head_fallback then head_fallback := this ()
             ))
       leaves;

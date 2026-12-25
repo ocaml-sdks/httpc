@@ -30,6 +30,26 @@ static size_t limit_window(ZSTD_CCtx *c, int level) {
 
 #define DStream_val(v) (*((ZSTD_DStream **)Data_custom_val(v)))
 #define CStream_val(v) (*((ZSTD_CStream **)Data_custom_val(v)))
+#define TmpBuf_val(v) (*((void **)Data_custom_val(v)))
+
+static void finalize_tmpbuf(value v) {
+  void *p = TmpBuf_val(v);
+  if (p != NULL) {
+    free(p);
+    TmpBuf_val(v) = NULL;
+  }
+}
+
+static struct custom_operations tmpbuf_ops = {
+    "navette.zstd.tmpbuf",
+    finalize_tmpbuf,
+    custom_compare_default,
+    custom_hash_default,
+    custom_serialize_default,
+    custom_deserialize_default,
+    custom_compare_ext_default,
+    custom_fixed_length_default,
+};
 
 static void finalize_dstream(value v) {
   ZSTD_DStream *d = DStream_val(v);
@@ -101,18 +121,39 @@ CAMLprim value navette_zstd_max_level(value v_unit) {
   return Val_int(ZSTD_maxCLevel());
 }
 
+CAMLprim value navette_zstd_window_log_bounds(value v_unit) {
+  CAMLparam1(v_unit);
+  CAMLlocal1(res);
+  ZSTD_bounds b = ZSTD_dParam_getBounds(ZSTD_d_windowLogMax);
+  int lo = ZSTD_isError(b.error) ? 10 : b.lowerBound;
+  int hi = ZSTD_isError(b.error) ? 30 : b.upperBound;
+  res = caml_alloc_small(2, 0);
+  Field(res, 0) = Val_int(lo);
+  Field(res, 1) = Val_int(hi);
+  CAMLreturn(res);
+}
+
 CAMLprim value navette_zstd_dstream_create(value v_window_log_max) {
   CAMLparam1(v_window_log_max);
   CAMLlocal1(v);
   int wlog = Int_val(v_window_log_max);
+  /* Allocate custom block first so GC finaliser cleans up if anything raises.
+     What a decoder holds before its first frame: most frames have small
+     windows, and declaring the largest would make each response decoded
+     push the major GC. The decoder frees its memory at the end of the
+     stream or on an error; the finaliser is for decoders dropped before. */
+  v = caml_alloc_custom_mem(&dstream_ops, sizeof(ZSTD_DStream *), 131072);
+  DStream_val(v) = NULL;
   ZSTD_DStream *d = ZSTD_createDStream();
   if (d == NULL) {
     caml_raise_out_of_memory();
   }
+  DStream_val(v) = d;
   size_t r = ZSTD_initDStream(d);
   if (ZSTD_isError(r)) {
     const char *msg = ZSTD_getErrorName(r);
     ZSTD_freeDStream(d);
+    DStream_val(v) = NULL;
     caml_failwith(msg);
   }
   if (wlog > 0) {
@@ -120,16 +161,10 @@ CAMLprim value navette_zstd_dstream_create(value v_window_log_max) {
     if (ZSTD_isError(r)) {
       const char *msg = ZSTD_getErrorName(r);
       ZSTD_freeDStream(d);
+      DStream_val(v) = NULL;
       caml_invalid_argument(msg);
     }
   }
-  /* What a decoder holds before its first frame. One that decodes takes up
-     to its window more, which is not declared here: most frames have small
-     windows, and declaring the largest would make each response decoded
-     push the major GC. The decoder frees its memory at the end of the
-     stream or on an error; the finaliser is for decoders dropped before. */
-  v = caml_alloc_custom_mem(&dstream_ops, sizeof(ZSTD_DStream *), 131072);
-  DStream_val(v) = d;
   CAMLreturn(v);
 }
 
@@ -186,15 +221,17 @@ CAMLprim value navette_zstd_dstream_decompress(value v_d, value v_in,
 }
 
 /* The content size that a frame's header declares, from the frame's first
-   bytes (at most ZSTD_FRAMEHEADERSIZE_MAX of them): -1 when the header
-   does not say, or cannot be read; 0 for a skippable frame. */
+   bytes (at most ZSTD_FRAMEHEADERSIZE_MAX of them): -1 when the header does
+   not declare a size; -2 when the header is invalid or the declared size
+   exceeds OCaml's [max_int]; 0 for a skippable frame. */
 CAMLprim value navette_zstd_frame_content_size(value v_s) {
   CAMLparam1(v_s);
   unsigned long long n =
       ZSTD_getFrameContentSize(String_val(v_s), caml_string_length(v_s));
-  if (n == ZSTD_CONTENTSIZE_UNKNOWN || n == ZSTD_CONTENTSIZE_ERROR ||
-      n > (unsigned long long)Max_long)
+  if (n == ZSTD_CONTENTSIZE_UNKNOWN)
     CAMLreturn(Val_long(-1));
+  if (n == ZSTD_CONTENTSIZE_ERROR || n > (unsigned long long)Max_long)
+    CAMLreturn(Val_long(-2));
   CAMLreturn(Val_long((intnat)n));
 }
 
@@ -202,20 +239,22 @@ CAMLprim value navette_zstd_cstream_create(value v_level) {
   CAMLparam1(v_level);
   CAMLlocal1(v);
   int level = Int_val(v_level);
+  v = caml_alloc_custom_mem(&cstream_ops, sizeof(ZSTD_CStream *), 131072);
+  CStream_val(v) = NULL;
   ZSTD_CStream *c = ZSTD_createCStream();
   if (c == NULL) {
     caml_raise_out_of_memory();
   }
+  CStream_val(v) = c;
   size_t r = ZSTD_initCStream(c, level);
   if (!ZSTD_isError(r))
     r = limit_window(c, level);
   if (ZSTD_isError(r)) {
     const char *msg = ZSTD_getErrorName(r);
     ZSTD_freeCStream(c);
+    CStream_val(v) = NULL;
     caml_invalid_argument(msg);
   }
-  v = caml_alloc_custom_mem(&cstream_ops, sizeof(ZSTD_CStream *), 131072);
-  CStream_val(v) = c;
   CAMLreturn(v);
 }
 
@@ -324,7 +363,7 @@ CAMLprim value navette_zstd_cstream_end(value v_c, value v_out) {
 
 CAMLprim value navette_zstd_compress_string(value v_level, value v_src) {
   CAMLparam2(v_level, v_src);
-  CAMLlocal1(res);
+  CAMLlocal2(v_tmp, res);
 
   int level = Int_val(v_level);
   size_t src_len = caml_string_length(v_src);
@@ -332,6 +371,8 @@ CAMLprim value navette_zstd_compress_string(value v_level, value v_src) {
   if (ZSTD_isError(bound)) {
     caml_failwith(ZSTD_getErrorName(bound));
   }
+  v_tmp = caml_alloc_custom(&tmpbuf_ops, sizeof(void *), 0, 1);
+  TmpBuf_val(v_tmp) = NULL;
   ZSTD_CCtx *c = ZSTD_createCCtx();
   if (c == NULL) {
     caml_raise_out_of_memory();
@@ -341,6 +382,7 @@ CAMLprim value navette_zstd_compress_string(value v_level, value v_src) {
     ZSTD_freeCCtx(c);
     caml_raise_out_of_memory();
   }
+  TmpBuf_val(v_tmp) = tmp;
   size_t r = ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, level);
   if (!ZSTD_isError(r))
     r = limit_window(c, level);
@@ -350,9 +392,16 @@ CAMLprim value navette_zstd_compress_string(value v_level, value v_src) {
   if (ZSTD_isError(r)) {
     const char *msg = ZSTD_getErrorName(r);
     free(tmp);
+    TmpBuf_val(v_tmp) = NULL;
     caml_failwith(msg);
+  }
+  if (r > Bsize_wsize(Max_wosize) - 1) {
+    free(tmp);
+    TmpBuf_val(v_tmp) = NULL;
+    caml_invalid_argument("Navette_zstd: compressed output exceeds max_string_length");
   }
   res = caml_alloc_initialized_string(r, (const char *)tmp);
   free(tmp);
+  TmpBuf_val(v_tmp) = NULL;
   CAMLreturn(res);
 }

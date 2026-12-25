@@ -358,6 +358,8 @@ let parse_part_headers raw =
             in
             if not (Headers.is_name name) then
               Error "invalid multipart header name"
+            else if not (Headers.is_value value) then
+              Error "invalid multipart header value"
             else go ((name, value) :: acc) rest)
   in
   go [] lines

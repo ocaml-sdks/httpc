@@ -252,8 +252,23 @@ a 503, then no connection, send: error, sent=true, received: 1
 /away: none; calls: 1
 http://other.test/direct: none; calls: 0
 /dated: Bearer t1; calls: 1
+  the cache was used
 /dated: Bearer t1; calls: 1
+/dated: Bearer u1; calls: 0
+/dated: Bearer u2; calls: 0
 /: timeout while preparing the request (the request was not sent); calls: 1
+== auth validation and prepare cache safety
+reject invalid basic=true bearer=true
+/vary: Bearer alice / Bearer bob
+/priv: Bearer alice / Bearer bob
+== bearer provider retry with cache
+  serve Bearer u1 (ims=false)
+prime u1: Bearer u1
+  503 to Bearer u1 (ims=true)
+  serve Bearer u2 (ims=false)
+retry u1->u2: Bearer u2
+  serve Bearer u1 (ims=true)
+again u1: Bearer u1
 == the release of a session's stream
 sent, request: streamed; released: 1
 sent, send: streamed; released: 1

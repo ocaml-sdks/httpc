@@ -387,8 +387,12 @@ let listen t sock =
                 else
                   (* The next one once this one has its place. *)
                   let admitted = Ivar.create () in
+                  let release_admit () = Ivar.fill_if_empty admitted () in
                   Deferred.don't_wait_for
-                    (serve_next ~next:(Ivar.fill_if_empty admitted) ~peer t fd);
+                    (outside (fun () ->
+                         protect
+                           (fun () -> serve_next ~next:release_admit ~peer t fd)
+                           ~finally:release_admit));
                   Ivar.read admitted >>= loop
             | `Again -> loop ()
             | `Later ->

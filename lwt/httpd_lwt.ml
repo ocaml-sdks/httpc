@@ -102,15 +102,52 @@ module Runner = struct
     fd : Lwt_unix.file_descr;
     flow : flow;
     mutable wbuf : Bigstringaf.t option;
+    mutable active : int;
+    mutable writing : bool;
     mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
+    mutable fd_closed : bool;
+    mutable next_wait : int;
+    mutable waiters : (int * (unit -> unit)) list;
   }
 
+  let maybe_close_fd s =
+    if s.closed && s.active = 0 && not s.fd_closed then (
+      s.fd_closed <- true;
+      close_fd s.fd)
+
+  let with_active s f =
+    s.active <- s.active + 1;
+    let p = Lwt.apply f () in
+    let id = s.next_wait in
+    s.next_wait <- id + 1;
+    if Sys.win32 then s.waiters <- (id, fun () -> Lwt.cancel p) :: s.waiters;
+    Lwt.finalize
+      (fun () -> p)
+      (fun () ->
+        if Sys.win32 then
+          s.waiters <- List.filter (fun (k, _) -> k <> id) s.waiters;
+        s.active <- s.active - 1;
+        maybe_close_fd s;
+        Lwt.return ())
+
   let of_fd ?flow fd =
+    (try Lwt_unix.set_blocking fd false with Unix.Unix_error _ -> ());
     (try Lwt_unix.setsockopt fd Unix.TCP_NODELAY true
      with Unix.Unix_error _ -> ());
     let flow = match flow with Some f -> f | None -> plain fd in
-    { fd; flow; wbuf = None; ended = false; closed = false }
+    {
+      fd;
+      flow;
+      wbuf = None;
+      active = 0;
+      writing = false;
+      ended = false;
+      closed = false;
+      fd_closed = false;
+      next_wait = 0;
+      waiters = [];
+    }
 
   let write_buf_size = 65536
 
@@ -125,70 +162,105 @@ module Runner = struct
   let read s buf ~off ~len =
     if s.closed then Lwt.return 0
     else
-      Lwt.catch
-        (fun () -> s.flow.read buf ~off ~len)
-        (function
-          | Lwt.Canceled as e -> Lwt.fail e
-          | End_of_file -> Lwt.return 0
-          | _ when s.closed -> Lwt.return 0
-          | e -> Lwt.fail (Failure (message e)))
+      with_active s (fun () ->
+          Lwt.catch
+            (fun () -> s.flow.read buf ~off ~len)
+            (function
+              | Lwt.Canceled when Sys.win32 && s.closed -> Lwt.return 0
+              | Lwt.Canceled as e -> Lwt.fail e
+              | End_of_file -> Lwt.return 0
+              | _ when s.closed -> Lwt.return 0
+              | e -> Lwt.fail (Failure (message e))))
 
   let write s strings =
-    let rec go = function
-      | [] -> Lwt.return ()
-      | x :: rest -> Lwt.bind (s.flow.write x) (fun () -> go rest)
-    in
-    Lwt.catch
-      (fun () ->
-        match strings with
-        | [] -> Lwt.return ()
-        | [ x ] -> s.flow.write x
-        | _ ->
-            let total =
-              List.fold_left (fun n x -> n + String.length x) 0 strings
-            in
-            if total <= 65536 then s.flow.write (String.concat "" strings)
-            else go strings)
-      (function
-        | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
-
-  let write_iovecs s iovecs =
-    Lwt.catch
-      (fun () ->
-        match iovecs with
-        | [] -> Lwt.return ()
-        | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
-            if len = 0 then Lwt.return ()
-            else s.flow.write_bigstring buffer ~off ~len
-        | _ ->
-            let total =
-              List.fold_left
-                (fun n { Navette_wire.Httpun.IOVec.len; _ } -> n + len)
-                0 iovecs
-            in
-            if total = 0 then Lwt.return ()
-            else if total <= write_buf_size then (
-              let wbuf = get_wbuf s in
-              let pos = ref 0 in
-              List.iter
-                (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
-                  if len > 0 then (
-                    Bigstringaf.blit buffer ~src_off:off wbuf ~dst_off:!pos ~len;
-                    pos := !pos + len))
-                iovecs;
-              s.flow.write_bigstring wbuf ~off:0 ~len:!pos)
-            else
+    if s.closed then Lwt.fail (Failure "the connection closed")
+    else
+      with_active s (fun () ->
+          s.writing <- true;
+          Lwt.finalize
+            (fun () ->
               let rec go = function
                 | [] -> Lwt.return ()
-                | { Navette_wire.Httpun.IOVec.buffer; off; len } :: rest ->
-                    if len = 0 then go rest
-                    else
-                      Lwt.bind (s.flow.write_bigstring buffer ~off ~len)
-                        (fun () -> go rest)
+                | _ when s.closed -> Lwt.fail (Failure "the connection closed")
+                | x :: rest -> Lwt.bind (s.flow.write x) (fun () -> go rest)
               in
-              go iovecs)
-      (function
-        | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
+              Lwt.catch
+                (fun () ->
+                  match strings with
+                  | [] -> Lwt.return ()
+                  | [ x ] -> s.flow.write x
+                  | _ ->
+                      let total =
+                        List.fold_left (fun n x -> n + String.length x) 0
+                          strings
+                      in
+                      if total <= 65536 then
+                        s.flow.write (String.concat "" strings)
+                      else go strings)
+                (function
+                  | Lwt.Canceled when Sys.win32 && s.closed ->
+                      Lwt.fail (Failure "the connection closed")
+                  | Lwt.Canceled as e -> Lwt.fail e
+                  | e -> Lwt.fail (Failure (message e))))
+            (fun () ->
+              s.writing <- false;
+              Lwt.return ()))
+
+  let write_iovecs s iovecs =
+    if s.closed then Lwt.fail (Failure "the connection closed")
+    else
+      with_active s (fun () ->
+          s.writing <- true;
+          Lwt.finalize
+            (fun () ->
+              Lwt.catch
+                (fun () ->
+                  match iovecs with
+                  | [] -> Lwt.return ()
+                  | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
+                      if len = 0 then Lwt.return ()
+                      else s.flow.write_bigstring buffer ~off ~len
+                  | _ ->
+                      let total =
+                        List.fold_left
+                          (fun n { Navette_wire.Httpun.IOVec.len; _ } ->
+                            n + len)
+                          0 iovecs
+                      in
+                      if total = 0 then Lwt.return ()
+                      else if total <= write_buf_size then (
+                        let wbuf = get_wbuf s in
+                        let pos = ref 0 in
+                        List.iter
+                          (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+                            if len > 0 then (
+                              Bigstringaf.blit buffer ~src_off:off wbuf
+                                ~dst_off:!pos ~len;
+                              pos := !pos + len))
+                          iovecs;
+                        s.flow.write_bigstring wbuf ~off:0 ~len:!pos)
+                      else
+                        let rec go = function
+                          | [] -> Lwt.return ()
+                          | _ when s.closed ->
+                              Lwt.fail (Failure "the connection closed")
+                          | { Navette_wire.Httpun.IOVec.buffer; off; len }
+                            :: rest ->
+                              if len = 0 then go rest
+                              else
+                                Lwt.bind
+                                  (s.flow.write_bigstring buffer ~off ~len)
+                                  (fun () -> go rest)
+                        in
+                        go iovecs)
+                (function
+                  | Lwt.Canceled when Sys.win32 && s.closed ->
+                      Lwt.fail (Failure "the connection closed")
+                  | Lwt.Canceled as e -> Lwt.fail e
+                  | e -> Lwt.fail (Failure (message e))))
+            (fun () ->
+              s.writing <- false;
+              Lwt.return ()))
 
   let write_last = write
 
@@ -198,22 +270,28 @@ module Runner = struct
     if s.closed || s.ended then Lwt.return ()
     else (
       s.ended <- true;
-      Lwt.bind
-        (Lwt.catch
-           (fun () -> Lwt.pick [ s.flow.finish (); Lwt_unix.sleep 1. ])
-           (fun _ -> Lwt.return ()))
-        (fun () ->
-          (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_SEND
-           with Unix.Unix_error _ -> ());
-          Lwt.return ()))
+      with_active s (fun () ->
+          Lwt.bind
+            (Lwt.catch
+               (fun () -> Lwt.pick [ s.flow.finish (); Lwt_unix.sleep 1. ])
+               (fun _ -> Lwt.return ()))
+            (fun () ->
+              (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_SEND
+               with Unix.Unix_error _ -> ());
+              Lwt.return ())))
 
   let close s =
     if not s.closed then (
       s.closed <- true;
-      (if not s.ended then try s.flow.shutdown () with _ -> ());
+      (if (not s.ended) && not s.writing then
+         try s.flow.shutdown () with _ -> ());
       (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_ALL
        with Unix.Unix_error _ -> ());
-      close_fd s.fd)
+      if Sys.win32 then (
+        let ws = s.waiters in
+        s.waiters <- [];
+        List.iter (fun (_, cancel) -> cancel ()) ws);
+      maybe_close_fd s)
 end
 
 module S = Httpd.Server.Make (Runner)
@@ -394,39 +472,55 @@ let listen t sock =
                   else
                     (* The next one once this one has its place. *)
                     let admitted, admit = Lwt.task () in
+                    let released = ref false in
+                    let release_admit () =
+                      if not !released then (
+                        released := true;
+                        Lwt.wakeup_later admit ())
+                    in
                     Lwt.async (fun () ->
-                        serve_next ~next:(Lwt.wakeup_later admit) ~peer t fd);
+                        Lwt.finalize
+                          (fun () -> serve_next ~next:release_admit ~peer t fd)
+                          (fun () ->
+                            release_admit ();
+                            Lwt.return ()));
                     Lwt.bind admitted loop
               | `Again -> loop ()
               | `Later -> Lwt.bind (Lwt_unix.sleep 0.05) loop
               | `Stop -> Lwt.return ())
         and accept () =
-          Lwt.catch
-            (fun () ->
-              let p = Lwt_unix.accept ~cloexec:true sock in
-              (cancel_accept := fun () -> Lwt.cancel p);
-              Lwt.map (fun accepted -> `Accepted accepted) p)
-            (function
-              | Lwt.Canceled when !stopped -> Lwt.return `Stop
-              | Lwt.Canceled as e -> Lwt.fail e
-              | Unix.Unix_error
-                  ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
-                    _,
-                    _ ) ->
-                  Lwt.return `Again
-              | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
-              | Invalid_argument _ ->
-                  (* The listening socket is no longer one. *)
-                  Lwt.return `Stop
-              | Unix.Unix_error _ as e ->
-                  (* The system's or the network's, not the socket's, so it
-                     may pass: no descriptor or memory left, or an error of
-                     the new connection, which accept gives on Linux. *)
-                  report t e;
-                  Lwt.return `Later
-              | e ->
-                  if not (!stopped || t.closed || t.draining) then report t e;
-                  Lwt.return `Stop)
+          let cancelled = ref false in
+          let q =
+            Lwt.catch
+              (fun () ->
+                let p = Lwt_unix.accept ~cloexec:true sock in
+                (cancel_accept := fun () -> Lwt.cancel p);
+                Lwt.on_success p (fun (fd, _) -> if !cancelled then close_fd fd);
+                Lwt.map (fun accepted -> `Accepted accepted) p)
+              (function
+                | Lwt.Canceled when !stopped -> Lwt.return `Stop
+                | Lwt.Canceled as e -> Lwt.fail e
+                | Unix.Unix_error
+                    ( (ECONNABORTED | ECONNRESET | EINTR | EAGAIN | EWOULDBLOCK),
+                      _,
+                      _ ) ->
+                    Lwt.return `Again
+                | Unix.Unix_error ((EBADF | EINVAL | ENOTSOCK), _, _)
+                | Invalid_argument _ ->
+                    (* The listening socket is no longer one. *)
+                    Lwt.return `Stop
+                | Unix.Unix_error _ as e ->
+                    (* The system's or the network's, not the socket's, so it
+                       may pass: no descriptor or memory left, or an error of
+                       the new connection, which accept gives on Linux. *)
+                    report t e;
+                    Lwt.return `Later
+                | e ->
+                    if not (!stopped || t.closed || t.draining) then report t e;
+                    Lwt.return `Stop)
+          in
+          Lwt.on_cancel q (fun () -> cancelled := true);
+          q
         in
         loop ())
       (fun () ->

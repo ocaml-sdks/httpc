@@ -857,7 +857,7 @@ client connections: 1, server connections: 1
   4000 bytes/s: all of it, 250 s
   10000 bytes/s: all of it, 100 s
 == downloads over HTTP/1.1, at least 5000 bytes/s
-  4000 bytes/s: cut after 589824 bytes, 150 s
+  4000 bytes/s: cut after 589868 bytes, 150 s
   10000 bytes/s: all of it, 100 s
 == downloads over HTTP/2, at least 0 bytes/s
   4000 bytes/s: all of it, 242 s
@@ -1022,3 +1022,5 @@ without on_response
 /no
 == a request left in a pipeline, and close
 connections: 0, timers: 0
+== refused HTTP/2 HEAD has no body
+HEAD 414: 414 body_len=0

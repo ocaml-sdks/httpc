@@ -1070,3 +1070,83 @@ let () =
       Client.close client;
       return ());
   Vrun.settle ()
+
+(* Regression: deepest enclosing scope wins on 404, CORS without Origin and
+   multiple request headers, and 405 Content-Type. *)
+let () =
+  print "== router: enclosing depth, cors, and 405";
+  Vrun.reset ();
+  let root_mw next req =
+    let* resp = next req in
+    return (App.Resp.with_header "x-scope" "root" resp)
+  in
+  let admin_auth next (req : S.request) =
+    if Navette_kit.Headers.get req.headers "x-admin" = Some "1" then next req
+    else return (App.Resp.text ~status:401 "unauthorized")
+  in
+  let routes =
+    [
+      App.scope "" ~middlewares:[ root_mw ]
+        [ App.get "/health" (fun _ -> return (App.Resp.text "ok")) ];
+      App.scope "/admin" ~middlewares:[ admin_auth ]
+        [ App.get "/secret" (fun _ -> return (App.Resp.text "secret")) ];
+    ]
+  in
+  let app =
+    App.to_handler routes
+    |> App.Middleware.cors ~origins:`Any ~headers:[]
+         ~expose_headers:[ "X-Req-Id" ] ()
+  in
+  let invalid f =
+    try
+      ignore (f ());
+      false
+    with Invalid_argument _ -> true
+  in
+  print "cors rejects neg max_age=%b crlf origin=%b"
+    (invalid (fun () -> App.Middleware.cors ~max_age:(-1) ()))
+    (invalid (fun () -> App.Middleware.cors ~origins:(`List [ "https://a\r\nb" ]) ()));
+  serve_single (S.create () app);
+  Vrun.run (fun () ->
+      let client = make_client () in
+      let call ?(headers = []) meth path =
+        let* r =
+          Client.with_response client ~headers meth
+            ("http://app.test" ^ path)
+            (fun resp ->
+              ok
+                (let* b = Client.Body.to_string resp.body in
+                 return (resp.status, resp.headers, Result.value b ~default:"")))
+        in
+        match r with
+        | Ok (st, hs, body) -> return (st, hs, body)
+        | Error e -> failwith (C.error_to_string e)
+      in
+      let* st, _, body = call `GET "/admin/missing" in
+      print "admin 404 protected: %d %s" st body;
+      let* st, hs, _ = call `GET "/health" in
+      print "cors no-origin acao: %d %s expose=%s" st
+        (Option.value (Navette_kit.Headers.get hs "access-control-allow-origin")
+           ~default:"-")
+        (Option.value
+           (Navette_kit.Headers.get hs "access-control-expose-headers")
+           ~default:"-");
+      let* st, hs, _ =
+        call `OPTIONS "/health"
+          ~headers:
+            [
+              ("Origin", "https://x.test");
+              ("Access-Control-Request-Method", "GET");
+              ("Access-Control-Request-Headers", "X-One, X-Two");
+            ]
+      in
+      print "cors preflight acah: %d %s" st
+        (Option.value
+           (Navette_kit.Headers.get hs "access-control-allow-headers")
+           ~default:"-");
+      let* st, hs, _ = call `POST "/health" in
+      print "405 ct: %d %s" st
+        (Option.value (Navette_kit.Headers.get hs "content-type") ~default:"-");
+      Client.close client;
+      return ());
+  Vrun.settle ()

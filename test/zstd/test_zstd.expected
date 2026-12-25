@@ -35,3 +35,4 @@ auto-zstd stream: 200 ok=true
 raw zstd: 200 ce=zstd vary=Accept-Encoding etag=W/"s1" dec=true
 gzip fallback: 200 ok=true
 bomb capped: Too_large 8192
+huge fcs rejected=true

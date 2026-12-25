@@ -145,11 +145,12 @@ type request = {
   (* told when the request ends, or the client's side *)
   mutable last_read : float;
   (* when the handler last asked for a piece of the body, or got one *)
-  (* HTTP/2: in [unsent]; the bytes of the response that the client's window
-     holds back, from the last time the writer was idle, or [max_int]; whether
-     the time they may wait has passed; and what stops that time. *)
+  (* HTTP/2: in [unsent]; the monotonic bytes of the response that have already
+     cleared the client's window as of the last time the writer was idle, or
+     [-1]; whether the time they may wait has passed; and what stops that
+     time. *)
   mutable tracked : bool;
-  mutable held_back : int;
+  mutable last_gone : int;
   mutable overdue : bool;
   mutable stop_deadline : unit -> unit;
   (* HTTP/2, with a least speed: the bytes of the response's body so far, those
@@ -170,6 +171,7 @@ type request = {
 
 and t = {
   mutable tls : tls;
+  mutable peer_cert : X509.Certificate.t option;
   protocols : protocol list; (* in clear: those the client may speak *)
   h2_config : H2.Config.t;
   stream_window : int;
@@ -414,7 +416,16 @@ let end_early r why =
   then (
     r.ended <- Some why;
     r.writer <- Dropped;
+    if r.tracked then (
+      r.stop_deadline ();
+      r.stop_deadline <- ignore;
+      r.last_gone <- -1;
+      r.overdue <- false;
+      r.tracked <- false;
+      r.conn.unsent <- List.filter (fun r' -> r' != r) r.conn.unsent);
     forget r;
+    if r.conn.protocol = Some `Http1 && r.conn.active_count = 0 then
+      r.conn.h1_latest <- None;
     (match r.pending_eof with
     | Some k ->
         r.pending_eof <- None;
@@ -580,6 +591,8 @@ let drain_h1_body t b =
 let response_done ?(drain = true) r =
   r.finished <- true;
   if r.body_ended || r.pending_eof = None then forget r;
+  if r.conn.protocol = Some `Http1 && r.conn.active_count = 0 then
+    r.conn.h1_latest <- None;
   (if drain then
      match r.reader with
      | R1 b
@@ -622,13 +635,7 @@ let supports_trailers r = match r.q with Q2 _ -> true | Q1 _ -> not r.h1_0
 
 (* With ocaml-tls: the certificate that the client gave, which the
    configuration's authenticator accepted. *)
-let client_certificate r =
-  match r.conn.tls with
-  | Tls tls -> (
-      match Tls.Engine.epoch tls.st with
-      | Ok { peer_certificate; _ } -> peer_certificate
-      | Error () -> None)
-  | No_tls | External_tls | Tls_closed -> None
+let client_certificate r = r.conn.peer_cert
 
 let https r =
   match r.conn.tls with
@@ -650,6 +657,7 @@ let maybe_send_continue r =
     in
     if body_open then (
       r.continued <- true;
+      r.conn.writer_at_yield <- false;
       match r.q with
       | Q1 q -> (
           try H.Reqd.respond_with_string q (H.Response.create `Continue) ""
@@ -1253,6 +1261,7 @@ let flush r k =
 
 let close_body ?(trailers = []) r =
   validate_headers trailers;
+  r.conn.writer_at_yield <- false;
   (match r.writer with
   | W1 w ->
       note_unread_body r;
@@ -1634,7 +1643,7 @@ let request_of_h1 t q =
       watchers = [];
       last_read = t.now ();
       tracked = false;
-      held_back = max_int;
+      last_gone = -1;
       overdue = false;
       stop_deadline = ignore;
       in_active = false;
@@ -1750,7 +1759,7 @@ let request_of_h2 t q =
       watchers = [];
       last_read = t.now ();
       tracked = false;
-      held_back = max_int;
+      last_gone = -1;
       overdue = false;
       stop_deadline = ignore;
       in_active = false;
@@ -1889,15 +1898,22 @@ let h2_codec t =
         let w = start H2.Headers.empty in
         H2.Body.Writer.close w
     | _ ->
+        let is_head =
+          match request with
+          | Some (req : H2.Request.t) -> req.meth = `HEAD
+          | None -> false
+        in
         let body =
-          match error with
-          | `Bad_request -> "bad request\n"
-          | `Request_header_fields_too_large ->
-              "request header fields too large\n"
-          | `Internal_server_error | `Exn _ -> "internal server error\n"
+          if is_head then ""
+          else
+            match error with
+            | `Bad_request -> "bad request\n"
+            | `Request_header_fields_too_large ->
+                "request header fields too large\n"
+            | `Internal_server_error | `Exn _ -> "internal server error\n"
         in
         let w = start H2.Headers.empty in
-        H2.Body.Writer.write_string w body;
+        if body <> "" then H2.Body.Writer.write_string w body;
         H2.Body.Writer.close w
   in
   (* When the server closes the connection, h2 fails the requests in progress,
@@ -1917,8 +1933,8 @@ let h2_codec t =
             refused t
               (Refused_request
                  { status; meth = Some r.meth; target = target_of status r });
-            after_codec t (fun () ->
-                respond_string r ~status ~headers:[] (refusal_text status)))
+            let body = if r.meth = "HEAD" then "" else refusal_text status in
+            after_codec t (fun () -> respond_string r ~status ~headers:[] body))
   in
   {
     next_read_operation =
@@ -1956,7 +1972,8 @@ let handle_tap_events t events =
             t.rsts <- true;
             if not (take_token t.rst_bucket ~now:t.now) then
               enhance_your_calm t "too many HTTP/2 stream resets"
-        | H2_tap.Ping | H2_tap.Settings | H2_tap.Control_frame ->
+        | H2_tap.Ping | H2_tap.Ping_ack | H2_tap.Settings
+        | H2_tap.Control_frame ->
             if not (take_token t.ctrl_bucket ~now:t.now) then
               enhance_your_calm t "too many HTTP/2 control frames"
         | H2_tap.Goaway _ | H2_tap.Max_concurrent_streams _
@@ -2263,6 +2280,9 @@ let read_done t n =
                if (not tls.shaken) && not (Tls.Engine.handshake_in_progress st)
                then (
                  tls.shaken <- true;
+                 (match Tls.Engine.epoch st with
+                 | Ok { peer_certificate; _ } -> t.peer_cert <- peer_certificate
+                 | Error () -> ());
                  match Tls.Engine.epoch st with
                  | Ok { alpn_protocol = Some "h2"; _ }
                    when List.mem `Http2 t.protocols ->
@@ -2274,9 +2294,7 @@ let read_done t n =
                  | _ when List.mem `Http1 t.protocols -> start t `Http1
                  | _ -> refuse t "the client did not negotiate HTTP/2 (ALPN)");
                if t.failure = None then Option.iter (add_plain t) data;
-               if eof <> None then (
-                 if resp <> None then t.tls_close_sent <- true;
-                 t.eof <- true)));
+               if eof <> None then t.eof <- true));
     if not t.reading_ended then take_input t);
   if t.eof && not had_ended then
     List.iter call_watchers (filter_active (fun r -> r.watchers <> []) t)
@@ -2494,7 +2512,7 @@ let rec next_write_ t =
             close_writing t
         | `Yield
           when t.pass = None
-               && (t.eof || t.close_when_done)
+               && (t.close_when_done || (t.eof && t.plen = 0))
                && (not t.eof_shut) && t.codec_bytes = 0
                && for_all_active (fun r -> r.finished || r.ended <> None) t ->
             (* The client has ended its side, and has every response: the
@@ -2560,15 +2578,16 @@ let check_unsent t ~start =
       | Q2 q when r.ended = None -> H2.Reqd.pending_response_bytes q
       | Q1 _ | Q2 _ -> 0
     in
+    let gone = r.written - n in
     let late =
-      (n > 0 && n >= r.held_back && r.overdue) || not (keeps_up t r n)
+      (n > 0 && gone <= r.last_gone && r.overdue) || not (keeps_up t r n)
     in
     if late then (
       gave_up := true;
       too_slow r `Response)
-    else if n > 0 && n < r.held_back then (
+    else if n > 0 && gone > r.last_gone then (
       r.stop_deadline ();
-      r.held_back <- n;
+      r.last_gone <- gone;
       r.overdue <- false;
       r.stop_deadline <-
         start (fun () ->
@@ -2579,7 +2598,7 @@ let check_unsent t ~start =
     ||
     (r.stop_deadline ();
      r.stop_deadline <- ignore;
-     r.held_back <- max_int;
+     r.last_gone <- -1;
      r.overdue <- false;
      r.tracked <- false;
      false)
@@ -2668,7 +2687,8 @@ let write_failed t why =
 let on_writable t k =
   t.write_waiter <- Some k;
   if
-    t.writing_ended || t.shut || t.tls = Tls_closed || t.tls_out <> []
+    (not t.writer_at_yield) || t.writing_ended || t.shut || t.tls = Tls_closed
+    || t.tls_out <> []
     || (t.reading_ended && t.codec = None)
   then wake_writer t
   else
@@ -2710,6 +2730,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
         | None, Some _ -> External_tls
         | None, None -> No_tls
         | Some _, Some _ -> assert false);
+      peer_cert = None;
       protocols =
         (match external_tls with Some p -> [ p ] | None -> protocols);
       h2_config =

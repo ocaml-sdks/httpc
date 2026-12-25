@@ -1013,7 +1013,12 @@ module type S = sig
 
       [level] is the level of gzip and deflate, from 1 to 9 (6 by default).
       Raises [Invalid_argument] if [level] is out of this range, or if
-      [min_size] is negative. *)
+      [min_size] is negative.
+
+      {b Security (BREACH).} Over TLS, compressing responses that combine
+      secrets (such as CSRF tokens or API keys) with attacker-controlled input
+      can allow an attacker to recover those secrets. Set
+      [Cache-Control: no-transform] on such responses or avoid compressing them. *)
 
   val compress :
     ?level:int -> ?min_size:int -> ?encoders:encoder list -> handler -> handler

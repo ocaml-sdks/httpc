@@ -362,7 +362,12 @@ module Parser = struct
                   let len_res =
                     if n = 2 then
                       let v = Bytes.get_uint16_be h.hdr 2 in
-                      if v > cap_int then Error `Message_too_big else Ok v
+                      if v < 126 then
+                        Error
+                          (`Protocol_error
+                             "non-minimal 16-bit payload length")
+                      else if v > cap_int then Error `Message_too_big
+                      else Ok v
                     else if Bytes.get_uint8 h.hdr 2 land 0x80 <> 0 then
                       Error
                         (`Protocol_error
@@ -371,6 +376,10 @@ module Parser = struct
                       let v64 = Bytes.get_int64_be h.hdr 2 in
                       if v64 < 0L then
                         Error (`Protocol_error "negative 64-bit payload length")
+                      else if v64 < 65536L then
+                        Error
+                          (`Protocol_error
+                             "non-minimal 64-bit payload length")
                       else if v64 > cap_i64 then Error `Message_too_big
                       else Ok (Int64.to_int v64)
                   in
@@ -428,7 +437,8 @@ module Parser = struct
     loop ()
 
   let step_bigstring ?(max_data_len = 16 * 1024 * 1024) p bs ~off ~len =
-    if off < 0 || len < 0 || off + len > Bigstringaf.length bs then
+    let n = Bigstringaf.length bs in
+    if off < 0 || len < 0 || off > n || len > n - off then
       invalid_arg "Navette_ws.Frame.Parser.step_bigstring: bounds";
     let blit_bs src src_off dst dst_off len =
       Bigstringaf.blit_to_bytes src ~src_off dst ~dst_off ~len
@@ -436,12 +446,14 @@ module Parser = struct
     step_generic ~blit_to_bytes:blit_bs ~max_data_len p bs ~off ~len
 
   let step_bytes ?(max_data_len = 16 * 1024 * 1024) p b ~off ~len =
-    if off < 0 || len < 0 || off + len > Bytes.length b then
+    let n = Bytes.length b in
+    if off < 0 || len < 0 || off > n || len > n - off then
       invalid_arg "Navette_ws.Frame.Parser.step_bytes: bounds";
     step_generic ~blit_to_bytes:Bytes.blit ~max_data_len p b ~off ~len
 
   let step_string ?(max_data_len = 16 * 1024 * 1024) p s ~off ~len =
-    if off < 0 || len < 0 || off + len > String.length s then
+    let n = String.length s in
+    if off < 0 || len < 0 || off > n || len > n - off then
       invalid_arg "Navette_ws.Frame.Parser.step_string: bounds";
     step_generic ~blit_to_bytes:Bytes.blit_string ~max_data_len p s ~off ~len
 end

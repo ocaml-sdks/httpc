@@ -230,7 +230,7 @@ reported: x-ratelimit-limit, anthropic-ratelimit-tokens-remaining, retry-after, 
 == Conditional
 validators: If-None-Match: "v1"
 validators, date only: If-Modified-Since: Tue, 15 Nov 1994 08:12:31 GMT
-refresh: Last-Modified: Tue, 15 Nov 1994 08:12:31 GMT; X-Old: o; etag: "v1"; X-New: n
+refresh: Last-Modified: Tue, 15 Nov 1994 08:12:31 GMT; Content-Length: 5; X-Old: o; etag: "v1"; X-New: n
 revalidates: true false
 storable: true, no-store false, 404 false, no validator false
 == Url.redact
@@ -352,7 +352,7 @@ GET [If-Match: "v2"; If-None-Match: "v1"]: 412
 "bytes=9223372036854775807-9223372036854775807" of 100: bytes */100
 "bytes=0-" of 0: bytes */0
 "bytes=0-0" of 0: bytes */0
-"bytes=-5" of 0: all
+"bytes=-5" of 0: bytes */0
 "bytes=-0" of 0: bytes */0
 "bytes=-1" of 9223372036854775807: bytes 9223372036854775806-9223372036854775806/9223372036854775807, 1 bytes
 Navette_kit.Range: negative length
@@ -402,3 +402,9 @@ no part:
 multipart/form-data; boundary="a b:c": true, true
 "--B\r\n\r\ny\r\n--B--\r\n": missing Content-Disposition in part; by piece: missing Content-Disposition in part
 "--B\r\n\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--B--\r\n": missing Content-Disposition in part; by piece: missing Content-Disposition in part
+== regression checks
+cross-scheme host stripped=true keep=true
+rl neg remaining=-5 exhausted=true; inf remaining=false reset=false
+date retry-after inf=false
+sse standalone retry events=0 retry=2500
+multipart ctl header rejected=true

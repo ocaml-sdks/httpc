@@ -46,7 +46,10 @@ val decoder :
 
     A body may consist of several zstd frames, one after the other (RFC 8878
     §3.1.1). It is an error if the last frame is cut short, or if anything else
-    follows it. *)
+    follows it.
+
+    Each created {!Httpc.Client.decoder_instance} must be used from one domain
+    at a time. *)
 
 val encoder : ?level:int -> unit -> Httpd.Server.encoder
 (** The encoder, for {!Httpd.Server.S.compress},
@@ -54,7 +57,8 @@ val encoder : ?level:int -> unit -> Httpd.Server.encoder
     [Httpd_router].
 
     [level] is [3] by default, as in zstd, and must be from {!min_level} to
-    {!max_level}. *)
+    {!max_level}. Each created {!Httpd.Server.encoder_stream} must be used from
+    one domain at a time. *)
 
 val compress_string : ?level:int -> string -> string
 (** Compresses a string. [level] is [3] by default. *)

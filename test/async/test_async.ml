@@ -436,10 +436,42 @@ let test_with_timeout () =
   Httpc_async.close client;
   return ()
 
+(* Post-fire protect cleanup and outer-interrupt vs inner with_timeout. *)
+let test_interrupt_regressions () =
+  let module R = Httpc_async.Runner in
+  print "== interrupt regressions";
+  let cleaned = ref false in
+  let iv = Async_kernel.Ivar.create () in
+  let* r1 =
+    Httpc_async.with_interrupt ~interrupt:(Async_kernel.Ivar.read iv) (fun () ->
+        Async_kernel.Ivar.fill_if_empty iv ();
+        let* () = R.yield () in
+        R.protect
+          (fun () -> R.wait (fun _ -> ignore))
+          ~finally:(fun () -> cleaned := true))
+  in
+  print "post-fire protect: %s cleaned=%b"
+    (match r1 with `Interrupted -> "interrupted" | `Ok _ -> "ok")
+    !cleaned;
+  let client = Httpc_async.create ~tls:C.No_tls () in
+  let outer = Async_kernel.Clock_ns.after (Core.Time_ns.Span.of_sec 0.01) in
+  let* r2 =
+    Httpc_async.with_interrupt ~interrupt:outer (fun () ->
+        Httpc_async.Io.with_timeout client 1. (fun () -> R.wait (fun _ -> ignore)))
+  in
+  print "outer interrupt over with_timeout: %s"
+    (match r2 with
+    | `Interrupted -> "interrupted"
+    | `Ok `Timeout -> "timeout"
+    | `Ok (`Ok _) -> "ok");
+  Httpc_async.close client;
+  return ()
+
 let () =
   Deferred.upon
     (let* () = main () in
      let* () = test_catch_all () in
-     test_with_timeout ())
+     let* () = test_with_timeout () in
+     test_interrupt_regressions ())
     (fun () -> Async_unix.Shutdown.shutdown 0);
   Core.never_returns (Async_unix.Scheduler.go ())

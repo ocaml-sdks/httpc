@@ -4,6 +4,7 @@ type cstream
 external version_number : unit -> int = "navette_zstd_version_number"
 external min_level : unit -> int = "navette_zstd_min_level"
 external max_level : unit -> int = "navette_zstd_max_level"
+external window_log_bounds : unit -> int * int = "navette_zstd_window_log_bounds"
 external dstream_create : int -> dstream = "navette_zstd_dstream_create"
 external dstream_close : dstream -> unit = "navette_zstd_dstream_close"
 
@@ -43,10 +44,11 @@ let validate_level level =
       (Printf.sprintf "Navette_zstd: level %d out of range [%d..%d]" level lo hi)
 
 let validate_window_log wlog =
-  if wlog < 10 || wlog > 31 then
+  let lo, hi = window_log_bounds () in
+  if wlog < lo || wlog > hi then
     invalid_arg
-      (Printf.sprintf "Navette_zstd: window_log_max %d out of range [10..31]"
-         wlog)
+      (Printf.sprintf "Navette_zstd: window_log_max %d out of range [%d..%d]"
+         wlog lo hi)
 
 let empty_ba = Bigstringaf.create 0
 
@@ -68,9 +70,9 @@ module Scan = struct
 
   type t = {
     mutable stage : stage;
-    mutable acc : int;  (** The bytes of the field so far, little-endian. *)
+    mutable acc : int32;  (** The bytes of the field so far, little-endian. *)
     mutable got : int;  (** How many. *)
-    mutable skip : int;
+    mutable skip : int64;
     mutable after : stage;
     mutable checksum : bool;  (** Whether the current frame has one. *)
   }
@@ -78,30 +80,33 @@ module Scan = struct
   let create () =
     {
       stage = Magic;
-      acc = 0;
+      acc = 0l;
       got = 0;
-      skip = 0;
+      skip = 0L;
       after = Magic;
       checksum = false;
     }
 
   let skip t n after =
-    if n = 0 then t.stage <- after
+    if n = 0L then t.stage <- after
     else (
       t.stage <- Skip;
       t.skip <- n;
       t.after <- after)
 
-  (* A field of [n] bytes, once complete. *)
+  (* A field of [n] bytes (n <= 4), once complete. *)
   let field t n c =
-    t.acc <- t.acc lor (Char.code c lsl (8 * t.got));
+    t.acc <-
+      Int32.logor t.acc (Int32.shift_left (Int32.of_int (Char.code c)) (8 * t.got));
     t.got <- t.got + 1;
     if t.got < n then None
     else
       let v = t.acc in
-      t.acc <- 0;
+      t.acc <- 0l;
       t.got <- 0;
       Some v
+
+  let u32_to_int64 v = Int64.logand (Int64.of_int32 v) 0xFFFF_FFFFL
 
   (* Whether [len] bytes of [buf] from [off] may go to libzstd: at the start
      of a frame, only those of a magic number of RFC 8878. libzstd may also
@@ -113,12 +118,16 @@ module Scan = struct
     let n = min 4 (t.got + len) in
     let v = ref t.acc in
     for i = t.got to n - 1 do
-      let c = Char.code (Bigstringaf.get buf (off + i - t.got)) in
-      v := !v lor (c lsl (8 * i))
+      let c = Int32.of_int (Char.code (Bigstringaf.get buf (off + i - t.got))) in
+      v := Int32.logor !v (Int32.shift_left c (8 * i))
     done;
-    let mask = (1 lsl (8 * n)) - 1 in
-    let skippable = mask land lnot 0xF in
-    !v = 0xFD2FB528 land mask || !v land skippable = 0x184D2A50 land skippable
+    let mask =
+      if n = 4 then 0xFFFF_FFFFl
+      else Int32.sub (Int32.shift_left 1l (8 * n)) 1l
+    in
+    let skippable = Int32.logand mask (Int32.lognot 0xFl) in
+    !v = Int32.logand 0xFD2FB528l mask
+    || Int32.logand !v skippable = Int32.logand 0x184D2A50l skippable
 
   (* Follows [len] bytes of [buf] from [off]. [Error] for a compressed
      block of size 0. *)
@@ -128,21 +137,22 @@ module Scan = struct
       (match t.stage with
       | Off -> i := stop
       | Skip ->
-          let n = min t.skip (stop - !i) in
-          t.skip <- t.skip - n;
-          i := !i + n;
-          if t.skip = 0 then t.stage <- t.after
+          let avail = Int64.of_int (stop - !i) in
+          let n = Int64.min t.skip avail in
+          t.skip <- Int64.sub t.skip n;
+          i := !i + Int64.to_int n;
+          if t.skip = 0L then t.stage <- t.after
       | Magic ->
           (match field t 4 (Bigstringaf.get buf !i) with
-          | Some 0xFD2FB528 -> t.stage <- Descriptor
-          | Some m when m land 0xFFFFFFF0 = 0x184D2A50 ->
+          | Some 0xFD2FB528l -> t.stage <- Descriptor
+          | Some m when Int32.logand m 0xFFFFFFF0l = 0x184D2A50l ->
               t.stage <- Skippable_size
           | Some _ -> t.stage <- Off
           | None -> ());
           incr i
       | Skippable_size ->
           (match field t 4 (Bigstringaf.get buf !i) with
-          | Some n -> skip t n Magic
+          | Some n -> skip t (u32_to_int64 n) Magic
           | None -> ());
           incr i
       | Descriptor ->
@@ -159,10 +169,11 @@ module Scan = struct
             | 2 -> 4
             | _ -> 8
           in
-          skip t (window + dictionary + content_size) Block_header
+          skip t (Int64.of_int (window + dictionary + content_size)) Block_header
       | Block_header ->
           (match field t 3 (Bigstringaf.get buf !i) with
-          | Some h ->
+          | Some h32 ->
+              let h = Int32.to_int h32 in
               let last = h land 1 = 1
               and kind = (h lsr 1) land 3
               and size = h lsr 3 in
@@ -172,7 +183,8 @@ module Scan = struct
                    block, the frame's checksum, if any. *)
                 let content = if kind = 1 then 1 else size in
                 let checksum = if last && t.checksum then 4 else 0 in
-                skip t (content + checksum)
+                skip t
+                  (Int64.of_int (content + checksum))
                   (if last then Magic else Block_header)
           | None -> ());
           incr i);
@@ -219,7 +231,7 @@ let make_decoder_instance ~window_log_max ~buffer_size () :
     if not frame_done then true
     else
       let declared = frame_content_size (Buffer.contents header) in
-      let ok = declared < 0 || declared = !frame_out in
+      let ok = declared = -1 || (declared >= 0 && declared = !frame_out) in
       Buffer.clear header;
       frame_out := 0;
       ok

@@ -92,6 +92,7 @@ module Parser = struct
     mutable has_data : bool;
     mutable event_type : string option;
     mutable retry : int option;
+    mutable last_retry : int option;
     mutable last_id : string option;
     mutable bom_state : int;
         (* 0 = start, 1 = saw EF, 2 = saw EF BB, 3 = done *)
@@ -109,6 +110,7 @@ module Parser = struct
       has_data = false;
       event_type = None;
       retry = None;
+      last_retry = None;
       last_id = None;
       bom_state = 0;
       prev_cr = false;
@@ -116,6 +118,7 @@ module Parser = struct
     }
 
   let last_event_id p = p.last_id
+  let retry p = p.last_retry
   let pending p = Buffer.length p.line + Buffer.length p.data
 
   let parse_nonneg_int s =
@@ -179,7 +182,7 @@ module Parser = struct
       match field with
       | "data" ->
           let extra = (if p.has_data then 1 else 0) + String.length value in
-          if Buffer.length p.data + extra > p.max_event_size then (
+          if extra > p.max_event_size - Buffer.length p.data then (
             p.failed <- true;
             Error (`Too_large p.max_event_size))
           else (
@@ -195,13 +198,15 @@ module Parser = struct
           Ok None
       | "retry" ->
           (match parse_nonneg_int value with
-          | Some r -> p.retry <- Some r
+          | Some r ->
+              p.retry <- Some r;
+              p.last_retry <- Some r
           | None -> ());
           Ok None
       | _ -> Ok None
 
   let add_line_char p c =
-    if Buffer.length p.line + Buffer.length p.data + 1 > p.max_event_size then (
+    if 1 > p.max_event_size - Buffer.length p.line - Buffer.length p.data then (
       p.failed <- true;
       Error (`Too_large p.max_event_size))
     else (
@@ -209,7 +214,7 @@ module Parser = struct
       Ok ())
 
   let add_line_sub p s off n =
-    if Buffer.length p.line + Buffer.length p.data + n > p.max_event_size then (
+    if n > p.max_event_size - Buffer.length p.line - Buffer.length p.data then (
       p.failed <- true;
       Error (`Too_large p.max_event_size))
     else (

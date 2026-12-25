@@ -1,13 +1,25 @@
 type t = { remaining : float option; reset : float option }
 
 (* Decimal numbers only, not "0x10" or "1e3", which float_of_string takes. *)
-let number v =
+let number ?(allow_negative = false) v =
   let v = String.trim v in
+  let len = String.length v in
+  let start = if allow_negative && len > 0 && v.[0] = '-' then 1 else 0 in
   if
-    v <> ""
-    && v.[0] <> '.'
-    && String.for_all (fun c -> (c >= '0' && c <= '9') || c = '.') v
-  then float_of_string_opt v
+    start < len
+    && v.[start] <> '.'
+    &&
+    let rec ok i =
+      i >= len
+      ||
+      let c = v.[i] in
+      ((c >= '0' && c <= '9') || c = '.') && ok (i + 1)
+    in
+    ok start
+  then
+    match float_of_string_opt v with
+    | Some f when Float.is_finite f -> Some f
+    | _ -> None
   else None
 
 let split_unquoted sep s =
@@ -31,16 +43,17 @@ let dictionary headers =
   let items =
     List.concat_map (split_unquoted ',') (Headers.get_all headers "ratelimit")
   in
-  let get k =
+  let get ?allow_negative k =
     List.find_map
       (fun item ->
         match String.index_opt item '=' with
         | Some e when String.trim (String.sub item 0 e) = k ->
-            number (String.sub item (e + 1) (String.length item - e - 1))
+            number ?allow_negative
+              (String.sub item (e + 1) (String.length item - e - 1))
         | _ -> None)
       items
   in
-  match get "remaining" with
+  match get ~allow_negative:true "remaining" with
   | Some r -> Some (Some r, get "reset")
   | None -> None
 
@@ -51,16 +64,17 @@ let field headers =
       List.map
         (fun item ->
           let params = List.tl (split_unquoted ';' item) in
-          let param k =
+          let param ?allow_negative k =
             List.find_map
               (fun p ->
                 match String.index_opt p '=' with
                 | Some e when String.trim (String.sub p 0 e) = k ->
-                    number (String.sub p (e + 1) (String.length p - e - 1))
+                    number ?allow_negative
+                      (String.sub p (e + 1) (String.length p - e - 1))
                 | _ -> None)
               params
           in
-          (param "r", param "t"))
+          (param ~allow_negative:true "r", param "t"))
         (split_unquoted ',' v))
     (Headers.get_all headers "ratelimit")
 
@@ -87,7 +101,7 @@ let of_headers ~now headers =
   in
   let remaining =
     match named "remaining" with
-    | Some v -> number v
+    | Some v -> number ~allow_negative:true v
     | None -> Option.bind policy fst
   in
   let reset =

@@ -706,3 +706,43 @@ let () =
       print "then %s" (String.concat "" l);
       C.write_done c
   | `Yield | `Close -> print "nothing more to write?"
+
+let () =
+  print "== flush wakes on write_failed";
+  let c = C.create () in
+  let r =
+    C.request c ~meth:"POST" ~target:"/up"
+      ~headers:[ ("Host", "example.test") ]
+      ~length:`Chunked
+      ~on_response:(fun _ -> ())
+      ~on_error:(fun _ -> ())
+  in
+  C.write r "hello";
+  let flushed = ref 0 in
+  C.flush r (fun () -> incr flushed);
+  C.write_failed c "broken";
+  C.flush r (fun () -> incr flushed);
+  print "flushed callbacks: %d" !flushed
+
+let () =
+  print "== H2_tap preface and bounded control frames";
+  let t = H2_tap.create ~preface:true ~max_block:16384 () in
+  let before = H2_tap.in_progress t in
+  let feed s = H2_tap.feed t s in
+  ignore (feed "PRI ");
+  let mid = H2_tap.in_progress t in
+  ignore (feed "* HTTP/2.0\r\n\r\nSM\r\n\r\n");
+  let after = H2_tap.in_progress t in
+  (* Unknown frame type 0x0a emits Control_frame. *)
+  let ev_unk = feed "\x00\x00\x00\x0a\x00\x00\x00\x00\x00" in
+  (* PING ACK emits Ping_ack. *)
+  let ev_ping_ack =
+    feed "\x00\x00\x08\x06\x01\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08"
+  in
+  (* Oversized RST_STREAM (len=100000) is skipped without unbounded buffering. *)
+  let ev_rst = feed "\x01\x86\xa0\x03\x00\x00\x00\x00\x01" in
+  print "preface in_progress: before=%b mid=%b after=%b" before mid after;
+  print "unknown=%b ping_ack=%b oversized_rst=%d"
+    (ev_unk = [ H2_tap.Control_frame ])
+    (ev_ping_ack = [ H2_tap.Ping_ack ])
+    (List.length ev_rst)

@@ -112,6 +112,10 @@
     :with-test
     (= :version)))
   (angstrom :with-test)
+  (faraday :with-test)
+  (fmt :with-test)
+  (domain-name :with-test)
+  (mirage-crypto-ec :with-test)
   x509
   (ipaddr :with-test)
   (mirage-crypto-rng

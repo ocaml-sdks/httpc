@@ -86,3 +86,8 @@ status 101
 the head written
 then ping
 flushed
+== flush wakes on write_failed
+flushed callbacks: 2
+== H2_tap preface and bounded control frames
+preface in_progress: before=false mid=true after=false
+unknown=true ping_ack=true oversized_rst=0

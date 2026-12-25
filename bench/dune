@@ -2,6 +2,7 @@
 
 (executable
  (name bench_tls)
+ (modules bench_tls)
  (libraries
   httpc
   navette-eio.httpc
@@ -16,6 +17,7 @@
 
 (executable
  (name bench_httpd)
+ (modules bench_httpd)
  (libraries
   httpc
   httpd

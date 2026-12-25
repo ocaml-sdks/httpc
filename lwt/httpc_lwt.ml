@@ -120,8 +120,13 @@ module Make_runner (T : TLS) = struct
     fd : Lwt_unix.file_descr;
     flow : flow;
     mutable wbuf : Bigstringaf.t option;
+    mutable active : int;
+    mutable writing : bool;
     mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
+    mutable fd_closed : bool;
+    mutable next_wait : int;
+    mutable waiters : (int * (unit -> unit)) list;
   }
 
   let write_buf_size = 65536
@@ -157,6 +162,26 @@ module Make_runner (T : TLS) = struct
   let close_fd fd =
     Lwt.async (fun () ->
         Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
+
+  let maybe_close_fd s =
+    if s.closed && s.active = 0 && not s.fd_closed then (
+      s.fd_closed <- true;
+      close_fd s.fd)
+
+  let with_active s f =
+    s.active <- s.active + 1;
+    let p = Lwt.apply f () in
+    let id = s.next_wait in
+    s.next_wait <- id + 1;
+    if Sys.win32 then s.waiters <- (id, fun () -> Lwt.cancel p) :: s.waiters;
+    Lwt.finalize
+      (fun () -> p)
+      (fun () ->
+        if Sys.win32 then
+          s.waiters <- List.filter (fun (k, _) -> k <> id) s.waiters;
+        s.active <- s.active - 1;
+        maybe_close_fd s;
+        Lwt.return ())
 
   module Race = Httpc.Happy_eyeballs.Make (struct
     type nonrec 'a io = 'a io
@@ -219,7 +244,18 @@ module Make_runner (T : TLS) = struct
         Lwt.cancel p);
     Lwt.map
       (fun fd ->
-        { fd; flow = plain fd; wbuf = None; ended = false; closed = false })
+        {
+          fd;
+          flow = plain fd;
+          wbuf = None;
+          active = 0;
+          writing = false;
+          ended = false;
+          closed = false;
+          fd_closed = false;
+          next_wait = 0;
+          waiters = [];
+        })
       (Lwt.catch
          (fun () -> p)
          (function
@@ -245,84 +281,136 @@ module Make_runner (T : TLS) = struct
       (function
         | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
 
-  (* TLS on the socket, by [T]: the socket is closed if it fails. *)
+  (* TLS on the socket, by [T]: the socket is closed if it fails. Guarded by
+     [with_active] so a concurrent [close] defers closing [s.fd] until the
+     handshake exits. *)
   let start_tls { tls } s ~host ~port ~alpn =
-    Lwt.catch
-      (fun () ->
-        Lwt.bind (T.connect tls ~host ~port ~alpn s.fd) (fun (flow, chosen) ->
-            if s.closed then Lwt.fail (Failure "the connection closed")
-            else Lwt.return ({ s with flow; closed = false }, chosen)))
-      (fun e ->
-        if not s.closed then (
-          s.closed <- true;
-          close_fd s.fd);
-        Lwt.fail e)
+    if s.closed then Lwt.fail (Failure "the connection closed")
+    else
+      with_active s (fun () ->
+          Lwt.catch
+            (fun () ->
+              Lwt.bind (T.connect tls ~host ~port ~alpn s.fd)
+                (fun (flow, chosen) ->
+                  if s.closed then Lwt.fail (Failure "the connection closed")
+                  else
+                    Lwt.return
+                      ( {
+                          s with
+                          flow;
+                          active = 0;
+                          writing = false;
+                          closed = false;
+                          fd_closed = false;
+                          next_wait = 0;
+                          waiters = [];
+                        },
+                        chosen )))
+            (fun e ->
+              if not s.closed then s.closed <- true;
+              Lwt.fail e))
 
   let read s buf ~off ~len =
     if s.closed then Lwt.return 0
     else
-      Lwt.catch
-        (fun () -> s.flow.read buf ~off ~len)
-        (function
-          | Lwt.Canceled as e -> Lwt.fail e
-          | End_of_file -> Lwt.return 0
-          | _ when s.closed -> Lwt.return 0
-          | (Httpc.Client.Handshake_refused _ | Httpc.Client.Input_cut) as e ->
-              Lwt.fail e
-          | e -> Lwt.fail (Failure (message e)))
+      with_active s (fun () ->
+          Lwt.catch
+            (fun () -> s.flow.read buf ~off ~len)
+            (function
+              | Lwt.Canceled when Sys.win32 && s.closed -> Lwt.return 0
+              | Lwt.Canceled as e -> Lwt.fail e
+              | End_of_file -> Lwt.return 0
+              | _ when s.closed -> Lwt.return 0
+              | (Httpc.Client.Handshake_refused _ | Httpc.Client.Input_cut) as e
+                ->
+                  Lwt.fail e
+              | e -> Lwt.fail (Failure (message e))))
 
   (* Small writes go as one: a TLS of the runner's own makes a record of
      each write. *)
   let write s strings =
-    let rec go = function
-      | [] -> Lwt.return ()
-      | x :: rest -> Lwt.bind (s.flow.write x) (fun () -> go rest)
-    in
-    let total = List.fold_left (fun n x -> n + String.length x) 0 strings in
-    Lwt.catch
-      (fun () ->
-        if total <= 65536 then s.flow.write (String.concat "" strings)
-        else go strings)
-      (function
-        | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
-
-  let write_iovecs s iovecs =
-    Lwt.catch
-      (fun () ->
-        match iovecs with
-        | [] -> Lwt.return ()
-        | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
-            if len = 0 then Lwt.return ()
-            else s.flow.write_bigstring buffer ~off ~len
-        | _ ->
-            let total =
-              List.fold_left
-                (fun n { Navette_wire.Httpun.IOVec.len; _ } -> n + len)
-                0 iovecs
-            in
-            if total = 0 then Lwt.return ()
-            else if total <= write_buf_size then (
-              let wbuf = get_wbuf s in
-              let pos = ref 0 in
-              List.iter
-                (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
-                  if len > 0 then (
-                    Bigstringaf.blit buffer ~src_off:off wbuf ~dst_off:!pos ~len;
-                    pos := !pos + len))
-                iovecs;
-              s.flow.write_bigstring wbuf ~off:0 ~len:!pos)
-            else
+    if s.closed then Lwt.fail (Failure "the connection closed")
+    else
+      with_active s (fun () ->
+          s.writing <- true;
+          Lwt.finalize
+            (fun () ->
               let rec go = function
                 | [] -> Lwt.return ()
-                | { Navette_wire.Httpun.IOVec.buffer; off; len } :: rest ->
-                    if len = 0 then go rest
-                    else
-                      Lwt.bind (s.flow.write_bigstring buffer ~off ~len)
-                        (fun () -> go rest)
+                | _ when s.closed -> Lwt.fail (Failure "the connection closed")
+                | x :: rest -> Lwt.bind (s.flow.write x) (fun () -> go rest)
               in
-              go iovecs)
-      (function
-        | Lwt.Canceled as e -> Lwt.fail e | e -> Lwt.fail (Failure (message e)))
+              let total =
+                List.fold_left (fun n x -> n + String.length x) 0 strings
+              in
+              Lwt.catch
+                (fun () ->
+                  if total <= 65536 then s.flow.write (String.concat "" strings)
+                  else go strings)
+                (function
+                  | Lwt.Canceled when Sys.win32 && s.closed ->
+                      Lwt.fail (Failure "the connection closed")
+                  | Lwt.Canceled as e -> Lwt.fail e
+                  | e -> Lwt.fail (Failure (message e))))
+            (fun () ->
+              s.writing <- false;
+              Lwt.return ()))
+
+  let write_iovecs s iovecs =
+    if s.closed then Lwt.fail (Failure "the connection closed")
+    else
+      with_active s (fun () ->
+          s.writing <- true;
+          Lwt.finalize
+            (fun () ->
+              Lwt.catch
+                (fun () ->
+                  match iovecs with
+                  | [] -> Lwt.return ()
+                  | [ { Navette_wire.Httpun.IOVec.buffer; off; len } ] ->
+                      if len = 0 then Lwt.return ()
+                      else s.flow.write_bigstring buffer ~off ~len
+                  | _ ->
+                      let total =
+                        List.fold_left
+                          (fun n { Navette_wire.Httpun.IOVec.len; _ } ->
+                            n + len)
+                          0 iovecs
+                      in
+                      if total = 0 then Lwt.return ()
+                      else if total <= write_buf_size then (
+                        let wbuf = get_wbuf s in
+                        let pos = ref 0 in
+                        List.iter
+                          (fun { Navette_wire.Httpun.IOVec.buffer; off; len } ->
+                            if len > 0 then (
+                              Bigstringaf.blit buffer ~src_off:off wbuf
+                                ~dst_off:!pos ~len;
+                              pos := !pos + len))
+                          iovecs;
+                        s.flow.write_bigstring wbuf ~off:0 ~len:!pos)
+                      else
+                        let rec go = function
+                          | [] -> Lwt.return ()
+                          | _ when s.closed ->
+                              Lwt.fail (Failure "the connection closed")
+                          | { Navette_wire.Httpun.IOVec.buffer; off; len }
+                            :: rest ->
+                              if len = 0 then go rest
+                              else
+                                Lwt.bind
+                                  (s.flow.write_bigstring buffer ~off ~len)
+                                  (fun () -> go rest)
+                        in
+                        go iovecs)
+                (function
+                  | Lwt.Canceled when Sys.win32 && s.closed ->
+                      Lwt.fail (Failure "the connection closed")
+                  | Lwt.Canceled as e -> Lwt.fail e
+                  | e -> Lwt.fail (Failure (message e))))
+            (fun () ->
+              s.writing <- false;
+              Lwt.return ()))
 
   let write_last = write
 
@@ -332,23 +420,31 @@ module Make_runner (T : TLS) = struct
     if s.closed || s.ended then Lwt.return ()
     else (
       s.ended <- true;
-      Lwt.bind
-        (Lwt.catch
-           (fun () -> Lwt.pick [ s.flow.finish (); Lwt_unix.sleep 1. ])
-           (fun _ -> Lwt.return ()))
-        (fun () ->
-          (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_SEND
-           with Unix.Unix_error _ -> ());
-          Lwt.return ()))
+      with_active s (fun () ->
+          Lwt.bind
+            (Lwt.catch
+               (fun () -> Lwt.pick [ s.flow.finish (); Lwt_unix.sleep 1. ])
+               (fun _ -> Lwt.return ()))
+            (fun () ->
+              (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_SEND
+               with Unix.Unix_error _ -> ());
+              Lwt.return ())))
 
-  (* TLS's close, then TCP's, which also wakes a read in progress. *)
+  (* TLS's close, then TCP's, which also wakes a read in progress. Closing
+     the OS descriptor waits until active reads/writes exit so OpenSSL never
+     touches a reused fd. *)
   let close s =
     if not s.closed then (
       s.closed <- true;
-      (if not s.ended then try s.flow.shutdown () with _ -> ());
+      (if (not s.ended) && not s.writing then
+         try s.flow.shutdown () with _ -> ());
       (try Lwt_unix.shutdown s.fd Unix.SHUTDOWN_ALL
        with Unix.Unix_error _ -> ());
-      close_fd s.fd)
+      if Sys.win32 then (
+        let ws = s.waiters in
+        s.waiters <- [];
+        List.iter (fun (_, cancel) -> cancel ()) ws);
+      maybe_close_fd s)
 end
 
 module Runner = Make_runner (No_tls)

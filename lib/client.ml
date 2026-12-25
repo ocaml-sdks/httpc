@@ -716,14 +716,32 @@ module Make (R : RUNNER) = struct
       Hashtbl.remove t.all conn.id;
       tell t conn what)
 
+  let check_nonneg_duration where name d =
+    if Float.is_nan d || d < 0. then
+      invalid_arg (Printf.sprintf "%s: %s must not be negative" where name)
+
   let create ~tls ?certificate ?(config = default_config) ?(on_error = ignore)
       ?(on_event = ignore) scope =
     if config.protocols = [] then
       invalid_arg "Httpc.Client.create: no protocol in config.protocols";
     if config.max_connections <= 0 then
       invalid_arg "Httpc.Client.create: max_connections must be positive";
-    if Float.is_nan config.queue_timeout || config.queue_timeout < 0. then
-      invalid_arg "Httpc.Client.create: queue_timeout must not be negative";
+    if config.max_decompressed < 0 then
+      invalid_arg "Httpc.Client.create: max_decompressed must not be negative";
+    let check = check_nonneg_duration "Httpc.Client.create" in
+    check "queue_timeout" config.queue_timeout;
+    check "idle_timeout" config.idle_timeout;
+    check "http2_idle_timeout" config.http2_idle_timeout;
+    check "http2_idle_ping" config.http2_idle_ping;
+    check "http2_idle_ping_interval" config.http2_idle_ping_interval;
+    check "http2_busy_ping" config.http2_busy_ping;
+    check "connect_timeout" config.connect_timeout;
+    check "ping_timeout" config.ping_timeout;
+    check "max_lifetime" config.max_lifetime;
+    check "non_idempotent_reuse" config.non_idempotent_reuse;
+    check "response_timeout" config.response_timeout;
+    check "read_timeout" config.read_timeout;
+    check "fail_fast" config.fail_fast;
     if
       Float.is_finite config.http2_idle_ping_interval
       && config.http2_idle_ping_interval <= 0.
@@ -904,9 +922,9 @@ module Make (R : RUNNER) = struct
           Queue.push d q.queue;
           if not q.armed then arm t q;
           fun () ->
+            d.on_expiry <- ignore;
             if d.live then (
               d.live <- false;
-              d.on_expiry <- ignore;
               q.cancelled <- q.cancelled + 1;
               drop_cancelled q;
               let n = Queue.length q.queue in
@@ -1150,7 +1168,10 @@ module Make (R : RUNNER) = struct
       let now = R.now () in
       let soon = now +. 1e-6 in
       let opening =
-        List.length (List.filter (fun conn -> not conn.ready_once) h.conns)
+        List.length
+          (List.filter
+             (fun conn -> (not conn.ready_once) || conn.hold <> `No)
+             h.conns)
       in
       let position = ref 0 and late = ref [] and first = ref infinity in
       Queue.iter
@@ -1582,6 +1603,10 @@ module Make (R : RUNNER) = struct
      else
        match Connection.failure c with
        | Some msg when not conn.ready_once -> connect_failed t h conn msg
+       | None when (not conn.ready_once) && Connection.write_failure c <> None
+         ->
+           connect_failed t h conn (Option.get (Connection.write_failure c));
+           shutdown conn
        | None
          when (not conn.ready_once) && (not conn.shut) && Connection.is_closed c
          ->
@@ -2240,8 +2265,8 @@ module Make (R : RUNNER) = struct
                   R.write_last socket strings
                 else R.write_iovecs socket iovecs
           in
-          Connection.write_done conn.c;
           in_write := false;
+          Connection.write_done conn.c;
           loop ()
     in
     R.catch loop (fun e ->
@@ -2539,7 +2564,7 @@ module Make (R : RUNNER) = struct
                 b.on_body_timeout <- Some (fun e -> settle (Error e));
                 Connection.read_body_slice b.r
                   ~on_chunk:(fun buf ~off ~len ->
-                    if len > 0 then touch_idle b;
+                    if len > 0 && b.decoder = None then touch_idle b;
                     settle (Ok (Some { buf; off; len })))
                   ~on_eof:(fun () ->
                     match b.error with
@@ -2586,7 +2611,9 @@ module Make (R : RUNNER) = struct
       cancel_body_timers b;
       let_go b;
       let rec drop left =
-        if b.ended || b.error <> None then give_up b
+        if b.ended || b.error <> None then (
+          close_decoder b;
+          give_up b)
         else
           let now = ref true and chunk = ref 0 and at_end = ref false in
           Connection.read_body_slice b.r
@@ -2618,10 +2645,12 @@ module Make (R : RUNNER) = struct
       | Some d, _ -> (
           match d.next () with
           | `Output (buf, off, len) ->
-              b.decompressed <- b.decompressed + len;
-              if b.decompressed > b.max_decompressed then
+              if len > 0 then touch_idle b;
+              if len > b.max_decompressed - b.decompressed then
                 fail b (`Too_large b.max_decompressed)
-              else return (Ok (Some { buf; off; len }))
+              else (
+                b.decompressed <- b.decompressed + len;
+                return (Ok (Some { buf; off; len })))
           | `End ->
               close_decoder b;
               b.complete <- true;
@@ -2784,7 +2813,8 @@ module Make (R : RUNNER) = struct
       if max < 0 then fail b (`Too_large max)
       else
         match (b.decoder, b.error) with
-        | _, Some e -> failed b e
+        | None, Some e -> failed b e
+        | Some _, Some e when b.aborted || not b.undecoded -> failed b e
         | None, None when b.ended -> return (Ok "")
         | None, None when deadline_remaining b <= 0. -> fail b (`Timeout `Body)
         | None, None ->
@@ -2880,7 +2910,7 @@ module Make (R : RUNNER) = struct
                   b.on_body_timeout <- None;
                   !cancel_timer ();
                   abort b)
-        | Some _, None ->
+        | Some _, _ ->
             let dst = ref (Bytes.create (min max 1024)) in
             let pos = ref 0 in
             let rec go () =
@@ -2905,10 +2935,11 @@ module Make (R : RUNNER) = struct
       if max < 0 then
         invalid_arg
           "Httpc.Client.Body.to_string_prefix: max must be non-negative";
-      match b.error with
-      | Some e -> failed b e
-      | None when b.ended && b.decoder = None -> return (Ok ("", false))
-      | None ->
+      match (b.decoder, b.error) with
+      | None, Some e -> failed b e
+      | Some _, Some e when b.aborted || not b.undecoded -> failed b e
+      | None, None when b.ended -> return (Ok ("", false))
+      | _ ->
           let dst =
             ref (if max = 0 then Bytes.empty else Bytes.create (min max 1024))
           in
@@ -3669,7 +3700,13 @@ module Make (R : RUNNER) = struct
             | None -> (
                 let h = host ~http1_only:(upgrade <> None) t u route in
                 match h.down with
-                | Some (until, msg) when check_down && R.now () < until ->
+                | Some (until, msg)
+                  when check_down && R.now () < until
+                       && not
+                            (List.exists
+                               (fun c ->
+                                 c.ready_once && (not c.shut) && not c.gone)
+                               h.conns) ->
                     return
                       (Error
                          {
@@ -4017,13 +4054,31 @@ module Make (R : RUNNER) = struct
       else R.with_timeout t.scope d f
 
     module Semaphore = struct
-      type waiter = { mutable cancelled : bool; wake : unit -> unit }
-      type t = { mutable avail : int; waiters : waiter Queue.t }
+      type waiter = {
+        mutable cancelled : bool;
+        mutable wake : unit -> unit;
+      }
+
+      type t = {
+        mutable avail : int;
+        mutable waiters : waiter Queue.t;
+        mutable dead : int;
+      }
 
       let create n =
         if n <= 0 then
           invalid_arg "Httpc.Client.Io.Semaphore.create: count must be positive";
-        { avail = n; waiters = Queue.create () }
+        { avail = n; waiters = Queue.create (); dead = 0 }
+
+      let compact s =
+        let n = Queue.length s.waiters in
+        if s.dead > 0 && s.dead * 2 >= n then (
+          let q = Queue.create () in
+          Queue.iter
+            (fun (w : waiter) -> if not w.cancelled then Queue.push w q)
+            s.waiters;
+          s.waiters <- q;
+          s.dead <- 0)
 
       let acquire s =
         if s.avail > 0 then (
@@ -4033,13 +4088,23 @@ module Make (R : RUNNER) = struct
           R.wait (fun k ->
               let w = { cancelled = false; wake = k } in
               Queue.push w s.waiters;
-              fun () -> w.cancelled <- true)
+              fun () ->
+                if not w.cancelled then (
+                  w.cancelled <- true;
+                  w.wake <- ignore;
+                  s.dead <- s.dead + 1;
+                  compact s))
 
       let rec release s =
         match Queue.take_opt s.waiters with
         | None -> s.avail <- s.avail + 1
-        | Some w when w.cancelled -> release s
-        | Some w -> w.wake ()
+        | Some w when w.cancelled ->
+            s.dead <- max 0 (s.dead - 1);
+            release s
+        | Some w ->
+            let k = w.wake in
+            w.wake <- ignore;
+            k ()
 
       let use s f =
         let* () = acquire s in

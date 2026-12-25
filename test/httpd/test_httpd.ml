@@ -5147,3 +5147,44 @@ let () =
   Vrun.pipe_capacity := capacity;
   print "connections: %d, timers: %d" (S.connections server)
     (List.length !Vrun.timers)
+
+(* Refused HTTP/2 HEAD request must not send an error body. *)
+let () =
+  print "== refused HTTP/2 HEAD has no body";
+  Vrun.reset ();
+  let handler _ = return (S.response 200 (String "ok")) in
+  let server =
+    S.create
+      ~config:{ Httpd.Server.default_config with max_target = 10 }
+      () handler
+  in
+  (Vrun.hosts :=
+     fun _ ->
+       Vrun.Pipe (fun sock -> Vrun.spawn () (fun () -> S.serve server sock)));
+  Vrun.run (fun () ->
+      let client =
+        Client.create ~tls:C.No_tls
+          ~config:
+            {
+              C.default_config with
+              protocols = [ `Http2_cleartext ];
+              cleartext = C.Cleartext_anywhere;
+              proxy = C.No_proxy;
+            }
+          ()
+      in
+      let* r =
+        Client.with_response client `HEAD
+          "http://example.test/this-target-is-too-long" (fun resp ->
+            ok
+              (let* b = Client.Body.to_string resp.body in
+               return (resp.status, b)))
+      in
+      (match r with
+      | Ok (st, Ok b) -> print "HEAD 414: %d body_len=%d" st (String.length b)
+      | Ok (st, Error e) -> print "HEAD 414: %d body_err=%s" st (C.error_to_string e)
+      | Error e -> print "HEAD 414: err=%s" (C.error_to_string e));
+      Client.close client;
+      return ());
+  S.close server;
+  Vrun.settle ()

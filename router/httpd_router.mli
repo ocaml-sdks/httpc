@@ -185,7 +185,13 @@ module Make (S : Httpd.Server.S) : sig
 
     val compress :
       ?level:int -> ?min_size:int -> ?encoders:Httpd.Server.encoder list -> t
-    (** Compresses the responses, with {!S.compress}. *)
+    (** Compresses the responses, with {!S.compress}.
+
+        {b Security (BREACH).} Over TLS, compressing responses that combine
+        secrets (such as CSRF tokens or API keys) with attacker-controlled input
+        can allow an attacker to recover those secrets. Set
+        [Cache-Control: no-transform] on such responses, or apply [compress]
+        only to routes whose responses do not mix secrets with untrusted input. *)
 
     val default_headers : Navette_kit.Headers.t -> t
     (** Adds these headers to each response, except those that the handler has
@@ -204,7 +210,12 @@ module Make (S : Httpd.Server.S) : sig
         [OPTIONS] requests that browsers send first, and adds the
         [Access-Control-*] and [Vary] headers. With [credentials], you must list
         the origins: [cors] raises [Invalid_argument] if [credentials] is [true]
-        and [origins] is [`Any]. *)
+        and [origins] is [`Any].
+
+        When [headers] is omitted or empty, preflight responses reflect the
+        valid header names requested in [Access-Control-Request-Headers]. Pass
+        an explicit [headers] list to restrict which request headers are
+        allowed. *)
 
     val require_https :
       ?is_secure:(S.request -> bool) ->

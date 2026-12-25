@@ -44,24 +44,30 @@ let with_interrupt = with_interrupt
 (* The socket's own flow, without TLS. The file descriptor is
    non-blocking: a read or a write that would block waits for the
    socket to be ready. *)
-let rec plain_read fd buf ~off ~len =
-  match
-    Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
-        Bigstring_unix.read_assume_fd_is_nonblocking ufd ~pos:off ~len buf)
-  with
-  | `Already_closed -> Deferred.return 0
-  | `Error e -> failwith (message e)
-  | `Ok r -> (
-      let module R = Core_unix.Syscall_result.Int in
-      if R.is_ok r then Deferred.return (R.ok_exn r)
-      else
-        match R.error_exn r with
-        | EAGAIN | EWOULDBLOCK | EINTR -> (
-            Fd.ready_to fd `Read >>= function
-            | `Ready -> plain_read fd buf ~off ~len
-            | `Closed -> Deferred.return 0
-            | `Bad_fd -> failwith "read: bad file descriptor")
-        | e -> failwith ("read: " ^ Unix.error_message e))
+let rec plain_read ~is_closed fd buf ~off ~len =
+  if is_closed () then Deferred.return 0
+  else
+    match
+      Fd.with_file_descr ~nonblocking:true fd (fun ufd ->
+          Bigstring_unix.read_assume_fd_is_nonblocking ufd ~pos:off ~len buf)
+    with
+    | `Already_closed -> Deferred.return 0
+    | `Error _ when is_closed () -> Deferred.return 0
+    | `Error e -> failwith (message e)
+    | `Ok r -> (
+        let module R = Core_unix.Syscall_result.Int in
+        if R.is_ok r then Deferred.return (R.ok_exn r)
+        else if is_closed () then Deferred.return 0
+        else
+          match R.error_exn r with
+          | EAGAIN | EWOULDBLOCK | EINTR -> (
+              Fd.ready_to fd `Read >>= function
+              | `Ready -> plain_read ~is_closed fd buf ~off ~len
+              | `Closed -> Deferred.return 0
+              | `Bad_fd ->
+                  if is_closed () then Deferred.return 0
+                  else failwith "read: bad file descriptor")
+          | e -> failwith ("read: " ^ Unix.error_message e))
 
 let rec plain_write fd s off =
   if off >= String.length s then Deferred.return ()
@@ -162,7 +168,7 @@ let shutdown_fd ?(how = Unix.SHUTDOWN_ALL) fd =
 
 let plain fd =
   {
-    read = plain_read fd;
+    read = plain_read ~is_closed:(fun () -> false) fd;
     write = (fun s -> plain_write fd s 0);
     write_bigstring = (fun b ~off ~len -> plain_write_bigstring fd b off len);
     finish = Deferred.return;
@@ -262,7 +268,7 @@ module Make_runner (T : TLS) = struct
     with
     | `Ok () -> connected ()
     | `Already_closed -> failed (Failure "connect: closed")
-    | `Error (Unix.Unix_error ((EINPROGRESS | EINTR | EAGAIN), _, _)) -> (
+    | `Error (Unix.Unix_error ((EINPROGRESS | EINTR), _, _)) -> (
         Fd.interruptible_ready_to fd `Write ~interrupt:stop >>= function
         | `Ready -> (
             match Fd.with_file_descr fd Unix.getsockopt_error with
@@ -344,18 +350,16 @@ module Make_runner (T : TLS) = struct
   (* For SOCKS5: IPv6 addresses first, then IPv4 ones, resolved concurrently. *)
   let resolve _ host =
     let ips family =
-      Deferred.map (resolve ~host ~port:0 family) ~f:(List.filter_map ip)
+      Async_kernel.Monitor.try_with ~extract_exn:true ~rest:`Log (fun () ->
+          Deferred.map (resolve ~host ~port:0 family) ~f:(List.filter_map ip))
     in
-    catch
-      (fun () ->
-        let d6 = ips `V6 and d4 = ips `V4 in
-        d6 >>= fun v6 ->
-        d4 >>= fun v4 ->
+    Deferred.both (ips `V6) (ips `V4) >>= function
+    | Ok v6, Ok v4 ->
         return
           (List.fold_left
              (fun l a -> if List.mem a l then l else l @ [ a ])
-             [] (v6 @ v4)))
-      (fun e -> failwith (message e))
+             [] (v6 @ v4))
+    | Error e, _ | _, Error e -> failwith (message e)
 
   (* TLS on the socket, by [T]: the socket is closed if it fails. *)
   let start_tls { tls } s ~host ~port ~alpn =
@@ -374,7 +378,7 @@ module Make_runner (T : TLS) = struct
      closed: it needs no monitor of its own. *)
   let read s buf ~off ~len =
     if s.closed then return 0
-    else if s.plain then s.flow.read buf ~off ~len
+    else if s.plain then plain_read ~is_closed:(fun () -> s.closed) s.fd buf ~off ~len
     else
       catch
         (fun () -> s.flow.read buf ~off ~len)

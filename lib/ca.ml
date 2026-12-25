@@ -24,16 +24,22 @@ let certificates pem =
     | Some b -> (
         match find end_ b with
         | None -> List.rev acc
-        | Some e ->
-            let stop = e + String.length end_ in
-            let acc =
-              match
-                X509.Certificate.decode_pem (String.sub pem b (stop - b))
-              with
-              | Ok c -> c :: acc
-              | Error _ -> acc
-            in
-            loop stop acc)
+        | Some e -> (
+            (* If another BEGIN appears before END, the first BEGIN was
+               unclosed; restart from the inner BEGIN so valid certs after it
+               are not skipped. *)
+            match find begin_ (b + String.length begin_) with
+            | Some b' when b' < e -> loop b' acc
+            | _ ->
+                let stop = e + String.length end_ in
+                let acc =
+                  match
+                    X509.Certificate.decode_pem (String.sub pem b (stop - b))
+                  with
+                  | Ok c -> c :: acc
+                  | Error _ -> acc
+                in
+                loop stop acc))
   in
   loop 0 []
 
@@ -64,18 +70,29 @@ let ssl_cert_dirs () =
       String.split_on_char (if Sys.win32 then ';' else ':') s
       |> List.filter (fun d -> d <> "")
 
+let dedup_certs cas =
+  let seen = Hashtbl.create (List.length cas) in
+  List.filter
+    (fun c ->
+      let der = X509.Certificate.encode_der c in
+      if Hashtbl.mem seen der then false
+      else (
+        Hashtbl.add seen der ();
+        true))
+    cas
+
 let authenticator ~trust_anchors ~now () =
   let dirs = ssl_cert_dirs () in
   let from_dirs =
     List.concat_map
-      (fun d -> List.concat_map certificates (List.map read (files d)))
+      (fun d -> List.concat_map (fun path -> certificates (read path)) (files d))
       dirs
   in
   let store = trust_anchors () in
   let from_store =
     match store with Ok pem -> certificates pem | Error _ -> []
   in
-  match (from_store @ from_dirs, store) with
+  match (dedup_certs (from_store @ from_dirs), store) with
   | [], Error (`Msg m) when dirs = [] -> Error (`Msg m)
   | [], Error (`Msg m) ->
       Error

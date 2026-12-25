@@ -130,7 +130,7 @@ module Conn (T : TRANSPORT) = struct
     mutable buf : bytes;
     mutable pos : int;
     mutable len : int;
-    mutable frag : (frag_kind * Buffer.t) option;
+    mutable frag : (frag_kind * Buffer.t * int) option;
     mutable reading : bool;
     mutable draining : bool; (* [close] reads until the peer's Close *)
     mutable closing : bool;
@@ -273,6 +273,9 @@ module Conn (T : TRANSPORT) = struct
                       t.closed <- true;
                       t.broken <- true;
                       shut t)
+                    else if Float.is_finite t.read_since then
+                      let left = t.ping_timeout -. (T.now () -. t.read_since) in
+                      arm_ping t (Float.min interval (Float.max 0. left))
                     else arm_ping t interval))
 
   let create ~mode ?protocol ?(headers = []) ?(config = default_config) ?on_pong
@@ -427,10 +430,12 @@ module Conn (T : TRANSPORT) = struct
       t.pos <- 0;
       t.len <- len)
 
+  let max_empty_continuations = 1024
+
   let remaining_budget t =
     match t.frag with
     | None -> t.max_message
-    | Some (_, b) -> max 0 (t.max_message - Buffer.length b)
+    | Some (_, b, _) -> max 0 (t.max_message - Buffer.length b)
 
   let dispatch_frame t (frame : Frame.t) =
     match frame.opcode with
@@ -471,7 +476,7 @@ module Conn (T : TRANSPORT) = struct
               in
               let b = Buffer.create (max 256 (String.length frame.payload)) in
               Buffer.add_string b frame.payload;
-              t.frag <- Some (kind, b);
+              t.frag <- Some (kind, b, 0);
               `Continue)
     | Continuation -> (
         match t.frag with
@@ -479,9 +484,13 @@ module Conn (T : TRANSPORT) = struct
             `Fail
               (`Protocol_error
                  "received continuation frame with no fragmented message")
-        | Some (kind, b) ->
+        | Some (kind, b, empty_count) ->
             if Buffer.length b + String.length frame.payload > t.max_message
             then `Fail `Message_too_big
+            else if
+              (not frame.fin) && frame.payload = ""
+              && empty_count >= max_empty_continuations
+            then `Fail (`Protocol_error "too many empty continuation frames")
             else (
               Buffer.add_string b frame.payload;
               if frame.fin then (
@@ -493,7 +502,11 @@ module Conn (T : TRANSPORT) = struct
                       `Fail `Invalid_utf8
                     else `Message (Text data)
                 | Frag_binary -> `Message (Binary data))
-              else `Continue))
+              else (
+                if frame.payload = "" then
+                  t.frag <- Some (kind, b, empty_count + 1)
+                else if empty_count > 0 then t.frag <- Some (kind, b, 0);
+                `Continue)))
 
   (* What [receive] gives once the connection is closed. *)
   let ended t =
@@ -512,7 +525,8 @@ module Conn (T : TRANSPORT) = struct
       T.protect
         (fun () ->
           let rec from_buf () =
-            if t.pos < t.len then (
+            if t.closed then T.return (ended t)
+            else if t.pos < t.len then (
               let max_data_len = remaining_budget t in
               let consumed, ev =
                 Frame.Parser.step_bytes ~max_data_len t.parser t.buf ~off:t.pos
@@ -542,6 +556,8 @@ module Conn (T : TRANSPORT) = struct
                 let* _ = write_raw t wire in
                 from_buf ()
           and from_slice bs ~off ~len =
+            if t.closed then T.return (ended t)
+            else
             let max_data_len = remaining_budget t in
             let consumed, ev =
               Frame.Parser.step_bigstring ~max_data_len t.parser bs ~off ~len
@@ -581,6 +597,8 @@ module Conn (T : TRANSPORT) = struct
               t.read_since <- T.now ();
               let* r = T.read_slice t.u in
               t.read_since <- infinity;
+              if t.closed then T.return (ended t)
+              else
               match r with
               | Ok (Some slice) ->
                   t.last_heard <- T.now ();
@@ -833,8 +851,8 @@ module Server = struct
         ?(config = default_config) ?on_pong (req : S.request) handler =
       check_config config;
       match
-        Hs.check_server_request ~origins ~protocol:req.protocol ~meth:req.meth
-          ~headers:req.headers
+        Hs.check_server_request ~https:req.https ~origins ~protocol:req.protocol
+          ~meth:req.meth ~headers:req.headers
       with
       | Hs.Reject { status; headers = err_headers; body } ->
           S.response

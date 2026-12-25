@@ -133,7 +133,7 @@ type origins = [ `Any | `Same_host | `List of string list ]
    and the user's cookies, whatever the page's site: without a check, any
    site could talk to the server as its user. Other programs send no
    [Origin], and hold no user's cookies. *)
-let origin_allowed ~(origins : origins) headers =
+let origin_allowed ?(https = false) ~(origins : origins) headers =
   match
     (origins, List.map trim_ows (Navette_kit.Headers.get_all headers "origin"))
   with
@@ -147,12 +147,16 @@ let origin_allowed ~(origins : origins) headers =
         (Navette_kit.Url.parse origin, Navette_kit.Headers.get headers "host")
       with
       | Ok o, Some host -> (
-          (* The origin's scheme, for the default port: behind a proxy that
-             ends TLS, the server does not know its own. *)
-          let scheme = if o.https then "https://" else "http://" in
-          match Navette_kit.Url.parse (scheme ^ trim_ows host) with
-          | Ok h -> o.host = h.host && o.port = h.port
-          | Error _ -> false)
+          (* When the server knows the connection is HTTPS (direct TLS or
+             [tls_proxy]), refuse plaintext [http://] origins to prevent
+             mixed-scheme CSWSH. Behind an unconfigured TLS-terminating proxy
+             ([https = false]), use the origin's scheme for the default port. *)
+          if https && not o.https then false
+          else
+            let scheme = if https || o.https then "https://" else "http://" in
+            match Navette_kit.Url.parse (scheme ^ trim_ows host) with
+            | Ok h -> o.host = h.host && o.port = h.port
+            | Error _ -> false)
       | _ -> false)
   | _ -> false
 
@@ -160,7 +164,7 @@ type server_check =
   | Accept of { key : string; accept : string; protocols : string list }
   | Reject of { status : int; headers : (string * string) list; body : string }
 
-let check_server_request ~origins ~protocol ~meth ~headers =
+let check_server_request ~https ~origins ~protocol ~meth ~headers =
   if protocol <> `Http1 then
     Reject
       {
@@ -197,7 +201,7 @@ let check_server_request ~origins ~protocol ~meth ~headers =
         headers = [ ("Upgrade", "websocket"); ("Connection", "Upgrade") ];
         body = "Upgrade Required";
       }
-  else if not (origin_allowed ~origins headers) then
+  else if not (origin_allowed ~https ~origins headers) then
     Reject { status = 403; headers = []; body = "Origin not allowed" }
   else
     match Navette_kit.Headers.get_all headers "sec-websocket-version" with
@@ -228,7 +232,12 @@ let check_server_request ~origins ~protocol ~meth ~headers =
           }
 
 let check_client_response ~expected_accept ~offered_protocols headers =
-  match Navette_kit.Headers.get_all headers "sec-websocket-accept" with
+  if not (header_has_token headers "upgrade" "websocket") then
+    Error "missing or invalid Upgrade header"
+  else if not (header_has_token headers "connection" "upgrade") then
+    Error "missing or invalid Connection header"
+  else
+    match Navette_kit.Headers.get_all headers "sec-websocket-accept" with
   | [ v ] when trim_ows v = expected_accept -> (
       let ext =
         List.exists

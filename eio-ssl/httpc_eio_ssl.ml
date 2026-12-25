@@ -37,10 +37,9 @@ let configure ?ca_file ctx =
   init ();
   Ssl.set_min_protocol_version ctx Ssl.TLSv1_2;
   (* Security level 2 whatever the system's configuration (RSA keys of
-     2048 bits, no SHA-1), and no finite-field Diffie-Hellman before TLS
-     1.3, where the server chooses the group: as httpc does with
-     ocaml-tls. *)
-  Ssl.set_cipher_list ctx "DEFAULT:!kDHE:@SECLEVEL=2";
+     2048 bits, no SHA-1), and ECDHE+AEAD only before TLS 1.3 (matching
+     ocaml-tls and RFC 9113 §9.2.2). *)
+  Ssl.set_cipher_list ctx "ECDHE+AESGCM:ECDHE+CHACHA20:@SECLEVEL=2";
   (match ca_file with
   | Some file -> Ssl.load_verify_locations ctx file ""
   | None ->
@@ -95,6 +94,17 @@ let refusal ssl ~heard (e : Ssl.Error.t) =
              ~default:("alert " ^ string_of_int (e.reason_code - 1000))))
   else None
 
+(* Drains OpenSSL's per-thread error queue and returns its earliest entry. *)
+let drain_errors () =
+  let first = Ssl.Error.get_error () in
+  let rec loop n =
+    if n < 64 then
+      let e = Ssl.Error.get_error () in
+      if e.library_number <> 0 || e.reason_code <> 0 then loop (n + 1)
+  in
+  if first.library_number <> 0 || first.reason_code <> 0 then loop 0;
+  first
+
 (* At the end of the input, whether the server has sent close_notify: eio-ssl
    gives the same end without it. OpenSSL then answers another read at once,
    without the socket: with close_notify's end again, or with an error, as the
@@ -102,17 +112,14 @@ let refusal ssl ~heard (e : Ssl.Error.t) =
    all the connections share. *)
 let ended_properly ssl =
   match
-    Ssl.read_into_bigarray ssl (Bigarray.Array1.create Char C_layout 1) 0 1
+    Ssl.Runtime_lock.read_into_bigarray ssl
+      (Bigarray.Array1.create Char C_layout 1)
+      0 1
   with
   | _ -> false
   | exception Ssl.Read_error Ssl.Error_zero_return -> true
   | exception _ ->
-      let rec drain n =
-        let e = Ssl.Error.get_error () in
-        if n > 0 && (e.library_number <> 0 || e.reason_code <> 0) then
-          drain (n - 1)
-      in
-      drain 64;
+      ignore (drain_errors () : Ssl.Error.t);
       false
 
 (* eio-ssl gives up on a call that waited 64 times for the socket, as one
@@ -131,6 +138,47 @@ let write_record flow bufs =
       let b = Cstruct.sub b 0 (min (Cstruct.length b) 16384) in
       patiently (fun () -> Eio.Flow.single_write flow [ b ])
 
+(* Direct non-blocking SSL_write via ocaml-ssl: returns exact partial byte
+   counts without eio-ssl's Too_many_polls retry loop, drains OpenSSL's
+   per-thread error queue on failure, and marks the connection fatal on
+   SSL_ERROR_SSL / SSL_ERROR_SYSCALL so no further SSL I/O or SSL_shutdown
+   occurs on the broken SSL*. *)
+let ssl_write_cstruct ~is_fatal ~mark_fatal fd ssl bufs =
+  match List.find_opt (fun b -> Cstruct.length b > 0) bufs with
+  | None -> 0
+  | Some b ->
+      let off = b.Cstruct.off and len = min (Cstruct.length b) 16384 in
+      let rec loop () =
+        if is_fatal () then failwith "TLS connection failed";
+        match
+          Ssl.Runtime_lock.write_bigarray ssl b.Cstruct.buffer off len
+        with
+        | n -> n
+        | exception Ssl.Write_error Ssl.Error_want_write ->
+            Eio_unix.Fd.use_exn "ssl_write" fd Eio_unix.await_writable;
+            loop ()
+        | exception Ssl.Write_error Ssl.Error_want_read ->
+            Eio_unix.Fd.use_exn "ssl_write" fd Eio_unix.await_readable;
+            loop ()
+        | exception (Eio.Cancel.Cancelled _ as e) ->
+            (* Cancellation here happens while awaiting after WANT_WRITE /
+               WANT_READ (mid-record): never call SSL_shutdown on this SSL*. *)
+            mark_fatal ();
+            raise e
+        | exception (Ssl.Write_error (Ssl.Error_ssl | Ssl.Error_syscall) as e)
+          ->
+            mark_fatal ();
+            let err = drain_errors () in
+            if err.library_number <> 0 || err.reason_code <> 0 then
+              raise (Eio_ssl.Exn.Ssl_exception err)
+            else raise e
+        | exception e ->
+            mark_fatal ();
+            ignore (drain_errors () : Ssl.Error.t);
+            raise e
+      in
+      loop ()
+
 (* The secured flow, whose reads raise [Handshake_refused] for such an
    alert, and [Input_cut] at an end without close_notify. Once both sides have sent close_notify, eio-ssl reads the TCP
    socket itself, whose bytes are not TLS's: the end, once read, stays. *)
@@ -141,50 +189,77 @@ module Checked = struct
     fd : Eio_unix.Fd.t;
     mutable heard : bool;
     mutable ended : bool;
+    mutable fatal : bool;
   }
 
   let read_methods = []
 
   let single_read t buf =
     if t.ended then raise End_of_file;
+    if t.fatal then raise Httpc.Client.Input_cut;
     match patiently (fun () -> Eio.Flow.single_read t.flow buf) with
     | n ->
         if n > 0 then t.heard <- true;
         n
     | exception End_of_file ->
         t.ended <- true;
-        raise
-          (if ended_properly t.ssl then End_of_file else Httpc.Client.Input_cut)
+        if ended_properly t.ssl then raise End_of_file
+        else (
+          t.fatal <- true;
+          raise Httpc.Client.Input_cut)
     | exception
         Eio_ssl.Exn.Ssl_exception { library_number = 0; reason_code = 0; _ } ->
         (* The socket's error, such as a reset, and not OpenSSL's. *)
+        ignore (drain_errors () : Ssl.Error.t);
+        t.fatal <- true;
         t.ended <- true;
         raise Httpc.Client.Input_cut
     | exception (Eio_ssl.Exn.Ssl_exception e as exn) -> (
+        ignore (drain_errors () : Ssl.Error.t);
+        t.fatal <- true;
         match refusal t.ssl ~heard:t.heard e with
         | Some refused -> raise refused
         | None -> raise exn)
+    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+    | exception e ->
+        ignore (drain_errors () : Ssl.Error.t);
+        t.fatal <- true;
+        raise e
 
-  let single_write t bufs = write_record t.flow bufs
+  let single_write t bufs =
+    ssl_write_cstruct
+      ~is_fatal:(fun () -> t.fatal)
+      ~mark_fatal:(fun () -> t.fatal <- true)
+      t.fd t.ssl bufs
+
   let copy t ~src = Eio.Flow.Pi.simple_copy ~single_write t ~src
 
   (* [`Send] sends close_notify whole, which a full socket holds back;
-     [`All], for closing, tries once. *)
+     [`All], for closing, tries once. Never invoke SSL_shutdown after a fatal
+     SSL error. *)
   let rec shutdown t cmd =
-    match Eio.Flow.shutdown t.flow cmd with
-    | () -> ()
-    | exception Ssl.Connection_error Ssl.Error_want_write when cmd = `Send ->
-        (* Not [Ssl.file_descr_of_socket]'s, which is no descriptor on
-           Windows. *)
-        Eio_unix.Fd.use_exn "close_notify" t.fd Eio_unix.await_writable;
-        shutdown t cmd
+    if t.fatal then ()
+    else
+      match Eio.Flow.shutdown t.flow cmd with
+      | () -> ()
+      | exception Ssl.Connection_error Ssl.Error_want_write when cmd = `Send ->
+          (* Not [Ssl.file_descr_of_socket]'s, which is no descriptor on
+             Windows. *)
+          Eio_unix.Fd.use_exn "close_notify" t.fd Eio_unix.await_writable;
+          shutdown t cmd
+      | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+      | exception e ->
+          t.fatal <- true;
+          ignore (drain_errors () : Ssl.Error.t);
+          raise e
 end
 
 let checked =
   let handler = Eio.Flow.Pi.two_way (module Checked) in
   fun ~fd flow ssl : Eio.Flow.two_way_ty Eio.Resource.t ->
     Eio.Resource.T
-      ({ Checked.flow; ssl; fd; heard = false; ended = false }, handler)
+      ( { Checked.flow; ssl; fd; heard = false; ended = false; fatal = false },
+        handler )
 
 module Openssl = struct
   type tag = [ `Generic | `Unix ]
@@ -192,6 +267,7 @@ module Openssl = struct
 
   let connect { ctx } ~host ~port:_ ~alpn socket =
     match
+      ignore (drain_errors () : Ssl.Error.t);
       let c = Eio_ssl.Context.create ~ctx:(Lazy.force ctx) socket in
       let ssl = Eio_ssl.Context.ssl_socket c in
       (match Unix.inet_addr_of_string host with
@@ -209,8 +285,12 @@ module Openssl = struct
         Ssl.get_negotiated_alpn_protocol ssl )
     with
     | res -> res
-    | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-    | exception e -> failwith ("TLS: " ^ message e)
+    | exception (Eio.Cancel.Cancelled _ as e) ->
+        ignore (drain_errors () : Ssl.Error.t);
+        raise e
+    | exception e ->
+        ignore (drain_errors () : Ssl.Error.t);
+        failwith ("TLS: " ^ message e)
 end
 
 let openssl ctx = { Openssl.ctx = Lazy.from_val ctx }

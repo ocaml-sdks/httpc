@@ -79,6 +79,7 @@ module Runner = struct
     flow : Eio.Flow.two_way_ty Eio.Resource.t;
     tcp : Eio.Flow.two_way_ty Eio.Resource.t;
     mutable wbuf : Cstruct.t option;
+    mutable writing : bool;
     mutable ended : bool; (* The output, by [shutdown_write]. *)
     mutable closed : bool;
     mutable waits : Eio.Cancel.t list; (* See [interruptible]. *)
@@ -106,6 +107,7 @@ module Runner = struct
       flow;
       tcp;
       wbuf = None;
+      writing = false;
       ended = false;
       closed = false;
       waits = [];
@@ -158,7 +160,11 @@ module Runner = struct
     interruptible s (fun () ->
         if s.flow == s.tcp then f s.flow else hold s.tcp (fun () -> f s.flow))
 
-  let write_flow s bufs = with_flow s (fun flow -> Eio.Flow.write flow bufs)
+  let write_flow s bufs =
+    s.writing <- true;
+    Fun.protect
+      ~finally:(fun () -> s.writing <- false)
+      (fun () -> with_flow s (fun flow -> Eio.Flow.write flow bufs))
 
   let read s buf ~off ~len =
     if s.closed then 0
@@ -295,7 +301,7 @@ module Runner = struct
       s.wbuf <- None;
       Eio.Cancel.protect (fun () ->
           let shutdown flow = try Eio.Flow.shutdown flow `All with _ -> () in
-          (if s.tcp != s.flow && not s.ended then
+          (if s.tcp != s.flow && (not s.ended) && not s.writing then
              try with_flow s shutdown with _ -> ());
           shutdown s.tcp;
           interrupt s))
@@ -464,13 +470,18 @@ let listen t listening_socket =
                       if !stopped || t.closed || t.draining then raise Exit
                       else
                         let admitted, admit = Eio.Promise.create () in
+                        let release_admit () =
+                          ignore (Eio.Promise.try_resolve admit () : bool)
+                        in
                         Eio.Net.accept_fork ~sw:t.sw listening_socket
-                          ~on_error:(fun e -> report t e)
+                          ~on_error:(fun e ->
+                            release_admit ();
+                            report t e)
                           (fun flow addr ->
-                            serve_next
-                              ~next:(Eio.Promise.resolve admit)
-                              ~peer:(Eio_unix.Net.sockaddr_to_unix addr)
-                              t flow);
+                            Fun.protect ~finally:release_admit (fun () ->
+                                serve_next ~next:release_admit
+                                  ~peer:(Eio_unix.Net.sockaddr_to_unix addr)
+                                  t flow));
                         (* The next one once this one has its place. *)
                         Eio.Promise.await admitted))
             with

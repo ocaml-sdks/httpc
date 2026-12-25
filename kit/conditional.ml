@@ -9,10 +9,12 @@ let validators stored =
 
 let refresh ~stored headers =
   let own = [ "content-length"; "transfer-encoding" ] in
-  List.filter (fun (n, _) -> not (Headers.mem headers n)) stored
-  @ List.filter
+  let headers =
+    List.filter
       (fun (n, _) -> not (List.mem (String.lowercase_ascii n) own))
       headers
+  in
+  List.filter (fun (n, _) -> not (Headers.mem headers n)) stored @ headers
 
 let no_store headers =
   List.exists
@@ -87,9 +89,9 @@ let not_modified ?etag ?last_modified headers =
 (* RFC 9110 §13.2.2. *)
 let check ?(exists = true) ?etag ?last_modified (meth : Method.t) headers =
   let last_modified = if exists then last_modified else None in
-  match meth with
-  | `OPTIONS | `TRACE | `Other "CONNECT" -> `Proceed
-  | _ -> (
+  match Method.to_string meth with
+  | "OPTIONS" | "TRACE" | "CONNECT" -> `Proceed
+  | m -> (
       let current =
         match tags_match same_strongly ~exists ~etag headers "if-match" with
         | Some b -> b
@@ -100,8 +102,8 @@ let check ?(exists = true) ?etag ?last_modified (meth : Method.t) headers =
       in
       if not current then `Precondition_failed
       else
-        match meth with
-        | `GET | `HEAD ->
+        match m with
+        | "GET" | "HEAD" ->
             if not_modified_ ~exists ~etag ~last_modified headers then
               `Not_modified
             else `Proceed

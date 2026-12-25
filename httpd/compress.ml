@@ -109,7 +109,9 @@ let negotiate_encoders encoders headers =
     let best = ref None in
     (* What the client says of no encoding: one that it likes less is not
        used, one that it likes as much is. *)
-    let identity = Option.value (Hashtbl.find_opt qs "identity") ~default:0. in
+    let identity =
+      Option.value (Hashtbl.find_opt qs "identity") ~default:fallback
+    in
     let best_q = ref 0. in
     List.iter
       (fun (enc : encoder) ->
@@ -199,7 +201,7 @@ let compress_string ~level encoding input =
   let use_zlib_header = match encoding with Gzip -> false | Deflate -> true in
   let zs = Zlib.deflate_init level use_zlib_header in
   Fun.protect
-    ~finally:(fun () -> Zlib.deflate_end zs)
+    ~finally:(fun () -> try Zlib.deflate_end zs with Zlib.Error _ -> ())
     (fun () ->
       let out = Bytes.create chunk_buf_size in
       let buf = Buffer.create (max 64 (String.length input / 2)) in

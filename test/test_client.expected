@@ -186,6 +186,9 @@ connections opened: 1, open: 0, connect failures: 1
 == Httpc.Ca: the store's CA
 200 over ocaml-tls (at 0s)
 connections opened: 1, open: 0, requests: 1
+== Httpc.Ca: unclosed BEGIN marker does not skip following CA
+200 over ocaml-tls (at 0s)
+connections opened: 1, open: 0, requests: 1
 == https with ocaml-tls, sessions resumed
 200 ok (at 0s)
 200 ok (at 0s)

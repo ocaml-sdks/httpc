@@ -156,7 +156,22 @@
  (alias runtest)
  (package httpc)
  (deps
-  (source_tree corpus))
+  (source_tree corpus/h1)
+  (source_tree corpus/h2)
+  (source_tree corpus/h1_server)
+  (source_tree corpus/h2_server)
+  (source_tree corpus/hpack)
+  (source_tree corpus/h2_tap)
+  (source_tree corpus/url)
+  (source_tree corpus/kit)
+  (source_tree corpus/client)
+  (source_tree corpus/streams)
+  (source_tree corpus/happy_eyeballs)
+  (source_tree corpus/gunzip)
+  (source_tree corpus/proxy)
+  (source_tree corpus/x509)
+  (source_tree corpus/tls_client)
+  (source_tree corpus/tls_reader))
  (action
   (progn
    (run %{exe:fuzz_h1.exe} corpus/h1)

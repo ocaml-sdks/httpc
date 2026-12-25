@@ -1492,3 +1492,100 @@ let () =
   connect "attempt_timeout" ~attempt_timeout:0.5 ();
   connect "headers_timeout" ~headers_timeout:0.5 ();
   connect "a longer headers_timeout" ~headers_timeout:1.5 ()
+
+let () =
+  print "== ws security & framing regressions";
+  (* Same_host rejects plaintext http:// Origin when request is HTTPS. *)
+  let check_origin ~https origin =
+    Vrun.reset ();
+    let srv =
+      S.create
+        ~config:
+          {
+            Httpd.Server.default_config with
+            tls_proxy =
+              (if https then Httpd.Server.Https_only
+               else Httpd.Server.No_tls_proxy);
+          }
+        ()
+        (fun req ->
+          return
+            (Ws_server.upgrade ~origins:`Same_host req (fun ws ->
+                 let* _ = Ws_server.close ws in
+                 return ())))
+    in
+    serve srv;
+    let res = ref "" in
+    Vrun.run (fun () ->
+        let client = new_client () in
+        let* r =
+          Ws_client.connect client
+            ~headers:[ ("Origin", origin) ]
+            "ws://app.test/ws"
+        in
+        (match r with
+        | Ok (`Connected ws) ->
+            res := "connected";
+            Ws_client.abort ws
+        | Ok (`Rejected resp) ->
+            res := Printf.sprintf "rejected %d" resp.status;
+            Client.Body.abort resp.body
+        | Error e -> res := Ws_client.error_to_string e);
+        Client.close client;
+        S.close srv;
+        return ());
+    check_vrun_clean ("origin " ^ origin);
+    !res
+  in
+  print "same_host https http=%s https=%s; plain http=%s"
+    (check_origin ~https:true "http://app.test")
+    (check_origin ~https:true "https://app.test")
+    (check_origin ~https:false "http://app.test");
+  (* Client handshake rejects 101 missing Connection: Upgrade. *)
+  Vrun.reset ();
+  raw_scripted_server
+    ~response:(fun key ->
+      Printf.sprintf
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Accept: %s\r\n\r\n"
+        (Handshake.accept_key key))
+    ();
+  Vrun.run (fun () ->
+      let client = new_client () in
+      let* r = Ws_client.connect client "ws://bad.test/ws" in
+      print "client handshake missing connection: %s"
+        (match r with
+        | Ok (`Connected ws) ->
+            Ws_client.abort ws;
+            "connected"
+        | Ok (`Rejected resp) ->
+            Client.Body.abort resp.body;
+            "rejected"
+        | Error e -> Ws_client.error_to_string e);
+      Client.close client;
+      return ());
+  check_vrun_clean "missing connection header";
+  (* Non-minimal 16-bit and 64-bit payload lengths rejected. *)
+  let nonmin16 = "\x81\x7e\x00\x05hello" in
+  let nonmin64 = "\x81\x7f\x00\x00\x00\x00\x00\x00\x00\x05hello" in
+  print "non-minimal 16=%b 64=%b"
+    (Result.is_error (parse_all ~mode:`Client ~chunk_size:64 nonmin16))
+    (Result.is_error (parse_all ~mode:`Client ~chunk_size:64 nonmin64));
+  (* Empty continuation frame flood rejected. *)
+  Vrun.reset ();
+  let flood =
+    let b = Buffer.create 2100 in
+    Buffer.add_string b "\x01\x00";
+    for _ = 1 to 1025 do
+      Buffer.add_string b "\x00\x00"
+    done;
+    Buffer.add_string b "\x80\x00";
+    Buffer.contents b
+  in
+  raw_scripted_server ~response:ok_101 ~after:flood ();
+  with_ws "ws://flood.test/ws" (fun _ ws ->
+      let* r = Ws_client.receive ws in
+      print "empty continuation flood: %s" (show_recv r);
+      return ());
+  check_vrun_clean "empty continuation flood"

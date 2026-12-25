@@ -292,7 +292,9 @@ let is_tls_done t =
   | No_tls | Established _ -> true
   | Handshaking _ | Tls_closed -> false
 
-let takes_no_more t = t.shut || t.write_failure <> None
+let takes_no_more t =
+  t.shut || t.write_failure <> None
+  || match t.proto with P2 h -> h.streams_exhausted | Pending | P1 _ -> false
 
 let is_going_away t =
   match t.proto with
@@ -798,7 +800,10 @@ let compact ?(room = 0) t =
     t.plain_off <- 0)
 
 let make_plain_room t n =
-  if t.pins = 0 && t.plain_len = 0 then t.plain_off <- 0;
+  if t.pins = 0 && t.plain_len = 0 then (
+    if n <= default_buf_size && Bigstringaf.length t.plain > default_buf_size
+    then t.plain <- take_spare t default_buf_size;
+    t.plain_off <- 0);
   if t.plain_off + t.plain_len + n > Bigstringaf.length t.plain then (
     compact ~room:n t;
     if t.plain_off + t.plain_len + n > Bigstringaf.length t.plain then (
@@ -953,7 +958,7 @@ let tap_events t h events =
               release r
           | None -> ())
       | H2_tap.Rst_stream _ | H2_tap.End_stream _ | H2_tap.Control_frame
-      | H2_tap.Header_block_too_large ->
+      | H2_tap.Ping_ack | H2_tap.Header_block_too_large ->
           ())
     events;
   (* A server that sends PINGs or SETTINGS and does not read what the
@@ -1170,7 +1175,8 @@ let unanswered r =
   &&
   match t.proto with
   | P2 _ -> true
-  | P1 _ | Pending -> t.codec_read = r.start_read && t.plain_len = 0
+  | P1 _ | Pending ->
+      t.interim = 0 && t.codec_read = r.start_read && t.plain_len = 0
 
 (* A request without an answer is lost with the socket: the server may have
    closed the connection, idle, just before. *)
@@ -1411,7 +1417,11 @@ let read_done t n =
                 wake_writer t)
               resp;
             Option.iter (fun d -> received t (Str d)) data;
-            if eof <> None then read_eof t)
+            if eof <> None then (
+              p.state <- None;
+              match t.tls with
+              | Established _ -> read_cut t
+              | No_tls | Handshaking _ | Tls_closed -> read_eof t))
 
 let handshake_refused_by_runner t msg =
   if (not t.heard) && t.failure = None then (
@@ -1559,6 +1569,7 @@ let write_failed t msg =
   t.writing <- None;
   if t.write_failure = None then t.write_failure <- Some ("write: " ^ msg);
   Option.iter (fun c -> c.report_write_result `Closed) t.codec;
+  List.iter call_flushes (in_order t);
   wake_writer t;
   t.on_change ()
 
@@ -1798,6 +1809,7 @@ let request ?(upgrade = false) ?body t ~meth ~target ~headers ~length
           match e with
           | `Malformed_response "unexpected eof"
             when (not r.responded)
+                 && t.interim = 0
                  && t.codec_read = r.start_read
                  && not t.cut_at_eof -> (
               match t.write_failure with
@@ -1991,7 +2003,7 @@ let write r s =
     | No_writer -> ()
 
 let flush r k =
-  if r.ended || r.body_closed then k ()
+  if r.ended || r.body_closed || r.conn.write_failure <> None then k ()
   else
     (* [k] once, by the codec or by [call_flushes], whichever comes
        first: [call_flushes] empties the list before it calls. *)

@@ -3717,13 +3717,13 @@ let () =
           Vrun.resets := [ s.server ]);
       show client 1. "two attempts");
   List.iter
-    (fun d ->
-      test (Printf.sprintf "start_timeout: %g" d) (fun client ->
+    (fun (label, d) ->
+      test ("start_timeout: " ^ label) (fun client ->
           (match Client.request client ~start_timeout:d `GET url with
           | exception Invalid_argument m -> print "Invalid_argument: %s" m
           | _ -> print "accepted");
           Vrun.return ()))
-    [ -1.; Float.nan; 1.8e9 ]
+    [ ("negative", -1.); ("nan", Float.nan); ("a date", 1.8e9) ]
 
 let () =
   test "close lets the requests that wait for a connection finish"

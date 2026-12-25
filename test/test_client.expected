@@ -761,13 +761,13 @@ connections opened: 1, open: 1, requests: 3, reused: 2
 200 ok (at 0.6s)
 two attempts: timeout while connecting (start_timeout) [sent = true], after 2s
 connections opened: 2, open: 1, failures: 1, requests: 2, reused: 1, sent again: 1
-== start_timeout: -1
+== start_timeout: negative
 Invalid_argument: Httpc.Client: start_timeout must be a duration in seconds, non-negative and < 1e9
 connections opened: 0, open: 0
 == start_timeout: nan
 Invalid_argument: Httpc.Client: start_timeout must be a duration in seconds, non-negative and < 1e9
 connections opened: 0, open: 0
-== start_timeout: 1.8e+09
+== start_timeout: a date
 Invalid_argument: Httpc.Client: start_timeout must be a duration in seconds, non-negative and < 1e9
 connections opened: 0, open: 0
 == close lets the requests that wait for a connection finish

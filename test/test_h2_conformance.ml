@@ -719,6 +719,19 @@ let cases =
         frame ~typ:3 ~flags:0 ~stream "12");
     resp_case
       ~rule:
+        "RFC 9113 §6.4: RST_STREAM with length <> 4 MUST be FRAME_SIZE_ERROR"
+      "RST_STREAM larger than SETTINGS_MAX_FRAME_SIZE" (fun stream ->
+        frame ~typ:3 ~flags:0 ~stream (String.make 70_000 'a'));
+    resp_case
+      ~rule:
+        "RFC 9113 §4.2: a frame over SETTINGS_MAX_FRAME_SIZE that alters the \
+         connection MUST be FRAME_SIZE_ERROR, for the connection"
+      "DATA larger than SETTINGS_MAX_FRAME_SIZE" (fun stream ->
+        headers_frame ~end_stream:false ~stream
+          (hpack_block [ (":status", "200") ])
+        ^ data_frame ~end_stream:true ~stream (String.make 70_000 'a'));
+    resp_case
+      ~rule:
         "RFC 9113 §6.8: GOAWAY(NO_ERROR) lets in-flight stream finish, opens \
          new connection for next" "GOAWAY NO_ERROR drains in-flight stream"
       (fun stream ->

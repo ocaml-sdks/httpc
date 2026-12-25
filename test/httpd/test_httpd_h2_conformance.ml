@@ -620,6 +620,13 @@ let cases =
       (settings_frame [ (5, 16383l) ]);
     case ~follow_up_stream:None
       ~rule:
+        "RFC 9113 §6.9: WINDOW_UPDATE with length <> 4 MUST be \
+         FRAME_SIZE_ERROR, for the connection"
+      "WINDOW_UPDATE on stream 1, larger than SETTINGS_MAX_FRAME_SIZE"
+      (headers_frame ~end_stream:false ~stream:1 (hpack_block (std_post ()))
+      ^ frame ~typ:8 ~flags:0 ~stream:1 (String.make 70_000 'a'));
+    case ~follow_up_stream:None
+      ~rule:
         "RFC 9113 §6.9: WINDOW_UPDATE with increment 0 MUST be PROTOCOL_ERROR"
       "WINDOW_UPDATE 0 on connection"
       (window_update_frame ~stream:0 0l);

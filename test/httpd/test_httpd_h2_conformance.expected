@@ -278,6 +278,13 @@
   CONFORMS
   handler: (not called)
   server: GOAWAY(last=0 PROTOCOL_ERROR)
+== WINDOW_UPDATE on stream 1, larger than SETTINGS_MAX_FRAME_SIZE
+  RFC 9113 §6.9: WINDOW_UPDATE with length <> 4 MUST be FRAME_SIZE_ERROR, for the connection
+  CONFORMS
+  handler: POST / err(malformed HTTP/2 request)
+  server: GOAWAY(last=1 FRAME_SIZE_ERROR)
+  server: HEADERS(s=1 [:status=400])
+  server: DATA(s=1 "bad request\n")
 == WINDOW_UPDATE 0 on connection
   RFC 9113 §6.9: WINDOW_UPDATE with increment 0 MUST be PROTOCOL_ERROR
   CONFORMS

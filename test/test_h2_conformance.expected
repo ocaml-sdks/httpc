@@ -263,6 +263,18 @@
   1: error(failed:FRAME_SIZE_ERROR (0x6): RST_STREAM payload must be 4 octets in length sent=true reused=false)
   2: 200 "next"
   opened=2 reused=0 retried=0
+== RST_STREAM larger than SETTINGS_MAX_FRAME_SIZE
+  RFC 9113 §6.4: RST_STREAM with length <> 4 MUST be FRAME_SIZE_ERROR
+  CONFORMS
+  1: error(failed:FRAME_SIZE_ERROR (0x6) sent=true reused=false)
+  2: 200 "next"
+  opened=2 reused=0 retried=0
+== DATA larger than SETTINGS_MAX_FRAME_SIZE
+  RFC 9113 §4.2: a frame over SETTINGS_MAX_FRAME_SIZE that alters the connection MUST be FRAME_SIZE_ERROR, for the connection
+  CONFORMS
+  1: 200 body-error(failed:FRAME_SIZE_ERROR (0x6))
+  2: 200 "next"
+  opened=2 reused=0 retried=0
 == GOAWAY NO_ERROR drains in-flight stream
   RFC 9113 §6.8: GOAWAY(NO_ERROR) lets in-flight stream finish, opens new connection for next
   CONFORMS

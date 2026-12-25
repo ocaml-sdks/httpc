@@ -600,8 +600,8 @@ val default_config : config
 type phase =
   [ `Prepare
     (** Before the client had the request: in the functions that a layer above
-        it calls first, such as [httpc-session]'s [prepare]. The client itself
-        never gives this case. *)
+        it calls first, such as [navette-httpc-session]'s [prepare]. The
+        client itself never gives this case. *)
   | `Queue  (** Waiting for a connection, with none being opened for it. *)
   | `Connect
     (** Waiting for a connection that was being opened for it. The
@@ -621,7 +621,8 @@ type limit =
   | `Response_timeout
     (** [response_timeout], the request's or the one of {!config}. *)
   | `Headers_timeout
-    (** The request's [headers_timeout], or the one of its [httpc-session]. *)
+    (** The request's [headers_timeout], or the one of its
+        [navette-httpc-session]. *)
   | `Total_timeout  (** The request's [total_timeout]. *)
   | `Read_timeout  (** [read_timeout], the request's or the one of {!config}. *)
   | `Idle_timeout  (** The limit set by {!S.Body.set_idle_timeout}. *) ]

@@ -9,9 +9,9 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
-  httpd
-  httpd-router
+  navette-httpc
+  navette-httpd
+  navette-httpd-router
   navette-kit
   navette-wire
   navette-ws

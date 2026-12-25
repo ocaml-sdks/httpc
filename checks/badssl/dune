@@ -2,4 +2,9 @@
 
 (executable
  (name badssl)
- (libraries httpc navette-eio.httpc navette-eio-ssl.httpc eio eio_main))
+ (libraries
+  navette-httpc
+  navette-eio.httpc
+  navette-eio-ssl.httpc
+  eio
+  eio_main))

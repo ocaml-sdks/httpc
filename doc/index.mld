@@ -8,8 +8,8 @@ sockets.
 
 Other packages add client sessions with cookies and retries, a router
 for the server, WebSockets, and Zstandard compression. The project is
-called navette, French for a shuttle, and many of its packages have
-names that start with it.
+called navette, French for a shuttle, and the names of all its packages
+start with it.
 
 {1 Getting started}
 
@@ -118,8 +118,8 @@ httpc does not change the path, the query, or the order and case of the
 headers, so a request that you signed keeps a valid signature. It does
 not follow redirects.
 
-{{:../httpc-session/Httpc_session/index.html}[Httpc_session]}, in
-[httpc-session], adds features for programs that send many requests to
+{{:../navette-httpc-session/Httpc_session/index.html}[Httpc_session]}, in
+[navette-httpc-session], adds features for programs that send many requests to
 the same API: a base URL and default headers, credentials sent only to
 that API's origin (its scheme, host and port), cookies, redirects,
 retries, and JSON, form and multipart bodies. It can also call a
@@ -130,14 +130,14 @@ function of yours to sign each attempt, and keep a cache of responses.
 {1 The server}
 
 All the server drivers have the same functions too, documented in
-{{:../httpd/Httpd/Server/index.html}[Httpd.Server]}. You write a
+{{:../navette-httpd/Httpd/Server/index.html}[Httpd.Server]}. You write a
 handler, a function that takes a request and returns a response. Both
 bodies can be read and sent piece by piece. httpd limits the memory, the
 connections and the time that a client can use, and answers malformed
 requests with a 400.
 
-{{:../httpd-router/Httpd_router/index.html}[Httpd_router]}, in
-[httpd-router], chooses a handler from the method and the path of the
+{{:../navette-httpd-router/Httpd_router/index.html}[Httpd_router]}, in
+[navette-httpd-router], chooses a handler from the method and the path of the
 request. A path can contain parameters ([:param]) and end with a
 [*wildcard]. Routes can be grouped under a prefix. The router answers
 [HEAD] and [OPTIONS] requests, and sends [405 Method Not Allowed],

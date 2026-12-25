@@ -68,7 +68,7 @@
  (modules vrun)
  (flags
   (:standard -open Navette_wire))
- (libraries httpc httpc_test_support navette-wire bigstringaf))
+ (libraries navette-httpc httpc_test_support navette-wire bigstringaf))
 
 (executables
  (names fuzz_client fuzz_streams fuzz_happy_eyeballs)
@@ -78,7 +78,7 @@
  (libraries
   fuzz_main
   unix
-  httpc
+  navette-httpc
   fuzz_vrun
   httpc_test_support
   navette-wire
@@ -95,8 +95,8 @@
  (libraries
   fuzz_main
   unix
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-kit
   fuzz_vrun
   httpc_test_support
@@ -110,7 +110,7 @@
 (executable
  (name fuzz_proxy)
  (modules fuzz_proxy)
- (libraries fuzz_main unix httpc))
+ (libraries fuzz_main unix navette-httpc))
 
 ; ocaml-tls's client and parsers, and x509, sharing a CA and a client
 ; whose random bytes are the same on every run (tls_fixed.ml), and the
@@ -144,7 +144,7 @@
  (libraries
   fuzz_main
   unix
-  httpd
+  navette-httpd
   fuzz_tls_fixed
   tls
   x509
@@ -154,7 +154,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (deps
   (source_tree corpus/h1)
   (source_tree corpus/h2)
@@ -193,7 +193,7 @@
 
 (rule
  (alias runtest)
- (package httpd)
+ (package navette-httpd)
  (deps
   (source_tree corpus/httpd)
   (source_tree corpus/httpd_streams)

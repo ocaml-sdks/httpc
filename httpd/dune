@@ -1,6 +1,6 @@
 (library
  (name httpd)
- (public_name httpd)
+ (public_name navette-httpd)
  (private_modules connection compress)
  (flags
   (:standard -open Navette_wire))

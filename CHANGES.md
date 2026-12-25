@@ -5,7 +5,7 @@
 The first version. It contains a client, a server, and packages that
 extend them.
 
-### The client: `httpc`
+### The client: `navette-httpc`
 
 - HTTP/1.1 and HTTP/2. With TLS, the server chooses between the two. The
   configuration can limit the client to some protocols
@@ -69,7 +69,7 @@ extend them.
   header compression, because their size could help an attacker guess
   them (`sensitive_headers`).
 
-### The server: `httpd`
+### The server: `navette-httpd`
 
 - HTTP/1.1 and HTTP/2, with or without TLS.
 - A handler takes a request and returns a response. Both bodies can be
@@ -150,7 +150,7 @@ Each package contains a client library and a server library:
   OpenSSL. This package will not be on opam until eio-ssl has a release
   that works with Eio 1.4.
 
-### Client sessions: `httpc-session`
+### Client sessions: `navette-httpc-session`
 
 - A base URL, default headers, and credentials (Basic, Bearer or other
   headers). A function can provide a token that expires. Credentials are only
@@ -179,7 +179,7 @@ Each package contains a client library and a server library:
 - `upgrade` switches a connection to another protocol, such as
   WebSocket, with the session's credentials and cookies.
 
-### Routes for the server: `httpd-router`
+### Routes for the server: `navette-httpd-router`
 
 - Routes with parameters (`:param`), wildcards (`*wildcard`) and groups
   (`scope`). The router answers `HEAD` and `OPTIONS` requests, and sends

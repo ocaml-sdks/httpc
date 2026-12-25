@@ -1,6 +1,6 @@
 (lang dune 3.18)
 
-(name httpc)
+(name navette)
 
 (generate_opam_files true)
 
@@ -18,7 +18,7 @@
  (synopsis
   "Functions for HTTP headers, URLs, cookies, dates, forms, redirects and retries")
  (description
-  "The parts of HTTP that httpc, httpd, httpc-session and httpd-router share: methods, headers, URLs, percent-encoding, query strings, forms, multipart bodies, media types, dates, Retry-After, Link and Content-Disposition headers, Basic and Bearer credentials, cookies, the rules for redirects, the delays between retries, rate-limit headers, conditional requests, and Server-Sent Events. It does no I/O, depends only on the OCaml standard library, and works with js_of_ocaml and wasm_of_ocaml.")
+  "The parts of HTTP that navette-httpc, navette-httpd, navette-httpc-session and navette-httpd-router share: methods, headers, URLs, percent-encoding, query strings, forms, multipart bodies, media types, dates, Retry-After, Link and Content-Disposition headers, Basic and Bearer credentials, cookies, the rules for redirects, the delays between retries, rate-limit headers, conditional requests, and Server-Sent Events. It does no I/O, depends only on the OCaml standard library, and works with js_of_ocaml and wasm_of_ocaml.")
  (depends
   (ocaml
    (>= 4.14))))
@@ -45,7 +45,7 @@
   psq))
 
 (package
- (name httpc)
+ (name navette-httpc)
  (synopsis "An HTTP client for HTTP/1.1 and HTTP/2, which reuses its connections")
  (description
   "The client itself, without I/O. To use it, install the package for your concurrency library: navette-eio, navette-lwt or navette-async, which use ocaml-tls, or navette-eio-ssl or navette-lwt-ssl, which use OpenSSL.")
@@ -92,7 +92,7 @@
   (fmt :with-test)))
 
 (package
- (name httpd)
+ (name navette-httpd)
  (synopsis "An HTTP server for HTTP/1.1 and HTTP/2")
  (description
   "The server itself, without I/O. To use it, install the package for your concurrency library: navette-eio, navette-lwt or navette-async, which use ocaml-tls, or navette-eio-ssl or navette-lwt-ssl, which use OpenSSL.")
@@ -110,7 +110,7 @@
   ptime
   (camlzip
    (>= 1.13))
-  (httpc
+  (navette-httpc
    (and
     :with-test
     (= :version)))
@@ -138,9 +138,9 @@
    (>= 2.0.0))
   (ocaml
    (>= 5.1))
-  (httpc
+  (navette-httpc
    (= :version))
-  (httpd
+  (navette-httpd
    (= :version))
   (tls
    (>= 2.1.5))
@@ -154,11 +154,11 @@
   ca-certs
   (mirage-crypto-rng
    (>= 1.2.0))
-  (httpc-session
+  (navette-httpc-session
    (and
     :with-test
     (= :version)))
-  (httpd-router
+  (navette-httpd-router
    (and
     :with-test
     (= :version)))
@@ -191,9 +191,9 @@
    (>= 2.0.0))
   (ocaml
    (>= 4.14))
-  (httpc
+  (navette-httpc
    (= :version))
-  (httpd
+  (navette-httpd
    (= :version))
   (tls
    (>= 2.1.5))
@@ -204,11 +204,11 @@
   ca-certs
   (mirage-crypto-rng
    (>= 1.2.0))
-  (httpc-session
+  (navette-httpc-session
    (and
     :with-test
     (= :version)))
-  (httpd-router
+  (navette-httpd-router
    (and
     :with-test
     (= :version)))
@@ -240,9 +240,9 @@
    (>= 2.0.0))
   (ocaml
    (>= 4.14))
-  (httpc
+  (navette-httpc
    (= :version))
-  (httpd
+  (navette-httpd
    (= :version))
   (tls
    (>= 2.1.5))
@@ -259,11 +259,11 @@
   ca-certs
   (mirage-crypto-rng
    (>= 1.2.0))
-  (httpc-session
+  (navette-httpc-session
    (and
     :with-test
     (= :version)))
-  (httpd-router
+  (navette-httpd-router
    (and
     :with-test
     (= :version)))
@@ -293,9 +293,9 @@
  (depends
   (ocaml
    (>= 5.1))
-  (httpc
+  (navette-httpc
    (= :version))
-  (httpd
+  (navette-httpd
    (= :version))
   (navette-eio
    (= :version))
@@ -330,9 +330,9 @@
  (depends
   (ocaml
    (>= 4.14))
-  (httpc
+  (navette-httpc
    (= :version))
-  (httpd
+  (navette-httpd
    (= :version))
   (navette-lwt
    (= :version))
@@ -359,18 +359,18 @@
     (>= 1.2.0)))))
 
 (package
- (name httpc-session)
+ (name navette-httpc-session)
  (synopsis "Client sessions for httpc: credentials, cookies, redirects and retries")
  (description
   "For programs that send many requests to the same API. A session adds these to httpc, with any driver: a base URL, default headers, credentials, cookies, redirects that do not give the credentials to another server, retries that respect Retry-After, form, JSON and multipart bodies, and a function called before each attempt, for instance to sign the request.")
  (depends
   (ocaml
    (>= 4.14))
-  (httpc
+  (navette-httpc
    (= :version))
   (navette-kit
    (= :version))
-  (httpd
+  (navette-httpd
    (and
     :with-test
     (= :version)))
@@ -395,22 +395,22 @@
     (>= 1.2.0)))))
 
 (package
- (name httpd-router)
+ (name navette-httpd-router)
  (synopsis "Routes and middleware for the HTTP server httpd")
  (description
   "A router for httpd, with any driver. Paths can have parameters and wildcards, and routes can be grouped. The router answers HEAD and OPTIONS requests, and sends 405 Method Not Allowed. It also has functions to read requests and build responses, and middleware for CORS, Basic and Bearer authentication, exceptions, body size limits, logging, ETag and 304 Not Modified, and compression.")
  (depends
   (ocaml
    (>= 4.14))
-  (httpd
+  (navette-httpd
    (= :version))
   (navette-kit
    (= :version))
-  (httpc
+  (navette-httpc
    (and
     :with-test
     (= :version)))
-  (httpc-session
+  (navette-httpc-session
    (and
     :with-test
     (= :version)))
@@ -444,9 +444,9 @@
   (dune-configurator :build)
   (bigstringaf
    (>= 0.9.0))
-  (httpc
+  (navette-httpc
    (= :version))
-  (httpd
+  (navette-httpd
    (= :version))
   ; conf-zstd checks libzstd 1.3.8; the stubs refuse to build below 1.4.0.
   (conf-zstd
@@ -459,11 +459,11 @@
    (and
     :with-test
     (= :version)))
-  (httpc-session
+  (navette-httpc-session
    (and
     :with-test
     (= :version)))
-  (httpd-router
+  (navette-httpd-router
    (and
     :with-test
     (= :version)))
@@ -492,9 +492,9 @@
    (>= 4.14))
   (navette-kit
    (= :version))
-  (httpc
+  (navette-httpc
    (= :version))
-  (httpd
+  (navette-httpd
    (= :version))
   (bigstringaf
    (>= 0.9.0))
@@ -504,7 +504,7 @@
    (and
     :with-test
     (= :version)))
-  (httpd-router
+  (navette-httpd-router
    (and
     :with-test
     (= :version)))

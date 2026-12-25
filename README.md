@@ -8,8 +8,8 @@ sockets.
 
 Other packages add client sessions with cookies and retries, a router
 for the server, WebSockets, and Zstandard compression. The project is
-called navette, French for a shuttle, and many of its packages have
-names that start with it.
+called navette, French for a shuttle, and the names of all its packages
+start with it.
 
 The client was written for the
 [ocaml-sdks](https://github.com/ocaml-sdks) SDKs, which
@@ -109,12 +109,12 @@ lets them through.
 
 | Package | Contents |
 |---|---|
-| `httpc` | The client, without a driver. |
-| `httpd` | The server, without a driver. |
+| `navette-httpc` | The client, httpc, without a driver. |
+| `navette-httpd` | The server, httpd, without a driver. |
 | `navette-eio`, `navette-lwt`, `navette-async`, `navette-eio-ssl`, `navette-lwt-ssl` | The drivers, listed above. |
 | `navette-kit` | Functions for headers, URLs, cookies and other parts of HTTP, which the other packages use. |
-| `httpc-session` | Client sessions: a base URL, credentials, cookies, redirects and retries. |
-| `httpd-router` | Routes and middleware for the server. |
+| `navette-httpc-session` | Client sessions: a base URL, credentials, cookies, redirects and retries. |
+| `navette-httpd-router` | Routes and middleware for the server. |
 | `navette-ws` | WebSockets, client and server. |
 | `navette-zstd` | Zstandard compression, for the client and the server. |
 | `navette-wire` | Copies of httpun and h2, the libraries that read and write HTTP/1.1 and HTTP/2. For httpc and httpd only. |
@@ -182,7 +182,7 @@ httpc also supports client certificates, with both TLS libraries. When a
 server agrees to switch to another protocol, such as WebSocket, httpc
 gives the connection to the program.
 
-`httpc-session` adds features for programs that send many requests to
+`navette-httpc-session` adds features for programs that send many requests to
 the same API:
 
 - a base URL and default headers;
@@ -251,7 +251,7 @@ client has left with `watch_client`.
 To stop a server, `drain` lets the requests in progress finish, and
 `close` stops at once.
 
-`httpd-router` chooses a handler from the method and the path of the
+`navette-httpd-router` chooses a handler from the method and the path of the
 request. A path can contain parameters (`:param`) and end with a
 `*wildcard`. Routes can be grouped under a prefix, with middleware
 (functions that wrap handlers) for the whole group. The router answers
@@ -330,7 +330,7 @@ released one requires an Eio older than 1.4. Without the pin, omit
 too on OCaml 4.14, then build the other packages:
 
 ```sh
-dune build -p navette-kit,navette-wire,httpc,httpd,httpc-session,httpd-router,navette-zstd,navette-ws,navette-eio,navette-lwt,navette-lwt-ssl,navette-async @install @runtest
+dune build -p navette-kit,navette-wire,navette-httpc,navette-httpd,navette-httpc-session,navette-httpd-router,navette-zstd,navette-ws,navette-eio,navette-lwt,navette-lwt-ssl,navette-async @install @runtest
 ```
 
 ## License

@@ -11,10 +11,10 @@ bug-reports: "https://github.com/ocaml-sdks/navette/issues"
 depends: [
   "dune" {>= "3.18"}
   "ocaml" {>= "4.14"}
-  "httpd" {= version}
+  "navette-httpd" {= version}
   "navette-kit" {= version}
-  "httpc" {with-test & = version}
-  "httpc-session" {with-test & = version}
+  "navette-httpc" {with-test & = version}
+  "navette-httpc-session" {with-test & = version}
   "navette-wire" {with-test & = version}
   "ipaddr" {with-test}
   "tls" {with-test & >= "2.1.5"}

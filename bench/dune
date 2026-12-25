@@ -4,7 +4,7 @@
  (name bench_tls)
  (modules bench_tls)
  (libraries
-  httpc
+  navette-httpc
   navette-eio.httpc
   navette-eio-ssl.httpc
   x509
@@ -19,8 +19,8 @@
  (name bench_httpd)
  (modules bench_httpd)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-eio.httpc
   navette-eio.httpd
   navette-eio-ssl.httpc

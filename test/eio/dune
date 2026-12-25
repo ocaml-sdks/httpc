@@ -11,7 +11,7 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
+  navette-httpc
   navette-eio.httpc
   httpc_test_support
   listener
@@ -41,8 +41,8 @@
  (name test_httpd_eio)
  (modules test_httpd_eio)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-eio.httpc
   navette-eio.httpd
   httpc_test_support
@@ -68,10 +68,10 @@
  (name test_session_router_eio)
  (modules test_session_router_eio)
  (libraries
-  httpc
-  httpd
-  httpc-session
-  httpd-router
+  navette-httpc
+  navette-httpd
+  navette-httpc-session
+  navette-httpd-router
   navette-kit
   navette-eio.httpc
   navette-eio.httpd
@@ -98,8 +98,8 @@
  (name test_ws_eio)
  (modules test_ws_eio)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-ws
   navette-eio.httpc
   navette-eio.httpd

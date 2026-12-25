@@ -33,15 +33,15 @@ jobs:
       # navette-eio needs OCaml 5.
       - if: matrix.ocaml == '4.14'
         run: |
-          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./httpc-session.opam ./httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
-          opam exec -- dune build -p navette-kit,navette-wire,httpc,httpd,httpc-session,httpd-router,navette-zstd,navette-ws,navette-lwt,navette-lwt-ssl,navette-async @install
+          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./navette-httpc.opam ./navette-httpd.opam ./navette-httpc-session.opam ./navette-httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
+          opam exec -- dune build -p navette-kit,navette-wire,navette-httpc,navette-httpd,navette-httpc-session,navette-httpd-router,navette-zstd,navette-ws,navette-lwt,navette-lwt-ssl,navette-async @install
           opam exec -- dune build @@test/runtest @test/httpd/runtest @test/session/runtest @test/router/runtest @test/zstd/runtest @test/ws/runtest @test/lwt/runtest @test/lwt-ssl/runtest @test/async/runtest @fuzz/runtest
       # eio-ssl's release needs Eio before 1.4: its development version,
       # at the commit in vendor/EIO_SSL_VERSION, works with later ones.
       - if: matrix.ocaml != '4.14'
         run: |
           opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
-          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./httpc-session.opam ./httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
+          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./navette-httpc.opam ./navette-httpd.opam ./navette-httpc-session.opam ./navette-httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
           opam exec -- dune build @install
           opam exec -- dune runtest
       # Verify navette-kit works under 32-bit int / js_of_ocaml.
@@ -91,11 +91,11 @@ jobs:
           cat > site/index.html <<'HTML'
           <!DOCTYPE html>
           <meta charset="utf-8">
-          <title>httpc</title>
-          <meta http-equiv="refresh" content="0; url=httpc/index.html">
-          <p><a href="httpc/index.html">httpc</a></p>
+          <title>navette</title>
+          <meta http-equiv="refresh" content="0; url=navette-httpc/index.html">
+          <p><a href="navette-httpc/index.html">navette</a></p>
           HTML
-          test -f site/httpc/index.html
+          test -f site/navette-httpc/index.html
       # Published on GitHub Pages by the pages job (pushes to main).
       - if: matrix.ocaml != '4.14' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v5
@@ -108,7 +108,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     env:
-      PACKAGES: navette-kit,navette-wire,httpc,httpd,httpc-session,httpd-router,navette-zstd,navette-ws,navette-eio,navette-eio-ssl,navette-lwt,navette-lwt-ssl
+      PACKAGES: navette-kit,navette-wire,navette-httpc,navette-httpd,navette-httpc-session,navette-httpd-router,navette-zstd,navette-ws,navette-eio,navette-eio-ssl,navette-lwt,navette-lwt-ssl
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
@@ -119,7 +119,7 @@ jobs:
       # and fails in opam's Cygwin.
       - run: Remove-Item C:\Strawberry\perl\bin\pkg-config* -Force
       - run: opam pin add -n --yes eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(Get-Content vendor/EIO_SSL_VERSION)"
-      - run: opam install --yes --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./httpc-session.opam ./httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam
+      - run: opam install --yes --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./navette-httpc.opam ./navette-httpd.opam ./navette-httpc-session.opam ./navette-httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam
       # Quoted: in PowerShell, @name is a splat, and expands to nothing.
       - run: opam exec -- dune build --only-packages $env:PACKAGES '@install'
       - run: opam exec -- dune build --only-packages $env:PACKAGES '@runtest'

@@ -3,7 +3,7 @@
  (public_name navette-eio.httpc)
  (modules httpc_eio)
  (libraries
-  httpc
+  navette-httpc
   ipaddr
   eio
   eio.unix
@@ -23,7 +23,7 @@
  (public_name navette-eio.httpd)
  (modules httpd_eio)
  (libraries
-  httpd
+  navette-httpd
   tls
   bigstringaf
   eio

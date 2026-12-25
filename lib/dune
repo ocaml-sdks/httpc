@@ -1,6 +1,6 @@
 (library
  (name httpc)
- (public_name httpc)
+ (public_name navette-httpc)
  (private_modules gunzip syntax)
  (flags
   (:standard -open Navette_wire))

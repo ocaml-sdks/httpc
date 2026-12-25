@@ -18,7 +18,7 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
+  navette-httpc
   navette-async.httpc
   httpc_test_support
   async_listener
@@ -46,8 +46,8 @@
  (name test_httpd_async)
  (modules test_httpd_async)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-async.httpc
   navette-async.httpd
   httpc_test_support
@@ -74,10 +74,10 @@
  (name test_session_router_async)
  (modules test_session_router_async)
  (libraries
-  httpc
-  httpd
-  httpc-session
-  httpd-router
+  navette-httpc
+  navette-httpd
+  navette-httpc-session
+  navette-httpd-router
   navette-async.httpc
   navette-async.httpd
   httpc_test_support
@@ -104,8 +104,8 @@
  (name test_ws_async)
  (modules test_ws_async)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-ws
   navette-async.httpc
   navette-async.httpd

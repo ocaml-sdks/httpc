@@ -3,8 +3,8 @@
  (public_name navette-ws)
  (libraries
   navette-kit
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   bigstringaf
   mirage-crypto-rng
   mirage-crypto-rng.unix))

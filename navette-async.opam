@@ -12,8 +12,8 @@ depends: [
   "dune" {>= "3.18"}
   "mtime" {>= "2.0.0"}
   "ocaml" {>= "4.14"}
-  "httpc" {= version}
-  "httpd" {= version}
+  "navette-httpc" {= version}
+  "navette-httpd" {= version}
   "tls" {>= "2.1.5"}
   "async_kernel" {>= "v0.16"}
   "async_unix" {>= "v0.16"}
@@ -23,8 +23,8 @@ depends: [
   "bigstringaf"
   "ca-certs"
   "mirage-crypto-rng" {>= "1.2.0"}
-  "httpc-session" {with-test & = version}
-  "httpd-router" {with-test & = version}
+  "navette-httpc-session" {with-test & = version}
+  "navette-httpd-router" {with-test & = version}
   "navette-ws" {with-test & = version}
   "navette-kit" {with-test & = version}
   "navette-wire" {with-test & = version}

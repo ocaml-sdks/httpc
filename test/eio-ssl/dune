@@ -4,7 +4,7 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
+  navette-httpc
   navette-eio.httpc
   navette-eio-ssl.httpc
   httpc_test_support
@@ -37,8 +37,8 @@
  (name test_httpd_eio_ssl)
  (modules test_httpd_eio_ssl)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-eio.httpc
   navette-eio-ssl.httpc
   navette-eio-ssl.httpd

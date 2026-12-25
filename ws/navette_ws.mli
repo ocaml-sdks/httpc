@@ -315,8 +315,8 @@ module Client : sig
       ([ `Connected of t | `Rejected of C.response ], error) result C.io
     (** [connect_with upgrade] is like {!connect}, but the request is sent by
         [upgrade], which must be a [GET] with these [headers] and [protocol]. It
-        opens a WebSocket through a session of [httpc-session], with its base
-        URL, its credentials and its cookies:
+        opens a WebSocket through a session of [navette-httpc-session], with its
+        base URL, its credentials and its cookies:
 
         {[
           Ws.connect_with (fun ~headers ~protocol ->

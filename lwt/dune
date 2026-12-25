@@ -3,7 +3,7 @@
  (public_name navette-lwt.httpc)
  (modules httpc_lwt)
  (libraries
-  httpc
+  navette-httpc
   ipaddr
   ipaddr.unix
   lwt
@@ -22,7 +22,7 @@
  (public_name navette-lwt.httpd)
  (modules httpd_lwt)
  (libraries
-  httpd
+  navette-httpd
   tls
   lwt
   lwt.unix

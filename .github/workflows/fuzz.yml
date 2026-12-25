@@ -29,7 +29,7 @@ jobs:
           ocaml-compiler: ocaml-variants.5.4.0+options,ocaml-option-afl
       - run: sudo apt-get install -y afl++
       - run: |
-          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./navette-zstd.opam ./navette-ws.opam
+          opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./navette-httpc.opam ./navette-httpd.opam ./navette-zstd.opam ./navette-ws.opam
           opam install afl-persistent
           opam exec -- dune build fuzz/fuzz_${{ matrix.target }}.exe
           # Without afl-persistent, the harness builds, but is far slower.

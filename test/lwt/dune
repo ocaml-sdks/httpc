@@ -11,7 +11,7 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
+  navette-httpc
   navette-lwt.httpc
   httpc_test_support
   lwt_listener
@@ -38,8 +38,8 @@
  (name test_httpd_lwt)
  (modules test_httpd_lwt)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-lwt.httpc
   navette-lwt.httpd
   httpc_test_support
@@ -65,10 +65,10 @@
  (name test_session_router_lwt)
  (modules test_session_router_lwt)
  (libraries
-  httpc
-  httpd
-  httpc-session
-  httpd-router
+  navette-httpc
+  navette-httpd
+  navette-httpc-session
+  navette-httpd-router
   navette-lwt.httpc
   navette-lwt.httpd
   httpc_test_support
@@ -94,8 +94,8 @@
  (name test_ws_lwt)
  (modules test_ws_lwt)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-ws
   navette-lwt.httpc
   navette-lwt.httpd

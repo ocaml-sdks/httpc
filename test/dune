@@ -41,7 +41,7 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
+  navette-httpc
   navette-kit
   httpc_test_support
   ipaddr
@@ -59,7 +59,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -69,7 +69,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -79,7 +79,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -89,7 +89,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -99,7 +99,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -109,7 +109,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -119,7 +119,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -129,7 +129,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -149,7 +149,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -159,7 +159,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -169,7 +169,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -179,7 +179,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -189,7 +189,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -199,7 +199,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to
@@ -209,7 +209,7 @@
 
 (rule
  (alias runtest)
- (package httpc)
+ (package navette-httpc)
  (action
   (progn
    (with-stdout-to

@@ -4,7 +4,7 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
+  navette-httpc
   navette-lwt-ssl.httpc
   httpc_test_support
   lwt_listener
@@ -33,8 +33,8 @@
  (name test_httpd_lwt_ssl)
  (modules test_httpd_lwt_ssl)
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-lwt.httpc
   navette-lwt-ssl.httpc
   navette-lwt-ssl.httpd

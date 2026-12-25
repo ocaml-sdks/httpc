@@ -11,8 +11,8 @@ bug-reports: "https://github.com/ocaml-sdks/navette/issues"
 depends: [
   "dune" {>= "3.18"}
   "ocaml" {>= "5.1"}
-  "httpc" {= version}
-  "httpd" {= version}
+  "navette-httpc" {= version}
+  "navette-httpd" {= version}
   "navette-eio" {= version}
   "tls" {>= "2.1.5"}
   "eio" {>= "1.4"}

@@ -11,7 +11,7 @@
  (public_name navette-async.httpc)
  (modules httpc_async)
  (libraries
-  httpc
+  navette-httpc
   navette_async_interrupt
   ipaddr
   ipaddr.unix
@@ -34,7 +34,7 @@
  (public_name navette-async.httpd)
  (modules httpd_async)
  (libraries
-  httpd
+  navette-httpd
   navette_async_interrupt
   tls
   mtime

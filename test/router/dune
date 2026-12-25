@@ -5,7 +5,13 @@
 (library
  (name session_router_suite)
  (modules session_router_suite)
- (libraries httpc httpd httpc-session httpd-router navette-kit unix))
+ (libraries
+  navette-httpc
+  navette-httpd
+  navette-httpc-session
+  navette-httpd-router
+  navette-kit
+  unix))
 
 (executable
  (name test_router)
@@ -13,10 +19,10 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
-  httpc-session
-  httpd
-  httpd-router
+  navette-httpc
+  navette-httpc-session
+  navette-httpd
+  navette-httpd-router
   navette-kit
   navette-wire
   httpc_test_support
@@ -29,7 +35,7 @@
 
 (rule
  (alias runtest)
- (package httpd-router)
+ (package navette-httpd-router)
  (action
   (progn
    (with-stdout-to

@@ -91,7 +91,7 @@ still control its requests:
    with no I/O. They read and write headers, URLs and bodies, and make
    decisions such as what to do with a redirect. httpc and httpd use it
    too.
-2. `httpc-session`, a session over httpc's client: a base URL, default
+2. `navette-httpc-session`, a session over httpc's client: a base URL, default
    headers, credentials, a cookie jar, a redirect policy and retries. It
    uses `navette-kit`, and makes choices that do not suit every program
    (see [The session](#the-session)).
@@ -1357,7 +1357,7 @@ the handler reads the body, trailers both ways, a connection handed over
 after `101 Switching Protocols` (`upgrade`), on which `navette-ws`
 builds WebSockets for both sides, and responses compressed on request
 (`compress`), with gzip, deflate, or an encoder of another package, such
-as `navette-zstd`'s. `httpd-router` is the server's counterpart of the
+as `navette-zstd`'s. `navette-httpd-router` is the server's counterpart of the
 session: routes with parameters, middleware, and helpers for requests
 and responses, over any driver. A path's literal segments are compared
 once decoded, so that `/%61dmin` does not get around the middleware of
@@ -1409,7 +1409,7 @@ server's scope.
 
 ### The session
 
-`httpc-session` is a functor over the client of any driver:
+`navette-httpc-session` is a functor over the client of any driver:
 
 ```ocaml
 module Session = Httpc_session.Make (Httpc_eio)

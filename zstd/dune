@@ -12,7 +12,7 @@
  (name navette_zstd)
  (public_name navette-zstd)
  (modules navette_zstd)
- (libraries bigstringaf httpc httpd)
+ (libraries bigstringaf navette-httpc navette-httpd)
  (foreign_stubs
   (language c)
   (names zstd_stubs)

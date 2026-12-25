@@ -5,7 +5,7 @@
 (executable
  (name interop)
  (libraries
-  httpd
+  navette-httpd
   navette-kit
   navette-eio.httpd
   navette-eio-ssl.httpd

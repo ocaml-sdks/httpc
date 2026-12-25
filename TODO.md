@@ -74,7 +74,7 @@ ocaml-tls; built-in for OpenSSL), HTTP/2 control/reset rate limiting,
 conformance tests, external `curl` / `openssl` / `h2spec` interop checks
 (`checks/interop/`), and AFL++ fuzzing.
 
-## High-level API (`navette-kit`, `httpc-session`, `httpd-router`)
+## High-level API (`navette-kit`, `navette-httpc-session`, `navette-httpd-router`)
 
 Implemented across all three layers:
 
@@ -85,12 +85,12 @@ Implemented across all three layers:
   `Content-Disposition` (RFC 6266/8187), `multipart/form-data`, RFC 6265
   cookies & lock-free `Jar`, redirect rules, and retry backoff — with
   unit tests and AFL++ target `fuzz_kit`.
-- **`httpc-session`** (`Httpc_session.Make`): base URLs, default headers,
+- **`navette-httpc-session`** (`Httpc_session.Make`): base URLs, default headers,
   credentials, cookie jar, safe redirects, idempotent retries with
   `Retry-After` and timeout budgets, typed bodies, and last-step
   `~prepare` signing hook (verified with AWS SigV4 test vectors and
   HTTP/1.1 & HTTP/2 wire-guarantee tests).
-- **`httpd-router`** (`Httpd_router.Make`): path router (`:param`,
+- **`navette-httpd-router`** (`Httpd_router.Make`): path router (`:param`,
   `*wildcard`, `scope`, automatic `HEAD`/`OPTIONS`/`405 Allow`), `Req` /
   `Resp` helpers, and composable middleware (`cors`, `basic_auth`,
   `bearer_auth`, `require_https`, `recover`, `max_body_size`,

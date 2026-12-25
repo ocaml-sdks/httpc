@@ -3,7 +3,7 @@
 (executable
  (name bench_h2)
  (libraries
-  httpc
+  navette-httpc
   navette-eio.httpc
   navette-eio-ssl.httpc
   navette-lwt.httpc

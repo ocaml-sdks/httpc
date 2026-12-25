@@ -20,8 +20,8 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
-  httpd
+  navette-httpc
+  navette-httpd
   navette-kit
   navette-wire
   httpc_test_support
@@ -37,7 +37,7 @@
 
 (rule
  (alias runtest)
- (package httpd)
+ (package navette-httpd)
  (action
   (progn
    (with-stdout-to

@@ -8,9 +8,9 @@
  (flags
   (:standard -open Navette_wire))
  (libraries
-  httpc
-  httpc-session
-  httpd
+  navette-httpc
+  navette-httpc-session
+  navette-httpd
   navette-kit
   navette-wire
   httpc_test_support
@@ -24,7 +24,7 @@
 
 (rule
  (alias runtest)
- (package httpc-session)
+ (package navette-httpc-session)
  (action
   (progn
    (with-stdout-to

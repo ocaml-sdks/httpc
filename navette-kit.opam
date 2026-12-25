@@ -3,7 +3,7 @@ opam-version: "2.0"
 synopsis:
   "Functions for HTTP headers, URLs, cookies, dates, forms, redirects and retries"
 description:
-  "The parts of HTTP that httpc, httpd, httpc-session and httpd-router share: methods, headers, URLs, percent-encoding, query strings, forms, multipart bodies, media types, dates, Retry-After, Link and Content-Disposition headers, Basic and Bearer credentials, cookies, the rules for redirects, the delays between retries, rate-limit headers, conditional requests, and Server-Sent Events. It does no I/O, depends only on the OCaml standard library, and works with js_of_ocaml and wasm_of_ocaml."
+  "The parts of HTTP that navette-httpc, navette-httpd, navette-httpc-session and navette-httpd-router share: methods, headers, URLs, percent-encoding, query strings, forms, multipart bodies, media types, dates, Retry-After, Link and Content-Disposition headers, Basic and Bearer credentials, cookies, the rules for redirects, the delays between retries, rate-limit headers, conditional requests, and Server-Sent Events. It does no I/O, depends only on the OCaml standard library, and works with js_of_ocaml and wasm_of_ocaml."
 maintainer: ["Jérôme Vouillon <jerome.vouillon@gmail.com>"]
 authors: ["Jérôme Vouillon"]
 license: "ISC"

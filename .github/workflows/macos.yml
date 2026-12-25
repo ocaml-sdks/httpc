@@ -18,6 +18,6 @@ jobs:
         with:
           ocaml-compiler: "5.4"
       - run: opam pin add -n eio-ssl "git+https://github.com/anmonteiro/eio-ssl.git#$(cat vendor/EIO_SSL_VERSION)"
-      - run: opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./httpc.opam ./httpd.opam ./httpc-session.opam ./httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
+      - run: opam install --deps-only --with-test ./navette-kit.opam ./navette-wire.opam ./navette-httpc.opam ./navette-httpd.opam ./navette-httpc-session.opam ./navette-httpd-router.opam ./navette-zstd.opam ./navette-ws.opam ./navette-eio.opam ./navette-eio-ssl.opam ./navette-lwt.opam ./navette-lwt-ssl.opam ./navette-async.opam
       - run: opam exec -- dune build @install
       - run: opam exec -- dune runtest

@@ -29,7 +29,7 @@ val encode : boundary:string -> part list -> string * string
     To send a body without holding it all in memory, write for each part its
     {!part_header}, its data and {!part_end}, then {!closing} once. Nothing
     checks that the data does not contain the boundary: use a long random one.
-    [httpc-session] does this for streamed parts. *)
+    [navette-httpc-session] does this for streamed parts. *)
 
 val content_type : boundary:string -> string
 (** The [Content-Type] of the body, as {!encode} returns it. Raises

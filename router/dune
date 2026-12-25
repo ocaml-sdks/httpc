@@ -1,4 +1,4 @@
 (library
  (name httpd_router)
- (public_name httpd-router)
- (libraries httpd navette-kit))
+ (public_name navette-httpd-router)
+ (libraries navette-httpd navette-kit))

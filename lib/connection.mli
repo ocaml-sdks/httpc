@@ -39,6 +39,7 @@ val create :
   ?http1:bool ->
   ?protocol:[ protocol | `Chosen_later ] ->
   ?stream_window:int ->
+  ?tls_tracing:bool ->
   unit ->
   t
 (** A connection, with TLS if [tls] is given. [tls] gives the server's name for
@@ -392,3 +393,8 @@ val release_slice : request -> unit
 
 val sent : request -> bool
 (** What {!error}'s [sent] would be if the request ended now by {!abort}. *)
+
+val silence_tls : unit -> unit
+(** Keeps ocaml-tls from logging what it decrypts, until the program changes the
+    level of its logs. To call before each call to ocaml-tls, unless
+    [tls_tracing]. *)

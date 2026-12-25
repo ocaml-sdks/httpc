@@ -40,6 +40,8 @@
    (>= 0.9.0))
   (base64
    (>= 3.0.0))
+  (logs
+   (>= 0.7.0))
   psq))
 
 (package
@@ -111,6 +113,7 @@
    (and
     :with-test
     (= :version)))
+  (logs :with-test)
   (angstrom :with-test)
   (faraday :with-test)
   (fmt :with-test)

@@ -18,6 +18,7 @@ type config = {
   write_timeout : float;
   min_data_rate : int;
   tls_proxy : tls_proxy;
+  tls_tracing : bool;
 }
 
 let default_config =
@@ -36,6 +37,7 @@ let default_config =
     write_timeout = 30.;
     min_data_rate = 0;
     tls_proxy = No_tls_proxy;
+    tls_tracing = false;
   }
 
 (* Whether a client's request came over TLS, given whether the connection is.
@@ -2657,7 +2659,8 @@ module Make (R : RUNNER) = struct
         if not (!watch_armed || !closed) then arm_watch watch_after
       in
       let c =
-        Connection.create ?tls:t.tls ?external_tls ~protocols:config.protocols
+        Connection.create ?tls:t.tls ?external_tls
+          ~tls_tracing:config.tls_tracing ~protocols:config.protocols
           ~max_concurrent:config.max_concurrent_streams
           ~max_resets:config.max_resets ~window:config.stream_window
           ~connection_window:config.connection_window ~now:R.now

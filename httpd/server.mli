@@ -114,20 +114,20 @@
     server-sent events, this can be a comment. Otherwise, a client that has
     gone keeps its connection.
 
-    {1 Secrets in debug logs}
+    {1:logs Secrets in debug logs}
 
-    With ocaml-tls, the [Logs] source ["tls.tracing"] writes, at the [Debug]
-    level, everything that TLS protects: requests and responses with their
-    passwords, cookies and bodies, and secrets of the TLS connections. A
-    program that turns on [Debug] for every source should leave this one out,
-    after each call to [Logs.set_level], which sets the level of all of them:
+    httpd writes no logs, but ocaml-tls does, with the [Logs] library. At
+    the [Debug] level, its source ["tls.tracing"] writes everything that TLS
+    protects: requests and responses with their tokens, passwords and bodies,
+    and secrets of the TLS connection itself. A program that turns on [Debug]
+    for every source, with [Logs.set_level], would write them too.
 
-    {[
-      Logs.Src.list ()
-      |> List.iter (fun src ->
-             if Logs.Src.name src = "tls.tracing" then
-               Logs.Src.set_level src (Some Logs.Info))
-    ]}
+    So httpd puts this source back to the [Info] level before it uses
+    ocaml-tls, each time. This is for the whole program: its other uses of
+    ocaml-tls do not write these messages either, except between a call to
+    [Logs.set_level] and the next time that httpd uses ocaml-tls. To see them,
+    set [tls_tracing] in {!config}, for all the clients and the servers of the
+    program: one without it turns them off for all.
 
     {1 Limits on what a client can use}
 
@@ -357,6 +357,11 @@ type config = {
           [No_tls_proxy] by default. If there is one, clients must not be able
           to reach the server without going through it, since the server
           believes what the proxy says. *)
+  tls_tracing : bool;
+      (** Lets ocaml-tls write everything that TLS protects, passwords and
+          cookies included, to the program's debug logs. [false] by default:
+          see {{!Httpd.Server.section-logs}Secrets in debug logs}. It has no
+          effect with OpenSSL. *)
 }
 
 val default_config : config

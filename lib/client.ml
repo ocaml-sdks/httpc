@@ -148,6 +148,7 @@ type config = {
   cleartext : cleartext;
   cleartext_proxy_password : bool;
   sensitive_headers : string list;
+  tls_tracing : bool;
 }
 
 let default_config =
@@ -185,6 +186,7 @@ let default_config =
         "session";
         "signature";
       ];
+    tls_tracing = false;
   }
 
 (* After the messages of [Cleartext_local]. *)
@@ -1725,6 +1727,7 @@ module Make (R : RUNNER) = struct
        connects: it never goes in clear. *)
     let create =
       Connection.create ~sensitive ~stream_window:t.config.http2_stream_window
+        ~tls_tracing:t.config.tls_tracing
     in
     let c, tls_error =
       match tls with
@@ -1964,7 +1967,7 @@ module Make (R : RUNNER) = struct
                     tunnel (raw_channel socket) p ~host:h.name ~port:h.port
                 | Forward _, None -> return ""
                 | (Forward p | Tunnel p), Some (`Ocaml_tls config) ->
-                    let* channel, state = proxy_handshake socket config in
+                    let* channel, state = proxy_handshake t socket config in
                     let* early =
                       match h.route with
                       | Tunnel _ when not (stopped ()) ->
@@ -2060,14 +2063,18 @@ module Make (R : RUNNER) = struct
      over it, and the state for the connection once the channel is done
      with. The proxy sends no data before the client's request: data then
      is an error. *)
-  and proxy_handshake socket config =
-    let state, hello = Tls.Engine.client config in
+  and proxy_handshake t socket config =
+    let engine f =
+      if not t.config.tls_tracing then Connection.silence_tls ();
+      f
+    in
+    let state, hello = engine Tls.Engine.client config in
     let state = ref state in
     let* () = R.write socket [ hello ] in
     let buf = Bigstringaf.create 16384 in
     (* The records that answer the proxy's, written before what follows. *)
     let handle bytes =
-      match Tls.Engine.handle_tls !state bytes with
+      match engine Tls.Engine.handle_tls !state bytes with
       | exception e -> R.fail (Failure ("TLS: " ^ Printexc.to_string e))
       | Error (f, `Response alert) ->
           let* () =
@@ -2119,7 +2126,7 @@ module Make (R : RUNNER) = struct
             | _ -> if e then return "" else receive ())
     in
     let send strings =
-      match Tls.Engine.send_application_data !state strings with
+      match engine Tls.Engine.send_application_data !state strings with
       | Some (st, record) ->
           state := st;
           R.write socket [ record ]

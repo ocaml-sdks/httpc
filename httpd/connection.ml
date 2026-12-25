@@ -182,6 +182,7 @@ and t = {
   rst_bucket : bucket;
   ctrl_bucket : bucket;
   on_request : request -> unit;
+  tls_tracing : bool; (* whether ocaml-tls may log what it decrypts *)
   on_refused : refusal -> unit;
   refusal_page :
     (status:int ->
@@ -273,6 +274,15 @@ let read_size = 16 * 1024
 let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 let protocol t = t.protocol
 let failure t = t.failure
+
+(* Before each call to ocaml-tls that may write logs: see [Tls_logs]. The
+   sources are those of ocaml-tls, which has started before this module. *)
+let silence_tls : unit -> unit = Navette_wire.Tls_logs.silence ()
+
+let engine t f =
+  if not t.tls_tracing then silence_tls ();
+  f
+
 let is_closed t = t.reading_ended && t.writing_ended
 let is_closing t = t.shut || t.failure <> None || t.tls = Tls_closed
 let is_upgraded t = t.pass <> None
@@ -2312,7 +2322,7 @@ let read_done t n =
        | Tls_closed -> ()
        | Tls tls -> (
            match
-             Tls.Engine.handle_tls tls.st
+             engine t Tls.Engine.handle_tls tls.st
                (Bigstringaf.substring t.raw ~off:0 ~len:n)
            with
            | Error (failure, `Response alert) ->
@@ -2464,7 +2474,7 @@ let on_readable t k =
 let encrypt t strings =
   match t.tls with
   | Tls tls -> (
-      match Tls.Engine.send_application_data tls.st strings with
+      match engine t Tls.Engine.send_application_data tls.st strings with
       | Some (st, record) ->
           tls.st <- st;
           [ record ]
@@ -2476,7 +2486,7 @@ let encrypt t strings =
 let close_writing t =
   match t.tls with
   | Tls tls when not t.tls_close_sent ->
-      let _, alert = Tls.Engine.send_close_notify tls.st in
+      let _, alert = engine t Tls.Engine.send_close_notify tls.st in
       t.tls <- Tls_closed;
       t.tls_close_sent <- true;
       t.codec_bytes <- 0;
@@ -2749,9 +2759,9 @@ let on_writable t k =
 let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
     ?(max_concurrent = 100) ?(max_resets = 1000) ?(window = 1024 * 1024)
     ?(connection_window = 4 * 1024 * 1024) ?(now = fun () -> 0.)
-    ?(on_refused = ignore) ?refusal_page ?(new_pace = fun () -> None)
-    ?(max_target = default_max_target) ?(max_headers = default_max_headers)
-    ~on_request () =
+    ?(tls_tracing = false) ?(on_refused = ignore) ?refusal_page
+    ?(new_pace = fun () -> None) ?(max_target = default_max_target)
+    ?(max_headers = default_max_headers) ~on_request () =
   if tls <> None && external_tls <> None then
     invalid_arg "Httpd.Connection.create: both tls and external_tls";
   if protocols = [] then invalid_arg "Httpd.Connection.create: no protocol";
@@ -2768,8 +2778,10 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
     invalid_arg "Httpd.Connection.create: stream_window must be >= 65535";
   if connection_window < 65535 || connection_window > max_i32 then
     invalid_arg "Httpd.Connection.create: connection_window must be >= 65535";
+  if not tls_tracing then silence_tls ();
   let t =
     {
+      tls_tracing;
       tls =
         (match (tls, external_tls) with
         | Some c, None -> Tls { st = Tls.Engine.server c; shaken = false }

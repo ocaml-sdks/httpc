@@ -1090,3 +1090,25 @@ without on_response
 connections: 0, timers: 0
 == refused HTTP/2 HEAD has no body
 HEAD 414: 414 body_len=0
+== debug logs
+  200, the body: true
+  200, the body: true
+by default, HTTP/1.1: traced: false, secrets: false
+  200, the body: true
+  200, the body: true
+tls_tracing, HTTP/1.1: traced: true, secrets: true
+  200, the body: true
+  200, the body: true
+through an https:// proxy, HTTP/1.1: traced: false, secrets: false
+  200, the body: true
+  200, the body: true
+by default, HTTP/2: traced: false, secrets: false
+  200, the body: true
+  200, the body: true
+tls_tracing, HTTP/2: traced: true, secrets: true
+  200, the body: true
+  200, the body: true
+through an https:// proxy, HTTP/2: traced: false, secrets: false
+  200, the body: true
+  200, the body: true
+an http URL, through an https:// proxy, HTTP/1.1: traced: false, secrets: false

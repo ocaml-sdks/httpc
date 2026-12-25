@@ -27,6 +27,7 @@
   httpc_test_support
   angstrom
   ipaddr
+  logs
   tls
   x509
   ptime

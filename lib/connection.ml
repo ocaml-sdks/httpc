@@ -199,6 +199,7 @@ and pass = {
 
 and t = {
   stream_window : int; (* HTTP/2: each stream's *)
+  tls_tracing : bool; (* whether ocaml-tls may log what it decrypts *)
   sensitive : string -> bool; (* headers never indexed by HPACK *)
   https : bool;
   http1 : bool; (* whether ALPN may settle on HTTP/1.1 *)
@@ -269,6 +270,15 @@ let max_interim = 16
 
 (* Until the server says how many streams it takes. *)
 let default_max_concurrent = 100
+
+(* Before each call to ocaml-tls that may write logs: see [Tls_logs]. The
+   sources are those of ocaml-tls, which has started before this module. *)
+let silence_tls : unit -> unit = Navette_wire.Tls_logs.silence ()
+
+let engine t f =
+  if not t.tls_tracing then silence_tls ();
+  f
+
 let failure t = t.failure
 let handshake_refused t = t.handshake_refused
 let is_closed t = t.reading_ended
@@ -506,7 +516,7 @@ let shutdown t =
     | None -> (
         match t.tls with
         | Handshaking st | Established st ->
-            let _, alert = Tls.Engine.send_close_notify st in
+            let _, alert = engine t Tls.Engine.send_close_notify st in
             Queue.push alert t.out;
             t.tls <- Tls_closed
         | No_tls | Tls_closed -> ()));
@@ -704,18 +714,20 @@ let choose t protocol =
 let create
     ?(sensitive = fun n -> n = "authorization" || n = "proxy-authorization")
     ?tls ?https ?(http1 = true) ?(protocol = `Http1)
-    ?(stream_window = default_stream_window) () =
+    ?(stream_window = default_stream_window) ?(tls_tracing = false) () =
   let out = Queue.create () in
   let tls_state =
     match tls with
     | None -> No_tls
     | Some config ->
+        if not tls_tracing then silence_tls ();
         let st, hello = Tls.Engine.client config in
         Queue.push hello out;
         Handshaking st
   in
   let t =
     {
+      tls_tracing;
       sensitive;
       stream_window;
       https = Option.value https ~default:(tls <> None);
@@ -1224,7 +1236,7 @@ let response_head_handed t =
 let close_tls t =
   match t.tls with
   | Established st | Handshaking st ->
-      let _, alert = Tls.Engine.send_close_notify st in
+      let _, alert = engine t Tls.Engine.send_close_notify st in
       Queue.push alert t.out;
       t.tls <- Tls_closed
   | No_tls | Tls_closed -> ()
@@ -1339,7 +1351,7 @@ let received t data =
       let was_handshaking =
         match t.tls with Handshaking _ -> true | _ -> false
       in
-      match Tls.Engine.handle_tls st bytes with
+      match engine t Tls.Engine.handle_tls st bytes with
       | exception e ->
           (* ocaml-tls returns its failures, but what it calls may raise:
                x509 1.2.0 raises [Not_found] on a certificate with a CRL
@@ -1403,7 +1415,8 @@ let read_done t n =
     | Some { state = None; _ } -> ()
     | Some ({ state = Some st; _ } as p) -> (
         match
-          Tls.Engine.handle_tls st (Bigstringaf.substring t.raw ~off:0 ~len:n)
+          engine t Tls.Engine.handle_tls st
+            (Bigstringaf.substring t.raw ~off:0 ~len:n)
         with
         | exception e -> proxy_tls_failed t p (Printexc.to_string e)
         | Error (failure, `Response alert) ->
@@ -1473,7 +1486,8 @@ let next_write_inner t =
             match t.tls with
             | Established st -> (
                 match
-                  Tls.Engine.send_application_data st (strings_of_iovecs iovecs)
+                  engine t Tls.Engine.send_application_data st
+                    (strings_of_iovecs iovecs)
                 with
                 | Some (st, record) ->
                     t.tls <- Established st;
@@ -1490,7 +1504,7 @@ let next_write_inner t =
             let n = List.fold_left (fun n s -> n + String.length s) 0 data in
             match t.tls with
             | Established st -> (
-                match Tls.Engine.send_application_data st data with
+                match engine t Tls.Engine.send_application_data st data with
                 | Some (st, record) ->
                     t.tls <- Established st;
                     Queue.push record t.out;
@@ -1527,7 +1541,7 @@ let next_write_iovecs t =
       in
       match op with
       | `Write strings when List.exists (fun s -> s <> "") strings -> (
-          match Tls.Engine.send_application_data st strings with
+          match engine t Tls.Engine.send_application_data st strings with
           | Some (st, record) ->
               p.state <- Some st;
               `Write [ record ]
@@ -1545,7 +1559,7 @@ let next_write_iovecs t =
             p.state <- None;
             `Close)
           else
-            let _, alert = Tls.Engine.send_close_notify st in
+            let _, alert = engine t Tls.Engine.send_close_notify st in
             p.state <- None;
             `Write [ alert ])
 

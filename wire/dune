@@ -4,4 +4,4 @@
 (library
  (name navette_wire)
  (public_name navette-wire)
- (libraries bigstringaf navette_httpun navette_hpack navette_h2))
+ (libraries bigstringaf logs navette_httpun navette_hpack navette_h2))

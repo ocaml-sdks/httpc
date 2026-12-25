@@ -5451,3 +5451,207 @@ let () =
       return ());
   S.close server;
   Vrun.settle ()
+
+(* The program turns on all the debug logs again whenever it can: before each
+   step of the client and of the server, which share ocaml-tls's source, so
+   that neither relies on what the other did. *)
+let debug_logs () = Logs.set_level (Some Logs.Debug)
+
+module Noisy = struct
+  include Vrun
+
+  let noisy p =
+    Vrun.bind p (fun v ->
+        debug_logs ();
+        Vrun.return v)
+
+  let bind p f =
+    Vrun.bind p (fun v ->
+        debug_logs ();
+        f v)
+
+  let wait f = noisy (Vrun.wait f)
+  let read s buf ~off ~len = noisy (Vrun.read s buf ~off ~len)
+  let write s strings = noisy (Vrun.write s strings)
+  let write_iovecs s iovecs = noisy (Vrun.write_iovecs s iovecs)
+  let write_last s strings = noisy (Vrun.write_last s strings)
+end
+
+module Noisy_client = C.Make (Noisy)
+module Noisy_server = Httpd.Server.Make (Noisy)
+
+let is_tracing src = Logs.Src.name src = "tls.tracing"
+
+(* An https:// proxy, which opens tunnels. It has its own use of ocaml-tls,
+   whose logs are not looked at. *)
+let tunnel_proxy tls socket =
+  let quietly f =
+    List.iter
+      (fun src -> if is_tracing src then Logs.Src.set_level src None)
+      (Logs.Src.list ());
+    let v = f () in
+    debug_logs ();
+    v
+  in
+  let st = ref (Tls.Engine.server tls) in
+  let buf = Bigstringaf.create 16384 in
+  let receive s =
+    let* n = Vrun.read s buf ~off:0 ~len:16384 in
+    return (Bigstringaf.substring buf ~off:0 ~len:(max n 0))
+  in
+  let send data =
+    match quietly (fun () -> Tls.Engine.send_application_data !st [ data ]) with
+    | Some (st', record) ->
+        st := st';
+        Vrun.write socket [ record ]
+    | None -> return ()
+  in
+  (* The data of the client, one piece at a time; [""] at the end. *)
+  let rec next () =
+    let* bytes = receive socket in
+    if bytes = "" then return ""
+    else
+      match quietly (fun () -> Tls.Engine.handle_tls !st bytes) with
+      | Error _ -> return ""
+      | Ok (st', _, `Response r, `Data data) -> (
+          st := st';
+          let* () =
+            match r with Some r -> Vrun.write socket [ r ] | None -> return ()
+          in
+          match data with Some d when d <> "" -> return d | _ -> next ())
+  in
+  let* _connect = next () in
+  let* origin =
+    Vrun.connect () ~host:"example.test" ~port:443 ~local_only:false
+      ~on_cancel:ignore
+  in
+  let* () = send "HTTP/1.1 200 OK\r\n\r\n" in
+  Vrun.spawn () (fun () ->
+      let rec down () =
+        let* data = receive origin in
+        if data = "" then return ()
+        else
+          let* () = send data in
+          down ()
+      in
+      down ());
+  let rec up () =
+    let* data = next () in
+    if data = "" then (
+      Vrun.close origin;
+      return ())
+    else
+      let* () = Vrun.write origin [ data ] in
+      up ()
+  in
+  up ()
+
+(* What ocaml-tls writes to the debug logs. *)
+let () =
+  print "== debug logs";
+  let secret = String.make 64 'Z' in
+  let traced = ref 0 and secrets = ref 0 in
+  let contains s sub =
+    let n = String.length sub in
+    let rec go i =
+      i + n <= String.length s && (String.sub s i n = sub || go (i + 1))
+    in
+    go 0
+  in
+  let report src _ ~over k msgf =
+    if is_tracing src then incr traced;
+    msgf (fun ?header:_ ?tags:_ fmt ->
+        Format.kasprintf
+          (fun s ->
+            (* The secret is long enough for the dump, in hexadecimal, to have
+               a part of it on one line. *)
+            if contains s "5a 5a 5a" || contains s "5a5a 5a5a" then incr secrets;
+            over ();
+            k ())
+          fmt)
+  in
+  Logs.set_reporter { Logs.report };
+  let run name ?(url = "https://example.test/") ?(proxy = C.No_proxy) ~tracing
+      protocol =
+    Vrun.reset ();
+    traced := 0;
+    secrets := 0;
+    debug_logs ();
+    let alpn = match protocol with `Http1 -> "http/1.1" | `Http2 -> "h2" in
+    let config = { Httpd.Server.default_config with tls_tracing = tracing } in
+    let server ?(cert = Certs.cert) ?(key = Certs.key) () =
+      Noisy_server.create ~config
+        ~tls:
+          (Result.get_ok
+             (Tls.Config.server
+                ~certificates:(`Single ([ cert ], key))
+                ~alpn_protocols:[ alpn ] ()))
+        ()
+        (fun r ->
+          let* _ = Noisy_server.Body.to_string r.body in
+          return (Noisy_server.response 200 (String secret)))
+    in
+    let origin = server () in
+    (* The proxy of an http URL is an httpd server, which answers itself. *)
+    let forward = server ~cert:Certs.proxy_cert ~key:Certs.proxy_key () in
+    let tunnel =
+      Result.get_ok
+        (Tls.Config.server
+           ~certificates:(`Single ([ Certs.proxy_cert ], Certs.proxy_key))
+           ())
+    in
+    let https = String.starts_with ~prefix:"https" url in
+    (Vrun.hosts :=
+       fun (host, _) ->
+         Vrun.Pipe
+           (fun socket ->
+             Vrun.spawn () (fun () ->
+                 if host = "example.test" then Noisy_server.serve origin socket
+                 else if https then tunnel_proxy tunnel socket
+                 else Noisy_server.serve forward socket)));
+    let c =
+      Noisy_client.create ~tls:(C.Ocaml_tls authenticator)
+        ~config:
+          {
+            C.default_config with
+            tls_tracing = tracing;
+            proxy;
+            cleartext = Cleartext_anywhere;
+          }
+        ()
+    in
+    Vrun.run (fun () ->
+        let get () =
+          let* r =
+            Noisy_client.request c `POST url
+              ~headers:[ ("authorization", "Bearer " ^ secret) ]
+              ~body:(String secret)
+          in
+          (match r with
+          | Ok r -> print "  %d, the body: %b" r.status (r.body = secret)
+          | Error e -> print "  %s" (C.error_to_string e));
+          return ()
+        in
+        let* () = get () in
+        get ());
+    debug_logs ();
+    Noisy_client.close c;
+    debug_logs ();
+    Noisy_server.close origin;
+    Noisy_server.close forward;
+    Vrun.settle ();
+    print "%s, %s: traced: %b, secrets: %b" name
+      (match protocol with `Http1 -> "HTTP/1.1" | `Http2 -> "HTTP/2")
+      (!traced > 0) (!secrets > 0)
+  in
+  let proxy = C.Proxy { url = "https://proxy.test:3128"; no_proxy = "" } in
+  List.iter
+    (fun protocol ->
+      run "by default" ~tracing:false protocol;
+      run "tls_tracing" ~tracing:true protocol;
+      run "through an https:// proxy" ~proxy ~tracing:false protocol)
+    [ `Http1; `Http2 ];
+  run "an http URL, through an https:// proxy" ~url:"http://example.test/"
+    ~proxy ~tracing:false `Http1;
+  Logs.set_level None;
+  Logs.set_reporter Logs.nop_reporter

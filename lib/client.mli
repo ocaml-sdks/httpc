@@ -114,18 +114,17 @@
     {1:logs Secrets in debug logs}
 
     httpc writes no logs, but ocaml-tls does, with the [Logs] library. At
-    the [Debug] level, its source ["tls.tracing"] writes everything that
-    TLS protects: requests and responses with their tokens, passwords and
-    bodies, and secrets of the TLS connection itself. A program that turns on
-    [Debug] for every source should leave this one out, after each call to
-    [Logs.set_level], which sets the level of all of them:
+    the [Debug] level, its source ["tls.tracing"] writes everything that TLS
+    protects: requests and responses with their tokens, passwords and bodies,
+    and secrets of the TLS connection itself. A program that turns on [Debug]
+    for every source, with [Logs.set_level], would write them too.
 
-    {[
-      Logs.Src.list ()
-      |> List.iter (fun src ->
-             if Logs.Src.name src = "tls.tracing" then
-               Logs.Src.set_level src (Some Logs.Info))
-    ]} *)
+    So httpc puts this source back to the [Info] level before it uses
+    ocaml-tls, each time. This is for the whole program: its other uses of
+    ocaml-tls do not write these messages either, except between a call to
+    [Logs.set_level] and the next time that httpc uses ocaml-tls. To see them,
+    set [tls_tracing] in {!config}, for all the clients and the servers of the
+    program: one without it turns them off for all. *)
 
 (** {1 Methods} *)
 
@@ -554,6 +553,11 @@ type config = {
           name, in lowercase, contains one of these strings. The default
           list covers [Proxy-Authorization], [X-Api-Key] and
           [X-Shopify-Access-Token], among others. *)
+  tls_tracing : bool;
+      (** Lets ocaml-tls write everything that TLS protects, passwords and
+          tokens included, to the program's debug logs. [false] by default:
+          see {{!Httpc.Client.section-logs}Secrets in debug logs}. It has no
+          effect with OpenSSL. *)
 }
 
 val default_config : config

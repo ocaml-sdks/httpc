@@ -18,6 +18,7 @@ depends: [
   "ptime"
   "camlzip" {>= "1.13"}
   "httpc" {with-test & = version}
+  "logs" {with-test}
   "angstrom" {with-test}
   "faraday" {with-test}
   "fmt" {with-test}

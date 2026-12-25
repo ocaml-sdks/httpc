@@ -82,3 +82,5 @@ clear text
 no HTTP/2
   an address: true, TLS: true
 refused: 2
+== a socket in blocking mode
+200 http2 https=true peer=true /blocking

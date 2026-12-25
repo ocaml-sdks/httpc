@@ -772,6 +772,38 @@ let test_refused () =
   let* () = listening in
   Lwt_unix.close sock
 
+(* A socket that the program accepted itself, in blocking mode. If the server
+   left it so, OpenSSL would wait in it with the runtime lock, and nothing else
+   would run, this client included: only a signal can end the test then. *)
+let test_blocking_socket context client_ctx =
+  print "== a socket in blocking mode";
+  if not Sys.win32 then ignore (Unix.alarm 30 : int);
+  let server = Httpd_lwt_ssl.create ~context (handler ~on_slow:ignore) in
+  let sock = Unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
+  Unix.bind sock (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+  Unix.listen sock 1;
+  let port =
+    match Unix.getsockname sock with
+    | Unix.ADDR_INET (_, p) -> p
+    | _ -> assert false
+  in
+  let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+  let fetched = fetch c (Printf.sprintf "https://127.0.0.1:%d/blocking" port) in
+  let* fd, peer =
+    Lwt_preemptive.detach (fun () -> Unix.accept ~cloexec:true sock) ()
+  in
+  Unix.clear_nonblock fd;
+  let served =
+    Httpd_lwt_ssl.serve ~peer server (Lwt_unix.of_unix_file_descr fd)
+  in
+  let* () = fetched in
+  Httpc_lwt_ssl.close c;
+  let* () = served in
+  Httpd_lwt_ssl.close server;
+  Unix.close sock;
+  if not Sys.win32 then ignore (Unix.alarm 0 : int);
+  Lwt.return ()
+
 let () =
   let ca_file = Filename.temp_file "httpd_lwt_ssl_ca" ".pem" in
   let cert_file = Filename.temp_file "httpd_lwt_ssl_cert" ".pem" in
@@ -795,5 +827,6 @@ let () =
      in
      let* () = test_last_record context in
      let* () = test_shutdown_write context in
-     test_refused ());
+     let* () = test_refused () in
+     test_blocking_socket context (Httpc_lwt_ssl.context ~ca_file ()));
   exit 0

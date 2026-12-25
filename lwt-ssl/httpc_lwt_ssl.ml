@@ -119,13 +119,20 @@ let refusal ssl ~heard (e : Ssl.Error.t) =
              ~default:("alert " ^ string_of_int (e.reason_code - 1000))))
   else None
 
+(* Lwt only changes the socket's mode when it next looks at it, which it does
+   not do for the calls to OpenSSL made here: these would wait in a blocking
+   socket, with the runtime lock. [Lwt_unix.blocking] makes the change now. *)
+let set_nonblocking fd =
+  Lwt_unix.set_blocking fd false;
+  ignore (Lwt_unix.blocking fd : bool Lwt.t)
+
 module Openssl = struct
   type config = { ctx : Ssl.context Lazy.t }
 
   let connect { ctx } ~host ~port:_ ~alpn fd =
     Lwt.catch
       (fun () ->
-        Lwt_unix.set_blocking fd false;
+        set_nonblocking fd;
         let u = Lwt_ssl.embed_uninitialized_socket fd (Lazy.force ctx) in
         let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
         (match Unix.inet_addr_of_string host with

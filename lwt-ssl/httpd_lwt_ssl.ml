@@ -278,8 +278,15 @@ let negotiated_protocol protocols ssl =
   | _ when List.mem `Http1 protocols -> Some `Http1
   | _ -> None
 
-let ssl_flow fd ssl =
+(* Lwt only changes the socket's mode when it next looks at it, which it does
+   not do for the calls to OpenSSL made here: these would wait in a blocking
+   socket, with the runtime lock. [Lwt_unix.blocking] makes the change now. *)
+let set_nonblocking fd =
   Lwt_unix.set_blocking fd false;
+  ignore (Lwt_unix.blocking fd : bool Lwt.t)
+
+let ssl_flow fd ssl =
+  set_nonblocking fd;
   let fd_closed () = Lwt_unix.state fd = Lwt_unix.Closed in
   let fatal = ref false in
   let wait_write_mid p k =
@@ -440,7 +447,7 @@ let serve_openssl ?next ?peer t ctx fd =
             else
               Lwt.catch
                 (fun () ->
-                  Lwt_unix.set_blocking fd false;
+                  set_nonblocking fd;
                   let u = Lwt_ssl.embed_uninitialized_socket fd ctx in
                   let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
                   drain_errors ();

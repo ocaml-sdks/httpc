@@ -451,13 +451,16 @@ let serve_openssl ?next ?peer t ctx fd =
                   let u = Lwt_ssl.embed_uninitialized_socket fd ctx in
                   let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
                   drain_errors ();
+                  (* Not [Ssl.Runtime_lock.accept]: up to ocaml-ssl 0.8.1, it keeps
+                     the runtime lock, which the function that chooses the
+                     protocol then waits for, for ever. *)
                   let rec accept_loop () =
                     if
                       !stopped || t.closed || t.draining
                       || Lwt_unix.state fd = Lwt_unix.Closed
                     then Lwt.return None
                     else
-                      match Ssl.Runtime_lock.accept ssl with
+                      match Ssl.accept ssl with
                       | () -> Lwt.return (Some ssl)
                       | exception Ssl.Accept_error Ssl.Error_want_read ->
                           let w = Lwt_unix.wait_read fd in

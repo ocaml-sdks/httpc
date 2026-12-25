@@ -147,7 +147,7 @@ module Openssl = struct
         let rec handshake () =
           if fd_closed () then Lwt.fail (Failure "the connection closed")
           else
-            match Ssl.Runtime_lock.connect ssl with
+            match Ssl.connect ssl with
             | () -> Lwt.return ()
             | exception Ssl.Connection_error Ssl.Error_want_read ->
                 Lwt.bind (Lwt_unix.wait_read fd) handshake

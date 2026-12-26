@@ -6,6 +6,11 @@ both context and tls rejected
 200 http2 https=true peer=true its own socket
 200 http2 https=true peer=true openssl
 listen stopped
+== current_config changes the protocols
+200 http2 https=true peer=true /
+200 http1 https=true peer=true /
+200 http2 https=true peer=true /
+listen stopped
 == OpenSSL HTTPS HTTP/1.1 (PEM files)
 200 http1 https=true peer=true /ssl1
 200 http1 https=true peer=true its own socket

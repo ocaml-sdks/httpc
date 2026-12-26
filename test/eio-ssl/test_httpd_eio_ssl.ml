@@ -86,11 +86,12 @@ let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_eio_ssl.Empty) client
       | Error e -> print "body err: %s" (C.error_to_string e))
 
 let with_server ~net ~clock ?context ?tls ?config ?pool ?on_connection
-    ?on_response ?on_refused ?(on_slow = ignore) f =
+    ?on_response ?on_refused ?(on_slow = ignore) ?current_config f =
   Eio.Switch.run @@ fun sw ->
   let server =
-    Httpd_eio_ssl.create ?context ?tls ?config ?pool ?on_connection ?on_response
-      ?on_refused ~sw ~clock (handler ~clock ~on_slow)
+    Httpd_eio_ssl.create ?context ?current_config ?tls ?config ?pool
+      ?on_connection ?on_response ?on_refused ~sw ~clock
+      (handler ~clock ~on_slow)
   in
   let sock =
     Eio.Net.listen ~sw ~backlog:16 ~reuse_addr:true net
@@ -159,6 +160,21 @@ let () =
       fetch ~meth:`POST ~body:(Httpc_eio_ssl.String "openssl") c
         (Printf.sprintf "https://127.0.0.1:%d/echo" port);
       Httpc_eio_ssl.close c);
+  print "== current_config changes the protocols";
+  (* The first handshake after the change already has them. *)
+  let protocols = ref [ `Http1; `Http2 ] in
+  with_server ~net ~clock
+    ~context:(Httpd_eio_ssl.context ~certificate:([ Certs.cert ], Certs.key) ())
+    ~current_config:(fun () ->
+      { Httpd.Server.default_config with protocols = !protocols })
+    (fun ~sw ~port ~server:_ ->
+      List.iter
+        (fun l ->
+          protocols := l;
+          let c = Httpc_eio_ssl.create ~context:client_ctx ~sw ~net ~clock () in
+          fetch c (Printf.sprintf "https://127.0.0.1:%d/" port);
+          Httpc_eio_ssl.close c)
+        [ [ `Http1; `Http2 ]; [ `Http1 ]; [ `Http2 ] ]);
   print "== OpenSSL HTTPS HTTP/1.1 (PEM files)";
   let ctx_h1 =
     Httpd_eio_ssl.context ~protocols:[ `Http1 ] ~cert_file ~key_file ()

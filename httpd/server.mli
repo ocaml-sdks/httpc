@@ -1074,8 +1074,9 @@ module type S = sig
       [max_connections] applies at once: if it goes down, the connections in
       excess stay, and no other is accepted until there is room. The rest
       applies to the connections accepted from now on: those that are open keep
-      the settings that they started with. With OpenSSL, the protocols offered
-      to the clients are those of the context, which this does not change.
+      the settings that they started with. With OpenSSL, the context's
+      protocols change if those of the configuration do: this concerns all the
+      servers that use the context.
 
       Raises [Invalid_argument] as [create] does. *)
 
@@ -1193,7 +1194,8 @@ module Make (R : RUNNER) : sig
         a handler that fails: for that one, catch the exceptions in the handler.
         [on_refused] is for the logs, and is called too unless the request had
         already reached the handler.
-      - [current_config] is called for each connection, before [on_connection].
+      - [current_config] is called for each connection, before [on_connection]
+        and the TLS handshake.
         If it gives another record than the server's, the server takes it, as
         with {!S.set_config}. So a program that reloads its settings has
         nothing to call: [~current_config:(fun () -> !config)]. Give the same

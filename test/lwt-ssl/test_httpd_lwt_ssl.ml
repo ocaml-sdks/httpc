@@ -102,10 +102,10 @@ let fetch ?(meth = `GET) ?(headers = []) ?(body = Httpc_lwt_ssl.Empty) client
           Lwt.return ())
 
 let with_server ?context ?tls ?config ?pool ?on_connection ?on_response
-    ?on_refused ?(on_slow = ignore) f =
+    ?on_refused ?(on_slow = ignore) ?current_config f =
   let server =
-    Httpd_lwt_ssl.create ?context ?tls ?config ?pool ?on_connection ?on_response
-      ?on_refused (handler ~on_slow)
+    Httpd_lwt_ssl.create ?context ?current_config ?tls ?config ?pool
+      ?on_connection ?on_response ?on_refused (handler ~on_slow)
   in
   let sock = Lwt_unix.socket ~cloexec:true Unix.PF_INET Unix.SOCK_STREAM 0 in
   Lwt_unix.setsockopt sock Unix.SO_REUSEADDR true;
@@ -162,6 +162,25 @@ let main ca_file cert_file key_file =
         in
         Httpc_lwt_ssl.close c;
         Lwt.return ())
+  in
+  print "== current_config changes the protocols";
+  (* The first handshake after the change already has them. *)
+  let protocols = ref [ `Http1; `Http2 ] in
+  let* () =
+    with_server
+      ~context:
+        (Httpd_lwt_ssl.context ~certificate:([ Certs.cert ], Certs.key) ())
+      ~current_config:(fun () ->
+        { Httpd.Server.default_config with protocols = !protocols })
+      (fun ~port ~server:_ ->
+        Lwt_list.iter_s
+          (fun l ->
+            protocols := l;
+            let c = Httpc_lwt_ssl.create ~context:client_ctx () in
+            let* () = fetch c (Printf.sprintf "https://127.0.0.1:%d/" port) in
+            Httpc_lwt_ssl.close c;
+            Lwt.return ())
+          [ [ `Http1; `Http2 ]; [ `Http1 ]; [ `Http2 ] ])
   in
   print "== OpenSSL HTTPS HTTP/1.1 (PEM files)";
   let ctx_h1 =

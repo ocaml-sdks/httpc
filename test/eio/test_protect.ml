@@ -11,12 +11,13 @@ exception Boom
 
 (* A wait that nothing ends would last for ever. *)
 let () =
-  Sys.set_signal Sys.sigalrm
-    (Signal_handle
-       (fun _ ->
-         print "stuck";
-         Unix._exit 1));
-  ignore (Unix.alarm 60 : int)
+  if not Sys.win32 then (
+    Sys.set_signal Sys.sigalrm
+      (Signal_handle
+         (fun _ ->
+           print "stuck";
+           Unix._exit 1));
+    ignore (Unix.alarm 60 : int))
 
 let () =
   Eio_main.run @@ fun env ->

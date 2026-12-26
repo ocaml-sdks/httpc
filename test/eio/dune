@@ -142,3 +142,18 @@
     test_protect.output
     (run %{exe:test_protect.exe}))
    (diff test_protect.expected test_protect.output))))
+
+(executable
+ (name test_tasks)
+ (modules test_tasks)
+ (libraries navette-eio.tasks eio eio_main unix))
+
+(rule
+ (alias runtest)
+ (package navette-eio)
+ (action
+  (progn
+   (with-stdout-to
+    test_tasks.output
+    (run %{exe:test_tasks.exe}))
+   (diff test_tasks.expected test_tasks.output))))

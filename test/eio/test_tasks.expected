@@ -1,0 +1,26 @@
+== the switch does not wait for it
+a task that ends
+the program ends
+the task is cancelled
+the switch returned
+== it can finish something
+finished
+the switch returned
+== a protected fiber waits for it
+the answer
+another task is cancelled
+the switch failed
+== one started once the switch is cancelled
+started: true, the answer
+the switch failed
+== it raises
+another task is cancelled
+the switch failed
+== the switch is ending
+the task is cancelled
+started: false
+the switch returned
+after its end: started: false
+== it had no task
+the switch returned
+after its end: started: false

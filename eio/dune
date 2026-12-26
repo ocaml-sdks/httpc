@@ -1,5 +1,3 @@
-; Not for programs, but both libraries below need it.
-
 (library
  (name navette_eio_tasks)
  (public_name navette-eio.tasks)

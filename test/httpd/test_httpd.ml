@@ -4405,6 +4405,56 @@ let () =
       ("HTTP/2, no method", h2_start ^ h2_get 1 "\x84\x86");
     ]
 
+(* A client that never makes room for the pages of its refused requests, over
+   HTTP/2: they are larger than its window, of 65,535 bytes. *)
+let () =
+  print "== refused, and the client does not read";
+  List.iter
+    (fun ids ->
+      Vrun.reset ();
+      let t0 = ref 0. in
+      let server =
+        S.create
+          ~config:{ Httpd.Server.default_config with write_timeout = 2. }
+          ~refusal_page:(fun _ -> return ([], String.make 200_000 'a'))
+          ~on_refused:(fun _ r ->
+            match r with
+            | Slow_client { during = `Response; _ } ->
+                print "  too slow, after %.1f s" (Vrun.now () -. !t0)
+            | Refused_request { status; _ } -> print "  refused: %d" status
+            | _ -> print "  another refusal")
+          ()
+          (fun _ -> assert false)
+      in
+      Vrun.run (fun () ->
+          t0 := Vrun.now ();
+          let* got =
+            raw_exchange ~peer:(Unix.ADDR_UNIX "a") server
+              ("PRI * HTTP/2.0\r\n\
+                \r\n\
+                SM\r\n\
+                \r\n\
+                \x00\x00\x00\x04\x00\x00\x00\x00\x00"
+              ^ String.concat ""
+                  (List.map
+                     (fun id ->
+                       "\x00\x00\x08\x01\x05\x00\x00\x00"
+                       ^ String.make 1 (Char.chr id)
+                       ^ "\x82\x84\x86\x41\x03a b")
+                     ids))
+              ~after:(fun up -> Vrun.after 30. (fun () -> up.eof <- true))
+          in
+          print "%d refused: over after %.1f s, the window was used: %b"
+            (List.length ids)
+            (Vrun.now () -. !t0)
+            (String.length got > 65_535);
+          return ());
+      Vrun.settle ();
+      (* The timer left is that of [after], above. *)
+      print "  connections: %d, timers: %d" (S.connections server)
+        (List.length !Vrun.timers))
+    [ [ 1 ]; [ 1; 3; 5 ] ]
+
 (* The configuration that the program gives for each connection. *)
 let () =
   print "== current_config";

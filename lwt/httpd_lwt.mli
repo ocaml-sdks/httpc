@@ -67,6 +67,8 @@ module Runner : sig
       [TCP_NODELAY]. Uses [flow] for I/O when given, or raw reads/writes on
       the file descriptor otherwise. *)
 
+  val socket_key : Lwt_unix.file_descr Httpd.Server.Context.key
+
   include
     Httpd.Server.RUNNER
       with type 'a io = 'a Lwt.t

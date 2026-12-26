@@ -171,6 +171,13 @@ type request = {
   mutable next_active : request option;
 }
 
+and error_unsent = {
+  mutable err_done : bool;
+  mutable err_overdue : bool;
+  mutable err_armed : bool;
+  mutable err_stop_deadline : unit -> unit;
+}
+
 and t = {
   mutable tls : tls;
   mutable peer_cert : X509.Certificate.t option;
@@ -214,6 +221,8 @@ and t = {
   mutable settled : bool; (* the connection is over: nothing more will go *)
   mutable unsent : request list;
       (* HTTP/2: the responses with bytes that may not have gone yet *)
+  mutable error_unsent : error_unsent list;
+      (* HTTP/2: error_handler refusal bodies waiting on flow control *)
   mutable active_head : request option;
   mutable active_tail : request option;
   mutable active_count : int; (* active requests not ended *)
@@ -472,7 +481,14 @@ let end_requests t =
         end_early r why;
         go ()
   in
-  go ()
+  go ();
+  List.iter
+    (fun e ->
+      e.err_done <- true;
+      e.err_stop_deadline ();
+      e.err_stop_deadline <- ignore)
+    t.error_unsent;
+  t.error_unsent <- []
 
 (* No more reading. Responses in progress go on: a client may end its side
    once its requests are sent. The server stops one whose stream is quiet,
@@ -1802,7 +1818,12 @@ let refusal_text = function
 let finish_page ~status ~meth page =
   let is_head = meth = Some "HEAD" in
   match page with
-  | None -> ([], if is_head then "" else refusal_text status)
+  | None ->
+      let body = refusal_text status in
+      let headers =
+        [ ("content-length", string_of_int (String.length body)) ]
+      in
+      (headers, if is_head then "" else body)
   | Some (headers, body) ->
       let headers =
         List.filter
@@ -1811,10 +1832,10 @@ let finish_page ~status ~meth page =
             not (n = "content-length" || connection_specific n))
           headers
       in
-      if is_head then (headers, "")
-      else
-        ( headers @ [ ("content-length", string_of_int (String.length body)) ],
-          body )
+      let headers =
+        headers @ [ ("content-length", string_of_int (String.length body)) ]
+      in
+      (headers, if is_head then "" else body)
 
 (* Calls [k] with the response to a request that the server refuses: at once,
    unless the program makes it. It may then come once the client has left, or
@@ -1844,8 +1865,9 @@ let h1_codec t =
       | None -> (None, None)
     in
     (* A handler that has the request learns it from the request's body. *)
-    if error = `Bad_request && not (exists_active (fun r -> not r.responded) t)
-    then refused t (Refused_request { status = 400; meth; target });
+    let mid_request = exists_active (fun r -> not r.responded) t in
+    if error = `Bad_request && not mid_request then
+      refused t (Refused_request { status = 400; meth; target });
     t.linger <- true;
     iter_active
       (fun r ->
@@ -1860,14 +1882,27 @@ let h1_codec t =
         else
           headers @ [ ("content-length", string_of_int (String.length body)) ]
       in
+      let headers =
+        if List.exists (fun (n, _) -> equal_lower n "connection") headers then
+          headers
+        else headers @ [ ("connection", "close") ]
+      in
       let w = start (H.Headers.of_list headers) in
       H.Body.Writer.write_string w body;
       H.Body.Writer.close w
     in
     match error with
     | `Bad_request -> refusal_page t ~status:400 ~meth ~target respond
-    | `Bad_gateway -> respond ([], "bad gateway\n")
-    | `Internal_server_error | `Exn _ -> respond ([], "internal server error\n")
+    | `Bad_gateway ->
+        let body = "bad gateway\n" in
+        respond
+          ( [ ("content-length", string_of_int (String.length body)) ],
+            if meth = Some "HEAD" then "" else body )
+    | `Internal_server_error | `Exn _ ->
+        let body = "internal server error\n" in
+        respond
+          ( [ ("content-length", string_of_int (String.length body)) ],
+            if meth = Some "HEAD" then "" else body )
   in
   let h1_config =
     {
@@ -1933,11 +1968,12 @@ let h2_codec t =
           (Some (H2.Method.to_string req.meth), Some req.target)
       | None -> (None, None)
     in
+    let handled r =
+      match r.q with Q2 q -> H2.Reqd.error_code q <> None | Q1 _ -> false
+    in
+    let mid_request = exists_active handled t in
     (let refuse status =
-       let handled r =
-         match r.q with Q2 q -> H2.Reqd.error_code q <> None | Q1 _ -> false
-       in
-       if not (exists_active handled t) then
+       if not mid_request then
          refused t (Refused_request { status; meth; target })
      in
      match error with
@@ -1960,7 +1996,21 @@ let h2_codec t =
     | _ -> (
         let respond (headers, body) =
           let w = start (h2_headers headers) in
-          if body <> "" then H2.Body.Writer.write_string w body;
+          if body <> "" then (
+            H2.Body.Writer.write_string w body;
+            let entry =
+              {
+                err_done = false;
+                err_overdue = false;
+                err_armed = false;
+                err_stop_deadline = ignore;
+              }
+            in
+            t.error_unsent <- entry :: t.error_unsent;
+            H2.Body.Writer.flush w (fun _ ->
+                entry.err_done <- true;
+                entry.err_stop_deadline ();
+                entry.err_stop_deadline <- ignore));
           H2.Body.Writer.close w
         in
         match error with
@@ -1968,9 +2018,10 @@ let h2_codec t =
         | `Request_header_fields_too_large ->
             refusal_page t ~status:431 ~meth ~target respond
         | `Internal_server_error | `Exn _ ->
+            let body = "internal server error\n" in
             respond
-              ([], if meth = Some "HEAD" then "" else "internal server error\n")
-        )
+              ( [ ("content-length", string_of_int (String.length body)) ],
+                if meth = Some "HEAD" then "" else body ))
   in
   (* When the server closes the connection, h2 fails the requests in progress,
      as bad ones if the client went over a limit. They have ended already, and
@@ -2664,9 +2715,38 @@ let check_unsent t ~start =
     t.unsent <- [];
     let l = List.filter check l in
     t.unsent <- List.rev_append t.unsent l);
+  if t.error_unsent <> [] then (
+    let check_err e =
+      if e.err_done then (
+        e.err_stop_deadline ();
+        e.err_stop_deadline <- ignore;
+        false)
+      else if e.err_overdue then (
+        e.err_done <- true;
+        e.err_stop_deadline ();
+        e.err_stop_deadline <- ignore;
+        gave_up := true;
+        refused t (Slow_client { during = `Response; meth = None; target = None });
+        if t.failure = None then t.failure <- Some `Timeout;
+        shutdown t;
+        false)
+      else (
+        if not e.err_armed then (
+          e.err_armed <- true;
+          e.err_stop_deadline <-
+            start (fun () ->
+                e.err_stop_deadline <- ignore;
+                e.err_overdue <- true;
+                wake_writer t));
+        true)
+    in
+    let l = t.error_unsent in
+    t.error_unsent <- [];
+    let l = List.filter check_err l in
+    t.error_unsent <- List.rev_append t.error_unsent l);
   !gave_up
 
-let has_unsent t = t.unsent <> []
+let has_unsent t = t.unsent <> [] || t.error_unsent <> []
 
 (* Nothing of a request has come, or of what follows the last one, and nothing
    waits to be written. *)
@@ -2778,7 +2858,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
     invalid_arg "Httpd.Connection.create: stream_window must be >= 65535";
   if connection_window < 65535 || connection_window > max_i32 then
     invalid_arg "Httpd.Connection.create: connection_window must be >= 65535";
-  if not tls_tracing then silence_tls ();
+  if tls <> None && not tls_tracing then silence_tls ();
   let t =
     {
       tls_tracing;
@@ -2829,6 +2909,7 @@ let create ?tls ?external_tls ?(protocols = [ `Http1; `Http2 ])
       unsettled = [];
       settled = false;
       unsent = [];
+      error_unsent = [];
       active_head = None;
       active_tail = None;
       active_count = 0;

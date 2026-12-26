@@ -4435,3 +4435,42 @@ let () =
       fetch ~label:"  " client "http://example.test/");
   Client.close client;
   Vrun.settle ()
+
+(* start_timeout = 0. is reported as Start_timeout even when queue_timeout = 0. *)
+let () =
+  print "== start_timeout 0 with queue_timeout 0";
+  Vrun.reset ();
+  let client =
+    Client.create ~tls:C.No_tls
+      ~config:
+        {
+          C.default_config with
+          max_connections = 1;
+          queue_timeout = 0.;
+          protocols = [ `Http1 ];
+          cleartext = C.Cleartext_anywhere;
+          proxy = C.No_proxy;
+        }
+      ()
+  in
+  Vrun.run (fun () ->
+      serve (fun _ _ reqd -> Vrun.after 5. (fun () -> respond reqd `OK "ok"));
+      let first = get client "http://example.test/" in
+      let* () = sleep 0.1 in
+      let* r =
+        Client.send client ~start_timeout:0. `GET "http://example.test/"
+      in
+      print "  second: %s"
+        (match r with
+        | Ok _ -> "ok"
+        | Error { reason = `Timeout { phase = _; limit = `Start_timeout }; _ }
+          ->
+            "Start_timeout"
+        | Error { reason = `Timeout { phase = _; limit = `Queue_timeout }; _ }
+          ->
+            "Queue_timeout"
+        | Error e -> C.error_to_string e);
+      Client.close client;
+      let* _ = first in
+      Vrun.return ());
+  Vrun.settle ()

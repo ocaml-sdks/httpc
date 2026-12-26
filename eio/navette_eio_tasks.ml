@@ -13,9 +13,13 @@ type host = {
   stop : unit -> unit;
 }
 
-type t = { sw : Eio.Switch.t; mutable host : host option }
+type t = {
+  sw : Eio.Switch.t;
+  mutable host : host option;
+  mutable ended : bool;
+}
 
-let create sw = { sw; host = None }
+let create sw = { sw; host = None; ended = false }
 
 let start t =
   let stopped, set_stopped = Eio.Promise.create () in
@@ -25,45 +29,69 @@ let start t =
   (* If the switch has finished, this calls the function and raises. *)
   let hook =
     Eio.Switch.on_release_cancellable t.sw (fun () ->
+        t.ended <- true;
         if !started then (
           stop ();
           Eio.Promise.await finished))
   in
   started := true;
   let run () =
-    (match
-       Eio.Switch.run (fun inner ->
-           host := Some { inner; count = 0; stop };
-           t.host <- !host;
-           Eio.Promise.await stopped)
-     with
-    | () -> ()
-    | exception e ->
-        let bt = Printexc.get_raw_backtrace () in
-        Eio.Switch.fail ~bt t.sw e);
-    if t.host == !host then t.host <- None;
-    Eio.Switch.remove_hook hook;
-    Eio.Promise.resolve set_finished ()
+    Fun.protect
+      ~finally:(fun () ->
+        if t.host == !host then t.host <- None;
+        Eio.Switch.remove_hook hook;
+        Eio.Promise.resolve set_finished ())
+      (fun () ->
+        match
+          Eio.Switch.run (fun inner ->
+              host := Some { inner; count = 0; stop };
+              t.host <- !host;
+              Eio.Promise.await stopped)
+        with
+        | () -> ()
+        | exception e ->
+            let bt = Printexc.get_raw_backtrace () in
+            try Eio.Switch.fail ~bt t.sw e with _ -> ())
   in
   (* [run] starts at once, up to its wait. *)
   Effect.perform
     (Eio.Private.Effects.Fork (Eio.Private.Fiber_context.make_root (), run));
   Option.get !host
 
-let fork t f =
-  let host = match t.host with Some h -> h | None -> start t in
-  let leave () =
-    host.count <- host.count - 1;
-    (* Nothing stays in the program's switch for a client that has no
-       connection. *)
-    if host.count = 0 then (
-      (match t.host with Some h when h == host -> t.host <- None | _ -> ());
-      host.stop ())
-  in
-  let started = ref false in
-  host.count <- host.count + 1;
-  Eio.Fiber.fork_daemon ~sw:host.inner (fun () ->
-      started := true;
-      Fun.protect ~finally:leave f;
-      `Stop_daemon);
-  if not !started then leave ()
+let try_fork t f =
+  if t.ended then false
+  else
+    let host =
+      match t.host with
+      | Some h -> Some h
+      | None -> (
+          try Some (start t)
+          with Invalid_argument _ ->
+            t.ended <- true;
+            None)
+    in
+    match host with
+    | None -> false
+    | Some host ->
+        let leave () =
+          host.count <- host.count - 1;
+          (* Nothing stays in the program's switch for a client that has no
+             connection. *)
+          if host.count = 0 then (
+            (match t.host with
+            | Some h when h == host -> t.host <- None
+            | _ -> ());
+            host.stop ())
+        in
+        let started = ref false in
+        host.count <- host.count + 1;
+        Eio.Fiber.fork_daemon ~sw:host.inner (fun () ->
+            started := true;
+            Fun.protect ~finally:leave f;
+            `Stop_daemon);
+        if not !started then (
+          leave ();
+          false)
+        else true
+
+let fork t f = ignore (try_fork t f : bool)

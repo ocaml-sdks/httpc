@@ -62,17 +62,23 @@ let in_thread_pool task =
          | exception e -> if t.running = 0 then raise e);
       Queue.push task t.tasks)
 
-let in_thread f =
+let in_thread_cancel ?cancelled f =
   let result, set_result = Eio.Promise.create () in
-  let cancelled = Atomic.make false in
+  let local_cancelled = Atomic.make false in
+  let is_cancelled () =
+    Atomic.get local_cancelled
+    || match cancelled with Some c -> Atomic.get c | None -> false
+  in
   in_thread_pool (fun () ->
-      if not (Atomic.get cancelled) then
+      if not (is_cancelled ()) then
         Eio.Promise.resolve set_result
           (match f () with v -> Ok v | exception e -> Error e));
   try Eio.Promise.await_exn result
   with Eio.Cancel.Cancelled _ as e ->
-    Atomic.set cancelled true;
+    Atomic.set local_cancelled true;
     raise e
+
+let in_thread f = in_thread_cancel f
 
 module Make_runner (T : TLS) = struct
   type 'a io = 'a
@@ -191,52 +197,56 @@ module Make_runner (T : TLS) = struct
         if not !stopped then (
           stopped := true;
           Option.iter (fun c -> Eio.Cancel.cancel c Exit) !context));
-    Navette_eio_tasks.fork tasks (fun () ->
-        try
-          Eio.Switch.run (fun sw ->
-              match
-                Eio.Cancel.sub (fun c ->
-                    context := Some c;
-                    Fun.protect
-                      ~finally:(fun () -> context := None)
-                      (fun () ->
-                        if !stopped then failwith "cancelled";
-                        Eio.Net.connect ~sw net addr))
-              with
-              | exception Eio.Cancel.Cancelled _ when !stopped ->
-                  Eio.Fiber.check ();
-                  Eio.Promise.resolve set_ready (Error (Failure "cancelled"))
-              | flow ->
-                  (* Requests are written whole: Nagle's algorithm would
-                      only hold back the next one, or an HTTP/2 frame,
-                      until the server acknowledges the last. *)
-                  (match Eio_unix.Resource.fd_opt flow with
-                  | Some fd -> (
-                      try
-                        Eio_unix.Fd.use_exn "TCP_NODELAY" fd (fun fd ->
-                            Unix.setsockopt fd Unix.TCP_NODELAY true)
-                      with Unix.Unix_error _ -> ())
-                  | None -> ());
-                  Eio.Promise.resolve set_ready (Ok flow);
-                  Fun.protect
-                    ~finally:(fun () ->
-                      if !in_last > 0 then
-                        Eio.Cancel.protect (fun () ->
-                            ignore
-                              (Eio.Time.with_timeout clock 1.5 (fun () ->
-                                   while !in_last > 0 do
-                                     Eio.Condition.await_no_mutex last_done
-                                   done;
-                                   Ok ())
-                                : (unit, [ `Timeout ]) result)))
-                    (fun () -> Eio.Promise.await released)
-              | exception (Eio.Cancel.Cancelled _ as e) -> raise e
-              | exception e -> Eio.Promise.resolve set_ready (Error e))
-        with
-        | Eio.Cancel.Cancelled _ as e ->
-            ignore (Eio.Promise.try_resolve set_ready (Error e) : bool);
-            raise e
-        | e -> ignore (Eio.Promise.try_resolve set_ready (Error e) : bool));
+    if
+      not
+        (Navette_eio_tasks.try_fork tasks (fun () ->
+             try
+               Eio.Switch.run (fun sw ->
+                   match
+                     Eio.Cancel.sub (fun c ->
+                         context := Some c;
+                         Fun.protect
+                           ~finally:(fun () -> context := None)
+                           (fun () ->
+                             if !stopped then failwith "cancelled";
+                             Eio.Net.connect ~sw net addr))
+                   with
+                   | exception Eio.Cancel.Cancelled _ when !stopped ->
+                       Eio.Fiber.check ();
+                       Eio.Promise.resolve set_ready
+                         (Error (Failure "cancelled"))
+                   | flow ->
+                       (* Requests are written whole: Nagle's algorithm would
+                          only hold back the next one, or an HTTP/2 frame,
+                          until the server acknowledges the last. *)
+                       (match Eio_unix.Resource.fd_opt flow with
+                       | Some fd -> (
+                           try
+                             Eio_unix.Fd.use_exn "TCP_NODELAY" fd (fun fd ->
+                                 Unix.setsockopt fd Unix.TCP_NODELAY true)
+                           with Unix.Unix_error _ -> ())
+                       | None -> ());
+                       Eio.Promise.resolve set_ready (Ok flow);
+                       Fun.protect
+                         ~finally:(fun () ->
+                           if !in_last > 0 then
+                             Eio.Cancel.protect (fun () ->
+                                 ignore
+                                   (Eio.Time.with_timeout clock 1.5 (fun () ->
+                                        while !in_last > 0 do
+                                          Eio.Condition.await_no_mutex last_done
+                                        done;
+                                        Ok ())
+                                     : (unit, [ `Timeout ]) result)))
+                         (fun () -> Eio.Promise.await released)
+                   | exception (Eio.Cancel.Cancelled _ as e) -> raise e
+                   | exception e -> Eio.Promise.resolve set_ready (Error e))
+             with
+             | Eio.Cancel.Cancelled _ as e ->
+                 ignore (Eio.Promise.try_resolve set_ready (Error e) : bool);
+                 raise e
+             | e -> ignore (Eio.Promise.try_resolve set_ready (Error e) : bool)))
+    then failwith "the client has ended";
     match Eio.Promise.await ready with
     | Ok flow -> (flow, release, in_last, last_done)
     | Error (Eio.Cancel.Cancelled _ as e) -> raise e
@@ -259,28 +269,59 @@ module Make_runner (T : TLS) = struct
     | `Unix _ -> None
 
   (* The host's addresses of one family. Eio's [getaddrinfo] asks for both
-     at once: [Unix.getaddrinfo], in a thread, asks for one. *)
-  let resolve ~host ~port family =
-    let family =
-      match family with `V6 -> Unix.PF_INET6 | `V4 -> Unix.PF_INET
-    in
-    let lookup () =
-      Unix.getaddrinfo host (string_of_int port)
-        [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
-    in
-    (* An address asks no server: it does not wait for a thread, which names
-       that get no answer may all hold. *)
-    (match Ipaddr.of_string host with
-      | Ok _ -> lookup ()
-      | Error _ -> in_thread lookup)
-    |> List.map (fun a -> Eio_unix.Net.sockaddr_of_unix_stream a.Unix.ai_addr)
-    |> List.filter (fun a -> not (Httpc.Happy_eyeballs.is_mapped ~host (ip a)))
+     at once: [Unix.getaddrinfo], in a thread, asks for one. An IP literal
+     builds the socket address directly without any syscall or thread. *)
+  let resolve ?cancelled ?waits ~host ~port family =
+    match Ipaddr.of_string host with
+    | Ok (Ipaddr.V4 v4) -> (
+        match family with
+        | `V4 ->
+            [ `Tcp (Eio.Net.Ipaddr.of_raw (Ipaddr.V4.to_octets v4), port) ]
+        | `V6 -> [])
+    | Ok (Ipaddr.V6 v6) -> (
+        match family with
+        | `V6 ->
+            [ `Tcp (Eio.Net.Ipaddr.of_raw (Ipaddr.V6.to_octets v6), port) ]
+        | `V4 -> [])
+    | Error _ ->
+        let family =
+          match family with `V6 -> Unix.PF_INET6 | `V4 -> Unix.PF_INET
+        in
+        let lookup () =
+          Unix.getaddrinfo host (string_of_int port)
+            [ Unix.AI_FAMILY family; Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
+        in
+        let run () = in_thread_cancel ?cancelled lookup in
+        let addrs =
+          match waits with
+          | None -> run ()
+          | Some waits -> (
+              match
+                Eio.Cancel.sub (fun c ->
+                    waits := c :: !waits;
+                    Fun.protect run ~finally:(fun () ->
+                        waits := List.filter (fun c' -> c' != c) !waits))
+              with
+              | v -> v
+              | exception Eio.Cancel.Cancelled _
+                when Option.fold ~none:false ~some:Atomic.get cancelled ->
+                  Eio.Fiber.check ();
+                  []
+              | exception e -> raise e)
+        in
+        addrs
+        |> List.map (fun a ->
+               Eio_unix.Net.sockaddr_of_unix_stream a.Unix.ai_addr)
+        |> List.filter (fun a ->
+               not (Httpc.Happy_eyeballs.is_mapped ~host (ip a)))
 
   (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
      until one connects (RFC 8305). *)
-  let connect_raw scope ~host ~port ~local_only =
+  let connect_raw ~cancelled ~waits scope ~host ~port ~local_only =
     match
-      Race.connect_host scope ~resolve:(resolve ~host ~port) ~ip ~local_only
+      Race.connect_host scope
+        ~resolve:(resolve ~cancelled ~waits ~host ~port)
+        ~ip ~local_only
         ~attempt:(connect_one scope)
         ~close:(fun (_, release, _, _) ->
           ignore (Eio.Promise.try_resolve release () : bool))
@@ -293,16 +334,29 @@ module Make_runner (T : TLS) = struct
      ends the attempts. A connection that comes all the same is given. *)
   let connect scope ~host ~port ~local_only ~on_cancel =
     let stopped = ref false and finished = ref false in
+    let dns_cancelled = Atomic.make false in
+    let dns_waits = ref [] in
+    let stop_dns () =
+      Atomic.set dns_cancelled true;
+      let ws = !dns_waits in
+      dns_waits := [];
+      List.iter (fun c -> Eio.Cancel.cancel c Exit) ws
+    in
     let stream, release, in_last, last_done =
       try
         Eio.Cancel.sub (fun ctx ->
             on_cancel (fun () ->
                 if not (!finished || !stopped) then (
                   stopped := true;
+                  stop_dns ();
                   Eio.Cancel.cancel ctx Exit));
             Fun.protect
-              ~finally:(fun () -> finished := true)
-              (fun () -> connect_raw scope ~host ~port ~local_only))
+              ~finally:(fun () ->
+                finished := true;
+                stop_dns ())
+              (fun () ->
+                connect_raw ~cancelled:dns_cancelled ~waits:dns_waits scope
+                  ~host ~port ~local_only))
       with Eio.Cancel.Cancelled _ as e when !stopped ->
         (* Cancelled from outside too: that cancellation goes on. *)
         Eio.Fiber.check ();
@@ -594,10 +648,14 @@ let system_tls () =
 let create ?tls ?certificate ?config ?on_error ?on_event ~sw ~net ~clock () =
   seed_rng ();
   let tls = match tls with Some t -> t | None -> system_tls () in
-  create ~tls ?certificate ?config ?on_error ?on_event
-    {
-      Runner.tasks = Navette_eio_tasks.create sw;
-      net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
-      clock :> float Eio.Time.clock_ty Eio.Resource.t;
-      tls = ();
-    }
+  let c =
+    create ~tls ?certificate ?config ?on_error ?on_event
+      {
+        Runner.tasks = Navette_eio_tasks.create sw;
+        net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
+        clock :> float Eio.Time.clock_ty Eio.Resource.t;
+        tls = ();
+      }
+  in
+  Eio.Switch.on_release sw (fun () -> close c);
+  c

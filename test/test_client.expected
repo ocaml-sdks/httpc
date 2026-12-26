@@ -1152,3 +1152,5 @@ connections opened: 1, open: 0, failures: 1, requests: 1
   on_error: Failure("on_event")
   200 ok (at 0s)
   on_error: Failure("on_event")
+== start_timeout 0 with queue_timeout 0
+  second: Start_timeout

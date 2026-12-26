@@ -86,6 +86,11 @@ module Serving : sig
   val counted : Httpd.Server.Context.t -> (unit -> 'a) -> 'a
   (** Runs a part of a handler, for a request with this context. *)
 
+  val enter : Httpd.Server.Context.t -> unit -> unit
+  (** Marks a handler part as running until the returned function is called. *)
+
+  val socket_key : Eio_unix.Fd.t Httpd.Server.Context.key
+
   val run :
     t ->
     context:Httpd.Server.Context.t ->

@@ -143,6 +143,7 @@ type t = {
   serving : Httpd_eio.Serving.t;
   clock : float Eio.Time.clock_ty Eio.Resource.t;
   ssl : Ssl.context option;
+  mutable alpn_protocols : Httpd.Server.protocol list;
   on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   on_refused : Unix.sockaddr option -> Httpd.Server.refusal -> unit;
   mutable stops : (int * (unit -> unit)) list;
@@ -162,7 +163,18 @@ let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
 
 let connections t = S.connections t.server
 let config t = S.config t.server
-let set_config t config = S.set_config t.server config
+let sync_alpn t =
+  match t.ssl with
+  | None -> ()
+  | Some ctx ->
+      let protocols = (config t).protocols in
+      if protocols <> t.alpn_protocols then (
+        t.alpn_protocols <- protocols;
+        Ssl.set_context_alpn_select_callback ctx (select_alpn protocols))
+
+let set_config t config =
+  S.set_config t.server config;
+  sync_alpn t
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
@@ -230,18 +242,44 @@ let register_stop t stop =
   t.stops <- (id, stop) :: t.stops;
   fun () -> t.stops <- List.filter (fun (id', _) -> id' <> id) t.stops
 
-let socket_key : Eio_unix.Fd.t Httpd.Server.Context.key =
-  Httpd.Server.Context.key ()
+let socket (req : request) =
+  Httpd.Server.Context.find Httpd_eio.Serving.socket_key req.context
 
-let socket (req : request) = Httpd.Server.Context.find socket_key req.context
-let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
+let context_of fd =
+  Httpd.Server.Context.(add Httpd_eio.Serving.socket_key fd empty)
+
+let no_trailers = (S.response 200 Empty).trailers
 
 let counted (handler : handler) (req : request) =
   let counted f = Httpd_eio.Serving.counted req.context f in
-  let resp = counted (fun () -> handler req) in
-  match resp.body with
-  | Upgrade f -> { resp with body = Upgrade (fun u -> counted (fun () -> f u)) }
-  | Empty | String _ | Stream _ -> resp
+  let resp, leave_stream =
+    counted (fun () ->
+        let resp = handler req in
+        let leave =
+          match resp.body with
+          | Stream _ -> Some (Httpd_eio.Serving.enter req.context)
+          | Empty | String _ | Upgrade _ -> None
+        in
+        (resp, leave))
+  in
+  let trailers =
+    if resp.trailers == no_trailers then resp.trailers
+    else fun () -> counted resp.trailers
+  in
+  let body =
+    match (resp.body, leave_stream) with
+    | Stream ({ next; release; _ } as s), Some leave ->
+        Stream
+          {
+            s with
+            next = (fun () -> counted next);
+            release =
+              (fun () -> Fun.protect ~finally:leave (fun () -> counted release));
+          }
+    | Upgrade f, _ -> Upgrade (fun u -> counted (fun () -> f u))
+    | (Empty | String _ | Stream _), _ -> resp.body
+  in
+  { resp with body; trailers }
 
 let create ?context ?tls ?(config = Httpd.Server.default_config)
     ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?refusal_page
@@ -264,6 +302,7 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
     serving;
     clock;
     ssl = context;
+    alpn_protocols = (S.config server).protocols;
     on_error;
     on_refused;
     stops = [];
@@ -385,7 +424,10 @@ module Secured = struct
       | exception Ssl.Connection_error Ssl.Error_want_write when cmd = `Send ->
           (* Not [Ssl.file_descr_of_socket]'s, which is no descriptor on
              Windows. *)
-          Eio_unix.Fd.use_exn "close_notify" t.fd Eio_unix.await_writable;
+          (try Eio_unix.Fd.use_exn "close_notify" t.fd Eio_unix.await_writable
+           with e ->
+             t.fatal <- true;
+             raise e);
           shutdown t cmd
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception e ->
@@ -436,6 +478,7 @@ let serve_openssl ?next ?peer ~context t ctx socket =
             else
               let run_accept () =
                 drain_errors ();
+                sync_alpn t;
                 let c = Eio_ssl.Context.create ~ctx stream in
                 let ssl = Eio_ssl.Context.ssl_socket c in
                 let flow = patiently (fun () -> Eio_ssl.accept c) in

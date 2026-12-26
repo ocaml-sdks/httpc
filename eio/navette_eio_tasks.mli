@@ -11,5 +11,8 @@ val create : Eio.Switch.t -> t
 
 val fork : t -> (unit -> unit) -> unit
 (** Runs a function in a new fibre. It does nothing if the switch is being
-    released.
-    Raises [Invalid_argument] if the switch has finished. *)
+    released or has finished. *)
+
+val try_fork : t -> (unit -> unit) -> bool
+(** Like {!fork}, returning [true] if the fibre was started and [false] if the
+    switch is being released or has finished. *)

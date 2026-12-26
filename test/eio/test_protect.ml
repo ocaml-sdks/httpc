@@ -153,7 +153,11 @@ let () =
             answer)
       in
       said "request" (Eio.Promise.await_exn answer);
-      said "after" (get (Option.get !kept) "/"))
+      said "after" (get (Option.get !kept) "/");
+      (* Idle client with zero open connections when its switch ends still
+         fails cleanly with Client_closed rather than raising Switch finished. *)
+      let idle_client = Eio.Switch.run (fun sw -> client sw) in
+      said "idle client after switch" (get idle_client "/"))
     [ ("HTTP/1.1", [ `Http1 ]); ("HTTP/2", [ `Http2_cleartext ]) ];
 
   List.iter

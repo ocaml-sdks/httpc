@@ -409,3 +409,4 @@ date retry-after inf=false
 sse standalone retry events=0 retry=2500
 multipart ctl header rejected=true
 multipart ctl name kept=true
+multipart boundary crlf rejected: val=true name=true

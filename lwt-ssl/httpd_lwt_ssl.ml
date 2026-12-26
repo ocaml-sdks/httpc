@@ -146,6 +146,7 @@ module Io = S.Io
 type t = {
   server : S.t;
   ssl : Ssl.context option;
+  mutable alpn_protocols : Httpd.Server.protocol list;
   on_error : request option -> exn -> Printexc.raw_backtrace -> unit;
   on_refused : Unix.sockaddr option -> Httpd.Server.refusal -> unit;
   mutable stops : (int * (unit -> unit)) list;
@@ -165,7 +166,18 @@ let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
 
 let connections t = S.connections t.server
 let config t = S.config t.server
-let set_config t config = S.set_config t.server config
+let sync_alpn t =
+  match t.ssl with
+  | None -> ()
+  | Some ctx ->
+      let protocols = (config t).protocols in
+      if protocols <> t.alpn_protocols then (
+        t.alpn_protocols <- protocols;
+        Ssl.set_context_alpn_select_callback ctx (select_alpn protocols))
+
+let set_config t config =
+  S.set_config t.server config;
+  sync_alpn t
 
 let report t e =
   try t.on_error None e (Printexc.get_raw_backtrace ()) with _ -> ()
@@ -247,11 +259,11 @@ let close_fd fd =
   Lwt.async (fun () ->
       Lwt.catch (fun () -> Lwt_unix.close fd) (fun _ -> Lwt.return ()))
 
-let socket_key : Lwt_unix.file_descr Httpd.Server.Context.key =
-  Httpd.Server.Context.key ()
+let socket (req : request) =
+  Httpd.Server.Context.find Httpd_lwt.Runner.socket_key req.context
 
-let socket (req : request) = Httpd.Server.Context.find socket_key req.context
-let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
+let context_of fd =
+  Httpd.Server.Context.(add Httpd_lwt.Runner.socket_key fd empty)
 
 let create ?context ?tls ?(config = Httpd.Server.default_config)
     ?(on_error = default_on_error) ?(on_refused = fun _ _ -> ()) ?refusal_page
@@ -267,6 +279,7 @@ let create ?context ?tls ?(config = Httpd.Server.default_config)
   {
     server;
     ssl = context;
+    alpn_protocols = (S.config server).protocols;
     on_error;
     on_refused;
     stops = [];
@@ -454,9 +467,9 @@ let serve_openssl ?next ?peer t ctx fd =
               Lwt.catch
                 (fun () ->
                   set_nonblocking fd;
+                  sync_alpn t;
                   let u = Lwt_ssl.embed_uninitialized_socket fd ctx in
                   let ssl = Lwt_ssl.ssl_socket_of_uninitialized_socket u in
-                  drain_errors ();
                   (* Not [Ssl.Runtime_lock.accept]: up to ocaml-ssl 0.8.1, it keeps
                      the runtime lock, which the function that chooses the
                      protocol then waits for, for ever. *)
@@ -465,7 +478,8 @@ let serve_openssl ?next ?peer t ctx fd =
                       !stopped || t.closed || t.draining
                       || Lwt_unix.state fd = Lwt_unix.Closed
                     then Lwt.return None
-                    else
+                    else (
+                      drain_errors ();
                       match Ssl.accept ssl with
                       | () -> Lwt.return (Some ssl)
                       | exception Ssl.Accept_error Ssl.Error_want_read ->
@@ -480,7 +494,7 @@ let serve_openssl ?next ?peer t ctx fd =
                           let reason = handshake_failure_sync () in
                           if not !stopped then
                             Option.iter (refused t ~peer) reason;
-                          Lwt.return None
+                          Lwt.return None)
                   in
                   accept_loop ())
                 (function

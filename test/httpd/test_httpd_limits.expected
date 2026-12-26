@@ -143,7 +143,7 @@ reset: false, "HTTP/1.1 413 Payload Too Large\r\ncontent-length: 9\r\n\r\ntoo la
 the end of the output: true
 after the client's end, connections: 0
 == a response before the end of the request, a bad request
-reset: false, "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n", connections: 1
+reset: false, "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nbad request\n", connections: 1
 the end of the output: true
 after the client's end, connections: 0
 == a client that never ends, silent
@@ -231,7 +231,7 @@ handler: the whole body, ""
 "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nokHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"
 connections: 1
 == two empty lines
-"HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+"HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nbad request\n"
 connections: 1
 == a handler cancelled
 on_error: Dune__exe__Vrun.Cancelled

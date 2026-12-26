@@ -9,12 +9,12 @@
   RFC 9112 §3.2: HTTP/1.1 request without Host MUST get 400
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == HTTP/1.1 duplicate Host
   RFC 9112 §3.2: HTTP/1.1 request with duplicate Host MUST get 400
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == HTTP/1.0 without Host closes by default
   RFC 9112 §3.2: HTTP/1.0 without Host is valid and closes
   CONFORMS
@@ -41,22 +41,22 @@
   RFC 9112 §3: bare LF in request line MUST be rejected
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == CTL in request target
   RFC 9112 §3: control character in request line MUST be rejected
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == NUL in request target
   RFC 9112 §3: NUL in request target MUST be rejected
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == double space in request line
   RFC 9112 §3: extra space in request line MUST be rejected
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == OPTIONS * request
   RFC 9112 §3.2.4: OPTIONS * asterisk-form target
   CONFORMS
@@ -75,57 +75,57 @@
   RFC 9112 §2.3: invalid HTTP version syntax MUST get 400
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == HTTP/2.0 in a request line
   RFC 9112 §2.3: a major version other than 1: 505
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 505 HTTP Version Not Supported [connection=close] body="HTTP version not supported\n"
+  server: HTTP/1.1 505 HTTP Version Not Supported [cl=27, connection=close] body="HTTP version not supported\n"
 == HTTP/0.9 in a request line
   RFC 9112 §2.3: a major version other than 1: 505
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 505 HTTP Version Not Supported [connection=close] body="HTTP version not supported\n"
+  server: HTTP/1.1 505 HTTP Version Not Supported [cl=27, connection=close] body="HTTP version not supported\n"
 == a method that is not a token
   RFC 9110 §9.1: a method is a token
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == a relative target
   RFC 9112 §3.2: a target in none of the four forms
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == an authority, for GET
   RFC 9112 §3.2.3: the authority form is CONNECT's
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == *, for GET
   RFC 9112 §3.2.4: the asterisk form is OPTIONS's
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == CONNECT to a path
   RFC 9112 §3.2.3: CONNECT's target is an authority
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == DEL in a target
   RFC 3986 §2: no byte outside visible ASCII in a target
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == a byte over 0x7F in a target
   RFC 3986 §2: no byte outside visible ASCII in a target
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == a fragment in a target
   RFC 9112 §3.2.1: no fragment in a target
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == absolute-form target, another host
   RFC 9112 §3.2.2: the target's host wins over Host
   CONFORMS
@@ -151,42 +151,42 @@
   RFC 9110 §4.2.4: no user in an http URI
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == absolute-form target of another scheme
   RFC 9112 §3.2.2: an http or https URI
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == a user in Host
   RFC 9112 §3.2: Host is uri-host [:port]
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == a path in Host
   RFC 9112 §3.2: Host is uri-host [:port]
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == a port alone in Host
   RFC 9110 §4.2.1: the host is not empty
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == a port too large
   RFC 9112 §3.2: Host is uri-host [:port]
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == a port not a number
   RFC 9112 §3.2: Host is uri-host [:port]
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == brackets without an address
   RFC 3986 §3.2.2: an IPv6 address in brackets
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == an IPv6 address and a port
   RFC 3986 §3.2.2: an IPv6 address in brackets
   CONFORMS
@@ -198,37 +198,37 @@
   RFC 9112 §3.2.2: an http or https URI
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == space before colon in header name
   RFC 9112 §5.1: whitespace between field name and colon MUST get 400
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == obs-fold in request header
   RFC 9112 §5.2: obs-fold in request MUST be rejected with 400
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == bare LF in header value
   RFC 9112 §5.5: bare LF in header value MUST be rejected
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == bare CR in header value
   RFC 9112 §5.5: bare CR in header value MUST be rejected
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == NUL in header value
   RFC 9112 §5.5: NUL in header value MUST be rejected
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == control character in header value
   RFC 9110 §5.5: no control character in a value
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [connection=close] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == tab and UTF-8 in header value
   RFC 9110 §5.5: a tab and bytes from 0x80 are allowed
   CONFORMS
@@ -240,7 +240,7 @@
   RFC 9112 §5: empty header name MUST be rejected
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == Transfer-Encoding and Content-Length together
   RFC 9112 §6.1: Transfer-Encoding and Content-Length together MUST be rejected, or TE wins and the connection closes after the response
   CONFORMS
@@ -250,7 +250,7 @@
   RFC 9112 §6.3: conflicting Content-Length headers MUST get 400 and close
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == identical duplicate Content-Length headers
   RFC 9112 §6.3: identical Content-Length headers may be accepted or rejected
   CHOICE: httpun accepts identical Content-Length values
@@ -262,22 +262,22 @@
   RFC 9112 §6.3: Content-Length with sign (+3) MUST get 400
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == negative Content-Length
   RFC 9112 §6.3: negative Content-Length MUST get 400
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == hex Content-Length
   RFC 9112 §6.3: non-decimal Content-Length MUST get 400
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == Transfer-Encoding gzip without chunked
   RFC 9112 §6.3: request Transfer-Encoding not ending in chunked MUST get 400 and close
   CONFORMS
   handler: (not called)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == Transfer-Encoding gzip, chunked
   RFC 9112 §6.3: Transfer-Encoding gzip, chunked is valid
   CONFORMS
@@ -296,12 +296,12 @@
   RFC 9112 §7.1: malformed chunk size MUST be rejected
   CONFORMS
   handler: POST /badchunk host=example.test err(malformed HTTP/1.1 request)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == chunk missing trailing CRLF
   RFC 9112 §7.1: chunk missing trailing CRLF MUST be rejected
   CONFORMS
   handler: POST /badchunk2 host=example.test err(malformed HTTP/1.1 request)
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == truncated Content-Length body at EOF
   RFC 9112 §6.3: truncated Content-Length body at EOF ends body with error
   CONFORMS
@@ -326,7 +326,7 @@
   CONFORMS
   handler: GET /good host=example.test ok(0:"")
   server: HTTP/1.1 200 OK [cl=8] body="ok:/good"
-  server: HTTP/1.1 400 Bad Request [cl=12] body="bad request\n"
+  server: HTTP/1.1 400 Bad Request [cl=12, connection=close] body="bad request\n"
 == early response with unread Content-Length body
   RFC 9112 §9.6: early response with unread Content-Length body keeps framing intact
   CONFORMS

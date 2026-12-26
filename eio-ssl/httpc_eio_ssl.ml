@@ -246,7 +246,10 @@ module Checked = struct
       | exception Ssl.Connection_error Ssl.Error_want_write when cmd = `Send ->
           (* Not [Ssl.file_descr_of_socket]'s, which is no descriptor on
              Windows. *)
-          Eio_unix.Fd.use_exn "close_notify" t.fd Eio_unix.await_writable;
+          (try Eio_unix.Fd.use_exn "close_notify" t.fd Eio_unix.await_writable
+           with e ->
+             t.fatal <- true;
+             raise e);
           shutdown t cmd
       | exception (Eio.Cancel.Cancelled _ as e) -> raise e
       | exception e ->
@@ -318,10 +321,14 @@ let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?on_error
   (match tls with
   | Ocaml_tls _ | Ocaml_tls_deferred _ -> Httpc_eio.seed_rng ()
   | _ -> ());
-  create ~tls ?certificate ?config ?on_error ?on_event
-    {
-      Runner.tasks = Navette_eio_tasks.create sw;
-      net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
-      clock :> float Eio.Time.clock_ty Eio.Resource.t;
-      tls = { ctx = make_context ~tls ~certificate ctx };
-    }
+  let c =
+    create ~tls ?certificate ?config ?on_error ?on_event
+      {
+        Runner.tasks = Navette_eio_tasks.create sw;
+        net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
+        clock :> float Eio.Time.clock_ty Eio.Resource.t;
+        tls = { ctx = make_context ~tls ~certificate ctx };
+      }
+  in
+  Eio.Switch.on_release sw (fun () -> close c);
+  c

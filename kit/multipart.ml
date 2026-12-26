@@ -339,6 +339,19 @@ let is_part_value name value =
     not (String.exists (fun c -> c = '\r' || c = '\n') value)
   else Headers.is_value value
 
+let trim_ows s =
+  let len = String.length s in
+  let rec left i =
+    if i < len && (s.[i] = ' ' || s.[i] = '\t') then left (i + 1) else i
+  in
+  let rec right j =
+    if j > 0 && (s.[j - 1] = ' ' || s.[j - 1] = '\t') then right (j - 1)
+    else j
+  in
+  let i = left 0 in
+  let j = right len in
+  if i >= j then "" else String.sub s i (j - i)
+
 let parse_part_headers raw =
   let lines =
     let rec split acc i =
@@ -358,9 +371,9 @@ let parse_part_headers raw =
         match String.index_opt line ':' with
         | None -> Error "malformed multipart header line"
         | Some colon ->
-            let name = String.trim (String.sub line 0 colon) in
+            let name = String.sub line 0 colon in
             let value =
-              String.trim
+              trim_ows
                 (String.sub line (colon + 1) (String.length line - colon - 1))
             in
             if not (Headers.is_name name) then

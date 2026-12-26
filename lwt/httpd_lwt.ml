@@ -131,6 +131,9 @@ module Runner = struct
         maybe_close_fd s;
         Lwt.return ())
 
+  let socket_key : Lwt_unix.file_descr Httpd.Server.Context.key =
+    Httpd.Server.Context.key ()
+
   let of_fd ?flow fd =
     (try Lwt_unix.set_blocking fd false with Unix.Unix_error _ -> ());
     (try Lwt_unix.setsockopt fd Unix.TCP_NODELAY true
@@ -426,11 +429,10 @@ let seed_rng =
       | _ -> ()
       | exception _ -> Mirage_crypto_rng_unix.use_default ())
 
-let socket_key : Lwt_unix.file_descr Httpd.Server.Context.key =
-  Httpd.Server.Context.key ()
+let socket (req : request) =
+  Httpd.Server.Context.find Runner.socket_key req.context
 
-let socket (req : request) = Httpd.Server.Context.find socket_key req.context
-let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
+let context_of fd = Httpd.Server.Context.(add Runner.socket_key fd empty)
 
 let create ?tls ?config ?(on_error = default_on_error) ?on_refused ?refusal_page
     ?current_config ?on_connection ?on_response ?pool handler =

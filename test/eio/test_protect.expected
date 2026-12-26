@@ -36,6 +36,7 @@ ended
 == a request made from outside the switch, which ends
 request: read: the client has ended
 after: the client is closed (the request was not sent)
+idle client after switch: the client is closed (the request was not sent)
 === the client, HTTP/2
 == a protected request goes on
 request: 200 late
@@ -74,6 +75,7 @@ ended
 == a request made from outside the switch, which ends
 request: read: the client has ended
 after: the client is closed (the request was not sent)
+idle client after switch: the client is closed (the request was not sent)
 === the server, HTTP/1.1
 == a protected handler reads its request
 idle: 200 read

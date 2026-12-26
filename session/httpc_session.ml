@@ -546,15 +546,14 @@ module Make (C : Httpc.Client.S) = struct
       | Some total, Some headers when total < headers -> `Total_timeout
       | _ -> `Headers_timeout
     in
-    let remaining_budget () =
-      match effective_budget with
+    let remaining_at now = function
       | None -> None
-      | Some d -> Some (Float.max 0. (d -. (C.Io.now () -. start_mono)))
+      | Some d -> Some (Float.max 0. (d -. (now -. start_mono)))
     in
-    let remaining_total () =
-      match total_timeout with
-      | None -> None
-      | Some d -> Some (Float.max 0. (d -. (C.Io.now () -. start_mono)))
+    let remaining_budget () = remaining_at (C.Io.now ()) effective_budget in
+    let remaining_pair () =
+      let now = C.Io.now () in
+      (remaining_at now effective_budget, remaining_at now total_timeout)
     in
     match resolve_url t target with
     | Error _ ->
@@ -615,7 +614,7 @@ module Make (C : Httpc.Client.S) = struct
           ( initial_url,
             initial_headers,
             initial_body,
-            remaining_total,
+            remaining_pair,
             remaining_budget,
             limit )
 
@@ -930,7 +929,7 @@ module Make (C : Httpc.Client.S) = struct
         ( initial_url,
           initial_headers,
           initial_body,
-          remaining_total,
+          remaining_pair,
           remaining_budget,
           limit ) ->
         let rec step ~sent ~via ~redirects_left ~attempt ~meth ~url ~headers
@@ -942,7 +941,8 @@ module Make (C : Httpc.Client.S) = struct
                 prepare_attempt t ~initial_url ~via ~attempt ~meth ~url ~headers
                   ~body ~conditional ~remaining_budget
               in
-              match (result, remaining_budget ()) with
+              let headers_timeout, total_timeout = remaining_pair () in
+              match (result, headers_timeout) with
               | `Timeout, _ -> return (timeout_error ~limit ~sent)
               | _, Some d when d <= 0. -> return (timeout_error ~limit ~sent)
               | `Ok (pre, prepared, described), headers_timeout -> (
@@ -951,7 +951,6 @@ module Make (C : Httpc.Client.S) = struct
                     | Some b -> b
                     | None -> Method.is_idempotent prepared.meth
                   in
-                  let total_timeout = remaining_total () in
                   let* outcome =
                     exchange ~headers_timeout ~total_timeout
                       ~idempotent:eff_idem ~headers:prepared.headers

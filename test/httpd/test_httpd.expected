@@ -744,17 +744,17 @@ TLS, no protocol in common
 connect
 == refusal_page
 no host
-  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 27\r\n\r\nown 400, peer true, GET, /a"
+  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 27\r\nconnection: close\r\n\r\nown 400, peer true, GET, /a"
 HEAD
-  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 0\r\n\r\n"
+  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 28\r\nconnection: close\r\n\r\n"
 not HTTP
-  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 30\r\n\r\nown 400, peer true, none, none"
+  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 30\r\nconnection: close\r\n\r\nown 400, peer true, none, none"
 an unknown expectation
   "HTTP/1.1 417 Expectation Failed\r\nX-Own: yes\r\ncontent-length: 28\r\nconnection: close\r\n\r\nown 417, peer true, POST, /a"
 a bad chunk
-  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 28\r\n\r\nown 400, peer true, POST, /a"
+  "HTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 28\r\nconnection: close\r\n\r\nown 400, peer true, POST, /a"
 after a good one
-  "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\ngoodHTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 27\r\n\r\nown 400, peer true, GET, /b"
+  "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\ngoodHTTP/1.1 400 Bad Request\r\nX-Own: yes\r\ncontent-length: 27\r\nconnection: close\r\n\r\nown 400, peer true, GET, /b"
 headers too large
   "HTTP/1.1 431 Request Header Fields Too Large\r\nX-Own: yes\r\ncontent-length: 27\r\nconnection: close\r\n\r\nown 431, peer true, GET, /a"
 HTTP/2, a bad host
@@ -773,7 +773,7 @@ late pages
   HTTP/2, no method: the same: true, true; waited: true
 too late
   on_error, no request: Failure("Httpd: refusal_page took longer than header_timeout")
-  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nbad request\n"
 too late, an expectation
   on_error, no request: Failure("Httpd: refusal_page took longer than header_timeout")
   "HTTP/1.1 417 Expectation Failed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
@@ -782,13 +782,13 @@ a stream reset: not the program's
 beside a good request: own 400, peer true, GET, /; the other: true
 a header that is not valid
   on_error, no request: Invalid_argument("Httpd: invalid header value for X-A")
-  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nbad request\n"
 an exception
   on_error, no request: Failure("oops")
-  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nbad request\n"
 a late exception
   on_error, no request: Failure("oops, later")
-  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\n\r\nbad request\n"
+  "HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nbad request\n"
 connections: 0
 HTTP/1.1, drained: own 400, peer true, GET, /a, after 7.0 s
 HTTP/1.1, closed: not the program's, after 1.5 s

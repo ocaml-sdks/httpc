@@ -16,7 +16,7 @@
   RFC 9113 §8.3.1: missing :method pseudo-header MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -26,7 +26,7 @@
   RFC 9113 §8.3.1: missing :path pseudo-header MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -36,7 +36,7 @@
   RFC 9113 §8.3.1: missing :scheme pseudo-header MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -46,7 +46,7 @@
   RFC 9113 §8.3: duplicate :method pseudo-header MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -56,7 +56,7 @@
   RFC 9113 §8.3: unknown pseudo-header MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -66,7 +66,7 @@
   RFC 9113 §8.3: response :status in request MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -76,7 +76,7 @@
   RFC 9113 §8.3: pseudo-header after regular header MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -86,7 +86,7 @@
   RFC 9113 §8.2.1: uppercase header field name MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -96,7 +96,7 @@
   RFC 9113 §8.2.2: connection-specific header (Connection) MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -106,7 +106,7 @@
   RFC 9113 §8.2.2: Transfer-Encoding header MUST be malformed in HTTP/2
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -116,7 +116,7 @@
   RFC 9113 §8.2.2: TE header other than 'trailers' MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -143,7 +143,7 @@
   handler: POST / err(malformed HTTP/2 request)
   handler: GET /next ok(0:"")
   server: WINDOW_UPDATE(s=0 +5)
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -155,7 +155,7 @@
   handler: POST / err(malformed HTTP/2 request)
   handler: GET /next ok(0:"")
   server: WINDOW_UPDATE(s=0 +2)
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -165,7 +165,7 @@
   RFC 9113 §8.1.1: non-decimal Content-Length MUST be malformed
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -194,14 +194,14 @@
   CONFORMS
   handler: POST / err(malformed HTTP/2 request)
   server: GOAWAY(last=1 PROTOCOL_ERROR)
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
 == pseudo-header in request trailers
   RFC 9113 §8.1: pseudo-header in request trailers MUST be malformed
   CONFORMS
   handler: POST / err(malformed HTTP/2 request)
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
   server: DATA(s=1 END_STREAM "")
   server: RST_STREAM(s=1 PROTOCOL_ERROR)
@@ -222,7 +222,7 @@
   CONFORMS
   handler: POST / (held)
   server: GOAWAY(last=3 PROTOCOL_ERROR)
-  server: HEADERS(s=3 [:status=400])
+  server: HEADERS(s=3 [content-length=12, :status=400])
   server: DATA(s=3 "bad request\n")
 == DATA on idle stream 1
   RFC 9113 §5.1: DATA on idle stream MUST be connection PROTOCOL_ERROR
@@ -283,7 +283,7 @@
   CONFORMS
   handler: POST / err(malformed HTTP/2 request)
   server: GOAWAY(last=1 FRAME_SIZE_ERROR)
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
 == WINDOW_UPDATE 0 on connection
   RFC 9113 §6.9: WINDOW_UPDATE with increment 0 MUST be PROTOCOL_ERROR
@@ -316,7 +316,7 @@
   CONFORMS
   handler: POST / err(malformed HTTP/2 request)
   server: GOAWAY(last=1 PROTOCOL_ERROR)
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 "bad request\n")
 == exceeding MAX_CONCURRENT_STREAMS=1
   RFC 9113 §5.1.2: exceeding MAX_CONCURRENT_STREAMS MUST reset excess stream
@@ -368,7 +368,7 @@
   RFC 9110 §9.1: a token
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -376,7 +376,7 @@
   RFC 9110 §9.1: a token
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -384,7 +384,7 @@
   RFC 9110 §9.1: a token
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -392,7 +392,7 @@
   RFC 9113 §8.3.1: origin-form or *
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -400,7 +400,7 @@
   RFC 9113 §8.3.1: origin-form or *
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -408,7 +408,7 @@
   RFC 3986 §2: visible ASCII
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -416,7 +416,7 @@
   RFC 9113 §8.3.1: no fragment
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -424,7 +424,7 @@
   RFC 3986 §2: visible ASCII
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -432,7 +432,7 @@
   RFC 9113 §8.3.1: * is OPTIONS's
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -449,7 +449,7 @@
   RFC 9113 §8.3.1: no userinfo
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -457,7 +457,7 @@
   RFC 9113 §8.3.1: an authority
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -465,7 +465,7 @@
   RFC 9112 §3.2: uri-host [:port]
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -473,7 +473,7 @@
   RFC 3986 §3.2.3: a port
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -490,7 +490,7 @@
   RFC 9110 §5.5: none in a value
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")
@@ -507,7 +507,7 @@
   RFC 9113 §8.5: host and port
   CONFORMS
   handler: GET /next ok(0:"")
-  server: HEADERS(s=1 [:status=400])
+  server: HEADERS(s=1 [content-length=12, :status=400])
   server: DATA(s=1 END_STREAM "bad request\n")
   server: HEADERS(s=9 [content-length=8, :status=200])
   server: DATA(s=9 END_STREAM "ok:/next")

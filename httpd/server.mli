@@ -1191,7 +1191,8 @@ module Make (R : RUNNER) : sig
         it is not called when
         the server closes the connection without a response, nor for the 500 of
         a handler that fails: for that one, catch the exceptions in the handler.
-        [on_refused] is for the logs, and is called too.
+        [on_refused] is for the logs, and is called too unless the request had
+        already reached the handler.
       - [current_config] is called for each connection, before [on_connection].
         If it gives another record than the server's, the server takes it, as
         with {!S.set_config}. So a program that reloads its settings has

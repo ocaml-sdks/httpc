@@ -2584,9 +2584,10 @@ module Make (R : RUNNER) = struct
 
     (* A wait for bytes ended: by [total_timeout] or by [read_timeout]. A
        timer may come a little early, by rounding. *)
-    let wait_timeout b =
-      timeout b
-        (if deadline_remaining b <= 1e-6 then `Total_timeout else `Read_timeout)
+    let wait_timeout_limit b =
+      if (not (Float.is_finite b.read_timeout)) || deadline_remaining b <= 1e-6
+      then `Total_timeout
+      else `Read_timeout
 
     let trigger_timeout b limit =
       if (not b.ended) && b.error = None then (
@@ -2669,20 +2670,27 @@ module Make (R : RUNNER) = struct
                         settle (Ok None));
                 (* The time without a byte, while the caller waits, or until
                    the overall transfer deadline. *)
-                let wait_for =
-                  Float.min b.read_timeout (Float.max 0. (deadline_remaining b))
+                let started = R.now () in
+                let rec arm_timer d =
+                  if (not !settled) && Float.is_finite d then
+                    cancel_timer :=
+                      b.timer d (fun () ->
+                          if not !settled then
+                            let remaining =
+                              effective_wait b ~last_progress:started
+                            in
+                            if remaining > 1e-6 then arm_timer remaining
+                            else (
+                              settled := true;
+                              b.on_body_timeout <- None;
+                              let limit = wait_timeout_limit b in
+                              let e = timeout b limit in
+                              if limit = `Read_timeout then b.stalled ();
+                              abort b;
+                              b.error <- Some e;
+                              k (Error e)))
                 in
-                if (not !settled) && Float.is_finite wait_for then
-                  cancel_timer :=
-                    b.timer wait_for (fun () ->
-                        if not !settled then (
-                          settled := true;
-                          b.on_body_timeout <- None;
-                          let e = wait_timeout b in
-                          if deadline_remaining b > 0. then b.stalled ();
-                          abort b;
-                          b.error <- Some e;
-                          k (Error e)));
+                arm_timer (effective_wait b ~last_progress:started);
                 fun () ->
                   settled := true;
                   b.on_body_timeout <- None;
@@ -2810,8 +2818,9 @@ module Make (R : RUNNER) = struct
                             else (
                               settled := true;
                               b.on_body_timeout <- None;
-                              let e = wait_timeout b in
-                              if deadline_remaining b > 0. then b.stalled ();
+                              let limit = wait_timeout_limit b in
+                              let e = timeout b limit in
+                              if limit = `Read_timeout then b.stalled ();
                               abort b;
                               b.error <- Some e;
                               k (`Error e)))
@@ -2974,8 +2983,9 @@ module Make (R : RUNNER) = struct
                             else (
                               settled := true;
                               b.on_body_timeout <- None;
-                              let e = wait_timeout b in
-                              if deadline_remaining b > 0. then b.stalled ();
+                              let limit = wait_timeout_limit b in
+                              let e = timeout b limit in
+                              if limit = `Read_timeout then b.stalled ();
                               abort b;
                               b.error <- Some e;
                               k (Error e)))
@@ -3719,7 +3729,7 @@ module Make (R : RUNNER) = struct
         ~gzip ~upgrade ~release ~queue_left ~idempotent ~unused_only:false req
     in
     match r with
-    | Error e when send_again ~idempotent req e -> (
+    | Error e when (not t.closing) && send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
           attempt t ?attempt_timeout ~response_timeout ~read_timeout ~deadlines
@@ -3736,6 +3746,9 @@ module Make (R : RUNNER) = struct
   and attempt ?(check_down = true) t ?attempt_timeout ~response_timeout
       ~read_timeout ~deadlines ~gzip ~upgrade ~release ~queue_left ~idempotent
       ~unused_only (req : request) =
+    if t.closing then
+      return (Error { sent = false; reused = false; reason = `Client_closed })
+    else
     match Url.parse req.url with
     | Error m ->
         return (Error { sent = false; reused = false; reason = `Url m })
@@ -3845,14 +3858,15 @@ module Make (R : RUNNER) = struct
                                 idempotent;
                                 unused_only;
                                 give = ignore;
-                                queue_left = !queue_left;
+                                queue_left =
+                                  (if left = 0. then infinity else !queue_left);
                                 due = infinity;
                               }
                             in
                             let stop_timers () =
                               !cancel_timer ();
                               stop_queue_clock w;
-                              queue_left := w.queue_left;
+                              if left > 0. then queue_left := w.queue_left;
                               deadlines.start_left <-
                                 Float.max 0. (start_left -. (R.now () -. since))
                             in
@@ -4154,7 +4168,10 @@ module Make (R : RUNNER) = struct
       if (not (Float.is_finite d)) || d >= 1e9 then
         invalid_arg "Httpc.Client.Io.sleep: duration must be finite and < 1e9"
       else if not (d > 0.) then R.return ()
-      else R.wait (fun k -> R.timer t.scope d k)
+      else
+        map
+          (function `Ok () | `Timeout -> ())
+          (R.with_timeout t.scope d (fun () -> R.wait (fun _ -> ignore)))
 
     let with_timeout t d f =
       if Float.is_nan d || d < 0. || (Float.is_finite d && d >= 1e9) then

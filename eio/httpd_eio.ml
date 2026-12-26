@@ -380,15 +380,27 @@ module Serving = struct
   let key : handlers Httpd.Server.Context.key = Httpd.Server.Context.key ()
   let create sw = { sw; tasks = Navette_eio_tasks.create sw }
 
-  (* Runs a part of a handler, for a request with this context. *)
-  let counted context f =
+  let socket_key : Eio_unix.Fd.t Httpd.Server.Context.key =
+    Httpd.Server.Context.key ()
+
+  (* Marks a handler part as running until the returned idempotent [leave] is
+     called. *)
+  let enter context =
     match Httpd.Server.Context.find key context with
-    | None -> f ()
+    | None -> ignore
     | Some h ->
         h.running <- h.running + 1;
-        Fun.protect f ~finally:(fun () ->
+        let left = ref false in
+        fun () ->
+          if not !left then (
+            left := true;
             h.running <- h.running - 1;
             if h.running = 0 then Eio.Condition.broadcast h.ended)
+
+  (* Runs a part of a handler, for a request with this context. *)
+  let counted context f =
+    let leave = enter context in
+    Fun.protect f ~finally:leave
 
   (* [serve context] serves a connection until it has closed. If the server's
      switch is cancelled, so are the handlers. Those that are protected may
@@ -397,34 +409,35 @@ module Serving = struct
     let handlers = { running = 0; ended = Eio.Condition.create () } in
     let context = Httpd.Server.Context.add key handlers context in
     let finished, finish = Eio.Promise.create () in
-    let cancel_context = ref None and stopped = ref false in
-    Navette_eio_tasks.fork t.tasks (fun () ->
-        Eio.Promise.resolve finish
-          (match
-             Eio.Cancel.sub (fun c ->
-                 cancel_context := Some c;
-                 Fun.protect
-                   ~finally:(fun () -> cancel_context := None)
-                   (fun () -> serve context))
-           with
-          | () -> Ok ()
-          | exception Eio.Cancel.Cancelled _ when !stopped -> Ok ()
-          | exception e -> Error e));
-    match Eio.Promise.await finished with
-    | Ok () -> ()
-    | Error e -> raise e
-    | exception (Eio.Cancel.Cancelled _ as e) ->
-        Eio.Cancel.protect (fun () ->
-            if Eio.Switch.get_error t.sw <> None then
-              while
-                handlers.running > 0 && not (Eio.Promise.is_resolved finished)
-              do
-                Eio.Condition.await_no_mutex handlers.ended
-              done;
-            stopped := true;
-            Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_context;
-            ignore (Eio.Promise.await finished : (unit, exn) result));
-        raise e
+    let cancel_context = ref None in
+    if
+      Navette_eio_tasks.try_fork t.tasks (fun () ->
+          Eio.Promise.resolve finish
+            (match
+               Eio.Cancel.sub (fun c ->
+                   cancel_context := Some c;
+                   Fun.protect
+                     ~finally:(fun () -> cancel_context := None)
+                     (fun () -> serve context))
+             with
+            | () -> Ok ()
+            | exception Eio.Cancel.Cancelled _ -> Ok ()
+            | exception e -> Error e))
+    then
+      match Eio.Promise.await finished with
+      | Ok () -> ()
+      | Error e -> raise e
+      | exception (Eio.Cancel.Cancelled _ as e) ->
+          Eio.Cancel.protect (fun () ->
+              if Eio.Switch.get_error t.sw <> None then
+                while
+                  handlers.running > 0 && not (Eio.Promise.is_resolved finished)
+                do
+                  Eio.Condition.await_no_mutex handlers.ended
+                done;
+              Option.iter (fun c -> Eio.Cancel.cancel c Exit) !cancel_context;
+              ignore (Eio.Promise.await finished : (unit, exn) result));
+          raise e
 end
 
 type t = {
@@ -492,18 +505,42 @@ let seed_rng =
             | exception _ -> Mirage_crypto_rng_unix.use_default ());
             seeded := true))
 
-let socket_key : Eio_unix.Fd.t Httpd.Server.Context.key =
-  Httpd.Server.Context.key ()
+let socket (req : request) =
+  Httpd.Server.Context.find Serving.socket_key req.context
 
-let socket (req : request) = Httpd.Server.Context.find socket_key req.context
-let context_of fd = Httpd.Server.Context.(add socket_key fd empty)
+let context_of fd = Httpd.Server.Context.(add Serving.socket_key fd empty)
+
+let no_trailers = (S.response 200 Empty).trailers
 
 let counted (handler : handler) (req : request) =
   let counted f = Serving.counted req.context f in
-  let resp = counted (fun () -> handler req) in
-  match resp.body with
-  | Upgrade f -> { resp with body = Upgrade (fun u -> counted (fun () -> f u)) }
-  | Empty | String _ | Stream _ -> resp
+  let resp, leave_stream =
+    counted (fun () ->
+        let resp = handler req in
+        let leave =
+          match resp.body with
+          | Stream _ -> Some (Serving.enter req.context)
+          | Empty | String _ | Upgrade _ -> None
+        in
+        (resp, leave))
+  in
+  let trailers =
+    if resp.trailers == no_trailers then resp.trailers
+    else fun () -> counted resp.trailers
+  in
+  let body =
+    match (resp.body, leave_stream) with
+    | Stream ({ next; release; _ } as s), Some leave ->
+        Stream
+          {
+            s with
+            next = (fun () -> counted next);
+            release = (fun () -> Fun.protect ~finally:leave (fun () -> counted release));
+          }
+    | Upgrade f, _ -> Upgrade (fun u -> counted (fun () -> f u))
+    | (Empty | String _ | Stream _), _ -> resp.body
+  in
+  { resp with body; trailers }
 
 let create ?tls ?config ?(on_error = default_on_error) ?on_refused ?refusal_page
     ?current_config ?on_connection ?on_response ?pool ~sw ~clock handler =

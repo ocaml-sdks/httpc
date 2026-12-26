@@ -1479,4 +1479,18 @@ let () =
   print "multipart ctl name kept=%b"
     (Multipart.parse ~boundary:"B"
        (snd (Multipart.encode ~boundary:"B" [ part ]))
-    = Ok [ part ])
+    = Ok [ part ]);
+  (* Bare CR/LF at part header name or value boundary must not be trimmed away. *)
+  let bad_lf_val =
+    "--B\r\n\
+     Content-Disposition: form-data; name=\"a\"\r\n\
+     Content-Type:\n text/plain\r\n\
+     \r\n\
+     v\r\n\
+     --B--\r\n"
+  and bad_cr_name =
+    "--B\r\nContent-Disposition\r: form-data; name=\"a\"\r\n\r\nv\r\n--B--\r\n"
+  in
+  print "multipart boundary crlf rejected: val=%b name=%b"
+    (Result.is_error (Multipart.parse ~boundary:"B" bad_lf_val))
+    (Result.is_error (Multipart.parse ~boundary:"B" bad_cr_name))

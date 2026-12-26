@@ -20,8 +20,6 @@ type context = {
   waits : (int, context -> unit) Hashtbl.t;
       (** The waits in progress under it, nested contexts included, with
           the function that stops each. *)
-  cleanups : (int, unit -> unit) Hashtbl.t;
-      (** Finalizers registered by [protect] under this context. *)
   stopped : unit Ivar.t;
       (** A wait was stopped: the result is [`Interrupted]. *)
   parent : context option;
@@ -31,33 +29,35 @@ let key : context Core.Type_equal.Id.t =
   Core.Type_equal.Id.create ~name:"navette-async interrupt" (fun _ ->
       Core.Sexp.Atom "<interrupt>")
 
-let current () = Async_kernel.Async_kernel_scheduler.find_local key
-let outside f = Async_kernel.Async_kernel_scheduler.with_local key None ~f
+(* Active [protect] finalizers along the current execution branch, innermost
+   first, each tagged with the interrupt context active when [protect] was
+   entered. Tracking them in a fiber-local avoids firing one branch's
+   finalizers when another concurrent branch or an outer context is stopped. *)
+let cleanups_key : (context option * (unit -> unit)) list Core.Type_equal.Id.t =
+  Core.Type_equal.Id.create ~name:"navette-async cleanups" (fun _ ->
+      Core.Sexp.Atom "<cleanups>")
 
-let run_cleanups ctx =
-  let fs =
-    Hashtbl.fold (fun id f l -> (id, f) :: l) ctx.cleanups []
-    |> List.sort (fun (a, _) (b, _) -> Int.compare b a)
-  in
-  Hashtbl.clear ctx.cleanups;
-  List.iter (fun (_, f) -> try f () with _ -> ()) fs
+let current () = Async_kernel.Async_kernel_scheduler.find_local key
+
+let current_cleanups () =
+  match Async_kernel.Async_kernel_scheduler.find_local cleanups_key with
+  | Some l -> l
+  | None -> []
+
+let outside f =
+  Async_kernel.Async_kernel_scheduler.with_local key None ~f:(fun () ->
+      Async_kernel.Async_kernel_scheduler.with_local cleanups_key None ~f)
 
 let fire ctx =
   ctx.fired <- true;
   let stops = Hashtbl.fold (fun _ stop l -> stop :: l) ctx.waits [] in
-  List.iter (fun stop -> try stop ctx with _ -> ()) stops;
-  (* Once a wait is stopped, the function does not go on past it, and its
-     finalizers have to run here. Without one, it is waiting for something
-     else, and goes on: what its finalizers free is still in use. They run at
-     its end, or when it comes to a wait, which stops at once. *)
-  if Ivar.is_full ctx.stopped then run_cleanups ctx
+  List.iter (fun stop -> try stop ctx with _ -> ()) stops
 
 let with_interrupt ~interrupt f =
   let ctx =
     {
       fired = false;
       waits = Hashtbl.create 1;
-      cleanups = Hashtbl.create 1;
       stopped = Ivar.create ();
       parent = current ();
     }
@@ -90,6 +90,7 @@ let next_wait = ref 0
 let wait_under chain register =
   let result = Ivar.create () in
   let state = ref `Pending in
+  let branch_cleanups = current_cleanups () in
   incr next_wait;
   let id = !next_wait in
   let forget () = List.iter (fun c -> Hashtbl.remove c.waits id) chain in
@@ -101,33 +102,35 @@ let wait_under chain register =
           Ivar.fill_if_empty result v))
   in
   (* Stopped by the interrupt of [upto]: the contexts from the wait's own
-     to [upto] end with [`Interrupted]. *)
-  let stop_from ~from_fire upto =
+     to [upto] end with [`Interrupted], and only the [protect] finalizers
+     enclosing this wait inside those contexts run, innermost first. *)
+  let stop upto =
     if !state = `Pending then (
       state := `Stopped;
       forget ();
       (try undo () with _ -> ());
-      let rec signal = function
-        | [] -> ()
+      let rec collect acc = function
+        | [] -> acc
         | c :: rest ->
             Ivar.fill_if_empty c.stopped ();
-            if c != upto then (
-              run_cleanups c;
-              signal rest)
-            else if not from_fire then
-              (* Called directly when a wait started after an interrupt fired. *)
-              run_cleanups c
+            let acc = c :: acc in
+            if c == upto then acc else collect acc rest
       in
-      signal chain)
+      let stopped_ctxs = collect [] chain in
+      List.iter
+        (fun (owner, cleanup) ->
+          match owner with
+          | Some c when List.exists (fun s -> s == c) stopped_ctxs -> (
+              try cleanup () with _ -> ())
+          | _ -> ())
+        branch_cleanups)
   in
   (if !state = `Pending then
      (* A wait that starts once an interrupt is determined stops at
         once. *)
      match List.rev (List.filter (fun c -> c.fired) chain) with
-     | upto :: _ -> stop_from ~from_fire:false upto
-     | [] ->
-         let stop = stop_from ~from_fire:true in
-         List.iter (fun c -> Hashtbl.replace c.waits id stop) chain);
+     | upto :: _ -> stop upto
+     | [] -> List.iter (fun c -> Hashtbl.replace c.waits id stop) chain);
   Ivar.read result
 
 let chain_of ctx =
@@ -143,17 +146,16 @@ let wait register =
 
 let protect f ~finally =
   let once = ref false in
-  let chain = match current () with None -> [] | Some ctx -> chain_of ctx in
-  incr next_wait;
-  let id = !next_wait in
   let run_finally () =
     if not !once then (
       once := true;
-      List.iter (fun c -> Hashtbl.remove c.cleanups id) chain;
       finally ())
   in
-  List.iter (fun c -> Hashtbl.replace c.cleanups id run_finally) chain;
-  Async_kernel.Monitor.try_with ~extract_exn:true f >>= fun res ->
+  let cleanups = (current (), run_finally) :: current_cleanups () in
+  Async_kernel.Monitor.try_with ~extract_exn:true (fun () ->
+      Async_kernel.Async_kernel_scheduler.with_local cleanups_key
+        (Some cleanups) ~f)
+  >>= fun res ->
   run_finally ();
   match res with Ok v -> Deferred.return v | Error e -> raise e
 

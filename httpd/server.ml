@@ -1785,23 +1785,18 @@ module Make (R : RUNNER) = struct
     match t.refusal_page with
     | None -> return None
     | Some page ->
+        let bt = ref no_backtrace in
         let make () =
-          let* headers, body = page { peer; status; meth; target } in
-          Connection.validate_headers headers;
-          return (Some (headers, body))
+          with_backtrace bt (fun () ->
+              let* headers, body = page { peer; status; meth; target } in
+              Connection.validate_headers headers;
+              return (Some (headers, body)))
         in
         let limit = config.header_timeout in
-        let bt = ref no_backtrace in
         R.catch_all
           (fun () ->
             if Float.is_finite limit then
-              let* page =
-                R.with_timeout t.scope limit (fun () ->
-                    try make ()
-                    with e ->
-                      bt := Printexc.get_raw_backtrace ();
-                      R.fail e)
-              in
+              let* page = R.with_timeout t.scope limit make in
               match page with
               | `Ok page -> return page
               | `Timeout ->
@@ -2063,10 +2058,7 @@ module Make (R : RUNNER) = struct
         refused t ~peer (Refused_request { status; meth; target });
         let* page = refusal_page t ~config ~peer ~status ~meth ~target in
         let headers, body = Connection.finish_page ~status ~meth page in
-        Connection.respond_string r ~status
-          ~headers:
-            (if headers = [] then [ ("content-length", "0") ] else headers)
-          body;
+        Connection.respond_string r ~status ~headers body;
         return ()
     | `None | `Continue -> (
         let body =

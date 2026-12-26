@@ -43,4 +43,8 @@ val fork : t -> (unit -> unit) -> unit
 
 val try_fork : t -> (unit -> unit) -> bool
 (** The same as {!fork}, but it returns [false] if the switch is ending or has
-    ended, and [f] is not called. *)
+    ended, and [f] is not called.
+
+    A background fiber can get [false] too, in the short time between the end
+    of the switch's other fibers and its own cancellation. It should then
+    return, and not raise an exception: nothing waits for it any more. *)

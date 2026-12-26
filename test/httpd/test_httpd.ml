@@ -4405,55 +4405,71 @@ let () =
       ("HTTP/2, no method", h2_start ^ h2_get 1 "\x84\x86");
     ]
 
-(* A client that never makes room for the pages of its refused requests, over
-   HTTP/2: they are larger than its window, of 65,535 bytes. *)
+(* Pages of 200,000 bytes for refused requests, over HTTP/2, to a client whose
+   window is of 65,535 bytes: it makes no more room, or a little at a time.
+   A request without a host has an ordinary response; h2 itself refuses one
+   without a method. *)
 let () =
-  print "== refused, and the client does not read";
+  print "== refused, and the client does not read, or slowly";
+  let capacity = !Vrun.pipe_capacity in
+  let bad_host = "\x82\x84\x86\x41\x03a b" and no_method = "\x84\x86" in
+  let test name ~reads ids block =
+    print "%s, %d refused" name (List.length ids);
+    Vrun.reset ();
+    (* Only the client's window holds the server back. *)
+    Vrun.pipe_capacity := max_int;
+    let t0 = Vrun.now () in
+    let server =
+      S.create
+        ~config:{ Httpd.Server.default_config with write_timeout = 2. }
+        ~refusal_page:(fun _ -> return ([], String.make 200_000 'a'))
+        ~on_refused:(fun _ r ->
+          match r with
+          | Slow_client { during = `Response; _ } ->
+              print "  too slow, after %.1f s" (Vrun.now () -. t0)
+          | Refused_request { status; _ } -> print "  refused: %d" status
+          | _ -> print "  another refusal")
+        ()
+        (fun _ -> assert false)
+    in
+    let frame ~typ ~flags id payload =
+      Printf.sprintf "\x00\x00%c%c%c\x00\x00\x00%c%s"
+        (Char.chr (String.length payload))
+        (Char.chr typ) (Char.chr flags) (Char.chr id) payload
+    in
+    Vrun.run (fun () ->
+        let* got =
+          raw_exchange ~peer:(Unix.ADDR_UNIX "a") server
+            ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ^ frame ~typ:4 ~flags:0 0 ""
+            ^ String.concat ""
+                (List.map (fun id -> frame ~typ:1 ~flags:5 id block) ids))
+            ~after:(fun up ->
+              Vrun.after 19. (fun () -> up.eof <- true);
+              (* Room for 30,000 bytes more. *)
+              let room id = frame ~typ:8 ~flags:0 id "\x00\x00\x75\x30" in
+              let rec read n =
+                if n > 0 then (
+                  Buffer.add_string up.data (room 0 ^ room 1);
+                  Vrun.after 1.5 (fun () -> read (n - 1)))
+              in
+              if reads then read 5)
+        in
+        let bytes =
+          String.fold_left (fun n c -> if c = 'a' then n + 1 else n) 0 got
+        in
+        print "  over after %.1f s, %d bytes of pages" (Vrun.now () -. t0) bytes;
+        return ());
+    Vrun.settle ~d:20. ();
+    print "  connections: %d, timers: %d" (S.connections server)
+      (List.length !Vrun.timers)
+  in
   List.iter
-    (fun ids ->
-      Vrun.reset ();
-      let t0 = ref 0. in
-      let server =
-        S.create
-          ~config:{ Httpd.Server.default_config with write_timeout = 2. }
-          ~refusal_page:(fun _ -> return ([], String.make 200_000 'a'))
-          ~on_refused:(fun _ r ->
-            match r with
-            | Slow_client { during = `Response; _ } ->
-                print "  too slow, after %.1f s" (Vrun.now () -. !t0)
-            | Refused_request { status; _ } -> print "  refused: %d" status
-            | _ -> print "  another refusal")
-          ()
-          (fun _ -> assert false)
-      in
-      Vrun.run (fun () ->
-          t0 := Vrun.now ();
-          let* got =
-            raw_exchange ~peer:(Unix.ADDR_UNIX "a") server
-              ("PRI * HTTP/2.0\r\n\
-                \r\n\
-                SM\r\n\
-                \r\n\
-                \x00\x00\x00\x04\x00\x00\x00\x00\x00"
-              ^ String.concat ""
-                  (List.map
-                     (fun id ->
-                       "\x00\x00\x08\x01\x05\x00\x00\x00"
-                       ^ String.make 1 (Char.chr id)
-                       ^ "\x82\x84\x86\x41\x03a b")
-                     ids))
-              ~after:(fun up -> Vrun.after 30. (fun () -> up.eof <- true))
-          in
-          print "%d refused: over after %.1f s, the window was used: %b"
-            (List.length ids)
-            (Vrun.now () -. !t0)
-            (String.length got > 65_535);
-          return ());
-      Vrun.settle ();
-      (* The timer left is that of [after], above. *)
-      print "  connections: %d, timers: %d" (S.connections server)
-        (List.length !Vrun.timers))
-    [ [ 1 ]; [ 1; 3; 5 ] ]
+    (fun (name, block) ->
+      test name ~reads:false [ 1 ] block;
+      test name ~reads:false [ 1; 3; 5 ] block;
+      test (name ^ ", read slowly") ~reads:true [ 1 ] block)
+    [ ("a bad host", bad_host); ("no method", no_method) ];
+  Vrun.pipe_capacity := capacity
 
 (* The configuration that the program gives for each connection. *)
 let () =

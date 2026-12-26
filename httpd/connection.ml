@@ -1997,7 +1997,6 @@ let h2_codec t =
         let respond (headers, body) =
           let w = start (h2_headers headers) in
           if body <> "" then (
-            H2.Body.Writer.write_string w body;
             let entry =
               {
                 err_done = false;
@@ -2007,10 +2006,20 @@ let h2_codec t =
               }
             in
             t.error_unsent <- entry :: t.error_unsent;
-            H2.Body.Writer.flush w (fun _ ->
-                entry.err_done <- true;
-                entry.err_stop_deadline ();
-                entry.err_stop_deadline <- ignore));
+            (* By pieces: the time starts anew each time that one has gone. *)
+            let len = String.length body in
+            let rec write off =
+              let n = min 16384 (len - off) in
+              H2.Body.Writer.write_string w ~off ~len:n body;
+              H2.Body.Writer.flush w (fun _ ->
+                  entry.err_done <- off + n = len;
+                  entry.err_armed <- false;
+                  entry.err_overdue <- false;
+                  entry.err_stop_deadline ();
+                  entry.err_stop_deadline <- ignore);
+              if off + n < len then write (off + n)
+            in
+            write 0);
           H2.Body.Writer.close w
         in
         match error with

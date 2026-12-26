@@ -798,17 +798,43 @@ HTTP/2, drained: own 400, peer true, GET, /, after 3.0 s
 HTTP/2, closed: not the program's, after 0.5 s
 HTTP/2, no method, drained: own 400, peer true, none, none, after 3.0 s
 HTTP/2, no method, closed: not the program's, after 0.5 s
-== refused, and the client does not read
+== refused, and the client does not read, or slowly
+a bad host, 1 refused
   refused: 400
   too slow, after 2.0 s
-1 refused: over after 2.0 s, the window was used: true
-  connections: 0, timers: 1
+  over after 10.0 s, 65535 bytes of pages
+  connections: 0, timers: 0
+a bad host, 3 refused
   refused: 400
   refused: 400
   refused: 400
   too slow, after 2.0 s
-3 refused: over after 2.0 s, the window was used: true
-  connections: 0, timers: 1
+  too slow, after 2.0 s
+  too slow, after 2.0 s
+  over after 10.0 s, 65535 bytes of pages
+  connections: 0, timers: 0
+a bad host, read slowly, 1 refused
+  refused: 400
+  over after 10.0 s, 200000 bytes of pages
+  connections: 0, timers: 0
+no method, 1 refused
+  refused: 400
+  too slow, after 2.0 s
+  over after 2.0 s, 65535 bytes of pages
+  connections: 0, timers: 0
+no method, 3 refused
+  refused: 400
+  refused: 400
+  refused: 400
+  too slow, after 2.0 s
+  too slow, after 2.0 s
+  too slow, after 2.0 s
+  over after 2.0 s, 65535 bytes of pages
+  connections: 0, timers: 0
+no method, read slowly, 1 refused
+  refused: 400
+  over after 10.0 s, 200000 bytes of pages
+  connections: 0, timers: 0
 == current_config
 at first: HTTP/1.1 200 OK, max_target 100
 smaller: HTTP/1.1 414 URI Too Long, max_target 5

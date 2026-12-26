@@ -1154,3 +1154,17 @@ connections opened: 1, open: 0, failures: 1, requests: 1
   on_error: Failure("on_event")
 == start_timeout 0 with queue_timeout 0
   second: Start_timeout
+== close, then a request that waits
+  first: 200 ok (at 0.2s)
+  second: 200 ok (at 0.41s)
+  connections: 0, timers: 1
+  first: 200 ok (at 0.2s)
+  second: 200 ok (at 0.41s)
+  connections: 0, timers: 1
+== close, then a request sent again
+  first: 200 ok (at 0s)
+  second: 200 ok (at 0.2s)
+  connections: 0, timers: 0
+  first: 200 ok (at 0s)
+  second: 200 ok (at 0.2s)
+  connections: 0, timers: 0

@@ -4474,3 +4474,54 @@ let () =
       let* _ = first in
       Vrun.return ());
   Vrun.settle ()
+
+(* Requests made before [close] go on, even if they need another connection. *)
+let () =
+  let test name script =
+    print "== close, then %s" name;
+    List.iter
+      (fun closes ->
+        Vrun.reset ();
+        let client =
+          Client.create ~tls:C.No_tls
+            ~config:
+              {
+                C.default_config with
+                max_connections = 1;
+                protocols = [ `Http1 ];
+                cleartext = C.Cleartext_anywhere;
+                proxy = C.No_proxy;
+              }
+            ()
+        in
+        let get label = fetch ~label client "http://example.test/" in
+        Vrun.run (fun () ->
+            script get (fun () -> if closes then Client.close client));
+        Client.close client;
+        Vrun.settle ();
+        print "  connections: %d, timers: %d"
+          (Client.connections client)
+          (List.length !Vrun.timers))
+      [ false; true ]
+  in
+  (* The server answers each request after 0.2 s, and closes. *)
+  test "a request that waits" (fun get close ->
+      serve (fun server _ reqd ->
+          Vrun.after 0.2 (fun () ->
+              if not server.Server.out_closed then (
+                respond reqd `OK "ok";
+                Vrun.after 0.01 (fun () -> Server.close server))));
+      Vrun.after 0.1 close;
+      let first = get "  first: " in
+      let* () = get "  second: " in
+      first);
+  (* It closes the first connection instead of answering its second request. *)
+  test "a request sent again" (fun get close ->
+      let n = ref 0 in
+      serve (fun server _ reqd ->
+          incr n;
+          if !n = 2 then Vrun.after 0.2 (fun () -> Server.close server)
+          else respond reqd `OK "ok");
+      let* () = get "  first: " in
+      Vrun.after 0.1 close;
+      get "  second: ")

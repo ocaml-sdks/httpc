@@ -724,7 +724,9 @@ module Make (R : RUNNER) = struct
     mutable last_host : host option;
     deadlines : (float, deadlines) Hashtbl.t; (* by duration *)
     mutable stats : stats;
-    mutable closing : bool;
+    mutable closing : bool; (* by [close]: no new requests *)
+    mutable ended : bool; (* with its scope: nothing can go on *)
+    alive : unit -> bool;
     on_close : unit -> unit;
     on_error : exn -> unit;
     on_event : event -> unit;
@@ -756,7 +758,8 @@ module Make (R : RUNNER) = struct
       invalid_arg (Printf.sprintf "%s: %s must not be negative" where name)
 
   let create ~tls ?certificate ?(config = default_config) ?(on_error = ignore)
-      ?(on_event = ignore) ?(on_close = ignore) scope =
+      ?(on_event = ignore) ?(on_close = ignore) ?(alive = fun () -> true) scope
+      =
     if config.protocols = [] then
       invalid_arg "Httpc.Client.create: no protocol in config.protocols";
     if config.max_connections <= 0 then
@@ -815,6 +818,8 @@ module Make (R : RUNNER) = struct
       deadlines = Hashtbl.create 4;
       stats = no_stats;
       closing = false;
+      ended = false;
+      alive;
       on_close;
       on_error;
       on_event;
@@ -1334,9 +1339,11 @@ module Make (R : RUNNER) = struct
               | `Http2 | `Unknown -> opening = 0
             in
             if wanted && may_open then
-              if List.length h.conns < t.config.max_connections then (
-                open_connection t h;
-                place t h)
+              if List.length h.conns < t.config.max_connections then
+                if t.alive () then (
+                  open_connection t h;
+                  place t h)
+                else end_client t
               else
                 (* At the cap, an idle connection too old for this request
                    makes room. Not one without room itself, such as an
@@ -1408,9 +1415,22 @@ module Make (R : RUNNER) = struct
      Eio, the client's switch. A request made from elsewhere may still wait
      for it, and nothing else would answer. *)
   and abandon t h conn =
+    end_client t;
+    if not (unused conn) then
+      Connection.read_failed conn.c "the client has ended";
+    (* The last write, of TLS's close_notify, lasts for a second at most, and
+       the writing loop then closes the socket. *)
+    if not (conn.writing_last && conn.shut) then close_socket conn;
+    leave t h conn
+
+  (* The driver's scope has ended: no request can go on. *)
+  and end_client t =
     t.closing <- true;
-    Hashtbl.iter
-      (fun _ h ->
+    t.ended <- true;
+    (* The hosts first: what a [give] runs may change the table. *)
+    let hosts = Hashtbl.fold (fun _ h l -> h :: l) t.hosts [] in
+    List.iter
+      (fun h ->
         let ws = List.of_seq (Queue.to_seq h.waiters) in
         Queue.clear h.waiters;
         List.iter
@@ -1422,13 +1442,7 @@ module Make (R : RUNNER) = struct
               give
                 (Error { sent = false; reused = false; reason = `Client_closed })))
           ws)
-      t.hosts;
-    if not (unused conn) then
-      Connection.read_failed conn.c "the client has ended";
-    (* The last write, of TLS's close_notify, lasts for a second at most, and
-       the writing loop then closes the socket. *)
-    if not (conn.writing_last && conn.shut) then close_socket conn;
-    leave t h conn
+      hosts
 
   (* After a request's timeout or cancel on an HTTP/2 connection: a PING
      tells a slow request from a connection whose server is gone, which takes
@@ -3740,7 +3754,7 @@ module Make (R : RUNNER) = struct
         ~gzip ~upgrade ~release ~queue_left ~idempotent ~unused_only:false req
     in
     match r with
-    | Error e when (not t.closing) && send_again ~idempotent req e -> (
+    | Error e when (not t.ended) && send_again ~idempotent req e -> (
         count t (fun s -> { s with sent_again = s.sent_again + 1 });
         let* r =
           attempt t ?attempt_timeout ~response_timeout ~read_timeout ~deadlines
@@ -3757,7 +3771,7 @@ module Make (R : RUNNER) = struct
   and attempt ?(check_down = true) t ?attempt_timeout ~response_timeout
       ~read_timeout ~deadlines ~gzip ~upgrade ~release ~queue_left ~idempotent
       ~unused_only (req : request) =
-    if t.closing then
+    if t.ended then
       return (Error { sent = false; reused = false; reason = `Client_closed })
     else
       match Url.parse req.url with

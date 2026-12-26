@@ -647,11 +647,13 @@ let create ?tls ?certificate ?config ?on_error ?on_event ~sw ~net ~clock () =
   let tls = match tls with Some t -> t | None -> system_tls () in
   (* The switch does not keep a client that the program has closed. *)
   let forget = ref ignore in
+  let tasks = Navette_eio_tasks.create sw in
   let c =
     create ~tls ?certificate ?config ?on_error ?on_event
       ~on_close:(fun () -> !forget ())
+      ~alive:(fun () -> Navette_eio_tasks.try_fork tasks ignore)
       {
-        Runner.tasks = Navette_eio_tasks.create sw;
+        Runner.tasks;
         net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
         clock :> float Eio.Time.clock_ty Eio.Resource.t;
         tls = ();

@@ -159,6 +159,14 @@ let () =
          fails cleanly with Client_closed rather than raising Switch finished. *)
       let idle_client = Eio.Switch.run (fun sw -> client sw) in
       said "idle client after switch" (get idle_client "/");
+      print "== a request made while the switch ends";
+      List.iter
+        (fun used ->
+          Eio.Switch.run (fun sw ->
+              let c = client sw in
+              if used then said "request" (get c "/");
+              Eio.Switch.on_release sw (fun () -> said "at the end" (get c "/"))))
+        [ false; true ];
       print "== the switch does not keep a closed client";
       Eio.Switch.run (fun sw ->
           let freed = ref 0 in

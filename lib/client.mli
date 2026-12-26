@@ -1345,6 +1345,7 @@ module Make (R : RUNNER) : sig
     ?on_error:(exn -> unit) ->
     ?on_event:(event -> unit) ->
     ?on_close:(unit -> unit) ->
+    ?alive:(unit -> bool) ->
     R.scope ->
     t
   (** A client whose https connections are secured by [tls], with the
@@ -1354,6 +1355,8 @@ module Make (R : RUNNER) : sig
       {!type-event}, from inside the client: it must return at once, and must
       not use the client, but for [connection_list], [connections] and
       [stats]. To do more, it starts a task. Each driver's [create]
-      calls it, with defaults for these arguments. [on_close] is for drivers:
-      the first {!S.close} calls it. *)
+      calls it, with defaults for these arguments. [on_close] and [alive]
+      are for drivers: the first {!S.close} calls [on_close], and [alive ()] is
+      false once the scope runs no more tasks: requests then fail with
+      [`Client_closed] rather than wait for one. *)
 end

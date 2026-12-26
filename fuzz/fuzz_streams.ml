@@ -115,6 +115,7 @@ type conn = {
   mutable conn_updates : int;
   mutable conn_received : int;
   mutable pong : bool;
+  mutable goaway_last : int;  (** the last stream that a GOAWAY accepts *)
   mutable closed : bool;
 }
 
@@ -252,7 +253,8 @@ let client_headers c stream flags block =
         reset = false;
         client_reset = false;
         read_whole = false;
-        refused = false;
+        (* Opened before the client had the whole of a GOAWAY. *)
+        refused = stream > c.goaway_last;
         trailers = None;
         cl = None;
         updates = 0;
@@ -378,6 +380,7 @@ let serve () =
               conn_updates = 0;
               conn_received = 0;
               pong = true;
+              goaway_last = max_int;
               closed = false;
             }
           in
@@ -522,6 +525,7 @@ let op_goaway c ~target ~arg =
       if s.id > last && open_st s && s.status = None && s.offset = 0 then
         s.refused <- true)
     c.streams;
+  c.goaway_last <- min c.goaway_last last;
   send c (Server.goaway ~last ~code:(if arg land 4 <> 0 then 1 else 0))
 
 let windows = [| 0; 1; 100; 65535; 1_000_000 |]

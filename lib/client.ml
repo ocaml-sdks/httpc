@@ -594,6 +594,7 @@ module Make (R : RUNNER) = struct
     mutable socket : R.socket option;
     mutable socket_closed : bool;
     mutable writing : bool; (* the writing loop runs *)
+    mutable writing_last : bool; (* [R.write_last] is in progress *)
     mutable connected : bool; (* the socket is connected *)
     mutable ready_once : bool;
     mutable reserved : int; (* given to requests not started on it yet *)
@@ -1424,7 +1425,9 @@ module Make (R : RUNNER) = struct
       t.hosts;
     if not (unused conn) then
       Connection.read_failed conn.c "the client has ended";
-    close_socket conn;
+    (* The last write, of TLS's close_notify, lasts for a second at most, and
+       the writing loop then closes the socket. *)
+    if not (conn.writing_last && conn.shut) then close_socket conn;
     leave t h conn
 
   (* After a request's timeout or cancel on an HTTP/2 connection: a PING
@@ -1813,6 +1816,7 @@ module Make (R : RUNNER) = struct
         socket = None;
         socket_closed = false;
         writing = false;
+        writing_last = false;
         connected = false;
         ready_once = false;
         reserved = 0;
@@ -2330,6 +2334,7 @@ module Make (R : RUNNER) = struct
           in
           let last = conn.shut && len <= 1024 in
           in_write := true;
+          conn.writing_last <- last;
           let* () =
             match op with
             | `Write strings ->
@@ -2347,10 +2352,12 @@ module Make (R : RUNNER) = struct
                 else R.write_iovecs socket iovecs
           in
           in_write := false;
+          conn.writing_last <- false;
           Connection.write_done conn.c;
           loop ()
     in
     R.catch loop (fun e ->
+        conn.writing_last <- false;
         if not !in_write then R.fail e
         else (
           Connection.write_failed conn.c

@@ -509,7 +509,6 @@ let socket (req : request) =
   Httpd.Server.Context.find Serving.socket_key req.context
 
 let context_of fd = Httpd.Server.Context.(add Serving.socket_key fd empty)
-
 let no_trailers = (S.response 200 Empty).trailers
 
 let counted (handler : handler) (req : request) =
@@ -535,7 +534,8 @@ let counted (handler : handler) (req : request) =
           {
             s with
             next = (fun () -> counted next);
-            release = (fun () -> Fun.protect ~finally:leave (fun () -> counted release));
+            release =
+              (fun () -> Fun.protect ~finally:leave (fun () -> counted release));
           }
     | Upgrade f, _ -> Upgrade (fun u -> counted (fun () -> f u))
     | (Empty | String _ | Stream _), _ -> resp.body

@@ -321,8 +321,11 @@ let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?on_error
   (match tls with
   | Ocaml_tls _ | Ocaml_tls_deferred _ -> Httpc_eio.seed_rng ()
   | _ -> ());
+  (* The switch does not keep a client that the program has closed. *)
+  let forget = ref ignore in
   let c =
     create ~tls ?certificate ?config ?on_error ?on_event
+      ~on_close:(fun () -> !forget ())
       {
         Runner.tasks = Navette_eio_tasks.create sw;
         net :> [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
@@ -330,5 +333,6 @@ let create ?(tls = Httpc.Client.Runner_tls) ?certificate ?config ?on_error
         tls = { ctx = make_context ~tls ~certificate ctx };
       }
   in
-  Eio.Switch.on_release sw (fun () -> close c);
+  let hook = Eio.Switch.on_release_cancellable sw (fun () -> close c) in
+  (forget := fun () -> Eio.Switch.remove_hook hook);
   c

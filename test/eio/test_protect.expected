@@ -37,6 +37,8 @@ ended
 request: read: the client has ended
 after: the client is closed (the request was not sent)
 idle client after switch: the client is closed (the request was not sent)
+== the switch does not keep a closed client
+freed: true
 === the client, HTTP/2
 == a protected request goes on
 request: 200 late
@@ -76,6 +78,8 @@ ended
 request: read: the client has ended
 after: the client is closed (the request was not sent)
 idle client after switch: the client is closed (the request was not sent)
+== the switch does not keep a closed client
+freed: true
 === the server, HTTP/1.1
 == a protected handler reads its request
 idle: 200 read

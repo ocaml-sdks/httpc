@@ -275,13 +275,11 @@ module Make_runner (T : TLS) = struct
     match Ipaddr.of_string host with
     | Ok (Ipaddr.V4 v4) -> (
         match family with
-        | `V4 ->
-            [ `Tcp (Eio.Net.Ipaddr.of_raw (Ipaddr.V4.to_octets v4), port) ]
+        | `V4 -> [ `Tcp (Eio.Net.Ipaddr.of_raw (Ipaddr.V4.to_octets v4), port) ]
         | `V6 -> [])
     | Ok (Ipaddr.V6 v6) -> (
         match family with
-        | `V6 ->
-            [ `Tcp (Eio.Net.Ipaddr.of_raw (Ipaddr.V6.to_octets v6), port) ]
+        | `V6 -> [ `Tcp (Eio.Net.Ipaddr.of_raw (Ipaddr.V6.to_octets v6), port) ]
         | `V4 -> [])
     | Error _ ->
         let family =
@@ -311,9 +309,9 @@ module Make_runner (T : TLS) = struct
         in
         addrs
         |> List.map (fun a ->
-               Eio_unix.Net.sockaddr_of_unix_stream a.Unix.ai_addr)
+            Eio_unix.Net.sockaddr_of_unix_stream a.Unix.ai_addr)
         |> List.filter (fun a ->
-               not (Httpc.Happy_eyeballs.is_mapped ~host (ip a)))
+            not (Httpc.Happy_eyeballs.is_mapped ~host (ip a)))
 
   (* The host's addresses, IPv6 and IPv4 in turn, a short delay apart,
      until one connects (RFC 8305). *)
@@ -321,8 +319,7 @@ module Make_runner (T : TLS) = struct
     match
       Race.connect_host scope
         ~resolve:(resolve ~cancelled ~waits ~host ~port)
-        ~ip ~local_only
-        ~attempt:(connect_one scope)
+        ~ip ~local_only ~attempt:(connect_one scope)
         ~close:(fun (_, release, _, _) ->
           ignore (Eio.Promise.try_resolve release () : bool))
         ~message host
@@ -648,8 +645,11 @@ let system_tls () =
 let create ?tls ?certificate ?config ?on_error ?on_event ~sw ~net ~clock () =
   seed_rng ();
   let tls = match tls with Some t -> t | None -> system_tls () in
+  (* The switch does not keep a client that the program has closed. *)
+  let forget = ref ignore in
   let c =
     create ~tls ?certificate ?config ?on_error ?on_event
+      ~on_close:(fun () -> !forget ())
       {
         Runner.tasks = Navette_eio_tasks.create sw;
         net :> [ `Generic ] Eio.Net.ty Eio.Resource.t;
@@ -657,5 +657,6 @@ let create ?tls ?certificate ?config ?on_error ?on_event ~sw ~net ~clock () =
         tls = ();
       }
   in
-  Eio.Switch.on_release sw (fun () -> close c);
+  let hook = Eio.Switch.on_release_cancellable sw (fun () -> close c) in
+  (forget := fun () -> Eio.Switch.remove_hook hook);
   c

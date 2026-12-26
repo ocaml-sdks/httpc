@@ -1484,7 +1484,8 @@ let () =
   let bad_lf_val =
     "--B\r\n\
      Content-Disposition: form-data; name=\"a\"\r\n\
-     Content-Type:\n text/plain\r\n\
+     Content-Type:\n\
+    \ text/plain\r\n\
      \r\n\
      v\r\n\
      --B--\r\n"

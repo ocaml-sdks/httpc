@@ -345,8 +345,7 @@ let trim_ows s =
     if i < len && (s.[i] = ' ' || s.[i] = '\t') then left (i + 1) else i
   in
   let rec right j =
-    if j > 0 && (s.[j - 1] = ' ' || s.[j - 1] = '\t') then right (j - 1)
-    else j
+    if j > 0 && (s.[j - 1] = ' ' || s.[j - 1] = '\t') then right (j - 1) else j
   in
   let i = left 0 in
   let j = right len in

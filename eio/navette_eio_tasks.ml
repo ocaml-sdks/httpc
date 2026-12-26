@@ -13,11 +13,7 @@ type host = {
   stop : unit -> unit;
 }
 
-type t = {
-  sw : Eio.Switch.t;
-  mutable host : host option;
-  mutable ended : bool;
-}
+type t = { sw : Eio.Switch.t; mutable host : host option; mutable ended : bool }
 
 let create sw = { sw; host = None; ended = false }
 
@@ -49,9 +45,9 @@ let start t =
               Eio.Promise.await stopped)
         with
         | () -> ()
-        | exception e ->
+        | exception e -> (
             let bt = Printexc.get_raw_backtrace () in
-            try Eio.Switch.fail ~bt t.sw e with _ -> ())
+            try Eio.Switch.fail ~bt t.sw e with _ -> ()))
   in
   (* [run] starts at once, up to its wait. *)
   Effect.perform

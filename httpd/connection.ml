@@ -2726,7 +2726,8 @@ let check_unsent t ~start =
         e.err_stop_deadline ();
         e.err_stop_deadline <- ignore;
         gave_up := true;
-        refused t (Slow_client { during = `Response; meth = None; target = None });
+        refused t
+          (Slow_client { during = `Response; meth = None; target = None });
         if t.failure = None then t.failure <- Some `Timeout;
         shutdown t;
         false)

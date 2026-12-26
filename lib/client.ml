@@ -724,6 +724,7 @@ module Make (R : RUNNER) = struct
     deadlines : (float, deadlines) Hashtbl.t; (* by duration *)
     mutable stats : stats;
     mutable closing : bool;
+    on_close : unit -> unit;
     on_error : exn -> unit;
     on_event : event -> unit;
     all : (int, conn) Hashtbl.t;
@@ -754,7 +755,7 @@ module Make (R : RUNNER) = struct
       invalid_arg (Printf.sprintf "%s: %s must not be negative" where name)
 
   let create ~tls ?certificate ?(config = default_config) ?(on_error = ignore)
-      ?(on_event = ignore) scope =
+      ?(on_event = ignore) ?(on_close = ignore) scope =
     if config.protocols = [] then
       invalid_arg "Httpc.Client.create: no protocol in config.protocols";
     if config.max_connections <= 0 then
@@ -813,6 +814,7 @@ module Make (R : RUNNER) = struct
       deadlines = Hashtbl.create 4;
       stats = no_stats;
       closing = false;
+      on_close;
       on_error;
       on_event;
       all = Hashtbl.create 8;
@@ -2424,7 +2426,9 @@ module Make (R : RUNNER) = struct
         h
 
   let close t =
-    t.closing <- true;
+    if not t.closing then (
+      t.closing <- true;
+      t.on_close ());
     Hashtbl.iter
       (fun _ h ->
         let waiting = live_waiters h > 0 in
@@ -3749,217 +3753,221 @@ module Make (R : RUNNER) = struct
     if t.closing then
       return (Error { sent = false; reused = false; reason = `Client_closed })
     else
-    match Url.parse req.url with
-    | Error m ->
-        return (Error { sent = false; reused = false; reason = `Url m })
-    | Ok u when unspoken t ~https:u.https ~upgrade:(upgrade <> None) <> None ->
-        return
-          (Error
-             {
-               sent = false;
-               reused = false;
-               reason =
-                 `Url
-                   (Option.get
-                      (unspoken t ~https:u.https ~upgrade:(upgrade <> None)));
-             })
-    | Ok _ when invalid_request req <> None ->
-        return
-          (Error
-             {
-               sent = false;
-               reused = false;
-               reason = `Invalid_request (Option.get (invalid_request req));
-             })
-    | Ok u when u.https && match t.tls with No_tls -> true | _ -> false ->
-        return
-          (Error
-             {
-               sent = false;
-               reused = false;
-               reason = `Url "https needs TLS, and the client has none (No_tls)";
-             })
-    | Ok u -> (
-        match t.proxy ~https:u.https ~host:u.host with
-        | Error m ->
-            return (Error { sent = false; reused = false; reason = `Connect m })
-        | Ok proxy -> (
-            (* A request that asks to switch protocols goes through a
+      match Url.parse req.url with
+      | Error m ->
+          return (Error { sent = false; reused = false; reason = `Url m })
+      | Ok u when unspoken t ~https:u.https ~upgrade:(upgrade <> None) <> None
+        ->
+          return
+            (Error
+               {
+                 sent = false;
+                 reused = false;
+                 reason =
+                   `Url
+                     (Option.get
+                        (unspoken t ~https:u.https ~upgrade:(upgrade <> None)));
+               })
+      | Ok _ when invalid_request req <> None ->
+          return
+            (Error
+               {
+                 sent = false;
+                 reused = false;
+                 reason = `Invalid_request (Option.get (invalid_request req));
+               })
+      | Ok u when u.https && match t.tls with No_tls -> true | _ -> false ->
+          return
+            (Error
+               {
+                 sent = false;
+                 reused = false;
+                 reason =
+                   `Url "https needs TLS, and the client has none (No_tls)";
+               })
+      | Ok u -> (
+          match t.proxy ~https:u.https ~host:u.host with
+          | Error m ->
+              return
+                (Error { sent = false; reused = false; reason = `Connect m })
+          | Ok proxy -> (
+              (* A request that asks to switch protocols goes through a
                tunnel, in clear too: a proxy that forwards requests would
                not pass the switch on (RFC 6455 §4.1). *)
-            let route =
-              match proxy with
-              | None -> Direct
-              | Some ({ kind = Socks5 | Socks5h; _ } as p) -> Socks p
-              | Some p ->
-                  if u.https || upgrade <> None || not (allows t `Http1) then
-                    Tunnel p
-                  else Forward p
-            in
-            let refused =
-              match (route, t.tls) with
-              | Tunnel ({ kind = Https; _ } as p), Runner_tls when u.https ->
-                  Some
-                    (Printf.sprintf
-                       "proxy %s: an https:// proxy and an https URL need \
-                        ocaml-tls (Ocaml_tls): the runner's TLS cannot run \
-                        inside TLS"
-                       (Proxy.authority ~host:p.host ~port:p.port))
-              | _ -> cleartext_refused t u route
-            in
-            match refused with
-            | Some m ->
-                return
-                  (Error { sent = false; reused = false; reason = `Connect m })
-            | None -> (
-                let h = host ~http1_only:(upgrade <> None) t u route in
-                match h.down with
-                | Some (until, msg)
-                  when check_down
-                       && R.now () < until
-                       && not
-                            (List.exists
-                               (fun c ->
-                                 c.ready_once && (not c.shut) && not c.gone)
-                               h.conns) ->
-                    return
-                      (Error
-                         {
-                           sent = false;
-                           reused = false;
-                           reason = `Connect (msg ^ ", a moment ago");
-                         })
-                | _ -> (
-                    (* Until one of the request's own limits: [queue_timeout]
+              let route =
+                match proxy with
+                | None -> Direct
+                | Some ({ kind = Socks5 | Socks5h; _ } as p) -> Socks p
+                | Some p ->
+                    if u.https || upgrade <> None || not (allows t `Http1) then
+                      Tunnel p
+                    else Forward p
+              in
+              let refused =
+                match (route, t.tls) with
+                | Tunnel ({ kind = Https; _ } as p), Runner_tls when u.https ->
+                    Some
+                      (Printf.sprintf
+                         "proxy %s: an https:// proxy and an https URL need \
+                          ocaml-tls (Ocaml_tls): the runner's TLS cannot run \
+                          inside TLS"
+                         (Proxy.authority ~host:p.host ~port:p.port))
+                | _ -> cleartext_refused t u route
+              in
+              match refused with
+              | Some m ->
+                  return
+                    (Error { sent = false; reused = false; reason = `Connect m })
+              | None -> (
+                  let h = host ~http1_only:(upgrade <> None) t u route in
+                  match h.down with
+                  | Some (until, msg)
+                    when check_down
+                         && R.now () < until
+                         && not
+                              (List.exists
+                                 (fun c ->
+                                   c.ready_once && (not c.shut) && not c.gone)
+                                 h.conns) ->
+                      return
+                        (Error
+                           {
+                             sent = false;
+                             reused = false;
+                             reason = `Connect (msg ^ ", a moment ago");
+                           })
+                  | _ -> (
+                      (* Until one of the request's own limits: [queue_timeout]
                        is in [queue_clocks]. *)
-                    let since = R.now ()
-                    and start_left = deadlines.start_left in
-                    let left, limit =
-                      match deadlines.head_at with
-                      | Some (at, limit) when at -. since <= start_left ->
-                          (at -. since, limit)
-                      | _ -> (start_left, `Start_timeout)
-                    in
-                    let not_placed phase =
-                      {
-                        sent = false;
-                        reused = false;
-                        reason = `Timeout { phase; limit };
-                      }
-                    in
-                    let* acquired =
-                      if left < 0. then return (Error (not_placed `Queue))
-                      else
-                        R.wait (fun k ->
-                            let cancel_timer = ref ignore in
-                            let w =
-                              {
-                                done_ = false;
-                                idempotent;
-                                unused_only;
-                                give = ignore;
-                                queue_left =
-                                  (if left = 0. then infinity else !queue_left);
-                                due = infinity;
-                              }
-                            in
-                            let stop_timers () =
-                              !cancel_timer ();
-                              stop_queue_clock w;
-                              if left > 0. then queue_left := w.queue_left;
-                              deadlines.start_left <-
-                                Float.max 0. (start_left -. (R.now () -. since))
-                            in
-                            w.give <-
-                              (fun v ->
-                                stop_timers ();
-                                k v);
-                            Queue.push w h.waiters;
-                            dispatch ~may_open:(left > 0.) t h;
-                            if not w.done_ then
-                              if left = 0. then (
+                      let since = R.now ()
+                      and start_left = deadlines.start_left in
+                      let left, limit =
+                        match deadlines.head_at with
+                        | Some (at, limit) when at -. since <= start_left ->
+                            (at -. since, limit)
+                        | _ -> (start_left, `Start_timeout)
+                      in
+                      let not_placed phase =
+                        {
+                          sent = false;
+                          reused = false;
+                          reason = `Timeout { phase; limit };
+                        }
+                      in
+                      let* acquired =
+                        if left < 0. then return (Error (not_placed `Queue))
+                        else
+                          R.wait (fun k ->
+                              let cancel_timer = ref ignore in
+                              let w =
+                                {
+                                  done_ = false;
+                                  idempotent;
+                                  unused_only;
+                                  give = ignore;
+                                  queue_left =
+                                    (if left = 0. then infinity else !queue_left);
+                                  due = infinity;
+                                }
+                              in
+                              let stop_timers () =
+                                !cancel_timer ();
+                                stop_queue_clock w;
+                                if left > 0. then queue_left := w.queue_left;
+                                deadlines.start_left <-
+                                  Float.max 0.
+                                    (start_left -. (R.now () -. since))
+                              in
+                              w.give <-
+                                (fun v ->
+                                  stop_timers ();
+                                  k v);
+                              Queue.push w h.waiters;
+                              dispatch ~may_open:(left > 0.) t h;
+                              if not w.done_ then
+                                if left = 0. then (
+                                  w.done_ <- true;
+                                  w.give <- ignore;
+                                  stop_timers ();
+                                  k (Error (not_placed `Queue));
+                                  compact_waiters h;
+                                  queue_clocks t h)
+                                else if Float.is_finite left then
+                                  cancel_timer :=
+                                    R.timer t.scope left (fun () ->
+                                        if not w.done_ then (
+                                          let phase = waiting_phase h w in
+                                          w.done_ <- true;
+                                          w.give <- ignore;
+                                          stop_timers ();
+                                          k (Error (not_placed phase));
+                                          compact_waiters h;
+                                          dispatch t h));
+                              fun () ->
                                 w.done_ <- true;
                                 w.give <- ignore;
                                 stop_timers ();
-                                k (Error (not_placed `Queue));
                                 compact_waiters h;
-                                queue_clocks t h)
-                              else if Float.is_finite left then
-                                cancel_timer :=
-                                  R.timer t.scope left (fun () ->
-                                      if not w.done_ then (
-                                        let phase = waiting_phase h w in
-                                        w.done_ <- true;
-                                        w.give <- ignore;
-                                        stop_timers ();
-                                        k (Error (not_placed phase));
-                                        compact_waiters h;
-                                        dispatch t h));
-                            fun () ->
-                              w.done_ <- true;
-                              w.give <- ignore;
-                              stop_timers ();
-                              compact_waiters h;
-                              (* The next one may now be the one that a
+                                (* The next one may now be the one that a
                                  connection opens for. *)
-                              queue_clocks t h)
-                    in
-                    match acquired with
-                    | Error e -> return (Error e)
-                    | Ok conn ->
-                        conn.reserved <- conn.reserved - 1;
-                        if Connection.can_take conn.c then
-                          perform t h conn ?attempt_timeout ~response_timeout
-                            ~read_timeout ~deadlines ~gzip ~upgrade ~release u
-                            req
-                        else (
-                          (* It went away, filled up, or closed since it was
+                                queue_clocks t h)
+                      in
+                      match acquired with
+                      | Error e -> return (Error e)
+                      | Ok conn ->
+                          conn.reserved <- conn.reserved - 1;
+                          if Connection.can_take conn.c then
+                            perform t h conn ?attempt_timeout ~response_timeout
+                              ~read_timeout ~deadlines ~gzip ~upgrade ~release u
+                              req
+                          else (
+                            (* It went away, filled up, or closed since it was
                              given. If it is still open (e.g. HTTP/2
                              MAX_CONCURRENT_STREAMS dropped), wait for room as
                              normal. If it closed: a reused connection may have
                              gone idle, so retry once on a fresh one; a fresh
                              connection that closed before anything was sent
                              fails immediately instead of looping. *)
-                          changed t h conn;
-                          let unusable =
-                            Connection.is_closed conn.c
-                            || Connection.failure conn.c <> None
-                            || Connection.write_failure conn.c <> None
-                            || Connection.is_going_away conn.c
-                            || Connection.is_spent conn.c || conn.shut
-                          in
-                          if not unusable then
-                            attempt ~check_down:false t ?attempt_timeout
-                              ~response_timeout ~read_timeout ~deadlines ~gzip
-                              ~upgrade ~release ~queue_left ~idempotent
-                              ~unused_only req
-                          else if conn.served > 0 && not unused_only then
-                            attempt ~check_down:false t ?attempt_timeout
-                              ~response_timeout ~read_timeout ~deadlines ~gzip
-                              ~upgrade ~release ~queue_left ~idempotent
-                              ~unused_only:true req
-                          else
-                            let reason =
-                              if Connection.handshake_refused conn.c then
-                                `Connect
-                                  (Option.value
-                                     (Connection.failure conn.c)
-                                     ~default:"TLS handshake failed")
-                              else
-                                match Connection.failure conn.c with
-                                | Some m -> `Failed m
-                                | None -> (
-                                    match Connection.write_failure conn.c with
-                                    | Some m -> `Failed m
-                                    | None -> `Closed_before_response)
+                            changed t h conn;
+                            let unusable =
+                              Connection.is_closed conn.c
+                              || Connection.failure conn.c <> None
+                              || Connection.write_failure conn.c <> None
+                              || Connection.is_going_away conn.c
+                              || Connection.is_spent conn.c || conn.shut
                             in
-                            return
-                              (Error
-                                 {
-                                   sent = false;
-                                   reused = conn.served > 0;
-                                   reason;
-                                 }))))))
+                            if not unusable then
+                              attempt ~check_down:false t ?attempt_timeout
+                                ~response_timeout ~read_timeout ~deadlines ~gzip
+                                ~upgrade ~release ~queue_left ~idempotent
+                                ~unused_only req
+                            else if conn.served > 0 && not unused_only then
+                              attempt ~check_down:false t ?attempt_timeout
+                                ~response_timeout ~read_timeout ~deadlines ~gzip
+                                ~upgrade ~release ~queue_left ~idempotent
+                                ~unused_only:true req
+                            else
+                              let reason =
+                                if Connection.handshake_refused conn.c then
+                                  `Connect
+                                    (Option.value
+                                       (Connection.failure conn.c)
+                                       ~default:"TLS handshake failed")
+                                else
+                                  match Connection.failure conn.c with
+                                  | Some m -> `Failed m
+                                  | None -> (
+                                      match Connection.write_failure conn.c with
+                                      | Some m -> `Failed m
+                                      | None -> `Closed_before_response)
+                              in
+                              return
+                                (Error
+                                   {
+                                     sent = false;
+                                     reused = conn.served > 0;
+                                     reason;
+                                   }))))))
 
   let send t ?start_timeout ?attempt_timeout ?headers_timeout ?response_timeout
       ?read_timeout ?total_timeout ?idempotent ?decompress ?(headers = [])

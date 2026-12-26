@@ -166,6 +166,7 @@ let request ?headers ?body ?protocol ?version ?https ?peer ?client_certificate
 
 let connections t = S.connections t.server
 let config t = S.config t.server
+
 let sync_alpn t =
   match t.ssl with
   | None -> ()

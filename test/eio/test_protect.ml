@@ -157,7 +157,23 @@ let () =
       (* Idle client with zero open connections when its switch ends still
          fails cleanly with Client_closed rather than raising Switch finished. *)
       let idle_client = Eio.Switch.run (fun sw -> client sw) in
-      said "idle client after switch" (get idle_client "/"))
+      said "idle client after switch" (get idle_client "/");
+      print "== the switch does not keep a closed client";
+      Eio.Switch.run (fun sw ->
+          let freed = ref 0 in
+          let open_and_close () =
+            let c = client sw in
+            Gc.finalise (fun _ -> incr freed) c;
+            ignore (get c "/" : _ result);
+            Httpc_eio.close c
+          in
+          for _ = 1 to 20 do
+            open_and_close ()
+          done;
+          sleep 0.1;
+          Gc.full_major ();
+          Gc.full_major ();
+          print "freed: %b" (!freed >= 18)))
     [ ("HTTP/1.1", [ `Http1 ]); ("HTTP/2", [ `Http2_cleartext ]) ];
 
   List.iter
